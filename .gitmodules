@@ -1,0 +1,24 @@
+[submodule "third_party/left4dead2_decompiled_maps"]
+	path = third_party/left4dead2_decompiled_maps
+	url = https://github.com/spumer/left_4_dead_2__decompiled_maps.git
+	shallow = true
+[submodule "third_party/vitaGL"]
+	path = third_party/vitaGL
+	url = https://github.com/Rinnegatamante/vitaGL.git
+	ignore = dirty
+[submodule "third_party/math-neon"]
+	path = third_party/math-neon
+	url = https://github.com/Rinnegatamante/math-neon.git
+	ignore = dirty
+[submodule "third_party/vitaShaRK"]
+	path = third_party/vitaShaRK
+	url = https://github.com/Rinnegatamante/vitaShaRK.git
+	ignore = dirty
+[submodule "third_party/SceShaccCgExt"]
+	path = third_party/SceShaccCgExt
+	url = https://github.com/bythos14/SceShaccCgExt.git
+	ignore = dirty
+[submodule "third_party/taiHEN"]
+	path = third_party/taiHEN
+	url = https://github.com/yifanlu/taiHEN.git
+	ignore = dirty

@@ -1,0 +1,113 @@
+// Regression test against the real decompiled Dead Center VMFs in
+// third_party/left4dead2_decompiled_maps. Expected values were produced independently
+// by the Python prototype analyzer used for docs/AUDIT_001_environment.md.
+// Exits with 77 (ctest SKIP) when the submodule is not checked out.
+#include <chrono>
+#include <fstream>
+
+#include "test.h"
+#include "vmf.h"
+#include "vmf_stats.h"
+
+#ifndef VMF_DIR
+#error "VMF_DIR must be defined"
+#endif
+
+namespace {
+
+struct Expected {
+    const char* file;
+    size_t world_solids, world_sides, world_disps, entity_solids, entities, models, materials, non_tool,
+        tool_sides, total_sides;
+};
+
+const Expected kMaps[] = {
+    {"c1m1_hotel_d.vmf", 2728, 16578, 43, 1161, 4074, 235, 100, 87, 8193, 23685},
+    {"c1m2_streets_d.vmf", 1208, 7198, 169, 1148, 3957, 306, 114, 98, 8376, 14083},
+    {"c1m3_mall_d.vmf", 1609, 9710, 38, 2632, 6514, 278, 87, 73, 12767, 25367},
+    {"c1m4_atrium_d.vmf", 791, 4753, 19, 966, 2347, 173, 69, 56, 4928, 10498},
+};
+
+std::string path_of(const char* f) { return std::string(VMF_DIR) + "/" + f; }
+
+bool have_data() { return std::ifstream(path_of(kMaps[0].file)).good(); }
+
+vmf::Bounds box(double x0, double y0, double z0, double x1, double y1, double z1) {
+    vmf::Bounds b;
+    b.lo = {x0, y0, z0};
+    b.hi = {x1, y1, z1};
+    return b;
+}
+
+}  // namespace
+
+TEST(dead_center_whole_map_counts) {
+    for (const Expected& e : kMaps) {
+        const auto t0 = std::chrono::steady_clock::now();
+        vmf::Map m = vmf::load_file(path_of(e.file));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("  %s: parsed+loaded in %.0f ms, %zu warnings\n", e.file, ms, m.warnings.size());
+        vmf::MapStats s = vmf::compute_stats(m);
+        size_t non_tool = 0;
+        for (const auto& kvp : s.materials)
+            if (!vmf::is_tool_material(kvp.first)) ++non_tool;
+        CHECK_EQ(m.warnings.size(), size_t(0));
+        CHECK_EQ(s.world_solids, e.world_solids);
+        CHECK_EQ(s.world_sides, e.world_sides);
+        CHECK_EQ(s.world_displacements, e.world_disps);
+        CHECK_EQ(s.entity_solids, e.entity_solids);
+        CHECK_EQ(s.entities, e.entities);
+        CHECK_EQ(s.models.size(), e.models);
+        CHECK_EQ(s.materials.size(), e.materials);
+        CHECK_EQ(non_tool, e.non_tool);
+        CHECK_EQ(s.tool_sides, e.tool_sides);
+        CHECK_EQ(s.total_sides, e.total_sides);
+    }
+}
+
+TEST(c1m1_disp_powers_and_bounds) {
+    vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
+    vmf::MapStats s = vmf::compute_stats(m);
+    CHECK_EQ(s.world_disp_powers[2], size_t(26));
+    CHECK_EQ(s.world_disp_powers[3], size_t(17));
+    CHECK_NEAR(s.world_bounds.lo.x, -1168.0, 1e-9);
+    CHECK_NEAR(s.world_bounds.hi.y, 16336.0, 1e-9);
+    CHECK_EQ(m.world_get("skyname"), std::string_view("sky_l4d_c1_1_hdr"));
+}
+
+TEST(prototype_region_a_c1m1_intro_floor) {
+    vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
+    vmf::RegionStats r = vmf::compute_region(m, box(0, 5000, 2780, 1300, 6400, 3050));
+    CHECK_EQ(r.solids, size_t(172));
+    CHECK_EQ(r.solids_by_owner["world"], size_t(137));
+    CHECK_EQ(r.solids_by_owner["func_detail"], size_t(35));
+    CHECK_EQ(r.visible_sides, size_t(760));
+    CHECK_EQ(r.displacement_sides, size_t(6));
+    CHECK_EQ(r.materials.size(), size_t(27));
+    CHECK_EQ(r.props, size_t(148));
+    CHECK_EQ(r.prop_models.size(), size_t(57));
+    CHECK_EQ(r.overlays, size_t(6));
+}
+
+TEST(prototype_region_b_c1m4_saferoom) {
+    vmf::Map m = vmf::load_file(path_of("c1m4_atrium_d.vmf"));
+    vmf::RegionStats r = vmf::compute_region(m, box(-2400, -5000, 450, -1700, -4300, 800));
+    CHECK_EQ(r.solids, size_t(37));
+    CHECK_EQ(r.solids_by_owner["world"], size_t(34));
+    CHECK_EQ(r.solids_by_owner["func_detail"], size_t(3));
+    CHECK_EQ(r.visible_sides, size_t(146));
+    CHECK_EQ(r.displacement_sides, size_t(0));
+    CHECK_EQ(r.materials.size(), size_t(10));
+    CHECK_EQ(r.props, size_t(37));
+    CHECK_EQ(r.prop_models.size(), size_t(22));
+    CHECK_EQ(r.overlays, size_t(17));
+}
+
+int main() {
+    if (!have_data()) {
+        std::printf("SKIP: %s not found (git submodule update --init third_party/left4dead2_decompiled_maps)\n",
+                    path_of(kMaps[0].file).c_str());
+        return 77;
+    }
+    return t::run_all();
+}

@@ -1,0 +1,30 @@
+# Build output
+/build/
+*.o
+*.a
+*.elf
+*.velf
+*.self
+*.vpk
+eboot.bin
+param.sfo
+
+# Converted Valve game assets: copyrighted, never commit
+/assets/converted/
+/maps/converted/
+*.vtf
+*.vmt
+*.bsp
+*.mdl
+*.vvd
+*.vtx
+
+# Project-local Vita dependency install prefix (rebuilt by tools/build_vita_deps.sh)
+/third_party/vita-prefix/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

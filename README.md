@@ -1,0 +1,69 @@
+# L4D2-Vita
+
+A native PlayStation Vita environment viewer for Left 4 Dead 2 maps, built with VitaSDK.
+Current scope: static environment geometry, textures, a first-person camera and basic
+collision. Combat, weapons and AI are out of scope.
+
+Game assets are **not** included and must never be committed. The converter reads them from
+your own L4D2 install at build time.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `tools/l4d2conv/` | Host-side (PC/WSL) converter tools, C++17 |
+| `tools/vita-deps/` | Script that builds vitaGL and its dependencies into a project-local prefix |
+| `tests/host/`, `tests/data/` | Host unit tests and hand-written fixtures |
+| `source/` | Vita runtime (not started yet) |
+| `third_party/` | Git submodules: decompiled VMFs, vitaGL, vitaShaRK, math-neon, SceShaccCgExt, taiHEN |
+| `third_party/vita-prefix/` | Built Vita libraries and headers (generated, git-ignored) |
+| `docs/` | Audits and design notes |
+
+## Setup
+
+```bash
+git submodule update --init
+```
+
+VitaSDK is expected at `~/vitasdk`. The scripts default `VITASDK` to that path, because the
+variable is not set in non-interactive shells.
+
+### Vita dependencies (vitaGL)
+
+```bash
+tools/vita-deps/build_vita_deps.sh
+```
+
+This writes to `third_party/vita-prefix/{include,lib}` and never touches `$VITASDK`. To build a
+Vita3K-friendly vitaGL, run `VITAGL_FLAGS="HAVE_VITA3K_SUPPORT=1" tools/vita-deps/build_vita_deps.sh`.
+
+To check that vitaGL works, build the smoke test (it produces `build/smoketest/vitagl_smoketest.vpk`):
+
+```bash
+cmake -S tests/vita/smoketest -B build/smoketest && cmake --build build/smoketest
+```
+
+Running vitaGL apps requires `libshacccg.suprx` on the device in `ur0:data/`. It is Sony's
+runtime shader compiler, extracted from the PSM runtime. Never redistribute it.
+
+### Host tools
+
+```bash
+cmake -S tools/l4d2conv -B build/host -DCMAKE_BUILD_TYPE=Release
+cmake --build build/host -j
+ctest --test-dir build/host --output-on-failure
+```
+
+`vmfinfo` prints statistics for a VMF, optionally restricted to a bounding box:
+
+```bash
+build/host/vmfinfo third_party/left4dead2_decompiled_maps/c1m1_hotel_d.vmf --bbox 0,5000,2780,1300,6400,3050 --materials
+```
+
+## Paths on the development machine
+
+- L4D2 install: `/mnt/g/SteamLibrary/steamapps/common/Left 4 Dead 2`
+- Vita3K: `K:\Emulators\vita 3k` (`/mnt/k/Emulators/vita 3k`)
+- Hardware: PS Vita 1000 with HENkaku/Enso
+
+See `docs/AUDIT_001_environment.md` for the full audit and plan.

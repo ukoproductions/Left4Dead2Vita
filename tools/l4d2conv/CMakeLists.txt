@@ -1,0 +1,55 @@
+# l4d2conv: host-side (PC / WSL) map conversion tools. Builds with the native compiler,
+# NOT the Vita toolchain.
+#
+#   cmake -S tools/l4d2conv -B build/host -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build/host -j
+#   ctest --test-dir build/host --output-on-failure
+cmake_minimum_required(VERSION 3.16)
+project(l4d2conv LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+get_filename_component(L4D2VITA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+
+add_library(l4d2conv_core STATIC
+  src/kv.cpp
+  src/vmf.cpp
+  src/vmf_stats.cpp
+)
+target_include_directories(l4d2conv_core PUBLIC src)
+target_compile_options(l4d2conv_core PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(vmfinfo src/vmfinfo_main.cpp)
+target_link_libraries(vmfinfo PRIVATE l4d2conv_core)
+target_compile_options(vmfinfo PRIVATE -Wall -Wextra -Wpedantic)
+
+# --- tests ---
+option(L4D2CONV_TESTS "Build host unit tests" ON)
+if(L4D2CONV_TESTS)
+  enable_testing()
+  set(TEST_DIR "${L4D2VITA_ROOT}/tests/host")
+
+  foreach(t kv_test vmf_test vmf_realdata_test)
+    add_executable(${t} ${TEST_DIR}/${t}.cpp)
+    target_include_directories(${t} PRIVATE ${TEST_DIR})
+    target_link_libraries(${t} PRIVATE l4d2conv_core)
+    target_compile_options(${t} PRIVATE -Wall -Wextra)
+    add_test(NAME ${t} COMMAND ${t})
+  endforeach()
+
+  target_compile_definitions(vmf_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data")
+  target_compile_definitions(vmf_realdata_test PRIVATE
+    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
+  set_tests_properties(vmf_realdata_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+  # CLI smoke test: must run and exit 0 on the fixture.
+  add_test(NAME vmfinfo_cli_fixture
+    COMMAND vmfinfo ${L4D2VITA_ROOT}/tests/data/cube.vmf --bbox -10,-10,-10,200,200,200 --materials)
+  set_tests_properties(vmfinfo_cli_fixture PROPERTIES
+    PASS_REGULAR_EXPRESSION "solids +1 +\\(world:1\\)")
+endif()
