@@ -20,11 +20,23 @@ struct Camera {
     double pitch_deg = 35;  // positive looks down
     double fov_deg = 75;    // horizontal, perspective only
     std::optional<double> cut_above_z;  // drop geometry above this Z (Source units)
+    bool outline = true;                // dark 1-px polygon outlines
+};
+
+// Texture for one material. `full_w/full_h` = mip-0 size used by the UV projection;
+// `w/h/rgba` = the decoded (possibly smaller) mip that is sampled.
+struct TexView {
+    int full_w = 0, full_h = 0;
+    int w = 0, h = 0;
+    const uint8_t* rgba = nullptr;
+    bool alphatest = false;
+    bool translucent = false;
 };
 
 struct Image {
     int w = 0, h = 0;
-    std::vector<uint8_t> rgb;  // row-major, top row first
+    int channels = 3;          // 3 = RGB, 4 = RGBA
+    std::vector<uint8_t> rgb;  // row-major, top row first, `channels` bytes per pixel
 };
 
 struct RenderStats {
@@ -33,7 +45,10 @@ struct RenderStats {
     size_t pixels_written = 0;
 };
 
-Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* stats = nullptr);
+// `textures` (optional) is parallel to m.materials; entries with rgba == nullptr use the
+// flat material colour.
+Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* stats = nullptr,
+             const std::vector<TexView>* textures = nullptr);
 
 bool write_png(const Image& img, const std::string& path, std::string* error);
 

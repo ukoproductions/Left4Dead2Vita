@@ -31,6 +31,25 @@
 - OBJ export defaults to metres (×0.0254) and Y-up via `(x, z, -y)`, which is a rotation, so
   winding is preserved.
 
+## Game assets (`vpk`, `gamefs`, `vmt`, `vtf`, `assets`)
+- Search order comes from `left4dead2/gameinfo.txt`: `update`, `left4dead2_dlc3`, `dlc2`, `dlc1`,
+  `left4dead2`, `hl2`. Each is mounted as a loose folder plus `pak01_dir.vpk`, and the first
+  match wins.
+- Mounting all VPK directories and resolving region A (27 materials, 26 textures at 256 px)
+  takes about 1 s over `/mnt/g`.
+- Resolving everything in Dead Center takes 2–3.5 s per map. All 350 materials and 334 base
+  textures resolve and decode; only `dev/black_cheap` (`Black` shader) has no `$basetexture`.
+- UVs: `u = (dot(P, uaxis.xyz) / uaxis.scale + uaxis.offset) / tex_w`, and likewise for v with
+  `vaxis` and `tex_h`. `tex_w`/`tex_h` are the VTF mip-0 size. v runs downward (row 0 = top);
+  the OBJ export writes `1 - v`.
+- Visual verification (2026-11-28):
+  - c1m1's "ELEVATORS" sign (`signs/hotel_sign001`) reads correctly: not mirrored, not flipped,
+    and fitted to its brush.
+  - Rust streaks on the rooftop parapet run downward.
+  - Saferoom plywood and floors look right.
+- Region A textures are only DXT1 (fmt 13) and DXT5 (fmt 15). The Vita path will keep the DXT
+  blocks; PNG decoding is for previews and OBJ only.
+
 ## Prototype regions (see `docs/AUDIT_001_environment.md` section 3)
 - A: `c1m1_hotel_d.vmf`, box `0,5000,2780 → 1300,6400,3050`. 172 solids, 760 visible sides, 27 materials.
   This is the hotel **rooftop** start area (survivor spawn ~`540 5560 2848`, facing yaw ~172).

@@ -2,6 +2,7 @@
 // space (inches, Z-up) inside the Mesh; axis/scale conversion happens only on export.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -24,6 +25,10 @@ struct Face {
     int64_t side_id = 0;
     Vec3 normal;
     std::vector<uint32_t> idx;      // CCW seen from the front (outside the brush)
+    vmf::TexAxis uaxis, vaxis;      // copied from the VMF side
+    // Texture coordinates per corner (parallel to idx), in texture repeats: (0,0) is the
+    // top-left texel, v grows downward as in the VTF image. Empty until compute_uvs().
+    std::vector<std::array<float, 2>> uv;
 };
 
 struct Mesh {
@@ -70,6 +75,12 @@ struct BuildStats {
 
 Mesh build(const vmf::Map& map, const BuildOptions& opt, BuildStats& stats);
 
+// Hammer texture projection:  u = (dot(P, uaxis.xyz) / uaxis.scale + uaxis.offset) / width
+//                             v = (dot(P, vaxis.xyz) / vaxis.scale + vaxis.offset) / height
+// `sizes[material]` = base texture pixel size; {0,0} falls back to 512x512.
+struct TexSize { int w = 0, h = 0; };
+void compute_uvs(Mesh& m, const std::vector<TexSize>& sizes);
+
 struct ObjOptions {
     double scale = 0.0254;  // Source inches -> metres
     bool y_up = true;       // write (x, z, -y): OBJ/Blender default convention
@@ -78,7 +89,10 @@ struct ObjOptions {
 
 // Writes `path` (.obj) and a sibling .mtl with one flat colour per material.
 // Faces are grouped by kind (g brushes / g displacement_base / g tools).
-bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, std::string* error);
+// If faces have UVs they are written as vt (OBJ convention: v flipped, origin bottom-left).
+// `map_kd` (optional, parallel to materials) gives a texture path relative to the .mtl.
+bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, std::string* error,
+               const std::vector<std::string>* map_kd = nullptr);
 
 // Stable pseudo-random colour for a material name (r,g,b in 0..1).
 void material_color(const std::string& name, double rgb[3]);

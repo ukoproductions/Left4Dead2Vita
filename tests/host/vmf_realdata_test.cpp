@@ -6,6 +6,10 @@
 #include <fstream>
 
 #include "test.h"
+#include <filesystem>
+
+#include "assets.h"
+#include "gamefs.h"
 #include "mesh.h"
 #include "vmf.h"
 #include "vmf_stats.h"
@@ -142,6 +146,85 @@ TEST(prototype_region_a_mesh) {
     CHECK_EQ(st.faces, size_t(760));  // == visible sides from compute_region
     CHECK_EQ(st.displacement_faces, size_t(6));
     CHECK_EQ(me.materials.size(), size_t(27));
+}
+
+// --- Against the local L4D2 install (L4D2_GAME_DIR); cases print SKIP if it is absent. ---
+static bool have_game() {
+    return std::filesystem::exists(std::string(L4D2_GAME_DIR) + "/left4dead2/gameinfo.txt");
+}
+
+TEST(region_a_materials_resolve_in_game_install) {
+    if (!have_game()) { std::printf("  SKIP: no game install at %s\n", L4D2_GAME_DIR); return; }
+    gamefs::GameFS gfs;
+    std::string err;
+    CHECK(gfs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err));
+    vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
+    mesh::BuildOptions o;
+    o.bbox = box(0, 5000, 2780, 1300, 6400, 3050);
+    mesh::BuildStats st;
+    mesh::Mesh me = mesh::build(m, o, st);
+    assets::Options ao;
+    ao.max_dim = 64;
+    assets::Library lib = assets::resolve(gfs, me.materials, ao);
+    size_t found = 0, lmg = 0, wvt = 0;
+    for (const auto& e : lib.materials) {
+        found += e.vmt.found;
+        lmg += e.vmt.shader == "lightmappedgeneric";
+        wvt += e.vmt.shader == "worldvertextransition";
+    }
+    CHECK_EQ(found, size_t(27));
+    CHECK_EQ(lmg, size_t(26));
+    CHECK_EQ(wvt, size_t(1));
+    CHECK_EQ(lib.textures.size(), size_t(26));
+    for (const auto& t : lib.textures) {
+        CHECK(t.ok);
+        if (!t.ok) std::printf("  %s: %s\n", t.name.c_str(), t.error.c_str());
+    }
+    bool saw_floor = false;
+    for (const auto& t : lib.textures)
+        if (t.name == "concrete/concrete_floor_10") {
+            saw_floor = true;
+            CHECK_EQ(t.full_w, 512);
+            CHECK_EQ(t.full_h, 512);
+            CHECK_EQ(t.format, int32_t(vtf::DXT1));
+            CHECK_EQ(t.w, 64);  // decoded mip honours max_dim
+        }
+    CHECK(saw_floor);
+}
+
+TEST(dead_center_all_materials_resolve) {
+    if (!have_game()) { std::printf("  SKIP: no game install at %s\n", L4D2_GAME_DIR); return; }
+    gamefs::GameFS gfs;
+    std::string err;
+    CHECK(gfs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err));
+    // Materials of world + static brush entities, tools included; base textures (headers only).
+    struct Exp { const char* file; size_t materials, textures; };
+    const Exp exp[] = {{"c1m1_hotel_d.vmf", 96, 94}, {"c1m2_streets_d.vmf", 109, 106},
+                       {"c1m3_mall_d.vmf", 82, 73}, {"c1m4_atrium_d.vmf", 63, 61}};
+    for (const Exp& e : exp) {
+        vmf::Map m = vmf::load_file(path_of(e.file));
+        mesh::BuildOptions o;
+        o.include_tools = true;
+        mesh::BuildStats st;
+        mesh::Mesh me = mesh::build(m, o, st);
+        assets::Options ao;
+        ao.decode = false;
+        assets::Library lib = assets::resolve(gfs, me.materials, ao);
+        size_t found = 0, ok = 0;
+        for (const auto& x : lib.materials) {
+            found += x.vmt.found;
+            if (!x.vmt.found) std::printf("  missing %s\n", x.vmt.name.c_str());
+        }
+        for (const auto& t : lib.textures) {
+            ok += t.ok;
+            if (!t.ok) std::printf("  %s: %s\n", t.name.c_str(), t.error.c_str());
+        }
+        std::printf("  %s: %zu/%zu materials, %zu/%zu base textures\n", e.file, found, lib.materials.size(), ok, lib.textures.size());
+        CHECK_EQ(lib.materials.size(), e.materials);
+        CHECK_EQ(found, e.materials);
+        CHECK_EQ(lib.textures.size(), e.textures);
+        CHECK_EQ(ok, e.textures);
+    }
 }
 
 int main() {

@@ -2,6 +2,7 @@
 // optionally rendering a PNG preview with the built-in software rasterizer.
 //
 //   vmf2obj <in.vmf> [-o out.obj] [--bbox x0,y0,z0,x1,y1,z1] [--include-tools] [--world-only]
+//           [--textures [--game-dir DIR] [--mod left4dead2] [--tex-max N]]
 //           [--scale S] [--zup] [--recenter]
 //           [--preview out.png [--view iso|top|camera] [--camera x,y,z,yaw,pitch[,fov]]
 //                              [--cut-z Z] [--size WxH]]
@@ -9,14 +10,21 @@
 // Exit codes: 0 ok, 1 usage, 2 read/parse error, 3 write error.
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
+#include "assets.h"
+#include "gamefs.h"
 #include "mesh.h"
 #include "preview.h"
 #include "vmf.h"
+
+#ifndef L4D2CONV_DEFAULT_GAME_DIR
+#define L4D2CONV_DEFAULT_GAME_DIR ""
+#endif
 
 namespace {
 
@@ -30,6 +38,11 @@ void usage() {
                  "  --scale S                OBJ units per Source unit (default 0.0254 = metres)\n"
                  "  --zup                    keep Source Z-up axes (default: Y-up, OBJ convention)\n"
                  "  --recenter               move the exported mesh centre to the origin\n"
+                 "  --textures               resolve materials in the game install: UVs, texture PNGs\n"
+                 "                           next to the OBJ (textures/...), textured preview\n"
+                 "  --game-dir DIR           game root (default $L4D2_GAME_DIR or the build default)\n"
+                 "  --mod NAME               folder with gameinfo.txt (default left4dead2)\n"
+                 "  --tex-max N              largest texture side to decode/export (default 256)\n"
                  "  --preview FILE.png       render a software preview\n"
                  "  --view iso|top|camera    preview projection (default iso)\n"
                  "  --camera x,y,z,yaw,pitch[,fov]  perspective camera (implies --view camera)\n"
@@ -51,6 +64,11 @@ int main(int argc, char** argv) {
     mesh::ObjOptions oopt;
     preview::Camera cam;
     int pw = 1280, ph = 720;
+    bool textures = false;
+    std::string game_dir, mod = "left4dead2";
+    assets::Options aopt;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
+    if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -72,6 +90,10 @@ int main(int argc, char** argv) {
         else if (a == "--zup") oopt.y_up = false;
         else if (a == "--recenter") oopt.recenter = true;
         else if (a == "--preview") out_png = next();
+        else if (a == "--textures") textures = true;
+        else if (a == "--game-dir") game_dir = next();
+        else if (a == "--mod") mod = next();
+        else if (a == "--tex-max") aopt.max_dim = std::atoi(next().c_str());
         else if (a == "--view") {
             const std::string m = next();
             if (m == "iso") cam.mode = preview::Camera::Mode::Iso;
@@ -123,17 +145,74 @@ int main(int argc, char** argv) {
     std::printf("mesh            %zu vertices, %zu triangles (fan), %zu materials\n", m.verts.size(), tris, m.materials.size());
     for (const std::string& f : st.failures) std::printf("  invalid: %s\n", f.c_str());
 
+    assets::Library lib;
+    std::vector<preview::TexView> views;
+    std::vector<std::string> map_kd;
+    if (textures) {
+        if (game_dir.empty()) { std::fprintf(stderr, "--textures needs --game-dir (or L4D2_GAME_DIR)\n"); return 1; }
+        gamefs::GameFS gfs;
+        std::string err;
+        const auto t3 = clock::now();
+        if (!gfs.mount_gameinfo(game_dir, mod, &err)) { std::fprintf(stderr, "game filesystem: %s\n", err.c_str()); return 2; }
+        lib = assets::resolve(gfs, m.materials, aopt);
+        const auto t4 = clock::now();
+        mesh::compute_uvs(m, lib.uv_sizes());
+        size_t mat_found = 0, tex_ok = 0;
+        for (const auto& e : lib.materials) mat_found += e.vmt.found;
+        for (const auto& t : lib.textures) tex_ok += t.ok;
+        std::printf("materials       %zu/%zu resolved, %zu/%zu base textures decoded (max %d px), %.0f ms\n", mat_found,
+                    lib.materials.size(), tex_ok, lib.textures.size(), aopt.max_dim, ms(t3, t4));
+        for (const auto& e : lib.materials) {
+            if (!e.vmt.found) std::printf("  missing material: %s\n", e.vmt.name.c_str());
+            else if (e.texture < 0) std::printf("  no $basetexture: %s (%s)\n", e.vmt.name.c_str(), e.vmt.shader.c_str());
+            for (const auto& w : e.vmt.warnings) std::printf("  %s: %s\n", e.vmt.name.c_str(), w.c_str());
+        }
+        for (const auto& t : lib.textures)
+            if (!t.ok) std::printf("  texture %s: %s\n", t.name.c_str(), t.error.c_str());
+
+        views.resize(lib.materials.size());
+        map_kd.resize(lib.materials.size());
+        for (size_t i = 0; i < lib.materials.size(); ++i) {
+            const auto& e = lib.materials[i];
+            if (e.texture < 0) continue;
+            const auto& t = lib.textures[static_cast<size_t>(e.texture)];
+            if (!t.ok || t.rgba.empty()) continue;
+            views[i] = {t.full_w, t.full_h, t.w, t.h, t.rgba.data(), e.vmt.alphatest(), e.vmt.translucent()};
+            map_kd[i] = "textures/" + t.name + ".png";
+        }
+    }
+
     if (!out_obj.empty()) {
         std::string err;
-        if (!mesh::write_obj(m, out_obj, oopt, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+        if (!mesh::write_obj(m, out_obj, oopt, &err, textures ? &map_kd : nullptr)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
         std::printf("wrote           %s\n", out_obj.c_str());
+        if (textures) {
+            namespace fs = std::filesystem;
+            const fs::path base = fs::path(out_obj).parent_path();
+            size_t written = 0;
+            for (const auto& t : lib.textures) {
+                if (!t.ok || t.rgba.empty()) continue;
+                const fs::path p = base / "textures" / (t.name + ".png");
+                std::error_code ec;
+                fs::create_directories(p.parent_path(), ec);
+                preview::Image img;
+                img.w = t.w;
+                img.h = t.h;
+                img.channels = 4;
+                img.rgb = t.rgba;
+                if (!preview::write_png(img, p.string(), &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+                ++written;
+            }
+            std::printf("wrote           %zu texture PNGs under %s\n", written, (base / "textures").string().c_str());
+        }
     }
     if (!out_png.empty()) {
         if (cam.mode == preview::Camera::Mode::Perspective && cam.eye.x == 0 && cam.eye.y == 0 && cam.eye.z == 0)
             std::fprintf(stderr, "warning: perspective camera at the origin; pass --camera x,y,z,yaw,pitch\n");
         preview::RenderStats rs;
         const auto t3 = clock::now();
-        preview::Image img = preview::render(m, cam, pw, ph, &rs);
+        if (textures) cam.outline = false;
+        preview::Image img = preview::render(m, cam, pw, ph, &rs, textures ? &views : nullptr);
         const auto t4 = clock::now();
         std::string err;
         if (!preview::write_png(img, out_png, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }

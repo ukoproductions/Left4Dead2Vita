@@ -67,6 +67,10 @@ c1m1 rooftop start region from a camera at the survivor spawn:
 build/host/vmf2obj third_party/left4dead2_decompiled_maps/c1m1_hotel_d.vmf --bbox 0,5000,2780,1300,6400,3050 -o build/preview/regionA.obj --preview build/preview/regionA_cam.png --camera 540,5560,2912,172,5,90
 ```
 
+Add `--textures` to resolve materials in the game install. This exports texture PNGs next to
+the OBJ (`textures/...`) and renders a textured preview. The game dir defaults to the CMake
+variable `L4D2_GAME_DIR`; override it with `--game-dir` or `$L4D2_GAME_DIR`.
+
 ## Paths on the development machine
 
 - L4D2 install: `/mnt/g/SteamLibrary/steamapps/common/Left 4 Dead 2`

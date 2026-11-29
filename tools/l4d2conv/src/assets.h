@@ -1,0 +1,49 @@
+// Resolves a mesh's materials against the game install: VMT -> $basetexture -> VTF,
+// decoding one mip of each base texture to RGBA for previews / OBJ export.
+#pragma once
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "gamefs.h"
+#include "mesh.h"
+#include "vmt.h"
+#include "vtf.h"
+
+namespace assets {
+
+struct TextureImage {
+    std::string name;     // normalized texture path, e.g. "concrete/concrete_floor_10"
+    bool ok = false;
+    std::string error;
+    std::string source;   // where the VTF came from
+    int full_w = 0, full_h = 0;  // mip 0 size (used for UV generation)
+    int32_t format = vtf::FMT_NONE;
+    int mip_count = 0;
+    int mip = 0;          // decoded level
+    int w = 0, h = 0;     // decoded size
+    std::vector<uint8_t> rgba;
+};
+
+struct MaterialEntry {
+    vmt::Material vmt;
+    int texture = -1;  // index into Library::textures, -1 if none
+};
+
+struct Library {
+    std::vector<MaterialEntry> materials;  // parallel to Mesh::materials
+    std::vector<TextureImage> textures;
+
+    // Base texture sizes per material for mesh::compute_uvs (0x0 when unknown).
+    std::vector<mesh::TexSize> uv_sizes() const;
+};
+
+struct Options {
+    int max_dim = 256;   // decode the largest mip with both sides <= max_dim (0 = full size)
+    bool decode = true;  // false: read headers only (sizes), skip pixel decoding
+};
+
+Library resolve(const gamefs::GameFS& fs, const std::vector<std::string>& material_names, const Options& opt);
+
+}  // namespace assets

@@ -14,6 +14,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+set(L4D2_GAME_DIR "/mnt/g/SteamLibrary/steamapps/common/Left 4 Dead 2" CACHE PATH
+    "Default Left 4 Dead 2 install root (folder containing left4dead2/gameinfo.txt)")
+
 get_filename_component(L4D2VITA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
 add_library(l4d2conv_core STATIC
@@ -23,6 +26,11 @@ add_library(l4d2conv_core STATIC
   src/geom.cpp
   src/mesh.cpp
   src/preview.cpp
+  src/vpk.cpp
+  src/gamefs.cpp
+  src/vmt.cpp
+  src/vtf.cpp
+  src/assets.cpp
 )
 target_include_directories(l4d2conv_core PUBLIC src)
 target_compile_options(l4d2conv_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -33,6 +41,7 @@ target_compile_options(vmfinfo PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(vmf2obj src/vmf2obj_main.cpp)
 target_link_libraries(vmf2obj PRIVATE l4d2conv_core)
+target_compile_definitions(vmf2obj PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}")
 target_compile_options(vmf2obj PRIVATE -Wall -Wextra -Wpedantic)
 
 # --- tests ---
@@ -41,7 +50,7 @@ if(L4D2CONV_TESTS)
   enable_testing()
   set(TEST_DIR "${L4D2VITA_ROOT}/tests/host")
 
-  foreach(t kv_test vmf_test geom_test vmf_realdata_test)
+  foreach(t kv_test vmf_test geom_test assets_test vmf_realdata_test)
     add_executable(${t} ${TEST_DIR}/${t}.cpp)
     target_include_directories(${t} PRIVATE ${TEST_DIR})
     target_link_libraries(${t} PRIVATE l4d2conv_core)
@@ -52,9 +61,10 @@ if(L4D2CONV_TESTS)
   target_compile_definitions(vmf_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data")
   target_compile_definitions(geom_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data"
     TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-  target_compile_definitions(vmf_realdata_test PRIVATE
+  target_compile_definitions(assets_test PRIVATE TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_definitions(vmf_realdata_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
     VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
-  set_tests_properties(vmf_realdata_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  set_tests_properties(vmf_realdata_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
   # CLI smoke test: must run and exit 0 on the fixture.
   add_test(NAME vmfinfo_cli_fixture

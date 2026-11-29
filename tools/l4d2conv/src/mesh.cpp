@@ -55,6 +55,8 @@ void add_solid(Mesh& m, const vmf::Solid& s, const std::string& owner, const Bui
         f.solid_id = s.id;
         f.side_id = side.id;
         f.normal = gf.plane.n;
+        f.uaxis = side.uaxis;
+        f.vaxis = side.vaxis;
         for (const Vec3& v : gf.verts) {
             const uint32_t i = m.add_vertex(v);
             if (f.idx.empty() || f.idx.back() != i) f.idx.push_back(i);
@@ -78,6 +80,21 @@ Mesh build(const vmf::Map& map, const BuildOptions& opt, BuildStats& st) {
     return m;
 }
 
+void compute_uvs(Mesh& m, const std::vector<TexSize>& sizes) {
+    for (Face& f : m.faces) {
+        TexSize ts = f.material < sizes.size() ? sizes[f.material] : TexSize{};
+        const double w = ts.w > 0 ? ts.w : 512, h = ts.h > 0 ? ts.h : 512;
+        const double us = f.uaxis.scale != 0 ? f.uaxis.scale : 0.25, vs = f.vaxis.scale != 0 ? f.vaxis.scale : 0.25;
+        f.uv.clear();
+        for (uint32_t i : f.idx) {
+            const Vec3& p = m.verts[i];
+            const double u = (geom::dot(p, f.uaxis.axis) / us + f.uaxis.offset) / w;
+            const double v = (geom::dot(p, f.vaxis.axis) / vs + f.vaxis.offset) / h;
+            f.uv.push_back({static_cast<float>(u), static_cast<float>(v)});
+        }
+    }
+}
+
 void material_color(const std::string& name, double rgb[3]) {
     uint32_t h = 2166136261u;  // FNV-1a
     for (unsigned char c : name) { h ^= c; h *= 16777619u; }
@@ -86,7 +103,8 @@ void material_color(const std::string& name, double rgb[3]) {
     }
 }
 
-bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, std::string* error) {
+bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, std::string* error,
+               const std::vector<std::string>* map_kd) {
     std::string mtl_path = path;
     const size_t dot = mtl_path.rfind('.');
     const size_t slash = mtl_path.find_last_of('/');
@@ -118,13 +136,29 @@ bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, st
             std::snprintf(buf, sizeof buf, "v %.6f %.6f %.6f\n", v.x * opt.scale, v.y * opt.scale, v.z * opt.scale);
         obj << buf;
     }
+    // Texture coordinates: one vt per face corner, in face order (no dedupe; simple and exact).
+    bool has_uv = !m.faces.empty();
+    for (const Face& f : m.faces) if (f.uv.size() != f.idx.size()) { has_uv = false; break; }
+    std::vector<size_t> vt_base(m.faces.size(), 0);
+    if (has_uv) {
+        size_t n = 0;
+        for (size_t fi = 0; fi < m.faces.size(); ++fi) {
+            vt_base[fi] = n;
+            for (const auto& t : m.faces[fi].uv) {
+                std::snprintf(buf, sizeof buf, "vt %.6f %.6f\n", t[0], 1.0f - t[1]);
+                obj << buf;
+                ++n;
+            }
+        }
+    }
     // y_up maps (x,y,z) -> (x,z,-y), a proper rotation, so winding order is preserved.
     const struct { FaceKind kind; const char* group; } groups[] = {
         {FaceKind::Brush, "brushes"}, {FaceKind::DisplacementBase, "displacement_base"}, {FaceKind::Tool, "tools"}};
     for (const auto& g : groups) {
         bool header = false;
         uint32_t cur_mat = UINT32_MAX;
-        for (const Face& f : m.faces) {
+        for (size_t fi = 0; fi < m.faces.size(); ++fi) {
+            const Face& f = m.faces[fi];
             if (f.kind != g.kind) continue;
             if (!header) { obj << "g " << g.group << "\n"; header = true; }
             if (f.material != cur_mat) {
@@ -132,17 +166,25 @@ bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, st
                 cur_mat = f.material;
             }
             obj << "f";
-            for (uint32_t i : f.idx) obj << ' ' << (i + 1);
+            for (size_t k = 0; k < f.idx.size(); ++k) {
+                obj << ' ' << (f.idx[k] + 1);
+                if (has_uv) obj << '/' << (vt_base[fi] + k + 1);
+            }
             obj << "\n";
         }
     }
 
     mtl << "# flat preview colours, one per VMF material\n";
-    for (const std::string& name : m.materials) {
+    for (size_t mi = 0; mi < m.materials.size(); ++mi) {
+        const std::string& name = m.materials[mi];
+        const bool tex = map_kd && mi < map_kd->size() && !(*map_kd)[mi].empty();
         double c[3];
         material_color(name, c);
-        std::snprintf(buf, sizeof buf, "newmtl %s\nKd %.3f %.3f %.3f\nKa 0 0 0\nd 1\nillum 1\n\n", name.c_str(), c[0], c[1], c[2]);
+        if (tex) c[0] = c[1] = c[2] = 1.0;  // texture is shown unmodulated
+        std::snprintf(buf, sizeof buf, "newmtl %s\nKd %.3f %.3f %.3f\nKa 0 0 0\nd 1\nillum 1\n", name.c_str(), c[0], c[1], c[2]);
         mtl << buf;
+        if (tex) mtl << "map_Kd " << (*map_kd)[mi] << "\n";
+        mtl << "\n";
     }
     if (!obj || !mtl) {
         if (error) *error = "write failed";

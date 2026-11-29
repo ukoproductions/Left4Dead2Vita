@@ -34,5 +34,15 @@
   way, which leaves the brush unbounded.
 - **Brush polygons are not T-junction-fixed.** vbsp does this when compiling; we don't. Expect
   small pixel cracks where brush edges meet mid-face once rendered on the GPU.
+- **WorldVertexTransition materials use only their first layer.** `$basetexture2` is resolved
+  but not blended yet (task 8).
+- **VMT details are simplified:**
+  - Platform conditionals (`[$X360]`) are dropped, not evaluated, so the first value of a key wins.
+  - Proxies, `$detail` and `$bumpmap` are ignored.
+  - The BSP's embedded pakfile (cubemap-patched materials) is not mounted. The VMF references the
+    original names, which all resolve from the VPKs.
+- **Shading is unlit.** No lightmaps, so previews use a fake directional term.
+- **Loose-file lookup is case-sensitive on Linux filesystems.** It works on `/mnt/<drive>`, which
+  is case-insensitive.
 - **Displacements are exported as their flat base face only.** They go in OBJ group
   `displacement_base`. Tessellation is task 8.

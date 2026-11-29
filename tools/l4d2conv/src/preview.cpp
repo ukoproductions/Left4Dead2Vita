@@ -33,11 +33,19 @@ Basis basis_from_angles(double yaw_deg, double pitch_deg) {
 struct SV {  // projected vertex
     double x, y;  // pixels
     double iz;    // 1/depth (perspective) or -depth (ortho); larger = closer
+    double wgt;   // perspective weight: 1/depth (perspective) or 1 (ortho)
+    double u, v;  // texture coordinates (repeats)
+};
+
+struct Affine {  // a*x + b*y + c over the screen
+    double a = 0, b = 0, c = 0;
+    double at(double x, double y) const { return a * x + b * y + c; }
 };
 
 }  // namespace
 
-Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* stats) {
+Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* stats,
+             const std::vector<TexView>* textures) {
     Image img;
     img.w = w;
     img.h = h;
@@ -98,14 +106,22 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         }
         if (poly.size() < 3) { ++st.faces_culled; continue; }
 
+        const TexView* tex = nullptr;
+        if (textures && f.material < textures->size() && (*textures)[f.material].rgba) tex = &(*textures)[f.material];
+        const double tw = tex && tex->full_w > 0 ? tex->full_w : 512, th = tex && tex->full_h > 0 ? tex->full_h : 512;
+        const double us = f.uaxis.scale != 0 ? f.uaxis.scale : 0.25, vs = f.vaxis.scale != 0 ? f.vaxis.scale : 0.25;
+
         sv.clear();
         for (const Vec3& v : poly) {
+            // Planar texture projection evaluated at every (possibly clipped) vertex.
+            const double tu = (dot(v, f.uaxis.axis) / us + f.uaxis.offset) / tw;
+            const double tv = (dot(v, f.vaxis.axis) / vs + f.vaxis.offset) / th;
             if (persp) {
                 const Vec3 p = v - cam.eye;
                 const double cz = dot(p, B.fwd);
-                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz});
+                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz, 1.0 / cz, tu, tv});
             } else {
-                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd)});
+                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd), 1.0, tu, tv});
             }
         }
 
@@ -130,9 +146,19 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         const SV &p0 = sv[0], &p1 = sv[bi], &p2 = sv[bi + 1];
         const double det = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
         if (std::fabs(det) < 1e-12) { ++st.faces_culled; continue; }
-        const double zA = ((p1.iz - p0.iz) * (p2.y - p0.y) - (p2.iz - p0.iz) * (p1.y - p0.y)) / det;
-        const double zB = ((p2.iz - p0.iz) * (p1.x - p0.x) - (p1.iz - p0.iz) * (p2.x - p0.x)) / det;
-        const double zC = p0.iz - zA * p0.x - zB * p0.y;
+        auto fit = [&](double a0, double a1, double a2) {
+            Affine r;
+            r.a = ((a1 - a0) * (p2.y - p0.y) - (a2 - a0) * (p1.y - p0.y)) / det;
+            r.b = ((a2 - a0) * (p1.x - p0.x) - (a1 - a0) * (p2.x - p0.x)) / det;
+            r.c = a0 - r.a * p0.x - r.b * p0.y;
+            return r;
+        };
+        const Affine zf = fit(p0.iz, p1.iz, p2.iz);
+        const double zA = zf.a, zB = zf.b, zC = zf.c;
+        // u*wgt, v*wgt and wgt are affine in screen space (perspective-correct texturing).
+        const Affine wf = fit(p0.wgt, p1.wgt, p2.wgt);
+        const Affine uf = fit(p0.u * p0.wgt, p1.u * p1.wgt, p2.u * p2.wgt);
+        const Affine vf = fit(p0.v * p0.wgt, p1.v * p1.wgt, p2.v * p2.wgt);
 
         double rgbf[3];
         mesh::material_color(m.materials[f.material], rgbf);
@@ -194,10 +220,30 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                 const double iz = zA * px + zB * py + zC;
                 const size_t k = static_cast<size_t>(y) * w + x;
                 if (iz <= zbuf[k]) continue;
-                zbuf[k] = iz;
                 uint8_t* p = &img.rgb[k * 3];
-                const uint8_t* c = dmin < 1.0 ? edge : col;
-                p[0] = c[0]; p[1] = c[1]; p[2] = c[2];
+                if (tex) {
+                    const double wg = wf.at(px, py);
+                    double u = uf.at(px, py) / wg, v = vf.at(px, py) / wg;
+                    u -= std::floor(u);
+                    v -= std::floor(v);
+                    const int tx = std::min(tex->w - 1, static_cast<int>(u * tex->w));
+                    const int ty = std::min(tex->h - 1, static_cast<int>(v * tex->h));
+                    const uint8_t* t = tex->rgba + (static_cast<size_t>(ty) * tex->w + tx) * 4;
+                    if (tex->alphatest && t[3] < 128) continue;
+                    const double s = (cam.outline && dmin < 1.0) ? shade * 0.6 : shade;
+                    if (tex->translucent) {
+                        const double a = t[3] / 255.0;
+                        for (int c = 0; c < 3; ++c)
+                            p[c] = static_cast<uint8_t>(std::clamp(p[c] * (1 - a) + t[c] * s * a, 0.0, 255.0));
+                    } else {
+                        zbuf[k] = iz;
+                        for (int c = 0; c < 3; ++c) p[c] = static_cast<uint8_t>(std::clamp(t[c] * s, 0.0, 255.0));
+                    }
+                } else {
+                    zbuf[k] = iz;
+                    const uint8_t* c = (cam.outline && dmin < 1.0) ? edge : col;
+                    p[0] = c[0]; p[1] = c[1]; p[2] = c[2];
+                }
                 ++st.pixels_written;
                 drew = true;
             }
@@ -254,11 +300,12 @@ void put_chunk(std::vector<uint8_t>& out, const char type[4], const std::vector<
 bool write_png(const Image& img, const std::string& path, std::string* error) {
     // Raw scanlines with filter byte 0.
     std::vector<uint8_t> raw;
-    raw.reserve(static_cast<size_t>(img.h) * (img.w * 3 + 1));
+    const int ch = img.channels == 4 ? 4 : 3;
+    raw.reserve(static_cast<size_t>(img.h) * (img.w * ch + 1));
     for (int y = 0; y < img.h; ++y) {
         raw.push_back(0);
-        const uint8_t* row = &img.rgb[static_cast<size_t>(y) * img.w * 3];
-        raw.insert(raw.end(), row, row + img.w * 3);
+        const uint8_t* row = &img.rgb[static_cast<size_t>(y) * img.w * ch];
+        raw.insert(raw.end(), row, row + img.w * ch);
     }
     // zlib stream with stored (uncompressed) deflate blocks.
     std::vector<uint8_t> z = {0x78, 0x01};
@@ -278,7 +325,8 @@ bool write_png(const Image& img, const std::string& path, std::string* error) {
     std::vector<uint8_t> ihdr;
     put_be32(ihdr, static_cast<uint32_t>(img.w));
     put_be32(ihdr, static_cast<uint32_t>(img.h));
-    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});  // 8-bit, RGB, deflate, no filter, no interlace
+    // 8-bit, colour type 2 (RGB) or 6 (RGBA), deflate, no filter, no interlace
+    ihdr.insert(ihdr.end(), {8, static_cast<uint8_t>(ch == 4 ? 6 : 2), 0, 0, 0});
     put_chunk(out, "IHDR", ihdr);
     put_chunk(out, "IDAT", z);
     put_chunk(out, "IEND", {});
