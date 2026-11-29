@@ -102,15 +102,19 @@ After that:
 - `VITA_IP=<ip> tools/deploy_vita.sh --eboot` replaces only the installed `eboot.bin`.
 - `VITA_IP=<ip> tools/deploy_vita.sh --log` fetches the app log.
 
-Controls (task 5 skeleton):
+Controls (task 6 viewer):
 
 | Input | Action |
 |---|---|
-| Left stick | Move the marker |
-| Right stick | Pointer |
-| Cross | Change background colour |
-| Circle | Toggle vsync |
-| Triangle | Toggle full/minimal overlay |
+| Left stick | Move (along the view) / strafe |
+| Right stick | Look |
+| R / L | Up / down |
+| Square (hold) | 3× speed |
+| Cross | Shading mode (material / normals / chunks) |
+| Circle | Back to the map spawn |
+| D-pad left / right | Previous / next map |
+| D-pad up | Vsync on/off |
+| Triangle | Full / compact overlay |
 | START + SELECT | Exit |
 
 Vita3K keyboard defaults on this PC: Enter = START, Right Shift = SELECT, X/C/V = Cross/Circle/

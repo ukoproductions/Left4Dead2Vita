@@ -123,6 +123,26 @@ Notes:
 - 61.6 MB is what vitaGL's RAM pool reports as free. The newlib heap is separate and still at the
   vitasdk default; size it in task 6 once textures are uploaded.
 
+## PS Vita 1000 hardware results (task 6, 2026-11-28)
+Untextured world, 960×544, no MSAA, compact overlay. Raw log in `build/hwlog/log_task6.txt`.
+
+| Measurement | c1m1 rooftop | c1m4 saferoom |
+|---|---|---|
+| Vsync on | 59.9 fps, 16.68 ms (±0.1) throughout | 59.9 fps |
+| Vsync off, GPU-bound frame | 2.29–2.39 ms (418–436 fps) | 1.95–2.01 ms (497–514 fps) |
+| CPU per frame (cull + submit + overlay) | 1.35–1.84 ms | 1.27–1.40 ms |
+| Visible | 1–14 of 14 chunks, up to 132 draws / 1,532 tris | 2–4 of 4 chunks, up to 22 draws / 294 tris |
+| Read + validate / GPU upload | 10.8 ms / 0.96 ms | 18.2 ms / 8.5 ms |
+
+- Startup: vitaGL ready in 2.83 s. World CG shaders compile at runtime in 0.42 s (Vita3K:
+  1.36 s).
+- Free VRAM: 83,720 KB after init, 83,135 KB after loading the rooftop (geometry is 72 KB).
+- All shading modes, map switching (D-pad), spawn reset, vsync toggle and exit worked.
+  18,134 frames in 164 s with no errors in the log.
+- Conclusion: brush geometry at this scale is nowhere near the budget. The next costs will
+  come from textures (task 7), the overlay (about 4 ms in full mode) and, later, props and
+  larger regions.
+
 ## Prototype regions (see `docs/AUDIT_001_environment.md` section 3)
 - A: `c1m1_hotel_d.vmf`, box `0,5000,2780 → 1300,6400,3050`. 172 solids, 760 visible sides, 27 materials.
   This is the hotel **rooftop** start area (survivor spawn ~`540 5560 2848`, facing yaw ~172).

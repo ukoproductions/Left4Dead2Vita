@@ -1,12 +1,21 @@
-// L4D2 Vita environment viewer: task 5 skeleton.
+// L4D2 Vita environment viewer: task 6, untextured world rendering with a free-fly camera.
 //
-// Per frame: read input, update frame statistics, clear the screen, draw a stick-driven
-// marker and a debug overlay, swap. At start-up it also probes the converted map in
-// ux0:data/l4d2vita/maps/ with the shared .vmap reader, proving the asset path end to end.
+// Loads converted maps from ux0:data/l4d2vita/maps/*.vmap (validated with the shared reader),
+// uploads them to static GPU buffers and draws them with chunk frustum culling.
 //
-// Controls: left stick moves the marker, CROSS cycles the clear colour, TRIANGLE toggles
-//           the full / minimal overlay, CIRCLE toggles vsync, START + SELECT exits.
+// Controls:
+//   Left stick      move (forward/back along the view, strafe)
+//   Right stick     look
+//   R / L           up / down
+//   SQUARE (hold)   3x speed
+//   CROSS           shading mode (material / normals / chunks)
+//   CIRCLE          return to the map's spawn point
+//   D-pad L/R       previous / next map
+//   D-pad UP        vsync on/off
+//   TRIANGLE        full / compact overlay
+//   START + SELECT  exit
 #include <psp2/ctrl.h>
+#include <psp2/io/dirent.h>
 #include <psp2/kernel/processmgr.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,60 +25,102 @@
 #include "../platform/input.h"
 #include "../platform/log.h"
 #include "../platform/timer.h"
+#include "../render/camera.h"
 #include "../render/debug_draw.h"
+#include "../render/mat4.h"
+#include "../render/world_renderer.h"
 #include "vmap_reader.h"
 
 // Note: no _newlib_heap_size_user override. Reserving a 128 MB newlib heap made vglInit()
-// fail in Vita3K (vitaGL builds its RAM pool from the remaining user memory). Heap sizing is
-// revisited when real map data is loaded (task 6).
+// fail in Vita3K (vitaGL builds its RAM pool from the remaining user memory). The current
+// maps are ~100 KB; heap sizing matters once textures are loaded (task 7).
 
 namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.1.0 (task 5 skeleton)";
+constexpr const char* kVersion = "0.2.0 (task 6 untextured)";
+constexpr int kMaxMaps = 32;
 
-struct MapProbe {
-    char path[128] = {};
-    char status[96] = "not checked";
-    bool ok = false;
-    uint32_t vertices = 0, triangles = 0, chunks = 0, materials = 0, textures = 0, brushes = 0;
-    char source[64] = {};
+struct MapList {
+    char names[kMaxMaps][64];
+    int count = 0;
 };
 
-void probe_map(MapProbe& p, const char* name) {
-    snprintf(p.path, sizeof p.path, "%s/maps/%s.vmap", kDataDir, name);
-    plat::FileData f;
-    int code = 0;
-    const uint64_t t0 = plat::now_us();
-    if (!plat::read_file(p.path, &f, &code)) {
-        snprintf(p.status, sizeof p.status, "MISSING (0x%08X)", static_cast<unsigned>(code));
-        LOGI("map probe: %s not readable (0x%08X)", p.path, static_cast<unsigned>(code));
+void scan_maps(MapList& list) {
+    list.count = 0;
+    char dir[128];
+    snprintf(dir, sizeof dir, "%s/maps", kDataDir);
+    const SceUID d = sceIoDopen(dir);
+    if (d < 0) {
+        LOGI("no maps directory %s (0x%08X)", dir, static_cast<unsigned>(d));
         return;
     }
-    vmapfmt::VmapView v;
+    SceIoDirent e;
+    while (list.count < kMaxMaps && sceIoDread(d, &e) > 0) {
+        const size_t n = strlen(e.d_name);
+        if (n > 5 && n - 5 < sizeof list.names[0] && strcmp(e.d_name + n - 5, ".vmap") == 0) {
+            memcpy(list.names[list.count], e.d_name, n - 5);
+            list.names[list.count][n - 5] = 0;
+            ++list.count;
+        }
+    }
+    sceIoDclose(d);
+    // Stable order (directory order is not guaranteed).
+    for (int i = 0; i < list.count; ++i)
+        for (int j = i + 1; j < list.count; ++j)
+            if (strcmp(list.names[j], list.names[i]) < 0) {
+                char t[64];
+                memcpy(t, list.names[i], 64);
+                memcpy(list.names[i], list.names[j], 64);
+                memcpy(list.names[j], t, 64);
+            }
+    LOGI("found %d map(s)", list.count);
+}
+
+struct LoadedMap {
+    char name[64] = {};
+    plat::FileData file;
+    vmapfmt::VmapView view;
+    bool ok = false;
+    char status[96] = "no map";
+    rcam::Camera spawn;
+};
+
+bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr) {
+    wr.unload();
+    m.file.release();
+    m.ok = false;
+    snprintf(m.name, sizeof m.name, "%s", name);
+    char path[160];
+    snprintf(path, sizeof path, "%s/maps/%s.vmap", kDataDir, name);
+    const uint64_t t0 = plat::now_us();
+    int code = 0;
+    if (!plat::read_file(path, &m.file, &code)) {
+        snprintf(m.status, sizeof m.status, "%s: READ FAILED 0x%08X", name, static_cast<unsigned>(code));
+        LOGI("%s", m.status);
+        return false;
+    }
     const char* err = nullptr;
-    if (!vmapfmt::parse_vmap(f.data, f.size, &v, &err)) {
-        snprintf(p.status, sizeof p.status, "INVALID: %s", err);
-        LOGI("map probe: %s invalid: %s", p.path, err);
-        f.release();
-        return;
+    if (!vmapfmt::parse_vmap(m.file.data, m.file.size, &m.view, &err)) {
+        snprintf(m.status, sizeof m.status, "%s: INVALID %s", name, err);
+        LOGI("%s", m.status);
+        m.file.release();
+        return false;
     }
     const uint64_t t1 = plat::now_us();
-    p.ok = true;
-    p.vertices = v.header->vertices.count;
-    p.triangles = v.header->indices.count / 3;
-    p.chunks = v.header->chunks.count;
-    p.materials = v.header->materials.count;
-    p.textures = v.header->textures.count;
-    p.brushes = v.header->coll_brushes.count;
-    snprintf(p.source, sizeof p.source, "%s", v.header->source_name == vmapfmt::kNone ? "-" : v.str(v.header->source_name));
-    snprintf(p.status, sizeof p.status, "OK %u KB read+validated in %.1f MS", static_cast<unsigned>(f.size / 1024),
-             (t1 - t0) / 1000.0);
-    LOGI("map probe: %s OK: %u bytes, %u verts, %u tris, %u chunks, %u materials, %u textures, %u brushes, %.2f ms",
-         p.path, static_cast<unsigned>(f.size), p.vertices, p.triangles, p.chunks, p.materials, p.textures, p.brushes,
-         (t1 - t0) / 1000.0);
-    f.release();
+    wr.load(m.view);
+    const uint64_t t2 = plat::now_us();
+    const vmapfmt::VmapHeader& h = *m.view.header;
+    m.spawn.pos = {h.spawn_origin[0], h.spawn_origin[1], h.spawn_origin[2]};
+    m.spawn.yaw_deg = h.spawn_yaw_deg;
+    m.spawn.pitch_deg = 0;
+    m.ok = true;
+    snprintf(m.status, sizeof m.status, "%s: %u TRIS %u CHUNKS", name, h.indices.count / 3, h.chunks.count);
+    LOGI("map %s: %u bytes, read+validate %.2f ms, GPU upload %.2f ms, spawn (%.0f %.0f %.0f) yaw %.1f", name,
+         static_cast<unsigned>(m.file.size), (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, m.spawn.pos.x, m.spawn.pos.y,
+         m.spawn.pos.z, m.spawn.yaw_deg);
+    return true;
 }
 
 }  // namespace
@@ -80,122 +131,127 @@ int main() {
     plat::log_init(log_path);
     LOGI("L4D2 Vita viewer %s starting", kVersion);
 
-    // NOTE: vglInit*() does not report success. It returns GL_TRUE only when it had to fall
-    // back to a smaller resolution than requested (see vgl.c), GL_FALSE otherwise.
-    // Plain vglInit() also enables 4x MSAA; start without MSAA (tunable in the perf pass).
-    // 8 MB legacy pool for immediate-mode overlay drawing; leave 16 MB of user RAM free.
+    // vglInit*() returns GL_TRUE only when the resolution fell back (it does not report
+    // success). Plain vglInit() would also enable 4x MSAA; start without MSAA.
+    const uint64_t t_init = plat::now_us();
     if (vglInitExtended(0x800000, kScreenW, kScreenH, 0x1000000, SCE_GXM_MULTISAMPLE_NONE))
         LOGI("vitaGL: display resolution fell back below %dx%d", kScreenW, kScreenH);
-    vglWaitVblankStart(GL_TRUE);  // lock to the 60 Hz display
-    LOGI("vitaGL ready: free VRAM %u KB, RAM %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
-         static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
+    vglWaitVblankStart(GL_TRUE);
+    LOGI("vitaGL ready in %.0f ms: free VRAM %u KB, RAM %u KB", (plat::now_us() - t_init) / 1000.0,
+         static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
     plat::input_init();
 
-    MapProbe probe;
-    probe_map(probe, "c1m1_rooftop");
+    render::WorldRenderer world;
+    const uint64_t t_sh = plat::now_us();
+    const bool shaders_ok = world.init();
+    LOGI("world shader compile %s in %.0f ms", shaders_ok ? "OK" : "FAILED", (plat::now_us() - t_sh) / 1000.0);
 
-    static const float kClear[][3] = {{0.08f, 0.09f, 0.12f}, {0.20f, 0.30f, 0.50f}, {0.25f, 0.12f, 0.10f}, {0.10f, 0.22f, 0.12f}};
-    int clear_idx = 0;
-    bool full_overlay = true;
+    MapList maps;
+    scan_maps(maps);
+    int map_idx = 0;
+    for (int i = 0; i < maps.count; ++i)
+        if (strcmp(maps.names[i], "c1m1_rooftop") == 0) map_idx = i;
+    LoadedMap map;
+    rcam::Camera cam;
+    if (maps.count && shaders_ok && load_map(map, maps.names[map_idx], world)) cam = map.spawn;
+    LOGI("after load: free VRAM %u KB, RAM %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
+         static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
+
+    const float aspect = static_cast<float>(kScreenW) / kScreenH;
+    const rmath::Mat4 proj = rmath::perspective(rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect), aspect, 4.f, 16384.f);
+
+    render::ShadeMode shade = render::ShadeMode::MaterialLit;
+    bool full_overlay = false;  // the full overlay costs ~4 ms/frame on hardware (task 5)
     bool vsync = true;
-    float mx = kScreenW * 0.5f, my = kScreenH * 0.6f;
     plat::InputState in;
     plat::FrameStats stats;
+    render::DrawStats ds;
     uint64_t frames = 0;
-    const uint64_t t_start = plat::now_us();
     uint32_t last_report = 0;
+    float cpu_ms = 0;
 
     for (;;) {
         const uint64_t t = plat::now_us();
         const float dt_ms = stats.tick(t);
-        // Periodic perf line (every 10 windows = ~5 s), logged before any early-out so the
-        // minimal-overlay mode is measured too.
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
-            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f (overlay %s, vsync %s)", stats.fps(), stats.avg_ms(),
-                 stats.min_ms(), stats.max_ms(), full_overlay ? "full" : "minimal", vsync ? "on" : "off");
+            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms | %u/%u chunks, %u draws, %u tris | "
+                 "pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f | %s, overlay %s, vsync %s",
+                 stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total,
+                 ds.draws, ds.triangles, cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg,
+                 render::shade_mode_name(shade), full_overlay ? "full" : "compact", vsync ? "on" : "off");
         }
+
         plat::input_update(in);
         if ((in.held & SCE_CTRL_START) && (in.held & SCE_CTRL_SELECT)) {
             LOGI("exit requested (START+SELECT) after %llu frames", static_cast<unsigned long long>(frames));
             break;
         }
         if (in.pressed & SCE_CTRL_CROSS) {
-            clear_idx = (clear_idx + 1) % 4;
-            LOGI("clear colour -> %d", clear_idx);
+            shade = static_cast<render::ShadeMode>((static_cast<int>(shade) + 1) % static_cast<int>(render::ShadeMode::Count));
+            LOGI("shade -> %s", render::shade_mode_name(shade));
         }
         if (in.pressed & SCE_CTRL_CIRCLE) {
+            cam = map.spawn;
+            LOGI("camera reset to spawn");
+        }
+        if (in.pressed & SCE_CTRL_TRIANGLE) full_overlay = !full_overlay;
+        if (in.pressed & SCE_CTRL_UP) {
             vsync = !vsync;
             vglWaitVblankStart(vsync ? GL_TRUE : GL_FALSE);
             LOGI("vsync -> %s", vsync ? "on" : "off");
         }
-        if (in.pressed & SCE_CTRL_TRIANGLE) {
-            full_overlay = !full_overlay;
-            LOGI("overlay -> %s", full_overlay ? "full" : "minimal");
+        if (maps.count > 1 && (in.pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) {
+            map_idx = (map_idx + ((in.pressed & SCE_CTRL_RIGHT) ? 1 : maps.count - 1)) % maps.count;
+            if (load_map(map, maps.names[map_idx], world)) cam = map.spawn;
         }
-        if (in.pressed) {
-            char names[96];
-            plat::buttons_to_string(in.pressed, names, sizeof names);
-            LOGI("pressed: %s", names);
-        }
-        // Marker speed: 400 px/s at full deflection, frame-rate independent.
+
         const float dt = dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f;
-        mx += in.lx * 400.f * dt;
-        my += in.ly * 400.f * dt;
-        mx = mx < 0 ? 0 : mx > kScreenW ? kScreenW : mx;
-        my = my < 0 ? 0 : my > kScreenH ? kScreenH : my;
+        rcam::FlyInput fi;
+        fi.move_x = in.lx;
+        fi.move_y = in.ly;
+        fi.look_x = in.rx;
+        fi.look_y = in.ry;
+        fi.rise = ((in.held & SCE_CTRL_RTRIGGER) ? 1.f : 0.f) - ((in.held & SCE_CTRL_LTRIGGER) ? 1.f : 0.f);
+        fi.fast = (in.held & SCE_CTRL_SQUARE) != 0;
+        rcam::fly_update(cam, fi, dt);
 
         glViewport(0, 0, kScreenW, kScreenH);
-        glClearColor(kClear[clear_idx][0], kClear[clear_idx][1], kClear[clear_idx][2], 1.f);
+        glClearColor(0.42f, 0.47f, 0.55f, 1.f);  // overcast sky stand-in
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const rmath::Mat4 vp = rmath::mul(proj, rcam::view_matrix(cam));
+        world.draw(vp, shade, &ds);
 
         render::debug_begin(kScreenW, kScreenH);
         using render::rgba;
-        // Marker driven by the left stick, plus a right-stick vector from it.
-        render::debug_rect(mx - 12, my - 12, 24, 24, rgba(255, 190, 40));
-        render::debug_rect(mx - 2 + in.rx * 60, my - 2 + in.ry * 60, 4, 4, rgba(120, 220, 255));
-
-        float y = 16;
-        const float s = 3, lh = 7 * s;
-        if (!full_overlay) {
-            render::debug_textf(16, y, s, rgba(140, 255, 140), "FPS %.1f  %.2f MS (MIN %.2f MAX %.2f) VSYNC %s", stats.fps(),
-                                stats.avg_ms(), stats.min_ms(), stats.max_ms(), vsync ? "ON" : "OFF");
-            render::debug_end();
-            vglSwapBuffers(GL_FALSE);
-            ++frames;
-            continue;
+        const float s = 2, lh = 7 * s;
+        float y = 8;
+        render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS", stats.fps(),
+                            stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles);
+        y += lh;
+        render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s]", map.status,
+                            render::shade_mode_name(shade));
+        y += lh;
+        if (full_overlay) {
+            render::debug_textf(8, y, s, rgba(220, 220, 220), "POS %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
+                                cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg, vsync ? "ON" : "OFF");
+            y += lh;
+            render::debug_textf(8, y, s, rgba(220, 220, 220), "MAP %d/%d  BUILD %s", map_idx + 1, maps.count, kVersion);
+            y += lh;
+            render::debug_text(8, kScreenH - 2 * lh - 4, s, rgba(255, 220, 120),
+                               "LSTICK MOVE  RSTICK LOOK  R/L UP/DOWN  SQUARE FAST  X SHADE  O SPAWN\n"
+                               "DPAD L/R MAP  DPAD UP VSYNC  TRIANGLE OVERLAY  START+SELECT EXIT");
         }
-        render::debug_text(16, y, 4, rgba(255, 255, 255), "L4D2 VITA VIEWER");
-        y += 7 * 4 + 4;
-        render::debug_textf(16, y, s, rgba(200, 200, 200), "BUILD %s", kVersion); y += lh;
-        render::debug_textf(16, y, s, rgba(140, 255, 140), "FPS %.1f  FRAME %.2f MS (MIN %.2f MAX %.2f) VSYNC %s", stats.fps(),
-                            stats.avg_ms(), stats.min_ms(), stats.max_ms(), vsync ? "ON" : "OFF"); y += lh;
-        render::debug_textf(16, y, s, rgba(200, 200, 200), "UPTIME %.1f S  FRAMES %llu", (t - t_start) / 1e6,
-                            static_cast<unsigned long long>(frames)); y += lh;
-        render::debug_textf(16, y, s, rgba(200, 200, 200), "L STICK %+.2f %+.2f (RAW %3u %3u)", in.lx, in.ly, in.raw_lx, in.raw_ly); y += lh;
-        render::debug_textf(16, y, s, rgba(200, 200, 200), "R STICK %+.2f %+.2f (RAW %3u %3u)", in.rx, in.ry, in.raw_rx, in.raw_ry); y += lh;
-        char held[96];
-        plat::buttons_to_string(in.held, held, sizeof held);
-        render::debug_textf(16, y, s, rgba(200, 200, 200), "BUTTONS %s", held); y += lh;
-        render::debug_textf(16, y, s, rgba(200, 200, 200), "FREE VRAM %u KB  RAM %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
-                            static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024)); y += lh + 8;
-        render::debug_textf(16, y, s, probe.ok ? rgba(140, 255, 140) : rgba(255, 120, 100), "MAP %s", probe.path); y += lh;
-        render::debug_textf(16, y, s, probe.ok ? rgba(140, 255, 140) : rgba(255, 120, 100), "  %s", probe.status); y += lh;
-        if (probe.ok) {
-            render::debug_textf(16, y, s, rgba(200, 200, 200), "  %s: %u VERTS %u TRIS %u CHUNKS", probe.source, probe.vertices,
-                                probe.triangles, probe.chunks); y += lh;
-            render::debug_textf(16, y, s, rgba(200, 200, 200), "  %u MATERIALS %u TEXTURES %u COLLISION BRUSHES", probe.materials,
-                                probe.textures, probe.brushes); y += lh;
-        }
-        render::debug_textf(16, y + 8, 2, rgba(150, 150, 150), "OVERLAY %d VERTS", render::debug_vertex_count());
-        render::debug_text(16, kScreenH - 30, s, rgba(255, 220, 120), "STICK: MOVE  X: COLOUR  O: VSYNC  TRIANGLE: OVERLAY  START+SELECT: EXIT");
         render::debug_end();
+        cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
 
         vglSwapBuffers(GL_FALSE);
         ++frames;
     }
 
     LOGI("shutting down");
+    world.unload();
+    map.file.release();
     plat::log_shutdown();
     // Exit through the kernel: returning from main crashed Vita3K v0.2.1 (see KNOWN_ISSUES).
     sceKernelExitProcess(0);

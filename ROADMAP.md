@@ -8,7 +8,7 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [x] 3. VPK, VMT and VTF readers, UVs, textured OBJ export (checked with textured previews)
 - [x] 4. `.vmap`/`.vtex` writer and round-trip loader test
 - [x] 5. Vita skeleton: clear screen, sceCtrl, frame timer, logging (verified in Vita3K and on PS Vita 1000)
-- [ ] 6. Vita: load `.vmap`, untextured render, free-fly camera
+- [x] 6. Vita: load `.vmap`, untextured render, free-fly camera (verified in Vita3K and on PS Vita 1000)
 - [ ] 7. Vita: DXT textures
 - [ ] 8. Displacements and WorldVertexTransition blend
 - [ ] 9. Collision: AABB against brushes, gravity, slide, step-up

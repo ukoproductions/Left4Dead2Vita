@@ -40,6 +40,11 @@
   in that mode. Fixed afterwards (the perf line now also records overlay and vsync state) and
   deployed as `eboot.bin`, but not re-measured yet.
 
+- Uniform "locations" from vitaGL are pointer-sized values (for example 2124386336), not small
+  integers. This is expected with vitaGL; only `-1` means missing.
+- Draw calls are not yet merged across chunks. At 132 draws per frame this is fine (CPU about
+  1.7 ms); revisit for larger regions.
+
 ## Converter
 - Region selection uses the average of each brush's plane points, not its true geometric centre.
   Brushes that straddle the box edge can be included or excluded somewhat arbitrarily.

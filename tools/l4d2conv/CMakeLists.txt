@@ -84,6 +84,11 @@ if(L4D2CONV_TESTS)
   target_compile_options(platform_test PRIVATE -Wall -Wextra)
   add_test(NAME platform_test COMMAND platform_test)
 
+  add_executable(render_math_test ${TEST_DIR}/render_math_test.cpp)
+  target_include_directories(render_math_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/render)
+  target_compile_options(render_math_test PRIVATE -Wall -Wextra)
+  add_test(NAME render_math_test COMMAND render_math_test)
+
   # The shared runtime-format headers must also compile for the Vita (same layout asserts).
   find_program(VITA_CXX arm-vita-eabi-g++ HINTS "$ENV{VITASDK}/bin" "$ENV{HOME}/vitasdk/bin")
   if(VITA_CXX)

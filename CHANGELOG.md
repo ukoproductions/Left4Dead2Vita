@@ -86,5 +86,21 @@
 - `vglInit*()` returns `GL_TRUE` only for a resolution fallback, not for success; the app had
   treated `GL_FALSE` as failure.
 
+### Added (task 6: untextured world rendering)
+- `source/render/mat4.h`: GL column-major matrices, perspective, Gribb-Hartmann frustum and
+  AABB culling.
+- `source/render/camera.h`: Source-convention free-fly camera (yaw/pitch, noclip movement).
+- `source/render/world_renderer`:
+  - static VBO + IBO
+  - runtime-compiled CG shaders
+  - chunk frustum culling, then one `glDrawElements` per material draw
+  - shading modes: material-lit, normals, chunks
+- Viewer app 0.2.0:
+  - discovers maps in `ux0:data/l4d2vita/maps/` and starts at the `.vmap` spawn
+  - free-fly controls, map switching, vsync toggle
+  - compact overlay by default, with periodic perf, draw and camera logging
+- `render_math_test` (5 cases): camera basis, projection, front-face winding, frustum
+  culling, fly controls.
+
 ### Removed
 - Stray empty directories `git/`, `init/`, `mkdir/`.
