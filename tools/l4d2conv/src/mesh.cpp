@@ -1,0 +1,154 @@
+#include "mesh.h"
+
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+
+namespace mesh {
+
+uint32_t Mesh::add_vertex(const Vec3& v) {
+    const WeldKey key{std::llround(v.x * 256.0), std::llround(v.y * 256.0), std::llround(v.z * 256.0)};
+    auto it = weld_.find(key);
+    if (it != weld_.end()) return it->second;
+    const uint32_t i = static_cast<uint32_t>(verts.size());
+    verts.push_back(v);
+    weld_.emplace(key, i);
+    return i;
+}
+
+uint32_t Mesh::material_index(const std::string& m) {
+    auto it = mat_index_.find(m);
+    if (it != mat_index_.end()) return it->second;
+    const uint32_t i = static_cast<uint32_t>(materials.size());
+    materials.push_back(m);
+    mat_index_.emplace(m, i);
+    return i;
+}
+
+namespace {
+
+void add_solid(Mesh& m, const vmf::Solid& s, const std::string& owner, const BuildOptions& opt,
+               BuildStats& st) {
+    if (opt.bbox && !opt.bbox->contains(vmf::solid_centroid(s))) return;
+    ++st.brushes;
+    geom::BrushPolys bp = geom::build_brush(s, opt.geom);
+    st.redundant_sides += static_cast<size_t>(bp.redundant_sides);
+    if (!bp.ok) {
+        ++st.brushes_failed;
+        if (st.failures.size() < 50)
+            st.failures.push_back("solid " + std::to_string(s.id) + " (" + owner + "): " + bp.error);
+        // Not emitted: an open brush can produce faces up to the base-winding extent
+        // (tens of thousands of units), which would wreck the mesh. Reported instead.
+        return;
+    }
+    for (const geom::Face& gf : bp.faces) {
+        const vmf::Side& side = s.sides[static_cast<size_t>(gf.side_index)];
+        const bool tool = vmf::is_tool_material(side.material);
+        if (tool && !opt.include_tools) {
+            ++st.tool_faces_skipped;
+            continue;
+        }
+        Face f;
+        f.kind = side.disp ? FaceKind::DisplacementBase : (tool ? FaceKind::Tool : FaceKind::Brush);
+        if (side.disp) ++st.displacement_faces;
+        f.material = m.material_index(vmf::to_lower(side.material));
+        f.solid_id = s.id;
+        f.side_id = side.id;
+        f.normal = gf.plane.n;
+        for (const Vec3& v : gf.verts) {
+            const uint32_t i = m.add_vertex(v);
+            if (f.idx.empty() || f.idx.back() != i) f.idx.push_back(i);
+        }
+        if (f.idx.size() > 1 && f.idx.front() == f.idx.back()) f.idx.pop_back();
+        if (f.idx.size() < 3) continue;
+        m.faces.push_back(std::move(f));
+        ++st.faces;
+    }
+}
+
+}  // namespace
+
+Mesh build(const vmf::Map& map, const BuildOptions& opt, BuildStats& st) {
+    Mesh m;
+    for (const vmf::Solid& s : map.world_solids) add_solid(m, s, "world", opt, st);
+    if (opt.include_entities)
+        for (const vmf::Entity& e : map.entities)
+            if (vmf::is_static_brush_class(e.classname))
+                for (const vmf::Solid& s : e.solids) add_solid(m, s, e.classname, opt, st);
+    return m;
+}
+
+void material_color(const std::string& name, double rgb[3]) {
+    uint32_t h = 2166136261u;  // FNV-1a
+    for (unsigned char c : name) { h ^= c; h *= 16777619u; }
+    for (int i = 0; i < 3; ++i) {
+        rgb[i] = 0.35 + 0.6 * static_cast<double>((h >> (i * 8)) & 0xFF) / 255.0;
+    }
+}
+
+bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, std::string* error) {
+    std::string mtl_path = path;
+    const size_t dot = mtl_path.rfind('.');
+    const size_t slash = mtl_path.find_last_of('/');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) mtl_path.resize(dot);
+    mtl_path += ".mtl";
+    const std::string mtl_name = mtl_path.substr(mtl_path.find_last_of('/') == std::string::npos ? 0 : mtl_path.find_last_of('/') + 1);
+
+    std::ofstream obj(path), mtl(mtl_path);
+    if (!obj || !mtl) {
+        if (error) *error = "cannot write " + path + " / " + mtl_path;
+        return false;
+    }
+
+    Vec3 centre;
+    if (opt.recenter && !m.verts.empty()) {
+        vmf::Bounds b;
+        for (const Vec3& v : m.verts) b.add(v);
+        centre = {(b.lo.x + b.hi.x) / 2, (b.lo.y + b.hi.y) / 2, (b.lo.z + b.hi.z) / 2};
+    }
+
+    char buf[160];
+    obj << "# l4d2conv vmf2obj. Source units * " << opt.scale << (opt.y_up ? ", Y-up" : ", Z-up") << "\n";
+    obj << "mtllib " << mtl_name << "\n";
+    for (const Vec3& v0 : m.verts) {
+        const Vec3 v = v0 - centre;
+        if (opt.y_up)
+            std::snprintf(buf, sizeof buf, "v %.6f %.6f %.6f\n", v.x * opt.scale, v.z * opt.scale, -v.y * opt.scale);
+        else
+            std::snprintf(buf, sizeof buf, "v %.6f %.6f %.6f\n", v.x * opt.scale, v.y * opt.scale, v.z * opt.scale);
+        obj << buf;
+    }
+    // y_up maps (x,y,z) -> (x,z,-y), a proper rotation, so winding order is preserved.
+    const struct { FaceKind kind; const char* group; } groups[] = {
+        {FaceKind::Brush, "brushes"}, {FaceKind::DisplacementBase, "displacement_base"}, {FaceKind::Tool, "tools"}};
+    for (const auto& g : groups) {
+        bool header = false;
+        uint32_t cur_mat = UINT32_MAX;
+        for (const Face& f : m.faces) {
+            if (f.kind != g.kind) continue;
+            if (!header) { obj << "g " << g.group << "\n"; header = true; }
+            if (f.material != cur_mat) {
+                obj << "usemtl " << m.materials[f.material] << "\n";
+                cur_mat = f.material;
+            }
+            obj << "f";
+            for (uint32_t i : f.idx) obj << ' ' << (i + 1);
+            obj << "\n";
+        }
+    }
+
+    mtl << "# flat preview colours, one per VMF material\n";
+    for (const std::string& name : m.materials) {
+        double c[3];
+        material_color(name, c);
+        std::snprintf(buf, sizeof buf, "newmtl %s\nKd %.3f %.3f %.3f\nKa 0 0 0\nd 1\nillum 1\n\n", name.c_str(), c[0], c[1], c[2]);
+        mtl << buf;
+    }
+    if (!obj || !mtl) {
+        if (error) *error = "write failed";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace mesh

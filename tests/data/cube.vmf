@@ -1,5 +1,9 @@
-// Hand-written test fixture: one 128^3 world cube, one 4-sided displacement brush,
-// one func_detail brush, two point entities. Not derived from any Valve map.
+// Hand-written test fixture. Not derived from any Valve map.
+//  - solid 2: 128^3 world cube (one nodraw side)
+//  - solid 3: 64x64x16 world brush whose top side is a power-2 displacement
+//  - entity 20 / solid 21: func_detail with only 4 sides (no Y bounds). It is DELIBERATELY
+//    unbounded, so it tests that polygonization rejects open brushes.
+//  - two point entities (prop_static, info_player_start)
 versioninfo
 {
 	"editorversion" "400"

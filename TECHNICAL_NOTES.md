@@ -9,8 +9,31 @@
 - Coordinates can be fractional (for example `-3513.8799`), so use double precision when rebuilding polygons.
 - The parser stores values verbatim. VMTs use raw backslashes in paths (`metal\drtrimc`), so escapes are not processed.
 
+## Brush polygonization (`geom`)
+- Outward normal of a side = `normalize(cross(p2 - p0, p1 - p0))` for its plane points
+  `(p0) (p1) (p2)`. Verified on the fixture cube and on a decompiled c1m4 brush.
+- Each face starts as a 65,536-unit square on its plane and is clipped by every other plane.
+  Clip epsilon is 0.001 units (0.01 broke 25 brushes in the repository), weld epsilon 0.01.
+- A brush is valid when it has at least 4 faces, positive divergence-theorem volume, and every
+  edge is matched by a reversed edge on another face.
+- Results with tool faces included, 2026-11-28:
+
+  | Map | Brushes | Faces | Polygonize time |
+  |---|---|---|---|
+  | c1m1 | 3,661 | 22,314 | 19 ms |
+  | c1m2 | 2,012 | 12,019 | 11 ms |
+  | c1m3 | 4,114 | 24,605 | 24 ms |
+  | c1m4 | 1,689 | 10,086 | 9 ms |
+
+  All Dead Center brushes are valid. Repository-wide, 5 of 171,847 fail; see KNOWN_ISSUES.
+- Region A mesh: 172 brushes, 760 faces, 867 welded vertices, 1,532 triangles (fan
+  triangulation), 27 materials.
+- OBJ export defaults to metres (×0.0254) and Y-up via `(x, z, -y)`, which is a rotation, so
+  winding is preserved.
+
 ## Prototype regions (see `docs/AUDIT_001_environment.md` section 3)
 - A: `c1m1_hotel_d.vmf`, box `0,5000,2780 → 1300,6400,3050`. 172 solids, 760 visible sides, 27 materials.
+  This is the hotel **rooftop** start area (survivor spawn ~`540 5560 2848`, facing yaw ~172).
 - B: `c1m4_atrium_d.vmf`, box `-2400,-5000,450 → -1700,-4300,800`. 37 solids, 146 visible sides, 10 materials.
 
 ## Performance baseline (host, WSL)

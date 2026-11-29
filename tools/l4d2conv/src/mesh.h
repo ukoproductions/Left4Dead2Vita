@@ -1,0 +1,86 @@
+// Polygon mesh built from a VMF's brushes, plus OBJ export. Coordinates stay in Source
+// space (inches, Z-up) inside the Mesh; axis/scale conversion happens only on export.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "geom.h"
+#include "vmf_stats.h"
+
+namespace mesh {
+
+using vmf::Vec3;
+
+enum class FaceKind : uint8_t { Brush, DisplacementBase, Tool };
+
+struct Face {
+    uint32_t material = 0;          // index into Mesh::materials
+    FaceKind kind = FaceKind::Brush;
+    int64_t solid_id = 0;
+    int64_t side_id = 0;
+    Vec3 normal;
+    std::vector<uint32_t> idx;      // CCW seen from the front (outside the brush)
+};
+
+struct Mesh {
+    std::vector<Vec3> verts;
+    std::vector<std::string> materials;  // lower-cased material paths
+    std::vector<Face> faces;
+
+    uint32_t add_vertex(const Vec3& v);          // welds within 1/256 unit
+    uint32_t material_index(const std::string& m);
+
+private:
+    struct WeldKey {
+        long long x, y, z;  // position * 256, rounded
+        bool operator==(const WeldKey& o) const { return x == o.x && y == o.y && z == o.z; }
+    };
+    struct WeldHash {
+        size_t operator()(const WeldKey& k) const {
+            uint64_t h = static_cast<uint64_t>(k.x) * 0x9E3779B97F4A7C15ull;
+            h ^= static_cast<uint64_t>(k.y) + 0x7F4A7C159E3779B9ull + (h << 6) + (h >> 2);
+            h ^= static_cast<uint64_t>(k.z) + 0x94D049BB133111EBull + (h << 6) + (h >> 2);
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<WeldKey, uint32_t, WeldHash> weld_;
+    std::unordered_map<std::string, uint32_t> mat_index_;
+};
+
+struct BuildOptions {
+    std::optional<vmf::Bounds> bbox;  // brush centroid filter
+    bool include_tools = false;       // tools/* faces (nodraw, clip, ...)
+    bool include_entities = true;     // static brush entities (func_detail, ...)
+    geom::BuildOptions geom;
+};
+
+struct BuildStats {
+    size_t brushes = 0;
+    size_t brushes_failed = 0;
+    size_t faces = 0;
+    size_t tool_faces_skipped = 0;
+    size_t displacement_faces = 0;
+    size_t redundant_sides = 0;
+    std::vector<std::string> failures;  // "solid <id> (<owner>): <reason>", capped
+};
+
+Mesh build(const vmf::Map& map, const BuildOptions& opt, BuildStats& stats);
+
+struct ObjOptions {
+    double scale = 0.0254;  // Source inches -> metres
+    bool y_up = true;       // write (x, z, -y): OBJ/Blender default convention
+    bool recenter = false;  // subtract the mesh bounds centre before export
+};
+
+// Writes `path` (.obj) and a sibling .mtl with one flat colour per material.
+// Faces are grouped by kind (g brushes / g displacement_base / g tools).
+bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, std::string* error);
+
+// Stable pseudo-random colour for a material name (r,g,b in 0..1).
+void material_color(const std::string& name, double rgb[3]);
+
+}  // namespace mesh

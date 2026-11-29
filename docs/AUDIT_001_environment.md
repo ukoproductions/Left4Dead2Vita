@@ -114,7 +114,8 @@ Regions were chosen by brush centroid inside an axis-aligned box. I measured the
 
 **Recommendation:**
 - Use **B (c1m4 saferoom)** as the regression fixture: it is tiny and has no displacements.
-- Use **A (c1m1 intro floor)** as the first real prototype target. It is where Dead Center starts, it is an interior space, it is bounded by floors and ceilings, and it includes a few displacements.
+- Use **A (c1m1 intro floor)** as the first real prototype target. It is where Dead Center starts and it includes a few displacements.
+  - *Correction (2026-11-28, from `vmf2obj` previews):* this region is the hotel **rooftop**, open to the sky, not an interior bounded by floors and ceilings.
 - **Caveat:** about 20% of what you see there is props (148 of them). Brush-only rendering will look bare until MDL support arrives.
 
 ### 3.1 Materials for region A [tested: resolved through the real VPKs]

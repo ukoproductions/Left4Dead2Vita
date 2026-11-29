@@ -4,7 +4,7 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 
 - [x] 0. Housekeeping: git, .gitignore, submodules, vitaGL built into a project-local prefix
 - [x] 1. Host: KeyValues parser, VMF model and `vmfinfo` stats CLI, with tests
-- [ ] 2. Brush polygonization and untextured OBJ export (checked in Blender)
+- [x] 2. Brush polygonization and untextured OBJ export (checked with the built-in PNG preview; Blender is not installed)
 - [ ] 3. VPK, VMT and VTF readers, UVs, textured OBJ export
 - [ ] 4. `.vmap`/`.vtex` writer and round-trip loader test
 - [ ] 5. Vita skeleton: clear screen, sceCtrl, frame timer, logging (Vita3K and hardware)

@@ -20,6 +20,9 @@ add_library(l4d2conv_core STATIC
   src/kv.cpp
   src/vmf.cpp
   src/vmf_stats.cpp
+  src/geom.cpp
+  src/mesh.cpp
+  src/preview.cpp
 )
 target_include_directories(l4d2conv_core PUBLIC src)
 target_compile_options(l4d2conv_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -28,13 +31,17 @@ add_executable(vmfinfo src/vmfinfo_main.cpp)
 target_link_libraries(vmfinfo PRIVATE l4d2conv_core)
 target_compile_options(vmfinfo PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(vmf2obj src/vmf2obj_main.cpp)
+target_link_libraries(vmf2obj PRIVATE l4d2conv_core)
+target_compile_options(vmf2obj PRIVATE -Wall -Wextra -Wpedantic)
+
 # --- tests ---
 option(L4D2CONV_TESTS "Build host unit tests" ON)
 if(L4D2CONV_TESTS)
   enable_testing()
   set(TEST_DIR "${L4D2VITA_ROOT}/tests/host")
 
-  foreach(t kv_test vmf_test vmf_realdata_test)
+  foreach(t kv_test vmf_test geom_test vmf_realdata_test)
     add_executable(${t} ${TEST_DIR}/${t}.cpp)
     target_include_directories(${t} PRIVATE ${TEST_DIR})
     target_link_libraries(${t} PRIVATE l4d2conv_core)
@@ -43,6 +50,8 @@ if(L4D2CONV_TESTS)
   endforeach()
 
   target_compile_definitions(vmf_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data")
+  target_compile_definitions(geom_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data"
+    TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(vmf_realdata_test PRIVATE
     VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
   set_tests_properties(vmf_realdata_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

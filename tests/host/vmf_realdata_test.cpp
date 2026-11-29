@@ -6,6 +6,7 @@
 #include <fstream>
 
 #include "test.h"
+#include "mesh.h"
 #include "vmf.h"
 #include "vmf_stats.h"
 
@@ -101,6 +102,46 @@ TEST(prototype_region_b_c1m4_saferoom) {
     CHECK_EQ(r.props, size_t(37));
     CHECK_EQ(r.prop_models.size(), size_t(22));
     CHECK_EQ(r.overlays, size_t(17));
+}
+
+// Every world + static-entity brush in Dead Center must polygonize into a closed solid.
+// Expected brush/face counts were recorded from vmf2obj on 2026-11-28 (all 0 failures).
+TEST(dead_center_brushes_all_polygonize) {
+    struct Exp { const char* file; size_t brushes, faces_with_tools; };
+    const Exp exp[] = {
+        {"c1m1_hotel_d.vmf", 3661, 22314},
+        {"c1m2_streets_d.vmf", 2012, 12019},
+        {"c1m3_mall_d.vmf", 4114, 24605},
+        {"c1m4_atrium_d.vmf", 1689, 10086},
+    };
+    for (const Exp& e : exp) {
+        vmf::Map m = vmf::load_file(path_of(e.file));
+        mesh::BuildOptions o;
+        o.include_tools = true;
+        mesh::BuildStats st;
+        const auto t0 = std::chrono::steady_clock::now();
+        mesh::Mesh me = mesh::build(m, o, st);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("  %s: %zu brushes, %zu faces, %zu verts in %.0f ms\n", e.file, st.brushes, st.faces, me.verts.size(), ms);
+        for (const auto& f : st.failures) std::printf("    %s\n", f.c_str());
+        CHECK_EQ(st.brushes, e.brushes);
+        CHECK_EQ(st.brushes_failed, size_t(0));
+        CHECK_EQ(st.faces, e.faces_with_tools);
+        CHECK_EQ(st.redundant_sides, size_t(0));
+    }
+}
+
+TEST(prototype_region_a_mesh) {
+    vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
+    mesh::BuildOptions o;
+    o.bbox = box(0, 5000, 2780, 1300, 6400, 3050);
+    mesh::BuildStats st;
+    mesh::Mesh me = mesh::build(m, o, st);
+    CHECK_EQ(st.brushes, size_t(172));
+    CHECK_EQ(st.brushes_failed, size_t(0));
+    CHECK_EQ(st.faces, size_t(760));  // == visible sides from compute_region
+    CHECK_EQ(st.displacement_faces, size_t(6));
+    CHECK_EQ(me.materials.size(), size_t(27));
 }
 
 int main() {

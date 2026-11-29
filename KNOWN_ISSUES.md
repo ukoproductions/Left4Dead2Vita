@@ -21,4 +21,18 @@
 ## Converter
 - Region selection uses the average of each brush's plane points, not its true geometric centre.
   Brushes that straddle the box edge can be included or excluded somewhat arbitrarily.
-- Region boxes for the prototypes have only been checked numerically, not visually.
+- **Prototype regions have been checked visually** with `vmf2obj --preview`. Correction to the
+  audit: region A (c1m1) is the hotel **rooftop** start area, open to the sky, not an enclosed
+  interior floor.
+- **5 of 171,847 brushes in the repository fail polygonization** and are skipped. None are in
+  Dead Center:
+  - c2m3 solids 11972, 13209, 14433
+  - c2m4 solid 13980
+  - c5m5 solid 15289
+
+  These are bad decompiled brushes. For example, c2m4 13980 has a bottom plane facing the wrong
+  way, which leaves the brush unbounded.
+- **Brush polygons are not T-junction-fixed.** vbsp does this when compiling; we don't. Expect
+  small pixel cracks where brush edges meet mid-face once rendered on the GPU.
+- **Displacements are exported as their flat base face only.** They go in OBJ group
+  `displacement_base`. Tessellation is task 8.

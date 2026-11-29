@@ -21,5 +21,17 @@
 - `tests/vita/smoketest`: vitaGL clear-screen app. Verified in Vita3K: it renders, and START exits cleanly.
 - Host tests: `kv_test`, `vmf_test` (fixture `tests/data/cube.vmf`), `vmf_realdata_test` (Dead Center regression counts) and a CLI smoke test.
 
+### Added (task 2: brush polygonization)
+- `geom`: plane-from-points (Hammer convention), convex clipping, brush polygonization and validation
+  (closure, positive volume).
+- `mesh`: welded polygon mesh from world and static brush-entity solids, and OBJ + MTL export
+  (Y-up metres by default).
+- `preview`: dependency-free software rasterizer and PNG writer for debug renders (iso, top and
+  perspective camera views).
+- `vmf2obj` CLI.
+- `geom_test` (11 cases) and Dead Center polygonization regressions in `vmf_realdata_test`.
+- `tests/data/cube.vmf` documents its deliberately unbounded `func_detail` brush, used as a
+  negative test.
+
 ### Removed
 - Stray empty directories `git/`, `init/`, `mkdir/`.
