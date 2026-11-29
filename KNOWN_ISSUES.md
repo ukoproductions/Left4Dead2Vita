@@ -45,6 +45,20 @@
 - Draw calls are not yet merged across chunks. At 132 draws per frame this is fine (CPU about
   1.7 ms); revisit for larger regions.
 
+- **Texture loading is file-I/O bound:** 1.37 s for 26 rooftop textures. Pack each map's
+  textures into one file, or read asynchronously.
+- **Non-power-of-two or RGBA8 textures still use the slow per-level path** (with
+  `sceGxmTransferFinish`). None of the prototype maps have any.
+- **One unexplained 581 ms CPU stall**, right after turning vsync back on during the second
+  task 7 hardware run (the per-level upload build). It did not recur in the next run, which
+  toggled vsync four times. Watch for it.
+- **Alpha-test and translucent paths are untested:** neither prototype region has such
+  materials.
+- `TextureLoadStats::bytes` counts the full `.vtex` payload even when the per-level path skips
+  levels below 4×4.
+- Vita3K ignores `SCE_O_TRUNC`, so a shorter new `log.txt` leaves the tail of the previous one.
+  Hardware truncates correctly.
+
 ## Converter
 - Region selection uses the average of each brush's plane points, not its true geometric centre.
   Brushes that straddle the box edge can be included or excluded somewhat arbitrarily.

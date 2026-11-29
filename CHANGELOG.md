@@ -102,5 +102,28 @@
 - `render_math_test` (5 cases): camera basis, projection, front-face winding, frustum
   culling, fly controls.
 
+### Added (task 7: DXT textures on Vita)
+- `source/render/texture_cache`:
+  - Loads the `.vtex` files referenced by a map.
+  - Power-of-two DXT1/3/5 textures: the whole GXM mip chain is allocated once
+    (`vglAlloc`), each level is CPU-swizzled with vitaGL's own `SwizzleTexData64Bpp`/`128Bpp`,
+    and the chain is handed over with `vglSetupTexture`.
+  - Other textures use per-level GL uploads with `sceGxmTransferFinish`.
+  - Missing textures fall back to white, and trilinear/bilinear/nearest filtering can be
+    switched.
+- World shader: base texture × light, alpha-test `discard`, and a translucent pass (blend, no
+  depth write) after the opaque pass.
+- Viewer 0.3.0: textured shading by default, D-pad down filter toggle, texture stats in the log
+  and the full overlay.
+- `tools/psp2core_info.py`: dependency-free PS Vita crash-dump summary (threads, registers,
+  module map, stack return addresses resolved with addr2line).
+
+### Fixed (task 7)
+- Crash on PS Vita 1000 while uploading the first texture: `sceClibMspaceRealloc` faulted
+  inside vitaGL's per-level `glCompressedTexImage2D` path. The likely cause is vitaGL growing
+  the texture buffer with `vgl_realloc` (`gpu_utils.c:710`) while the previous level's
+  asynchronous `sceGxmTransferCopy` is still writing into it. Vita3K transfers synchronously
+  and never showed it. Fixed by avoiding that path (see above).
+
 ### Removed
 - Stray empty directories `git/`, `init/`, `mkdir/`.

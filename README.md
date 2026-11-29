@@ -102,7 +102,7 @@ After that:
 - `VITA_IP=<ip> tools/deploy_vita.sh --eboot` replaces only the installed `eboot.bin`.
 - `VITA_IP=<ip> tools/deploy_vita.sh --log` fetches the app log.
 
-Controls (task 6 viewer):
+Controls (task 7 viewer):
 
 | Input | Action |
 |---|---|
@@ -110,10 +110,11 @@ Controls (task 6 viewer):
 | Right stick | Look |
 | R / L | Up / down |
 | Square (hold) | 3× speed |
-| Cross | Shading mode (material / normals / chunks) |
+| Cross | Shading mode (textured / material / normals / chunks) |
 | Circle | Back to the map spawn |
 | D-pad left / right | Previous / next map |
 | D-pad up | Vsync on/off |
+| D-pad down | Texture filtering (trilinear / bilinear / nearest) |
 | Triangle | Full / compact overlay |
 | START + SELECT | Exit |
 

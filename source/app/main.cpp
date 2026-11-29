@@ -1,14 +1,16 @@
-// L4D2 Vita environment viewer: task 6, untextured world rendering with a free-fly camera.
+// L4D2 Vita environment viewer: task 7, DXT-textured world rendering with a free-fly camera.
 //
 // Loads converted maps from ux0:data/l4d2vita/maps/*.vmap (validated with the shared reader),
-// uploads them to static GPU buffers and draws them with chunk frustum culling.
+// uploads them to static GPU buffers, loads their .vtex textures (DXT blocks straight to the
+// GPU) and draws them with chunk frustum culling.
 //
 // Controls:
 //   Left stick      move (forward/back along the view, strafe)
 //   Right stick     look
 //   R / L           up / down
 //   SQUARE (hold)   3x speed
-//   CROSS           shading mode (material / normals / chunks)
+//   CROSS           shading mode (textured / material / normals / chunks)
+//   D-pad DOWN      texture filtering (trilinear / bilinear / nearest)
 //   CIRCLE          return to the map's spawn point
 //   D-pad L/R       previous / next map
 //   D-pad UP        vsync on/off
@@ -28,18 +30,19 @@
 #include "../render/camera.h"
 #include "../render/debug_draw.h"
 #include "../render/mat4.h"
+#include "../render/texture_cache.h"
 #include "../render/world_renderer.h"
 #include "vmap_reader.h"
 
 // Note: no _newlib_heap_size_user override. Reserving a 128 MB newlib heap made vglInit()
-// fail in Vita3K (vitaGL builds its RAM pool from the remaining user memory). The current
-// maps are ~100 KB; heap sizing matters once textures are loaded (task 7).
+// fail in Vita3K (vitaGL builds its RAM pool from the remaining user memory). Textures live
+// in vitaGL's GPU pools; the newlib heap only holds one .vtex file at a time while loading.
 
 namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.2.0 (task 6 untextured)";
+constexpr const char* kVersion = "0.3.0 (task 7 textured)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -85,10 +88,12 @@ struct LoadedMap {
     bool ok = false;
     char status[96] = "no map";
     rcam::Camera spawn;
+    render::TextureLoadStats tex;
 };
 
-bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr) {
+bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr, render::TextureCache& tc) {
     wr.unload();
+    tc.unload();
     m.file.release();
     m.ok = false;
     snprintf(m.name, sizeof m.name, "%s", name);
@@ -111,12 +116,18 @@ bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr) {
     const uint64_t t1 = plat::now_us();
     wr.load(m.view);
     const uint64_t t2 = plat::now_us();
+    const size_t vram_before = vglMemFree(VGL_MEM_VRAM), ram_before = vglMemFree(VGL_MEM_RAM);
+    tc.load(m.view, kDataDir, &m.tex);
+    LOGI("texture memory: VRAM %ld KB, RAM %ld KB consumed",
+         static_cast<long>((static_cast<long long>(vram_before) - static_cast<long long>(vglMemFree(VGL_MEM_VRAM))) / 1024),
+         static_cast<long>((static_cast<long long>(ram_before) - static_cast<long long>(vglMemFree(VGL_MEM_RAM))) / 1024));
     const vmapfmt::VmapHeader& h = *m.view.header;
     m.spawn.pos = {h.spawn_origin[0], h.spawn_origin[1], h.spawn_origin[2]};
     m.spawn.yaw_deg = h.spawn_yaw_deg;
     m.spawn.pitch_deg = 0;
     m.ok = true;
-    snprintf(m.status, sizeof m.status, "%s: %u TRIS %u CHUNKS", name, h.indices.count / 3, h.chunks.count);
+    snprintf(m.status, sizeof m.status, "%s: %u TRIS %u CHUNKS %u/%u TEX", name, h.indices.count / 3, h.chunks.count, m.tex.loaded,
+             m.tex.requested);
     LOGI("map %s: %u bytes, read+validate %.2f ms, GPU upload %.2f ms, spawn (%.0f %.0f %.0f) yaw %.1f", name,
          static_cast<unsigned>(m.file.size), (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, m.spawn.pos.x, m.spawn.pos.y,
          m.spawn.pos.z, m.spawn.yaw_deg);
@@ -142,6 +153,8 @@ int main() {
     plat::input_init();
 
     render::WorldRenderer world;
+    render::TextureCache textures;
+    textures.init();
     const uint64_t t_sh = plat::now_us();
     const bool shaders_ok = world.init();
     LOGI("world shader compile %s in %.0f ms", shaders_ok ? "OK" : "FAILED", (plat::now_us() - t_sh) / 1000.0);
@@ -153,14 +166,14 @@ int main() {
         if (strcmp(maps.names[i], "c1m1_rooftop") == 0) map_idx = i;
     LoadedMap map;
     rcam::Camera cam;
-    if (maps.count && shaders_ok && load_map(map, maps.names[map_idx], world)) cam = map.spawn;
+    if (maps.count && shaders_ok && load_map(map, maps.names[map_idx], world, textures)) cam = map.spawn;
     LOGI("after load: free VRAM %u KB, RAM %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
          static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
 
     const float aspect = static_cast<float>(kScreenW) / kScreenH;
     const rmath::Mat4 proj = rmath::perspective(rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect), aspect, 4.f, 16384.f);
 
-    render::ShadeMode shade = render::ShadeMode::MaterialLit;
+    render::ShadeMode shade = render::ShadeMode::Textured;
     bool full_overlay = false;  // the full overlay costs ~4 ms/frame on hardware (task 5)
     bool vsync = true;
     plat::InputState in;
@@ -175,11 +188,12 @@ int main() {
         const float dt_ms = stats.tick(t);
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
-            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms | %u/%u chunks, %u draws, %u tris | "
-                 "pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f | %s, overlay %s, vsync %s",
+            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms | %u/%u chunks, %u draws, %u tris, %u binds | "
+                 "pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f | %s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total,
-                 ds.draws, ds.triangles, cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg,
-                 render::shade_mode_name(shade), full_overlay ? "full" : "compact", vsync ? "on" : "off");
+                 ds.draws, ds.triangles, ds.texture_binds, cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg,
+                 render::shade_mode_name(shade), render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact",
+                 vsync ? "on" : "off");
         }
 
         plat::input_update(in);
@@ -196,6 +210,11 @@ int main() {
             LOGI("camera reset to spawn");
         }
         if (in.pressed & SCE_CTRL_TRIANGLE) full_overlay = !full_overlay;
+        if (in.pressed & SCE_CTRL_DOWN) {
+            textures.set_filter(static_cast<render::TexFilter>((static_cast<int>(textures.filter()) + 1) %
+                                                               static_cast<int>(render::TexFilter::Count)));
+            LOGI("filter -> %s", render::tex_filter_name(textures.filter()));
+        }
         if (in.pressed & SCE_CTRL_UP) {
             vsync = !vsync;
             vglWaitVblankStart(vsync ? GL_TRUE : GL_FALSE);
@@ -203,7 +222,7 @@ int main() {
         }
         if (maps.count > 1 && (in.pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) {
             map_idx = (map_idx + ((in.pressed & SCE_CTRL_RIGHT) ? 1 : maps.count - 1)) % maps.count;
-            if (load_map(map, maps.names[map_idx], world)) cam = map.spawn;
+            if (load_map(map, maps.names[map_idx], world, textures)) cam = map.spawn;
         }
 
         const float dt = dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f;
@@ -220,7 +239,7 @@ int main() {
         glClearColor(0.42f, 0.47f, 0.55f, 1.f);  // overcast sky stand-in
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         const rmath::Mat4 vp = rmath::mul(proj, rcam::view_matrix(cam));
-        world.draw(vp, shade, &ds);
+        world.draw(vp, shade, textures, &ds);
 
         render::debug_begin(kScreenW, kScreenH);
         using render::rgba;
@@ -229,8 +248,8 @@ int main() {
         render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS", stats.fps(),
                             stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles);
         y += lh;
-        render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s]", map.status,
-                            render::shade_mode_name(shade));
+        render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s %s]", map.status,
+                            render::shade_mode_name(shade), render::tex_filter_name(textures.filter()));
         y += lh;
         if (full_overlay) {
             render::debug_textf(8, y, s, rgba(220, 220, 220), "POS %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
@@ -238,9 +257,12 @@ int main() {
             y += lh;
             render::debug_textf(8, y, s, rgba(220, 220, 220), "MAP %d/%d  BUILD %s", map_idx + 1, maps.count, kVersion);
             y += lh;
+            render::debug_textf(8, y, s, rgba(220, 220, 220), "TEXTURES %u KB IN %.0f MS  FREE VRAM %u KB  BINDS %u", map.tex.bytes / 1024,
+                                map.tex.ms, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), ds.texture_binds);
+            y += lh;
             render::debug_text(8, kScreenH - 2 * lh - 4, s, rgba(255, 220, 120),
                                "LSTICK MOVE  RSTICK LOOK  R/L UP/DOWN  SQUARE FAST  X SHADE  O SPAWN\n"
-                               "DPAD L/R MAP  DPAD UP VSYNC  TRIANGLE OVERLAY  START+SELECT EXIT");
+                               "DPAD L/R MAP  UP VSYNC  DOWN FILTER  TRIANGLE OVERLAY  START+SELECT EXIT");
         }
         render::debug_end();
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
@@ -251,6 +273,7 @@ int main() {
 
     LOGI("shutting down");
     world.unload();
+    textures.unload();
     map.file.release();
     plat::log_shutdown();
     // Exit through the kernel: returning from main crashed Vita3K v0.2.1 (see KNOWN_ISSUES).

@@ -143,6 +143,44 @@ Untextured world, 960×544, no MSAA, compact overlay. Raw log in `build/hwlog/lo
   come from textures (task 7), the overlay (about 4 ms in full mode) and, later, props and
   larger regions.
 
+## PS Vita 1000 hardware results (task 7, 2026-11-28)
+DXT-textured world, 960×544, no MSAA. Raw logs are in `build/hwlog/log_task7*.txt`.
+
+| Measurement | c1m1 rooftop | c1m4 saferoom |
+|---|---|---|
+| Texture load: per-level GL path + `sceGxmTransferFinish` per level | 19.6 s | 11.7 s |
+| Texture load: **swizzled full-chain path** (read + swizzle + setup) | **1.37 s** | **0.36 s** |
+| Swizzle + `vglSetupTexture` per 512² texture | 0.1–1.0 ms | |
+| Texture VRAM | 3,585 KB (26 textures) | 1,877 KB (10) |
+| Vsync on | 59.9 fps locked | 59.9 fps locked |
+| Vsync off, textured (untextured: 2.3 / 2.0 ms) | 3.6–6.9 ms (view-dependent) | 3.8 (nearest) – 4.4 ms (trilinear) |
+| CPU per frame, compact / full overlay | 2.0–2.4 ms | 1.6 / 4.6 ms |
+
+- With the fast path, texture loading is dominated by reading 26 separate files from the memory
+  card (about 50 ms each). Packing a map's textures into one file is the obvious next step.
+- Textures cost about 1.5–4.5 ms of GPU time per frame in these scenes. It depends heavily on
+  view, which points to fill rate and texture fetch.
+
+### vitaGL texture uploads: what we learned
+- `glCompressedTexImage2D` accepts **linear** BC blocks and swizzles them itself, so `.vtex`
+  stays linear.
+- For power-of-two BC levels, vitaGL copies with an **asynchronous** `sceGxmTransferCopy`
+  (block width `w/4`, so levels under 4 px copy nothing). Uploading level n ≥ 1 then calls
+  `vgl_realloc` on the texture buffer.
+- On hardware this crashed in `sceClibMspaceRealloc` on the first texture. The dump showed
+  `0xaaaaaaba` in r1/r3 and the call chain `TextureCache::load` → `glCompressedTexImage2D` →
+  `gpu_alloc_compressed_texture` (line 710, the realloc). Our reading: a pending GPU copy writes
+  into the block the realloc just freed. This is not proven, but consistent with every
+  observation: it never happens in Vita3K (synchronous transfers), and calling
+  `sceGxmTransferFinish` after each level made it stop.
+- Fast path: the swizzled BC mip chain has exactly the `.vtex` layout (levels back to back,
+  `ceil(w/4)·ceil(h/4)·8` or `·16` bytes each). Allocate once, CPU-swizzle every level with
+  vitaGL's own `SwizzleTexData64Bpp` (DXT1) / `SwizzleTexData128Bpp` (DXT3/5), with sizes in
+  blocks and tile = min(po2 width, po2 height) in blocks. Then call `vglSetupTexture(...,
+  SCE_GXM_TEXTURE_SWIZZLED, w, h, mips)` after setting the sampler state (the mip count is only
+  applied if the min filter uses mipmaps). This keeps all levels down to 1×1, and the images
+  were identical to the per-level path in Vita3K and on hardware.
+
 ## Prototype regions (see `docs/AUDIT_001_environment.md` section 3)
 - A: `c1m1_hotel_d.vmf`, box `0,5000,2780 → 1300,6400,3050`. 172 solids, 760 visible sides, 27 materials.
   This is the hotel **rooftop** start area (survivor spawn ~`540 5560 2848`, facing yaw ~172).

@@ -1,0 +1,49 @@
+// Loads the .vtex files referenced by a .vmap and uploads them as GL textures.
+// DXT1/3/5 blocks go straight to glCompressedTexImage2D (vitaGL swizzles linear BC data
+// itself, see utils/gpu_utils.c gpu_alloc_compressed_texture); RGBA8 uses glTexImage2D.
+// Every mip level stored in the file is uploaded.
+#pragma once
+
+#include <stdint.h>
+
+#include "vmap_reader.h"
+
+namespace render {
+
+enum class TexFilter : int {
+    Trilinear = 0,  // LINEAR_MIPMAP_LINEAR
+    Bilinear,       // LINEAR_MIPMAP_NEAREST
+    Nearest,        // NEAREST_MIPMAP_NEAREST
+    Count
+};
+const char* tex_filter_name(TexFilter f);
+
+struct TextureLoadStats {
+    uint32_t requested = 0, loaded = 0, failed = 0;
+    uint32_t bytes = 0;  // .vtex payload uploaded
+    float ms = 0;        // read + validate + upload, all textures
+};
+
+class TextureCache {
+public:
+    // Creates the 1x1 white fallback. Call after vitaGL init.
+    void init();
+    // Loads textures for v.textures[] from "<data_dir>/textures/<name>.vtex".
+    // Missing/invalid files fall back to white (logged).
+    void load(const vmapfmt::VmapView& v, const char* data_dir, TextureLoadStats* stats);
+    void unload();
+
+    // GL texture for texture index `i` (kNone or out of range -> white fallback).
+    unsigned get(uint32_t i) const;
+    unsigned white() const { return white_; }
+    void set_filter(TexFilter f);
+    TexFilter filter() const { return filter_; }
+
+private:
+    unsigned* tex_ = nullptr;
+    uint32_t count_ = 0;
+    unsigned white_ = 0;
+    TexFilter filter_ = TexFilter::Trilinear;
+};
+
+}  // namespace render
