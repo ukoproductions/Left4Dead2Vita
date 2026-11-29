@@ -1,0 +1,20 @@
+// Compile-only check: source/shared/*.h must build with arm-vita-eabi-g++ (no STL, no
+// exceptions) and keep the same struct layout as on the host. Run by ctest when the Vita
+// compiler is available (test "shared_headers_vita_compile").
+#include "vmap_reader.h"
+
+static_assert(alignof(vmapfmt::VmapHeader) == 4, "align");
+static_assert(offsetof(vmapfmt::VmapHeader, vertices) == 56, "offset");
+static_assert(offsetof(vmapfmt::Vertex, normal) == 20, "offset");
+static_assert(offsetof(vmapfmt::VtexHeader, data_offset) == 32, "offset");
+
+extern "C" int vmap_vertex_count(const void* p, unsigned n) {
+    vmapfmt::VmapView v;
+    const char* e;
+    return vmapfmt::parse_vmap(p, n, &v, &e) ? static_cast<int>(v.header->vertices.count) : -1;
+}
+extern "C" int vtex_ok(const void* p, unsigned n) {
+    vmapfmt::VtexView v;
+    const char* e;
+    return vmapfmt::parse_vtex(p, n, &v, &e);
+}

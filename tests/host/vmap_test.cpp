@@ -1,0 +1,359 @@
+// .vmap / .vtex writer + reader round-trip tests (fixture and synthetic data; real-install
+// checks live in vmf_realdata_test).
+#include <algorithm>
+#include <cstring>
+#include <tuple>
+
+#include "mesh.h"
+#include "synth.h"
+#include "test.h"
+#include "vmap_reader.h"
+#include "vmap_writer.h"
+#include "vmf.h"
+
+#ifndef TEST_DATA_DIR
+#error "TEST_DATA_DIR must be defined"
+#endif
+
+using namespace vmapfmt;
+
+namespace {
+
+struct Tri {
+    float v[3][5];  // pos xyz + uv
+    bool operator<(const Tri& o) const { return std::memcmp(v, o.v, sizeof v) < 0; }
+    bool operator==(const Tri& o) const { return std::memcmp(v, o.v, sizeof v) == 0; }
+};
+
+// Rotate so the lexicographically smallest corner is first (keeps winding, removes the
+// arbitrary starting corner).
+Tri canon(Tri t) {
+    int best = 0;
+    for (int i = 1; i < 3; ++i)
+        if (std::memcmp(t.v[i], t.v[best], sizeof t.v[0]) < 0) best = i;
+    Tri r;
+    for (int i = 0; i < 3; ++i) std::memcpy(r.v[i], t.v[(best + i) % 3], sizeof r.v[0]);
+    return r;
+}
+
+std::vector<Tri> mesh_tris(const mesh::Mesh& m) {
+    std::vector<Tri> out;
+    for (const mesh::Face& f : m.faces)
+        for (size_t c = 1; c + 1 < f.idx.size(); ++c) {
+            Tri t;
+            const size_t k[3] = {0, c, c + 1};
+            for (int i = 0; i < 3; ++i) {
+                const vmf::Vec3& p = m.verts[f.idx[k[i]]];
+                t.v[i][0] = static_cast<float>(p.x);
+                t.v[i][1] = static_cast<float>(p.y);
+                t.v[i][2] = static_cast<float>(p.z);
+                t.v[i][3] = f.uv[k[i]][0];
+                t.v[i][4] = f.uv[k[i]][1];
+            }
+            out.push_back(canon(t));
+        }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<Tri> file_tris(const VmapView& v) {
+    std::vector<Tri> out;
+    for (uint32_t c = 0; c < v.header->chunks.count; ++c) {
+        const Chunk& ch = v.chunks[c];
+        for (uint32_t d = 0; d < ch.draw_count; ++d) {
+            const Draw& dr = v.draws[ch.first_draw + d];
+            for (uint32_t i = 0; i < dr.index_count; i += 3) {
+                Tri t;
+                for (int k = 0; k < 3; ++k) {
+                    const Vertex& vx = v.vertices[ch.first_vertex + v.indices[dr.first_index + i + k]];
+                    std::memcpy(t.v[k], vx.pos, sizeof vx.pos);
+                    std::memcpy(t.v[k] + 3, vx.uv, sizeof vx.uv);
+                }
+                out.push_back(canon(t));
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+struct Built {
+    vmf::Map map;
+    mesh::Mesh mesh;
+    std::vector<uint8_t> bytes;
+    vmapw::Stats stats;
+};
+
+Built build_fixture(double chunk = 512) {
+    Built b;
+    b.map = vmf::load_file(std::string(TEST_DATA_DIR) + "/cube.vmf");
+    mesh::BuildStats bs;
+    b.mesh = mesh::build(b.map, {}, bs);
+    mesh::compute_uvs(b.mesh, {});
+    vmapw::Input in;
+    in.mesh = &b.mesh;
+    in.map = &b.map;
+    in.source_name = "cube";
+    vmapw::Options o;
+    o.chunk_size = chunk;
+    std::string err;
+    CHECK(vmapw::build_vmap(in, o, b.bytes, &b.stats, &err));
+    return b;
+}
+
+// Aligned copy for the reader (std::vector<uint8_t> data is malloc-aligned, but be explicit).
+std::vector<uint32_t> aligned(const std::vector<uint8_t>& b) {
+    std::vector<uint32_t> a((b.size() + 3) / 4, 0);
+    std::memcpy(a.data(), b.data(), b.size());
+    return a;
+}
+
+}  // namespace
+
+TEST(fixture_roundtrip_geometry) {
+    Built b = build_fixture();
+    std::vector<uint32_t> a = aligned(b.bytes);
+    VmapView v;
+    const char* err = nullptr;
+    CHECK(parse_vmap(a.data(), b.bytes.size(), &v, &err));
+    if (err) std::printf("  %s\n", err);
+    const VmapHeader& h = *v.header;
+    CHECK_EQ(h.file_size, uint32_t(b.bytes.size()));
+    CHECK_EQ(h.file_size % kSectionAlign, uint32_t(0));
+    CHECK_EQ(h.materials.count, uint32_t(2));
+    CHECK_EQ(h.textures.count, uint32_t(0));  // no library
+    CHECK_EQ(std::string(v.str(h.source_name)), std::string("cube"));
+    CHECK_EQ(h.indices.count, uint32_t(6 * 2 * 3));  // 6 quads (5 cube + disp base), 2 tris each
+    CHECK(mesh_tris(b.mesh) == file_tris(v));       // exact positions + UVs, winding preserved
+    // Cube faces of the same material share corners only when position, UV and normal match:
+    // 5 cube quads (4 corners each, distinct normals) + 1 disp quad.
+    CHECK_EQ(h.vertices.count, uint32_t(24));
+    for (uint32_t i = 0; i < h.materials.count; ++i) CHECK(v.materials[i].flags & MAT_NO_TEXTURE);
+    // Bounds cover the cube and the displacement brush.
+    CHECK_NEAR(h.bounds_max[0], 576.0f, 1e-3f);
+    CHECK_NEAR(h.bounds_min[2], 0.0f, 1e-3f);
+    // Normals: the cube top face points +Z.
+    bool saw_up = false;
+    for (uint32_t i = 0; i < h.vertices.count; ++i)
+        if (v.vertices[i].normal[2] == 127 && v.vertices[i].pos[2] == 128.0f) saw_up = true;
+    CHECK(saw_up);
+}
+
+TEST(fixture_collision_and_spawn) {
+    Built b = build_fixture();
+    std::vector<uint32_t> a = aligned(b.bytes);
+    VmapView v;
+    CHECK(parse_vmap(a.data(), b.bytes.size(), &v, nullptr));
+    const VmapHeader& h = *v.header;
+    // cube + displacement brush; the unbounded func_detail is rejected.
+    CHECK_EQ(h.coll_brushes.count, uint32_t(2));
+    CHECK_EQ(b.stats.coll_skipped, size_t(1));
+    CHECK_EQ(h.coll_planes.count, uint32_t(12));
+    const CollisionBrush& cube = v.coll_brushes[0];
+    CHECK_EQ(cube.contents, uint32_t(CONTENTS_SOLID));
+    CHECK_NEAR(cube.bounds_max[2], 128.0f, 1e-4f);
+    // Centre of the cube is inside every plane, a point above it is outside one.
+    auto inside = [&](const CollisionBrush& br, float x, float y, float z) {
+        for (uint32_t i = 0; i < br.plane_count; ++i) {
+            const Plane& p = v.coll_planes[br.first_plane + i];
+            if (p.n[0] * x + p.n[1] * y + p.n[2] * z - p.d > 0) return false;
+        }
+        return true;
+    };
+    CHECK(inside(cube, 64, 64, 64));
+    CHECK(!inside(cube, 64, 64, 129));
+    for (uint32_t i = 0; i < h.coll_planes.count; ++i) {
+        const Plane& p = v.coll_planes[i];
+        CHECK_NEAR(p.n[0] * p.n[0] + p.n[1] * p.n[1] + p.n[2] * p.n[2], 1.0f, 1e-5f);
+    }
+    // Spawn: info_player_start at (2000,2000,2000) + 64 eye height.
+    CHECK_NEAR(h.spawn_origin[2], 2064.0f, 1e-3f);
+}
+
+TEST(brush_contents_rules) {
+    auto solid = [](std::initializer_list<const char*> mats) {
+        vmf::Solid s;
+        for (const char* m : mats) { vmf::Side sd; sd.material = m; s.sides.push_back(sd); }
+        return vmapw::brush_contents(s);
+    };
+    CHECK_EQ(solid({"tools/toolsnodraw", "dev/x", "dev/x", "dev/x"}), uint32_t(CONTENTS_SOLID));
+    CHECK_EQ(solid({"TOOLS/TOOLSCLIP", "tools/toolsclip", "tools/toolsclip", "tools/toolsclip"}), uint32_t(CONTENTS_SOLID));
+    CHECK_EQ(solid({"tools/toolsplayerclip", "tools/toolsplayerclip", "tools/toolsplayerclip", "tools/toolsplayerclip"}),
+             uint32_t(CONTENTS_PLAYERCLIP));
+    CHECK_EQ(solid({"tools/toolshint", "tools/toolsskip", "tools/toolsskip", "tools/toolsskip"}), uint32_t(0));
+    CHECK_EQ(solid({"tools/toolstrigger", "tools/toolstrigger", "tools/toolstrigger", "tools/toolstrigger"}), uint32_t(0));
+    CHECK_EQ(solid({"tools/toolsskybox", "tools/toolsskybox", "tools/toolsskybox", "tools/toolsskybox"}), uint32_t(CONTENTS_SOLID));
+}
+
+TEST(small_chunks_split_without_losing_triangles) {
+    Built big = build_fixture(512);
+    Built small = build_fixture(16);
+    std::vector<uint32_t> a = aligned(big.bytes), c = aligned(small.bytes);
+    VmapView va, vc;
+    CHECK(parse_vmap(a.data(), big.bytes.size(), &va, nullptr));
+    CHECK(parse_vmap(c.data(), small.bytes.size(), &vc, nullptr));
+    CHECK(vc.header->chunks.count > va.header->chunks.count);
+    CHECK(file_tris(va) == file_tris(vc));
+    for (uint32_t i = 0; i < vc.header->chunks.count; ++i) {
+        const Chunk& ch = vc.chunks[i];
+        CHECK(ch.bounds_min[0] <= ch.bounds_max[0]);
+    }
+}
+
+TEST(sixteen_bit_index_limit_splits_chunks) {
+    // 70,000 distinct single-triangle faces in one cell (tiny triangles, unique UVs).
+    mesh::Mesh m;
+    m.material_index("dev/x");
+    for (int i = 0; i < 70000 / 3 + 1; ++i) {
+        mesh::Face f;
+        const double x = (i % 300) * 0.5, y = (i / 300) * 0.5;
+        f.idx = {m.add_vertex({x, y, 0}), m.add_vertex({x + 0.25, y, 0}), m.add_vertex({x, y + 0.25, 0})};
+        f.normal = {0, 0, 1};
+        f.uv = {{float(i), 0.f}, {float(i), 1.f}, {float(i), 2.f}};  // all corners unique
+        m.faces.push_back(f);
+    }
+    vmapw::Input in;
+    in.mesh = &m;
+    std::vector<uint8_t> bytes;
+    vmapw::Stats st;
+    CHECK(vmapw::build_vmap(in, {}, bytes, &st, nullptr));
+    std::vector<uint32_t> a = aligned(bytes);
+    VmapView v;
+    const char* err = nullptr;
+    CHECK(parse_vmap(a.data(), bytes.size(), &v, &err));
+    if (err) std::printf("  %s\n", err);
+    CHECK(v.header->chunks.count >= 2);
+    uint32_t tris = 0;
+    for (uint32_t c = 0; c < v.header->chunks.count; ++c) CHECK(v.chunks[c].vertex_count <= 65536);
+    for (uint32_t d = 0; d < v.header->draws.count; ++d) tris += v.draws[d].index_count / 3;
+    CHECK_EQ(tris, uint32_t(m.faces.size()));
+}
+
+TEST(reader_rejects_corruption) {
+    Built b = build_fixture();
+    VmapView v;
+    const char* err = nullptr;
+    auto try_parse = [&](std::vector<uint8_t> bytes) {
+        std::vector<uint32_t> a = aligned(bytes);
+        return parse_vmap(a.data(), bytes.size(), &v, &err);
+    };
+    CHECK(try_parse(b.bytes));
+    {
+        auto x = b.bytes; x[0] = 'X';
+        CHECK(!try_parse(x));
+    }
+    {
+        auto x = b.bytes; x.resize(x.size() - 16);  // truncated
+        CHECK(!try_parse(x));
+        CHECK(std::string(err) == "file_size mismatch");
+    }
+    {
+        auto x = b.bytes;
+        VmapHeader h; std::memcpy(&h, x.data(), sizeof h);
+        Draw d; std::memcpy(&d, x.data() + h.draws.offset, sizeof d);
+        d.material = 99;
+        std::memcpy(x.data() + h.draws.offset, &d, sizeof d);
+        CHECK(!try_parse(x));
+        CHECK(std::string(err) == "draw material out of range");
+    }
+    {
+        auto x = b.bytes;
+        VmapHeader h; std::memcpy(&h, x.data(), sizeof h);
+        const uint16_t bad = 60000;
+        std::memcpy(x.data() + h.indices.offset, &bad, 2);
+        CHECK(!try_parse(x));
+        CHECK(std::string(err) == "index outside its chunk");
+    }
+    {
+        auto x = b.bytes;
+        VmapHeader h; std::memcpy(&h, x.data(), sizeof h);
+        h.vertices.count += 1000000;
+        std::memcpy(x.data(), &h, sizeof h);
+        CHECK(!try_parse(x));
+        CHECK(std::string(err) == "vertices out of range");
+    }
+    {
+        auto x = b.bytes;
+        VmapHeader h; std::memcpy(&h, x.data(), sizeof h);
+        x[h.strings.offset + h.strings.count - 1] = 'z';  // unterminated string table
+        CHECK(!try_parse(x));
+    }
+}
+
+TEST(vtex_from_dxt1_keeps_blocks_and_mip_order) {
+    vtf::Texture t;
+    std::string e;
+    CHECK(vtf::parse(synth::make_vtf(2), t, &e));
+    std::vector<uint8_t> out;
+    CHECK(vmapw::build_vtex(t, 0, out, &e));
+    std::vector<uint32_t> a = aligned(out);
+    VtexView v;
+    const char* err = nullptr;
+    CHECK(parse_vtex(a.data(), out.size(), &v, &err));
+    CHECK_EQ(v.header->format, uint32_t(TEX_DXT1));
+    CHECK_EQ(v.header->width, uint16_t(8));
+    CHECK_EQ(v.header->mip_count, uint32_t(4));
+    CHECK_EQ(v.header->data_size, uint32_t(16 + 8 + 8 + 8));
+    CHECK(!(v.header->flags & TEXF_HAS_ALPHA));
+    // Largest first: mip0 blocks are red (0xF800), mip3 white (0xFFFF).
+    uint32_t off = 0, sz = 0, w = 0, h = 0;
+    CHECK(v.mip(0, &off, &sz, &w, &h));
+    CHECK_EQ(off, uint32_t(0)); CHECK_EQ(sz, uint32_t(16)); CHECK_EQ(w, uint32_t(8));
+    uint16_t c0; std::memcpy(&c0, v.data + off, 2);
+    CHECK_EQ(c0, uint16_t(0xF800));
+    CHECK(v.mip(3, &off, &sz, &w, &h));
+    std::memcpy(&c0, v.data + off, 2);
+    CHECK_EQ(c0, uint16_t(0xFFFF));
+    CHECK_EQ(w, uint32_t(1));
+    CHECK(!v.mip(4, &off, &sz, &w, &h));
+    // Bytes are identical to the VTF's own mip data.
+    CHECK(std::memcmp(v.data, t.bytes.data() + t.mip_offset(0), 16) == 0);
+
+    // max_dim 4 drops mip 0.
+    CHECK(vmapw::build_vtex(t, 4, out, &e));
+    a = aligned(out);
+    CHECK(parse_vtex(a.data(), out.size(), &v, &err));
+    CHECK_EQ(v.header->width, uint16_t(4));
+    CHECK_EQ(v.header->full_width, uint16_t(8));
+    CHECK_EQ(v.header->mip_count, uint32_t(3));
+    std::memcpy(&c0, v.data, 2);
+    CHECK_EQ(c0, uint16_t(0x07E0));  // green = old mip 1
+}
+
+TEST(vtex_uncompressed_becomes_rgba8) {
+    std::vector<uint8_t> raw = synth::make_vtf(2);
+    std::vector<uint8_t> h(raw.begin(), raw.begin() + 80);
+    h[16] = 2; h[17] = 0; h[18] = 1; h[19] = 0;  // 2x1
+    h[52] = vtf::BGRA8888; h[53] = h[54] = h[55] = 0;
+    h[56] = 1;
+    h.insert(h.end(), {1, 2, 3, 4, 10, 20, 30, 40});
+    vtf::Texture t;
+    std::string e;
+    CHECK(vtf::parse(h, t, &e));
+    std::vector<uint8_t> out;
+    CHECK(vmapw::build_vtex(t, 0, out, &e));
+    std::vector<uint32_t> a = aligned(out);
+    VtexView v;
+    CHECK(parse_vtex(a.data(), out.size(), &v, nullptr));
+    CHECK_EQ(v.header->format, uint32_t(TEX_RGBA8));
+    CHECK(v.header->flags & TEXF_HAS_ALPHA);
+    CHECK_EQ(int(v.data[0]), 3); CHECK_EQ(int(v.data[3]), 4); CHECK_EQ(int(v.data[6]), 10);
+}
+
+TEST(vtex_reader_rejects_bad_chain) {
+    vtf::Texture t;
+    std::string e;
+    CHECK(vtf::parse(synth::make_vtf(2), t, &e));
+    std::vector<uint8_t> out;
+    CHECK(vmapw::build_vtex(t, 0, out, &e));
+    VtexHeader h; std::memcpy(&h, out.data(), sizeof h);
+    h.mip_count = 5;  // claims more mips than data
+    std::memcpy(out.data(), &h, sizeof h);
+    std::vector<uint32_t> a = aligned(out);
+    VtexView v;
+    const char* err = nullptr;
+    CHECK(!parse_vtex(a.data(), out.size(), &v, &err));
+    CHECK(std::string(err) == "data_size does not match mip chain");
+}
+
+TEST_MAIN()

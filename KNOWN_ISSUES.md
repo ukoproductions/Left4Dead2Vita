@@ -18,6 +18,14 @@
     internal resolution, and START exits cleanly.
   - **Not yet run on the PS Vita 1000.**
 
+## Runtime formats
+- Collision brushes have no bevel planes yet. AABB-vs-brush sweeps need axial and edge bevels;
+  these will be added in task 9 (at conversion or load time).
+- `.vtex` stores DXT blocks linearly. The upload path on the Vita (vitaGL
+  `glCompressedTexImage2D` or raw GXM swizzling) is not tested yet.
+- Sky faces (`tools/toolsskybox`) are not exported as render geometry. The flag exists for a
+  later skybox pass.
+
 ## Converter
 - Region selection uses the average of each brush's plane points, not its true geometric centre.
   Brushes that straddle the box edge can be included or excluded somewhat arbitrarily.

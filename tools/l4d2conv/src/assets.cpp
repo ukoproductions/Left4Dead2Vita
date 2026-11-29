@@ -38,6 +38,7 @@ Library resolve(const gamefs::GameFS& fs, const std::vector<std::string>& names,
                     ti.format = t.format;
                     ti.mip_count = t.mip_count;
                     ti.ok = true;
+                    if (opt.keep_vtf) ti.vtf = t;
                     if (opt.decode) {
                         ti.mip = t.pick_mip(opt.max_dim);
                         ti.w = t.mip_width(ti.mip);

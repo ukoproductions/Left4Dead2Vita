@@ -24,6 +24,7 @@ struct TextureImage {
     int mip = 0;          // decoded level
     int w = 0, h = 0;     // decoded size
     std::vector<uint8_t> rgba;
+    vtf::Texture vtf;     // full parsed VTF, kept only with Options::keep_vtf
 };
 
 struct MaterialEntry {
@@ -42,6 +43,7 @@ struct Library {
 struct Options {
     int max_dim = 256;   // decode the largest mip with both sides <= max_dim (0 = full size)
     bool decode = true;  // false: read headers only (sizes), skip pixel decoding
+    bool keep_vtf = false;  // keep the parsed VTF (raw mip data) for .vtex conversion
 };
 
 Library resolve(const gamefs::GameFS& fs, const std::vector<std::string>& material_names, const Options& opt);

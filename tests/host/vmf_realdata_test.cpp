@@ -3,6 +3,7 @@
 // by the Python prototype analyzer used for docs/AUDIT_001_environment.md.
 // Exits with 77 (ctest SKIP) when the submodule is not checked out.
 #include <chrono>
+#include <cstring>
 #include <fstream>
 
 #include "test.h"
@@ -11,6 +12,8 @@
 #include "assets.h"
 #include "gamefs.h"
 #include "mesh.h"
+#include "vmap_reader.h"
+#include "vmap_writer.h"
 #include "vmf.h"
 #include "vmf_stats.h"
 
@@ -225,6 +228,60 @@ TEST(dead_center_all_materials_resolve) {
         CHECK_EQ(lib.textures.size(), e.textures);
         CHECK_EQ(ok, e.textures);
     }
+}
+
+TEST(region_a_vmap_vtex_roundtrip) {
+    if (!have_game()) { std::printf("  SKIP: no game install at %s\n", L4D2_GAME_DIR); return; }
+    gamefs::GameFS gfs;
+    std::string err;
+    CHECK(gfs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err));
+    vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
+    mesh::BuildOptions o;
+    o.bbox = box(0, 5000, 2780, 1300, 6400, 3050);
+    mesh::BuildStats st;
+    mesh::Mesh me = mesh::build(m, o, st);
+    assets::Options ao;
+    ao.max_dim = 64;
+    ao.keep_vtf = true;
+    assets::Library lib = assets::resolve(gfs, me.materials, ao);
+    mesh::compute_uvs(me, lib.uv_sizes());
+    vmapw::Input in;
+    in.mesh = &me;
+    in.lib = &lib;
+    in.map = &m;
+    in.bbox = o.bbox;
+    in.source_name = "c1m1_rooftop";
+    std::vector<uint8_t> bytes;
+    vmapw::Stats vs;
+    CHECK(vmapw::build_vmap(in, {}, bytes, &vs, &err));
+    vmapfmt::VmapView v;
+    const char* perr = nullptr;
+    CHECK(vmapfmt::parse_vmap(bytes.data(), bytes.size(), &v, &perr));
+    CHECK_EQ(v.header->indices.count, uint32_t(1532 * 3));
+    CHECK_EQ(v.header->materials.count, uint32_t(27));
+    CHECK_EQ(v.header->textures.count, uint32_t(26));
+    CHECK_EQ(v.header->coll_brushes.count, uint32_t(169));
+    CHECK_EQ(vs.spawn_source, std::string("info_survivor_position"));
+    // Every material with a resolved base texture references it.
+    for (uint32_t i = 0; i < v.header->materials.count; ++i) CHECK(v.materials[i].texture != vmapfmt::kNone);
+    // .vtex: DXT data is a byte-exact copy of the VTF's mip chain, largest first.
+    size_t dxt = 0;
+    for (const auto& t : lib.textures) {
+        std::vector<uint8_t> vt;
+        CHECK(vmapw::build_vtex(t.vtf, 512, vt, &err));
+        vmapfmt::VtexView tv;
+        CHECK(vmapfmt::parse_vtex(vt.data(), vt.size(), &tv, &perr));
+        CHECK(tv.header->format == vmapfmt::TEX_DXT1 || tv.header->format == vmapfmt::TEX_DXT5);
+        const int first = t.vtf.pick_mip(512);
+        for (uint32_t l = 0; l < tv.header->mip_count; ++l) {
+            uint32_t off = 0, sz = 0, w = 0, h = 0;
+            CHECK(tv.mip(l, &off, &sz, &w, &h));
+            CHECK_EQ(sz, uint32_t(t.vtf.mip_size(first + static_cast<int>(l))));
+            CHECK(std::memcmp(tv.data + off, t.vtf.bytes.data() + t.vtf.mip_offset(first + static_cast<int>(l)), sz) == 0);
+        }
+        ++dxt;
+    }
+    CHECK_EQ(dxt, size_t(26));
 }
 
 int main() {

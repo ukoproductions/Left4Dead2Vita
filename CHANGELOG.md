@@ -47,5 +47,22 @@
   variable `L4D2_GAME_DIR`, which `$L4D2_GAME_DIR` overrides.
 - `assets_test` (8 cases, synthetic VPK/VTF/VMT) and real-install material regressions.
 
+### Added (task 4: runtime formats)
+- `source/shared/vmap_format.h`: `.vmap`/`.vtex` binary formats shared by host and Vita
+  (POD, little-endian, 16-byte aligned sections, with layout `static_assert`s).
+- `source/shared/vmap_reader.h`: header-only, allocation-free validating reader for the Vita
+  and the tests. It checks every bound and cross-reference.
+- `vmap_writer`:
+  - render chunks on a 512-unit grid, 16-bit indices split at 65,536 vertices
+  - draws sorted opaque → alphatest → translucent
+  - per-corner vertices (pos, uv, snorm8 normal)
+  - collision brushes (planes + AABB, solid/playerclip contents)
+  - spawn point from `info_survivor_position`
+  - `.vtex` keeps VTF DXT blocks byte-exact, largest mip first
+- `vmfconv` CLI (writes `assets/converted/{maps,textures}`) and `vmapinfo` CLI (validates
+  using the Vita reader).
+- `vmap_test` (9 cases), real-install `.vmap`/`.vtex` round-trip, and the
+  `shared_headers_vita_compile` ctest (arm-vita-eabi-g++, `-Werror`).
+
 ### Removed
 - Stray empty directories `git/`, `init/`, `mkdir/`.

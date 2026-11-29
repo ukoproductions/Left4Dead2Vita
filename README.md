@@ -71,6 +71,15 @@ Add `--textures` to resolve materials in the game install. This exports texture 
 the OBJ (`textures/...`) and renders a textured preview. The game dir defaults to the CMake
 variable `L4D2_GAME_DIR`; override it with `--game-dir` or `$L4D2_GAME_DIR`.
 
+`vmfconv` writes the Vita runtime files (`assets/converted/maps/<name>.vmap` and
+`assets/converted/textures/*.vtex`, which are git-ignored). `vmapinfo` validates them with the
+Vita reader:
+
+```bash
+build/host/vmfconv third_party/left4dead2_decompiled_maps/c1m1_hotel_d.vmf --bbox 0,5000,2780,1300,6400,3050 --name c1m1_rooftop
+build/host/vmapinfo assets/converted/maps/c1m1_rooftop.vmap --materials
+```
+
 ## Paths on the development machine
 
 - L4D2 install: `/mnt/g/SteamLibrary/steamapps/common/Left 4 Dead 2`

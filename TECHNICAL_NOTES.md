@@ -50,6 +50,30 @@
 - Region A textures are only DXT1 (fmt 13) and DXT5 (fmt 15). The Vita path will keep the DXT
   blocks; PNG decoding is for previews and OBJ only.
 
+## Runtime formats (`source/shared/vmap_format.h`)
+- `.vmap` v1 is a 144-byte header followed by 16-byte-aligned sections:
+  - vertices (24 B: pos f32×3, uv f32×2, normal snorm8×4)
+  - uint16 indices
+  - draws (material, first index, count)
+  - chunks (AABB, vertex base, draw range)
+  - materials, texture refs, collision brushes and planes, string table
+- Coordinates are Source units, Z-up. Triangles are CCW from the front.
+- UVs are in texture repeats, with v pointing down. The renderer can sample DXT data directly
+  with these UVs; no flip is needed, since row 0 is the top.
+- Indices are relative to `Chunk::first_vertex`. On the Vita, bind the vertex pointer at the
+  chunk base, then issue one `glDrawElements` per draw.
+- `.vtex` v1 is a 48-byte header followed by mips, largest first, tightly packed in **linear**
+  block order (exactly as the VTF stores them). Whether GXM or vitaGL needs swizzling is decided
+  in task 7.
+- Converted sizes (2026-11-28, textures ≤ 512 px):
+
+  | Region | `.vmap` | Vertices | Triangles | Draws | Chunks | Collision | `.vtex` |
+  |---|---|---|---|---|---|---|---|
+  | c1m1 rooftop | 101,616 B | 2,753 | 1,532 | 132 | 14 | 169 brushes / 1,033 planes | 26 files, 3.50 MB |
+  | c1m4 saferoom | 21,136 B | 555 | 294 | 22 | 4 | 37 brushes / 223 planes | 10 files, 1.83 MB |
+
+  Converting the rooftop takes about 1.2 s.
+
 ## Prototype regions (see `docs/AUDIT_001_environment.md` section 3)
 - A: `c1m1_hotel_d.vmf`, box `0,5000,2780 → 1300,6400,3050`. 172 solids, 760 visible sides, 27 materials.
   This is the hotel **rooftop** start area (survivor spawn ~`540 5560 2848`, facing yaw ~172).

@@ -1,0 +1,171 @@
+// Runtime asset formats shared by the host converter (tools/l4d2conv) and the Vita viewer.
+//
+// Both files are little-endian (x86 host and ARM Vita are both LE), made of fixed-size POD
+// structs laid out exactly as below, and designed to be loaded with a single read and used
+// in place. All section offsets are absolute file offsets, aligned to 16 bytes.
+//
+// Coordinates are Source units (1 unit = 1 inch), Z-up, right-handed, as in the VMF.
+// Triangles are counter-clockwise when seen from their front side.
+//
+// No STL, no exceptions: this header must compile with arm-vita-eabi-g++ as well.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace vmapfmt {
+
+// ---------------------------------------------------------------------------------------
+// .vmap : one converted map region
+// ---------------------------------------------------------------------------------------
+constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
+constexpr uint32_t kVmapVersion  = 1;
+constexpr uint32_t kSectionAlign = 16;
+constexpr uint32_t kNone         = 0xFFFFFFFFu;
+
+struct Section {
+    uint32_t offset;  // absolute file offset (0 when count == 0)
+    uint32_t count;   // number of elements
+};
+
+struct VmapHeader {
+    char     magic[4];        // "VMAP"
+    uint32_t version;         // kVmapVersion
+    uint32_t file_size;       // total bytes, for validation
+    uint32_t flags;           // reserved, 0
+    float    bounds_min[3];   // render geometry bounds
+    float    bounds_max[3];
+    float    spawn_origin[3]; // suggested camera start (eye position)
+    float    spawn_yaw_deg;   // Source yaw: 0 = +X, 90 = +Y
+    Section  vertices;        // Vertex[]
+    Section  indices;         // uint16_t[] (chunk-relative, see Chunk::first_vertex)
+    Section  draws;           // Draw[]
+    Section  chunks;          // Chunk[]
+    Section  materials;       // Material[]
+    Section  textures;        // TextureRef[]
+    Section  coll_brushes;    // CollisionBrush[]
+    Section  coll_planes;     // Plane[]
+    Section  strings;         // char[] (count = bytes), NUL-terminated names
+    uint32_t source_name;     // string offset of the source map name (e.g. "c1m1_hotel")
+    uint32_t reserved[3];
+};
+
+struct Vertex {
+    float  pos[3];
+    float  uv[2];      // texture repeats; (0,0) = top-left texel, v grows downward
+    int8_t normal[4];  // xyz * 127, w = 0
+};
+
+struct Draw {
+    uint32_t material;     // index into materials
+    uint32_t first_index;  // into indices (absolute index into the uint16 array)
+    uint32_t index_count;  // multiple of 3 (triangle list)
+};
+
+struct Chunk {
+    float    bounds_min[3];
+    float    bounds_max[3];
+    uint32_t first_vertex;  // indices of this chunk's draws are relative to this vertex
+    uint32_t vertex_count;  // <= 65536
+    uint32_t first_draw;
+    uint32_t draw_count;
+};
+
+enum MaterialFlags : uint32_t {
+    MAT_ALPHATEST   = 1u << 0,
+    MAT_TRANSLUCENT = 1u << 1,
+    MAT_SKY         = 1u << 2,  // tools/toolsskybox (not exported as geometry in v1)
+    MAT_BLEND2      = 1u << 3,  // WorldVertexTransition: texture2 is the second layer
+    MAT_NO_TEXTURE  = 1u << 4,  // no $basetexture (e.g. Black shader): draw flat colour
+};
+
+struct Material {
+    uint32_t name;      // string offset, e.g. "concrete/concrete_floor_10"
+    uint32_t texture;   // index into textures, or kNone
+    uint32_t texture2;  // second layer (MAT_BLEND2), or kNone
+    uint32_t flags;     // MaterialFlags
+    uint8_t  color[4];  // flat fallback colour RGBA
+};
+
+struct TextureRef {
+    uint32_t name;         // string offset; file is "textures/<name>.vtex"
+    uint16_t full_width;   // original (VTF mip 0) size, the space UVs are defined in
+    uint16_t full_height;
+};
+
+enum ContentsFlags : uint32_t {
+    CONTENTS_SOLID      = 1u << 0,  // blocks everything
+    CONTENTS_PLAYERCLIP = 1u << 1,  // blocks players only
+};
+
+struct CollisionBrush {
+    float    bounds_min[3];
+    float    bounds_max[3];
+    uint32_t first_plane;
+    uint32_t plane_count;
+    uint32_t contents;  // ContentsFlags
+};
+
+struct Plane {
+    float n[3];  // unit outward normal
+    float d;     // dot(n, p) == d on the plane; inside the brush: dot(n, p) - d <= 0
+};
+
+// ---------------------------------------------------------------------------------------
+// .vtex : one texture, GPU-ready block data, largest mip first
+// ---------------------------------------------------------------------------------------
+constexpr char     kVtexMagic[4] = {'V', 'T', 'E', 'X'};
+constexpr uint32_t kVtexVersion  = 1;
+
+enum TexFormat : uint32_t {
+    TEX_DXT1  = 1,  // BC1, 8 bytes per 4x4 block
+    TEX_DXT3  = 2,  // BC2, 16 bytes per block
+    TEX_DXT5  = 3,  // BC3, 16 bytes per block
+    TEX_RGBA8 = 4,  // 4 bytes per texel, R G B A
+};
+
+enum TexFlags : uint32_t {
+    TEXF_HAS_ALPHA = 1u << 0,  // alpha channel carries information (DXT1 1-bit, DXT3/5, RGBA8)
+};
+
+struct VtexHeader {
+    char     magic[4];     // "VTEX"
+    uint32_t version;      // kVtexVersion
+    uint32_t file_size;
+    uint32_t format;       // TexFormat
+    uint16_t width;        // mip 0 of THIS file (may be smaller than the original)
+    uint16_t height;
+    uint16_t full_width;   // original VTF size
+    uint16_t full_height;
+    uint32_t mip_count;    // >= 1, down to 1x1 or fewer if truncated
+    uint32_t flags;        // TexFlags
+    uint32_t data_offset;  // mip 0 starts here; mips follow tightly packed, linear layout
+    uint32_t data_size;
+    uint32_t reserved[2];
+};
+
+inline uint32_t tex_mip_size(uint32_t format, uint32_t w, uint32_t h) {
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
+    switch (format) {
+        case TEX_DXT1: return bw * bh * 8;
+        case TEX_DXT3:
+        case TEX_DXT5: return bw * bh * 16;
+        case TEX_RGBA8: return w * h * 4;
+        default: return 0;
+    }
+}
+
+static_assert(sizeof(Section) == 8, "layout");
+static_assert(sizeof(VmapHeader) == 144, "layout");
+static_assert(sizeof(Vertex) == 24, "layout");
+static_assert(sizeof(Draw) == 12, "layout");
+static_assert(sizeof(Chunk) == 40, "layout");
+static_assert(sizeof(Material) == 20, "layout");
+static_assert(sizeof(TextureRef) == 8, "layout");
+static_assert(sizeof(CollisionBrush) == 36, "layout");
+static_assert(sizeof(Plane) == 16, "layout");
+static_assert(sizeof(VtexHeader) == 48, "layout");
+
+}  // namespace vmapfmt

@@ -1,0 +1,393 @@
+#include "vmap_writer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <tuple>
+#include <unordered_map>
+
+#include "geom.h"
+#include "vmap_format.h"
+
+namespace vmapw {
+
+using namespace vmapfmt;
+
+namespace {
+
+// ---- byte buffer with aligned sections ------------------------------------------------
+struct Out {
+    std::vector<uint8_t> b;
+    void align() { while (b.size() % kSectionAlign) b.push_back(0); }
+    template <class T>
+    Section put(const std::vector<T>& v) {
+        Section s{0, 0};
+        if (v.empty()) return s;
+        align();
+        s.offset = static_cast<uint32_t>(b.size());
+        s.count = static_cast<uint32_t>(v.size());
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(v.data());
+        b.insert(b.end(), p, p + v.size() * sizeof(T));
+        return s;
+    }
+};
+
+struct Strings {
+    std::vector<char> data;
+    std::unordered_map<std::string, uint32_t> index;
+    uint32_t add(const std::string& s) {
+        auto it = index.find(s);
+        if (it != index.end()) return it->second;
+        const uint32_t off = static_cast<uint32_t>(data.size());
+        data.insert(data.end(), s.begin(), s.end());
+        data.push_back(0);
+        index.emplace(s, off);
+        return off;
+    }
+};
+
+int8_t snorm8(double v) { return static_cast<int8_t>(std::lround(std::clamp(v, -1.0, 1.0) * 127.0)); }
+
+struct VKey {
+    float p[5];
+    int8_t n[4];
+    bool operator==(const VKey& o) const { return std::memcmp(this, &o, sizeof(VKey)) == 0; }
+};
+struct VKeyHash {
+    size_t operator()(const VKey& k) const {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < sizeof(VKey); ++i) { h ^= p[i]; h *= 1099511628211ull; }
+        return static_cast<size_t>(h);
+    }
+};
+
+// Draw order class: opaque 0, alphatest 1, translucent 2.
+int draw_class(uint32_t flags) {
+    if (flags & MAT_TRANSLUCENT) return 2;
+    if (flags & MAT_ALPHATEST) return 1;
+    return 0;
+}
+
+bool is_any(const std::string& m, std::initializer_list<const char*> names) {
+    for (const char* n : names) if (m == n) return true;
+    return false;
+}
+
+}  // namespace
+
+uint32_t brush_contents(const vmf::Solid& s) {
+    bool all_nonsolid = true, all_playerclip = true;
+    for (const vmf::Side& sd : s.sides) {
+        const std::string m = vmf::to_lower(sd.material);
+        if (!is_any(m, {"tools/toolshint", "tools/toolsskip", "tools/toolstrigger", "tools/toolsareaportal",
+                        "tools/toolsoccluder", "tools/toolsblocklight", "tools/toolsinvisibleladder"}))
+            all_nonsolid = false;
+        if (m != "tools/toolsplayerclip") all_playerclip = false;
+    }
+    if (all_nonsolid) return 0;
+    if (all_playerclip) return CONTENTS_PLAYERCLIP;
+    return CONTENTS_SOLID;
+}
+
+bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_bytes, Stats* stats, std::string* err) {
+    if (!in.mesh) { if (err) *err = "no mesh"; return false; }
+    const mesh::Mesh& m = *in.mesh;
+    Stats st;
+    Strings strings;
+
+    // ---- textures & materials --------------------------------------------------------
+    std::vector<TextureRef> textures;
+    std::map<int, uint32_t> tex_remap;  // library texture index -> file texture index
+    auto tex_index = [&](int lib_tex) -> uint32_t {
+        if (!in.lib || lib_tex < 0) return kNone;
+        const assets::TextureImage& t = in.lib->textures[static_cast<size_t>(lib_tex)];
+        if (!t.ok) return kNone;
+        auto it = tex_remap.find(lib_tex);
+        if (it != tex_remap.end()) return it->second;
+        TextureRef r;
+        r.name = strings.add(t.name);
+        r.full_width = static_cast<uint16_t>(t.full_w);
+        r.full_height = static_cast<uint16_t>(t.full_h);
+        const uint32_t idx = static_cast<uint32_t>(textures.size());
+        textures.push_back(r);
+        tex_remap.emplace(lib_tex, idx);
+        return idx;
+    };
+    std::vector<Material> materials(m.materials.size());
+    for (size_t i = 0; i < m.materials.size(); ++i) {
+        Material& mat = materials[i];
+        mat.name = strings.add(m.materials[i]);
+        mat.texture = mat.texture2 = kNone;
+        mat.flags = 0;
+        double c[3];
+        mesh::material_color(m.materials[i], c);
+        for (int k = 0; k < 3; ++k) mat.color[k] = static_cast<uint8_t>(c[k] * 255);
+        mat.color[3] = 255;
+        if (in.lib && i < in.lib->materials.size()) {
+            const assets::MaterialEntry& e = in.lib->materials[i];
+            mat.texture = tex_index(e.texture);
+            if (e.vmt.alphatest()) mat.flags |= MAT_ALPHATEST;
+            if (e.vmt.translucent()) mat.flags |= MAT_TRANSLUCENT;
+            if (e.vmt.shader == "worldvertextransition") mat.flags |= MAT_BLEND2;
+            if (e.texture >= 0) {
+                const assets::TextureImage& t = in.lib->textures[static_cast<size_t>(e.texture)];
+                if (!t.rgba.empty()) {  // average colour of the decoded mip as flat fallback
+                    uint64_t sum[3] = {0, 0, 0};
+                    const size_t n = t.rgba.size() / 4;
+                    for (size_t p = 0; p < n; ++p) for (int k = 0; k < 3; ++k) sum[k] += t.rgba[p * 4 + k];
+                    for (int k = 0; k < 3; ++k) mat.color[k] = static_cast<uint8_t>(sum[k] / std::max<size_t>(1, n));
+                }
+            }
+            if (e.vmt.shader == "black") { mat.color[0] = mat.color[1] = mat.color[2] = 0; }
+        }
+        if (vmf::to_lower(m.materials[i]) == "tools/toolsskybox") mat.flags |= MAT_SKY;
+        if (mat.texture == kNone) mat.flags |= MAT_NO_TEXTURE;
+    }
+    // texture2 for WVT materials (needs the library's VMT, resolved by name).
+    if (in.lib) {
+        for (size_t i = 0; i < materials.size() && i < in.lib->materials.size(); ++i) {
+            if (!(materials[i].flags & MAT_BLEND2)) continue;
+            const std::string b2 = in.lib->materials[i].vmt.basetexture2();
+            for (size_t t = 0; t < in.lib->textures.size(); ++t)
+                if (in.lib->textures[t].name == b2) { materials[i].texture2 = tex_index(static_cast<int>(t)); break; }
+        }
+    }
+
+    // ---- chunks: bucket faces by grid cell of their centroid ------------------------
+    using Cell = std::tuple<int, int, int>;
+    std::map<Cell, std::vector<size_t>> cells;
+    vmf::Bounds all;
+    for (size_t fi = 0; fi < m.faces.size(); ++fi) {
+        const mesh::Face& f = m.faces[fi];
+        vmf::Vec3 c;
+        for (uint32_t i : f.idx) { c = c + m.verts[i]; all.add(m.verts[i]); }
+        c = c * (1.0 / static_cast<double>(f.idx.size()));
+        const double s = opt.chunk_size > 0 ? opt.chunk_size : 512;
+        cells[{static_cast<int>(std::floor(c.x / s)), static_cast<int>(std::floor(c.y / s)), static_cast<int>(std::floor(c.z / s))}].push_back(fi);
+    }
+
+    std::vector<Vertex> verts;
+    std::vector<uint16_t> indices;
+    std::vector<Draw> draws;
+    std::vector<Chunk> chunks;
+    for (auto& [cell, faces] : cells) {
+        // Sort faces by (draw class, material) so each material is one contiguous draw.
+        std::stable_sort(faces.begin(), faces.end(), [&](size_t a, size_t b) {
+            const uint32_t ma = m.faces[a].material, mb = m.faces[b].material;
+            const int ca = draw_class(materials[ma].flags), cb = draw_class(materials[mb].flags);
+            return ca != cb ? ca < cb : ma < mb;
+        });
+        size_t k = 0;
+        while (k < faces.size()) {
+            // Start a chunk; it ends at the cell end or when the 16-bit index space fills up.
+            Chunk ch{};
+            vmf::Bounds cb;
+            ch.first_vertex = static_cast<uint32_t>(verts.size());
+            ch.first_draw = static_cast<uint32_t>(draws.size());
+            std::unordered_map<VKey, uint16_t, VKeyHash> vmap;
+            uint32_t cur_mat = kNone;
+            for (; k < faces.size(); ++k) {
+                const mesh::Face& f = m.faces[faces[k]];
+                if (vmap.size() + f.idx.size() > 65536) break;
+                if (f.material != cur_mat) {
+                    draws.push_back({f.material, static_cast<uint32_t>(indices.size()), 0});
+                    cur_mat = f.material;
+                }
+                std::vector<uint16_t> local(f.idx.size());
+                for (size_t c = 0; c < f.idx.size(); ++c) {
+                    const vmf::Vec3& p = m.verts[f.idx[c]];
+                    cb.add(p);
+                    VKey key{};
+                    key.p[0] = static_cast<float>(p.x);
+                    key.p[1] = static_cast<float>(p.y);
+                    key.p[2] = static_cast<float>(p.z);
+                    key.p[3] = f.uv.size() == f.idx.size() ? f.uv[c][0] : 0.f;
+                    key.p[4] = f.uv.size() == f.idx.size() ? f.uv[c][1] : 0.f;
+                    key.n[0] = snorm8(f.normal.x);
+                    key.n[1] = snorm8(f.normal.y);
+                    key.n[2] = snorm8(f.normal.z);
+                    auto it = vmap.find(key);
+                    if (it == vmap.end()) {
+                        const uint16_t li = static_cast<uint16_t>(vmap.size());
+                        vmap.emplace(key, li);
+                        Vertex v{};
+                        std::memcpy(v.pos, key.p, sizeof v.pos);
+                        std::memcpy(v.uv, key.p + 3, sizeof v.uv);
+                        std::memcpy(v.normal, key.n, sizeof v.normal);
+                        verts.push_back(v);
+                        local[c] = li;
+                    } else {
+                        local[c] = it->second;
+                    }
+                }
+                for (size_t c = 1; c + 1 < local.size(); ++c) {  // convex fan, CCW preserved
+                    indices.push_back(local[0]);
+                    indices.push_back(local[c]);
+                    indices.push_back(local[c + 1]);
+                    draws.back().index_count += 3;
+                }
+            }
+            ch.vertex_count = static_cast<uint32_t>(verts.size()) - ch.first_vertex;
+            ch.draw_count = static_cast<uint32_t>(draws.size()) - ch.first_draw;
+            for (int a = 0; a < 3; ++a) {
+                ch.bounds_min[a] = static_cast<float>(a == 0 ? cb.lo.x : a == 1 ? cb.lo.y : cb.lo.z);
+                ch.bounds_max[a] = static_cast<float>(a == 0 ? cb.hi.x : a == 1 ? cb.hi.y : cb.hi.z);
+            }
+            if (ch.vertex_count) chunks.push_back(ch);
+        }
+    }
+
+    // ---- collision ------------------------------------------------------------------
+    std::vector<CollisionBrush> cbrushes;
+    std::vector<Plane> cplanes;
+    if (opt.collision && in.map) {
+        auto add = [&](const vmf::Solid& s, bool entity_is_solid) {
+            if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) return;
+            uint32_t contents = brush_contents(s);
+            if (!entity_is_solid) contents = 0;
+            if (!contents) { ++st.coll_skipped; return; }
+            geom::BrushPolys bp = geom::build_brush(s);
+            if (!bp.ok) { ++st.coll_skipped; return; }
+            CollisionBrush b{};
+            vmf::Bounds bb;
+            for (const geom::Face& f : bp.faces) for (const vmf::Vec3& v : f.verts) bb.add(v);
+            b.bounds_min[0] = static_cast<float>(bb.lo.x); b.bounds_min[1] = static_cast<float>(bb.lo.y); b.bounds_min[2] = static_cast<float>(bb.lo.z);
+            b.bounds_max[0] = static_cast<float>(bb.hi.x); b.bounds_max[1] = static_cast<float>(bb.hi.y); b.bounds_max[2] = static_cast<float>(bb.hi.z);
+            b.first_plane = static_cast<uint32_t>(cplanes.size());
+            for (const geom::Face& f : bp.faces)
+                cplanes.push_back({{static_cast<float>(f.plane.n.x), static_cast<float>(f.plane.n.y), static_cast<float>(f.plane.n.z)},
+                                   static_cast<float>(f.plane.d)});
+            b.plane_count = static_cast<uint32_t>(cplanes.size()) - b.first_plane;
+            b.contents = contents;
+            cbrushes.push_back(b);
+        };
+        for (const vmf::Solid& s : in.map->world_solids) add(s, true);
+        if (opt.include_entities)
+            for (const vmf::Entity& e : in.map->entities)
+                if (vmf::is_static_brush_class(e.classname))
+                    for (const vmf::Solid& s : e.solids) add(s, !kv::iequals(e.classname, "func_illusionary"));
+    }
+
+    // ---- spawn --------------------------------------------------------------------
+    Spawn spawn;
+    if (in.spawn) {
+        spawn = *in.spawn;
+        st.spawn_source = "override";
+    } else {
+        bool found = false;
+        if (in.map) {
+            for (const char* cls : {"info_survivor_position", "info_player_start"}) {
+                for (const vmf::Entity& e : in.map->entities) {
+                    if (e.classname != cls || !e.origin) continue;
+                    if (in.bbox && !in.bbox->contains(*e.origin)) continue;
+                    spawn.origin = *e.origin + vmf::Vec3{0, 0, 64};  // Source standing eye height
+                    std::vector<double> ang;
+                    if (vmf::parse_numbers(e.get("angles"), ang) && ang.size() == 3) spawn.yaw_deg = ang[1];
+                    st.spawn_source = cls;
+                    found = true;
+                    break;
+                }
+                if (found) break;
+            }
+        }
+        if (!found) {
+            spawn.origin = all.valid() ? (all.lo + all.hi) * 0.5 : vmf::Vec3{};
+            st.spawn_source = "bounds centre";
+        }
+    }
+
+    // ---- assemble -----------------------------------------------------------------
+    VmapHeader h{};
+    std::memcpy(h.magic, kVmapMagic, 4);
+    h.version = kVmapVersion;
+    if (all.valid()) {
+        h.bounds_min[0] = static_cast<float>(all.lo.x); h.bounds_min[1] = static_cast<float>(all.lo.y); h.bounds_min[2] = static_cast<float>(all.lo.z);
+        h.bounds_max[0] = static_cast<float>(all.hi.x); h.bounds_max[1] = static_cast<float>(all.hi.y); h.bounds_max[2] = static_cast<float>(all.hi.z);
+    }
+    h.spawn_origin[0] = static_cast<float>(spawn.origin.x);
+    h.spawn_origin[1] = static_cast<float>(spawn.origin.y);
+    h.spawn_origin[2] = static_cast<float>(spawn.origin.z);
+    h.spawn_yaw_deg = static_cast<float>(spawn.yaw_deg);
+    h.source_name = in.source_name.empty() ? kNone : strings.add(in.source_name);
+    if (strings.data.empty()) strings.data.push_back(0);
+
+    Out o;
+    o.b.resize(sizeof(VmapHeader));
+    h.vertices = o.put(verts);
+    h.indices = o.put(indices);
+    h.draws = o.put(draws);
+    h.chunks = o.put(chunks);
+    h.materials = o.put(materials);
+    h.textures = o.put(textures);
+    h.coll_brushes = o.put(cbrushes);
+    h.coll_planes = o.put(cplanes);
+    h.strings = o.put(strings.data);
+    o.align();
+    h.file_size = static_cast<uint32_t>(o.b.size());
+    std::memcpy(o.b.data(), &h, sizeof h);
+    out_bytes.swap(o.b);
+
+    st.vertices = verts.size();
+    st.indices = indices.size();
+    st.draws = draws.size();
+    st.chunks = chunks.size();
+    st.materials = materials.size();
+    st.textures = textures.size();
+    st.coll_brushes = cbrushes.size();
+    st.coll_planes = cplanes.size();
+    st.file_size = out_bytes.size();
+    st.spawn = spawn;
+    if (stats) *stats = st;
+    return true;
+}
+
+bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err) {
+    uint32_t fmt = 0;
+    bool raw = true;
+    switch (t.format) {
+        case vtf::DXT1: case vtf::DXT1_ONEBITALPHA: fmt = TEX_DXT1; break;
+        case vtf::DXT3: fmt = TEX_DXT3; break;
+        case vtf::DXT5: fmt = TEX_DXT5; break;
+        default: fmt = TEX_RGBA8; raw = false; break;
+    }
+    const int first = t.pick_mip(max_dim);
+    VtexHeader h{};
+    std::memcpy(h.magic, kVtexMagic, 4);
+    h.version = kVtexVersion;
+    h.format = fmt;
+    h.width = static_cast<uint16_t>(t.mip_width(first));
+    h.height = static_cast<uint16_t>(t.mip_height(first));
+    h.full_width = static_cast<uint16_t>(t.width);
+    h.full_height = static_cast<uint16_t>(t.height);
+    h.mip_count = static_cast<uint32_t>(t.mip_count - first);
+    const uint32_t onebit = 0x1000, eightbit = 0x2000;  // VTF flags
+    if (fmt != TEX_DXT1 || t.format == vtf::DXT1_ONEBITALPHA || (t.flags & (onebit | eightbit)))
+        h.flags |= TEXF_HAS_ALPHA;
+    h.data_offset = static_cast<uint32_t>(sizeof(VtexHeader));
+
+    std::vector<uint8_t> data;
+    for (int l = first; l < t.mip_count; ++l) {
+        if (raw) {
+            const size_t off = t.mip_offset(l), sz = t.mip_size(l);
+            if (sz != tex_mip_size(fmt, static_cast<uint32_t>(t.mip_width(l)), static_cast<uint32_t>(t.mip_height(l)))) {
+                if (err) *err = "mip size mismatch";
+                return false;
+            }
+            data.insert(data.end(), t.bytes.begin() + static_cast<std::ptrdiff_t>(off), t.bytes.begin() + static_cast<std::ptrdiff_t>(off + sz));
+        } else {
+            std::vector<uint8_t> rgba;
+            if (!vtf::decode_mip(t, l, rgba, err)) return false;
+            data.insert(data.end(), rgba.begin(), rgba.end());
+        }
+    }
+    h.data_size = static_cast<uint32_t>(data.size());
+    h.file_size = static_cast<uint32_t>(sizeof(VtexHeader) + data.size());
+    out.resize(sizeof(VtexHeader));
+    std::memcpy(out.data(), &h, sizeof h);
+    out.insert(out.end(), data.begin(), data.end());
+    return true;
+}
+
+}  // namespace vmapw
