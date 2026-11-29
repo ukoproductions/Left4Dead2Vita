@@ -64,5 +64,27 @@
 - `vmap_test` (9 cases), real-install `.vmap`/`.vtex` round-trip, and the
   `shared_headers_vita_compile` ctest (arm-vita-eabi-g++, `-Werror`).
 
+### Added (task 5: Vita viewer skeleton)
+- `source/` Vita app `l4d2vita` (title `LFDV00010`), built by `source/CMakeLists.txt`:
+  - `platform/`: crash-safe line logging (`ux0:data/l4d2vita/log.txt` + `sceClibPrintf`),
+    `FrameStats`, controller input (edge detection, radial dead-zone sticks), aligned file reads.
+  - `render/`: original 3×5 bitmap font and a batched debug overlay (one `glDrawArrays` per frame).
+  - `app/main.cpp`: main loop with overlay, stick marker, colour/vsync/overlay toggles,
+    START+SELECT exit, periodic perf log, and an on-device probe that reads and validates the
+    converted `.vmap` with the shared reader.
+- `tools/deploy_vita3k.sh` (assets + install + launch in Vita3K) and `tools/deploy_vita.sh`
+  (VitaShell FTP: assets, VPK or eboot, fetch log).
+- `platform_test` (font table, stick normalization, button names, FrameStats).
+
+### Verified
+- Task 5 build on PS Vita 1000: 59.9 fps locked with vsync, 5.71 ms/frame unlocked, map probe
+  OK (see TECHNICAL_NOTES).
+
+### Fixed
+- Periodic perf logging was skipped in minimal-overlay mode; it now also records overlay and
+  vsync state.
+- `vglInit*()` returns `GL_TRUE` only for a resolution fallback, not for success; the app had
+  treated `GL_FALSE` as failure.
+
 ### Removed
 - Stray empty directories `git/`, `init/`, `mkdir/`.

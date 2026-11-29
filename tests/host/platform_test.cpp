@@ -1,0 +1,86 @@
+// Host tests for the platform-independent parts of the Vita runtime (source/).
+#include <cmath>
+#include <cstring>
+#include <set>
+#include <string>
+
+#include "font3x5.h"
+#include "input.h"
+#include "test.h"
+#include "timer.h"
+
+TEST(font_table_is_well_formed) {
+    std::set<char> seen;
+    std::set<std::string> bitmaps;
+    for (int i = 0; i < font3x5::kGlyphCount; ++i) {
+        const font3x5::Glyph& g = font3x5::kGlyphs[i];
+        CHECK(seen.insert(g.ch).second);  // no duplicate characters
+        for (int r = 0; r < 5; ++r) CHECK(g.rows[r] <= 0b111);
+        std::string key(reinterpret_cast<const char*>(g.rows), 5);
+        if (g.ch != ' ') CHECK(bitmaps.insert(key).second);  // every visible glyph is distinct
+    }
+    // Every character the overlay prints must have a real glyph (no '?' fallback).
+    const char* used = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ .,:-+/()%=_[]<>!?#*'";
+    for (const char* p = used; *p; ++p) CHECK_EQ(font3x5::glyph(*p).ch, *p);
+    CHECK_EQ(font3x5::glyph('a').ch, 'A');           // lower case maps to upper
+    CHECK_EQ(font3x5::glyph('~').ch, '?');           // unknown -> '?'
+    for (int y = 0; y < 5; ++y)
+        for (int x = 0; x < 3; ++x) CHECK(!font3x5::pixel(font3x5::glyph(' '), x, y));
+    // Orientation: '1' has its flag at top-left and a full base row; 'L' has a left column.
+    CHECK(font3x5::pixel(font3x5::glyph('1'), 0, 1));
+    for (int x = 0; x < 3; ++x) CHECK(font3x5::pixel(font3x5::glyph('1'), x, 4));
+    for (int y = 0; y < 5; ++y) CHECK(font3x5::pixel(font3x5::glyph('L'), 0, y));
+    CHECK(!font3x5::pixel(font3x5::glyph('L'), 2, 0));
+}
+
+TEST(stick_normalization) {
+    float x, y;
+    plat::stick_normalize(128, 128, 0.15f, &x, &y);
+    CHECK_EQ(x, 0.f); CHECK_EQ(y, 0.f);
+    plat::stick_normalize(140, 128, 0.15f, &x, &y);  // inside the dead zone (12/127 < 0.15)
+    CHECK_EQ(x, 0.f);
+    plat::stick_normalize(255, 128, 0.15f, &x, &y);
+    CHECK_NEAR(x, 1.f, 1e-6); CHECK_NEAR(y, 0.f, 1e-6);
+    plat::stick_normalize(0, 128, 0.15f, &x, &y);
+    CHECK_NEAR(x, -1.f, 1e-6);
+    plat::stick_normalize(128, 0, 0.15f, &x, &y);    // stick up -> negative y (screen convention)
+    CHECK_NEAR(y, -1.f, 1e-6);
+    plat::stick_normalize(255, 255, 0.15f, &x, &y);  // diagonal clamps to unit length
+    CHECK_NEAR(std::sqrt(x * x + y * y), 1.f, 1e-5);
+    CHECK_NEAR(x, y, 1e-6);
+    // Just past the dead zone the output starts near 0 (rescaled, no jump).
+    plat::stick_normalize(static_cast<uint8_t>(128 + 21), 128, 0.15f, &x, &y);  // 21/127 = 0.165
+    CHECK(x > 0.f && x < 0.03f);
+}
+
+TEST(button_names) {
+    char buf[96];
+    plat::buttons_to_string(0, buf, sizeof buf);
+    CHECK_EQ(std::string(buf), std::string("-"));
+    plat::buttons_to_string(0x00004000 | 0x00000100 | 0x00000008, buf, sizeof buf);  // CROSS L START
+    CHECK_EQ(std::string(buf), std::string("START L CROSS"));
+    char tiny[8];
+    plat::buttons_to_string(0xFFFFFFFFu, tiny, sizeof tiny);  // truncation stays NUL-terminated
+    CHECK(std::strlen(tiny) < sizeof tiny);
+}
+
+TEST(frame_stats_window) {
+    plat::FrameStats fs(500000);
+    uint64_t t = 1000000;
+    CHECK_EQ(fs.tick(t), 0.f);  // first call only sets the baseline
+    for (int i = 0; i < 60; ++i) {  // 60 frames at 60 Hz = 1 s = two windows
+        t += 16667;
+        CHECK_NEAR(fs.tick(t), 16.667f, 1e-3);
+    }
+    CHECK_EQ(fs.reports(), uint32_t(2));  // windows close on frames 30 (500,010 us) and 60 (1,000,020 us)
+    CHECK_NEAR(fs.fps(), 60.f, 0.1f);
+    CHECK_NEAR(fs.avg_ms(), 16.667f, 1e-3);
+    t += 50000;  // one 50 ms hitch
+    fs.tick(t);
+    for (int i = 0; i < 40; ++i) { t += 16667; fs.tick(t); }
+    CHECK(fs.reports() >= 2);
+    CHECK_NEAR(fs.max_ms(), 50.f, 1e-3);
+    CHECK_NEAR(fs.min_ms(), 16.667f, 1e-3);
+}
+
+TEST_MAIN()

@@ -80,6 +80,42 @@ build/host/vmfconv third_party/left4dead2_decompiled_maps/c1m1_hotel_d.vmf --bbo
 build/host/vmapinfo assets/converted/maps/c1m1_rooftop.vmap --materials
 ```
 
+### Vita viewer
+
+```bash
+cmake -S source -B build/vita && cmake --build build/vita -j
+tools/deploy_vita3k.sh
+```
+
+`deploy_vita3k.sh` copies `assets/converted/` into Vita3K's `ux0:data/l4d2vita/`, then installs
+and launches `build/vita/l4d2vita.vpk`.
+
+For a real Vita, start FTP in VitaShell (SELECT), then run:
+
+```bash
+VITA_IP=<ip> tools/deploy_vita.sh
+```
+
+This uploads the assets and puts the VPK in `ux0:downloads/` for you to install in VitaShell.
+After that:
+
+- `VITA_IP=<ip> tools/deploy_vita.sh --eboot` replaces only the installed `eboot.bin`.
+- `VITA_IP=<ip> tools/deploy_vita.sh --log` fetches the app log.
+
+Controls (task 5 skeleton):
+
+| Input | Action |
+|---|---|
+| Left stick | Move the marker |
+| Right stick | Pointer |
+| Cross | Change background colour |
+| Circle | Toggle vsync |
+| Triangle | Toggle full/minimal overlay |
+| START + SELECT | Exit |
+
+Vita3K keyboard defaults on this PC: Enter = START, Right Shift = SELECT, X/C/V = Cross/Circle/
+Triangle, WASD = left stick.
+
 ## Paths on the development machine
 
 - L4D2 install: `/mnt/g/SteamLibrary/steamapps/common/Left 4 Dead 2`

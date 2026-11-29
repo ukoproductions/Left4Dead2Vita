@@ -74,6 +74,55 @@
 
   Converting the rooftop takes about 1.2 s.
 
+## Vita viewer skeleton (task 5)
+- vitaGL init: `vglInitExtended(8 MB legacy pool, 960, 544, 16 MB RAM threshold,
+  MSAA none)`.
+  - The return value is *not* success: it is `GL_TRUE` only when the resolution fell back.
+  - Plain `vglInit()` turns on 4× MSAA.
+  - A 128 MB `_newlib_heap_size_user` override was removed while chasing this. Heap sizing is
+    revisited in task 6.
+- Overlay: quads are queued with horizontal runs of font pixels merged, then drawn with one
+  `glDrawArrays(GL_TRIANGLES)` through vitaGL's fixed-function client arrays. The full overlay is
+  about 25k vertices. The first version (`glBegin`/`glVertex` per pixel) is gone.
+- On-device asset probe (Vita3K): `ux0:data/l4d2vita/maps/c1m1_rooftop.vmap` (101,616 B) read
+  and validated in about 4–5 ms. Counts match the host: 2,753 verts, 1,532 tris, 14 chunks, 27
+  materials, 26 textures, 169 brushes.
+- Vita3K v0.2.1 measurements on this PC (2026-11-28; 4800×2720 internal resolution, with another
+  game running):
+  - Viewer: 21–30 fps, unaffected by overlay size or vsync.
+  - The bare vitaGL clear-screen smoke test, measured in the same session: 23 fps.
+  - So **Vita3K frame rate is emulator-bound here and says nothing about hardware
+    performance**. (The smoke test ran at 41 fps earlier the same day.)
+- Vita3K quirks:
+  - Sticks centre at raw 127.
+  - `vglMemFree()` returns 0 or garbage (`sceClibMspaceMallocStats` is probably not emulated).
+  - The app's `log.txt` reaches the host file only when the app closes; the live log is the
+    `sceClibPrintf` lines in Vita3K's log.
+  - Vita3K's `config.yml` uses CRLF line endings, which the deploy script strips.
+
+## PS Vita 1000 hardware results (task 5, 2026-11-28)
+Measured on a PS Vita 1000 (HENkaku/Enso), deployed with `tools/deploy_vita.sh`. The raw log
+is kept locally in `build/hwlog/log_task5.txt`.
+
+| Measurement | PS Vita 1000 | Vita3K on this PC |
+|---|---|---|
+| App start to vitaGL ready | 2.96 s | 0.38 s |
+| Free after init (`vglMemFree`) | VRAM 85,896 KB, RAM 61,570 KB | 0 / garbage |
+| Read + validate `c1m1_rooftop.vmap` (101,616 B) | 13.2 ms | 4.7 ms |
+| Vsync on, full overlay | 59.9 fps, 16.68 ms (min 16.63, max 16.73) | 21–30 fps |
+| Vsync off, full overlay (~25k overlay vertices) | 175 fps, 5.71 ms | — |
+| Vsync off, minimal overlay | ~662 fps, 1.51 ms (one 5 s window) | — |
+| START+SELECT exit | clean after 43,403 frames | clean |
+
+Notes:
+- Frame pacing with vsync is extremely stable: ±0.05 ms over minutes.
+- The empty-frame cost is about 1.5 ms; the full overlay adds about 4.2 ms.
+- The map loads with every count identical to the host: 2,753 verts, 1,532 tris, 14 chunks,
+  27 materials, 26 textures, 169 brushes. So the converter → `.vmap` → Vita reader path is
+  verified on hardware.
+- 61.6 MB is what vitaGL's RAM pool reports as free. The newlib heap is separate and still at the
+  vitasdk default; size it in task 6 once textures are uploaded.
+
 ## Prototype regions (see `docs/AUDIT_001_environment.md` section 3)
 - A: `c1m1_hotel_d.vmf`, box `0,5000,2780 → 1300,6400,3050`. 172 solids, 760 visible sides, 27 materials.
   This is the hotel **rooftop** start area (survivor spawn ~`540 5560 2848`, facing yaw ~172).

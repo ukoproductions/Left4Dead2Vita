@@ -78,6 +78,12 @@ if(L4D2CONV_TESTS)
     VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
   set_tests_properties(vmf_realdata_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+  # Platform-independent parts of the Vita runtime (source/), compiled for the host.
+  add_executable(platform_test ${TEST_DIR}/platform_test.cpp ${L4D2VITA_ROOT}/source/platform/input_common.cpp)
+  target_include_directories(platform_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/platform ${L4D2VITA_ROOT}/source/render)
+  target_compile_options(platform_test PRIVATE -Wall -Wextra)
+  add_test(NAME platform_test COMMAND platform_test)
+
   # The shared runtime-format headers must also compile for the Vita (same layout asserts).
   find_program(VITA_CXX arm-vita-eabi-g++ HINTS "$ENV{VITASDK}/bin" "$ENV{HOME}/vitasdk/bin")
   if(VITA_CXX)

@@ -7,7 +7,7 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [x] 2. Brush polygonization and untextured OBJ export (checked with the built-in PNG preview; Blender is not installed)
 - [x] 3. VPK, VMT and VTF readers, UVs, textured OBJ export (checked with textured previews)
 - [x] 4. `.vmap`/`.vtex` writer and round-trip loader test
-- [ ] 5. Vita skeleton: clear screen, sceCtrl, frame timer, logging (Vita3K and hardware)
+- [x] 5. Vita skeleton: clear screen, sceCtrl, frame timer, logging (verified in Vita3K and on PS Vita 1000)
 - [ ] 6. Vita: load `.vmap`, untextured render, free-fly camera
 - [ ] 7. Vita: DXT textures
 - [ ] 8. Displacements and WorldVertexTransition blend

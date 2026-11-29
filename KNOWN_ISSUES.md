@@ -26,6 +26,20 @@
 - Sky faces (`tools/toolsskybox`) are not exported as render geometry. The flag exists for a
   later skybox pass.
 
+## Vita viewer
+- **The full debug overlay costs about 4.2 ms per frame on the PS Vita 1000** (5.71 ms vs
+  1.51 ms with the minimal overlay, vsync off). That is a quarter of a 60 fps frame. Before
+  geometry rendering competes for the budget, replace the per-pixel quads (about 25k vertices)
+  with a font texture and one quad per glyph, or keep the overlay minimal.
+- **vitaGL startup takes about 3 s on hardware** (0.4 s in Vita3K). This is most likely
+  runtime shader compilation of vitaGL's built-in fixed-function shaders through libshacccg;
+  not yet profiled. vitaGL's shader cache option (`HAVE_SHADER_CACHE`) is worth evaluating.
+- The memory readout is meaningless in Vita3K (0 or about 4 GB). On hardware it reports real
+  values.
+- **The task 5 log only measured minimal overlay mode once.** The periodic perf line was skipped
+  in that mode. Fixed afterwards (the perf line now also records overlay and vsync state) and
+  deployed as `eboot.bin`, but not re-measured yet.
+
 ## Converter
 - Region selection uses the average of each brush's plane points, not its true geometric centre.
   Brushes that straddle the box edge can be included or excluded somewhat arbitrarily.
