@@ -24,7 +24,7 @@ const char* shade_mode_name(ShadeMode m);
 
 struct DrawStats {
     uint32_t chunks_total = 0, chunks_drawn = 0;
-    uint32_t draws = 0, triangles = 0, texture_binds = 0;
+    uint32_t draws = 0, triangles = 0, texture_binds = 0, program_switches = 0;
 };
 
 class WorldRenderer {
@@ -48,14 +48,20 @@ private:
     };
     struct MatInfo {
         float color[4];
-        uint32_t texture;  // vmap texture index or kNone
+        uint32_t texture;   // vmap texture index or kNone
+        uint32_t texture2;  // WorldVertexTransition second layer or kNone
         uint32_t flags;    // vmapfmt::MaterialFlags
     };
 
+    struct Program {
+        unsigned id = 0;
+        int mvp = -1, color = -1, mode = -1, light = -1, tex = -1, tex2 = -1, alpha_test = -1;
+    };
+
+    bool link(const char* vs, const char* fs, const char* name, Program& p);
     void draw_pass(const rmath::Frustum& fr, ShadeMode mode, const TextureCache& tex, bool translucent, DrawStats& s);
 
-    unsigned program_ = 0;
-    int u_mvp_ = -1, u_color_ = -1, u_mode_ = -1, u_light_ = -1, u_tex_ = -1, u_alpha_test_ = -1;
+    Program base_, blend_;
     unsigned vbo_ = 0, ibo_ = 0;
     ChunkInfo* chunks_ = nullptr;
     uint32_t chunk_count_ = 0;

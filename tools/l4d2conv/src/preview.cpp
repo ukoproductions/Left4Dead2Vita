@@ -35,6 +35,7 @@ struct SV {  // projected vertex
     double iz;    // 1/depth (perspective) or -depth (ortho); larger = closer
     double wgt;   // perspective weight: 1/depth (perspective) or 1 (ortho)
     double u, v;  // texture coordinates (repeats)
+    double b;     // blend factor (second texture layer)
 };
 
 struct Affine {  // a*x + b*y + c over the screen
@@ -111,17 +112,47 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         const double tw = tex && tex->full_w > 0 ? tex->full_w : 512, th = tex && tex->full_h > 0 ? tex->full_h : 512;
         const double us = f.uaxis.scale != 0 ? f.uaxis.scale : 0.25, vs = f.vaxis.scale != 0 ? f.vaxis.scale : 0.25;
 
+        // Displacement triangles: UVs come from the undisplaced grid (uv_pos) and the blend factor
+        // is per corner, so both are interpolated barycentrically over the displaced triangle.
+        const bool dispf = f.uv_pos.size() == f.idx.size() && f.idx.size() == 3;
+        double cu[3] = {0, 0, 0}, cv[3] = {0, 0, 0}, cb[3] = {0, 0, 0};
+        Vec3 P0, E1, E2;
+        double d00 = 0, d01 = 0, d11 = 0, den = 1;
+        if (dispf) {
+            for (int k = 0; k < 3; ++k) {
+                cu[k] = (dot(f.uv_pos[k], f.uaxis.axis) / us + f.uaxis.offset) / tw;
+                cv[k] = (dot(f.uv_pos[k], f.vaxis.axis) / vs + f.vaxis.offset) / th;
+                cb[k] = f.blend.size() == 3 ? f.blend[k] : 0.0;
+            }
+            P0 = m.verts[f.idx[0]];
+            E1 = m.verts[f.idx[1]] - P0;
+            E2 = m.verts[f.idx[2]] - P0;
+            d00 = dot(E1, E1); d01 = dot(E1, E2); d11 = dot(E2, E2);
+            den = d00 * d11 - d01 * d01;
+            if (std::fabs(den) < 1e-12) den = 1e-12;
+        }
+
         sv.clear();
         for (const Vec3& v : poly) {
-            // Planar texture projection evaluated at every (possibly clipped) vertex.
-            const double tu = (dot(v, f.uaxis.axis) / us + f.uaxis.offset) / tw;
-            const double tv = (dot(v, f.vaxis.axis) / vs + f.vaxis.offset) / th;
+            double tu, tv, tb = 0;
+            if (dispf) {
+                const Vec3 dp = v - P0;
+                const double d20 = dot(dp, E1), d21 = dot(dp, E2);
+                const double bb = (d11 * d20 - d01 * d21) / den, bc = (d00 * d21 - d01 * d20) / den, ba = 1 - bb - bc;
+                tu = ba * cu[0] + bb * cu[1] + bc * cu[2];
+                tv = ba * cv[0] + bb * cv[1] + bc * cv[2];
+                tb = ba * cb[0] + bb * cb[1] + bc * cb[2];
+            } else {
+                // Planar texture projection evaluated at every (possibly clipped) vertex.
+                tu = (dot(v, f.uaxis.axis) / us + f.uaxis.offset) / tw;
+                tv = (dot(v, f.vaxis.axis) / vs + f.vaxis.offset) / th;
+            }
             if (persp) {
                 const Vec3 p = v - cam.eye;
                 const double cz = dot(p, B.fwd);
-                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz, 1.0 / cz, tu, tv});
+                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz, 1.0 / cz, tu, tv, tb});
             } else {
-                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd), 1.0, tu, tv});
+                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd), 1.0, tu, tv, tb});
             }
         }
 
@@ -159,6 +190,7 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         const Affine wf = fit(p0.wgt, p1.wgt, p2.wgt);
         const Affine uf = fit(p0.u * p0.wgt, p1.u * p1.wgt, p2.u * p2.wgt);
         const Affine vf = fit(p0.v * p0.wgt, p1.v * p1.wgt, p2.v * p2.wgt);
+        const Affine bf = fit(p0.b * p0.wgt, p1.b * p1.wgt, p2.b * p2.wgt);
 
         double rgbf[3];
         mesh::material_color(m.materials[f.material], rgbf);
@@ -168,7 +200,7 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         uint8_t col[3], edge[3];
         for (int c = 0; c < 3; ++c) {
             double v = rgbf[c] * shade * jitter;
-            if (f.kind == mesh::FaceKind::DisplacementBase) v = v * 0.6 + 0.4 * (c == 1 ? 0.8 : 0.3);  // greenish tint
+            if (f.kind == mesh::FaceKind::Displacement) v = v * 0.75 + 0.25 * (c == 1 ? 0.8 : 0.3);  // greenish tint
             col[c] = static_cast<uint8_t>(std::clamp(v, 0.0, 1.0) * 255);
             edge[c] = static_cast<uint8_t>(col[c] * 0.35);
         }
@@ -229,6 +261,15 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                     const int tx = std::min(tex->w - 1, static_cast<int>(u * tex->w));
                     const int ty = std::min(tex->h - 1, static_cast<int>(v * tex->h));
                     const uint8_t* t = tex->rgba + (static_cast<size_t>(ty) * tex->w + tx) * 4;
+                    uint8_t mixed[4];
+                    if (tex->rgba2) {
+                        const double bl = std::clamp(bf.at(px, py) / wg, 0.0, 1.0);
+                        const int tx2 = std::min(tex->w2 - 1, static_cast<int>(u * tex->w2));
+                        const int ty2 = std::min(tex->h2 - 1, static_cast<int>(v * tex->h2));
+                        const uint8_t* t2 = tex->rgba2 + (static_cast<size_t>(ty2) * tex->w2 + tx2) * 4;
+                        for (int q = 0; q < 4; ++q) mixed[q] = static_cast<uint8_t>(t[q] * (1 - bl) + t2[q] * bl);
+                        t = mixed;
+                    }
                     if (tex->alphatest && t[3] < 128) continue;
                     const double s = (cam.outline && dmin < 1.0) ? shade * 0.6 : shade;
                     if (tex->translucent) {

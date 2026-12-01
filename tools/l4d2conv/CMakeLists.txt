@@ -24,6 +24,7 @@ add_library(l4d2conv_core STATIC
   src/vmf.cpp
   src/vmf_stats.cpp
   src/geom.cpp
+  src/disp.cpp
   src/mesh.cpp
   src/preview.cpp
   src/vpk.cpp

@@ -31,6 +31,9 @@ struct TexView {
     const uint8_t* rgba = nullptr;
     bool alphatest = false;
     bool translucent = false;
+    // Optional second layer (WorldVertexTransition), blended by the face's per-corner blend.
+    int w2 = 0, h2 = 0;
+    const uint8_t* rgba2 = nullptr;
 };
 
 struct Image {

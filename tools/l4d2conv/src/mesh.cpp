@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <fstream>
 
+#include "disp.h"
+
 namespace mesh {
 
 uint32_t Mesh::add_vertex(const Vec3& v) {
@@ -48,9 +50,47 @@ void add_solid(Mesh& m, const vmf::Solid& s, const std::string& owner, const Bui
             ++st.tool_faces_skipped;
             continue;
         }
+        if (side.disp) {
+            // Replace the flat base face with the tessellated displacement surface.
+            disp::DispMesh dm;
+            std::string err;
+            if (!disp::build(side, gf, dm, &err)) {
+                ++st.displacement_failed;
+                if (st.failures.size() < 50)
+                    st.failures.push_back("displacement on side " + std::to_string(side.id) + ": " + err);
+                continue;
+            }
+            ++st.displacement_faces;
+            const uint32_t mat = m.material_index(vmf::to_lower(side.material));
+            std::vector<uint32_t> vidx(dm.pos.size());
+            for (size_t k = 0; k < dm.pos.size(); ++k) vidx[k] = m.add_vertex(dm.pos[k]);
+            for (size_t t = 0; t + 2 < dm.tris.size(); t += 3) {
+                Face f;
+                f.kind = FaceKind::Displacement;
+                f.material = mat;
+                f.solid_id = s.id;
+                f.side_id = side.id;
+                f.uaxis = side.uaxis;
+                f.vaxis = side.vaxis;
+                const uint32_t a = dm.tris[t], b = dm.tris[t + 1], c2 = dm.tris[t + 2];
+                if (vidx[a] == vidx[b] || vidx[b] == vidx[c2] || vidx[a] == vidx[c2]) continue;  // collapsed
+                const Vec3 fn = geom::cross(dm.pos[b] - dm.pos[a], dm.pos[c2] - dm.pos[a]);
+                if (geom::length(fn) < 1e-9) continue;
+                f.normal = geom::normalize(fn);
+                for (uint32_t g : {a, b, c2}) {
+                    f.idx.push_back(vidx[g]);
+                    f.uv_pos.push_back(dm.flat[g]);
+                    f.corner_normals.push_back(dm.normal[g]);
+                    f.blend.push_back(dm.alpha[g] / 255.f);
+                }
+                m.faces.push_back(std::move(f));
+                ++st.faces;
+                ++st.displacement_tris;
+            }
+            continue;
+        }
         Face f;
-        f.kind = side.disp ? FaceKind::DisplacementBase : (tool ? FaceKind::Tool : FaceKind::Brush);
-        if (side.disp) ++st.displacement_faces;
+        f.kind = tool ? FaceKind::Tool : FaceKind::Brush;
         f.material = m.material_index(vmf::to_lower(side.material));
         f.solid_id = s.id;
         f.side_id = side.id;
@@ -86,8 +126,8 @@ void compute_uvs(Mesh& m, const std::vector<TexSize>& sizes) {
         const double w = ts.w > 0 ? ts.w : 512, h = ts.h > 0 ? ts.h : 512;
         const double us = f.uaxis.scale != 0 ? f.uaxis.scale : 0.25, vs = f.vaxis.scale != 0 ? f.vaxis.scale : 0.25;
         f.uv.clear();
-        for (uint32_t i : f.idx) {
-            const Vec3& p = m.verts[i];
+        for (size_t c = 0; c < f.idx.size(); ++c) {
+            const Vec3& p = f.uv_pos.size() == f.idx.size() ? f.uv_pos[c] : m.verts[f.idx[c]];
             const double u = (geom::dot(p, f.uaxis.axis) / us + f.uaxis.offset) / w;
             const double v = (geom::dot(p, f.vaxis.axis) / vs + f.vaxis.offset) / h;
             f.uv.push_back({static_cast<float>(u), static_cast<float>(v)});
@@ -153,7 +193,7 @@ bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, st
     }
     // y_up maps (x,y,z) -> (x,z,-y), a proper rotation, so winding order is preserved.
     const struct { FaceKind kind; const char* group; } groups[] = {
-        {FaceKind::Brush, "brushes"}, {FaceKind::DisplacementBase, "displacement_base"}, {FaceKind::Tool, "tools"}};
+        {FaceKind::Brush, "brushes"}, {FaceKind::Displacement, "displacements"}, {FaceKind::Tool, "tools"}};
     for (const auto& g : groups) {
         bool header = false;
         uint32_t cur_mat = UINT32_MAX;

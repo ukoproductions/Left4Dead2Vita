@@ -29,7 +29,8 @@ struct TextureImage {
 
 struct MaterialEntry {
     vmt::Material vmt;
-    int texture = -1;  // index into Library::textures, -1 if none
+    int texture = -1;   // index into Library::textures, -1 if none
+    int texture2 = -1;  // WorldVertexTransition $basetexture2, -1 if none
 };
 
 struct Library {

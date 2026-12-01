@@ -181,6 +181,38 @@ DXT-textured world, 960×544, no MSAA. Raw logs are in `build/hwlog/log_task7*.t
   applied if the min filter uses mipmaps). This keeps all levels down to 1×1, and the images
   were identical to the per-level path in Vita3K and on hardware.
 
+## PS Vita 1000 hardware results (task 8, 2026-12-01)
+Raw logs are in `build/hwlog/log_task8*.txt`. Vsync on: 59.9 fps locked throughout.
+
+| Vsync off, trilinear | Frame time | Notes |
+|---|---|---|
+| c1m4 saferoom (no blending, 1 program) | 3.4–4.35 ms | Task 7: 4.4–4.6 ms |
+| c1m1 rooftop, spawn view | 6.0 ms | 1,362 tris, 13 program switches |
+| c1m1 rooftop, looking down at the blended roof | 8.5–11.4 ms | Two texture fetches over most of the screen |
+| c2m1 highway start (terrain, 5 blended + 1 alphatest material) | 3.5–8.5 ms | 18–28 of 65 chunks, ~700–950 tris |
+
+- Shader compilation at startup: 0.91 s for both programs (0.49 s for one).
+- Texture load: 0.89–0.94 s for the rooftop (27 textures), 0.34–0.35 s for the saferoom and the
+  highway.
+
+## Displacements (task 8)
+- The base face corner nearest `startposition` is c0, in winding order.
+  - Row i interpolates c0→c1 (left edge) and c3→c2 (right edge); column j interpolates between
+    them.
+  - VMF `[row r][column c]` feeds vertex (i = c, j = r).
+- Verification:
+  - **Seam continuity:** c1m2 186/187, c1m1 40/41, c2m1 369/370, c5m3 1,614/1,676 shared edges
+    coincide (transposed mapping: c5m3 73/386).
+  - **Against compiled data:** VMF distances and alphas are stored in the same order as BSP
+    `LUMP_DISP_VERTS` (c1m4 19/19, c2m1 299/326; see the research report), so the VMF is a
+    faithful source.
+- Texture coordinates come from the undisplaced grid. Blend factor: 0 = `$basetexture`,
+  1 = `$basetexture2`.
+- **CG compiler quirk (libshacccg):** `lerp(tex2D(a, uv), tex2D(b, uv), f)` as one nested
+  expression fails to compile with an empty log. The same code with each sample in a temporary
+  compiles. A `float3` TEXCOORD0 packing uv+blend also failed, so the blend uses a separate
+  `float` TEXCOORD1.
+
 ## Prototype regions (see `docs/AUDIT_001_environment.md` section 3)
 - A: `c1m1_hotel_d.vmf`, box `0,5000,2780 → 1300,6400,3050`. 172 solids, 760 visible sides, 27 materials.
   This is the hotel **rooftop** start area (survivor spawn ~`540 5560 2848`, facing yaw ~172).

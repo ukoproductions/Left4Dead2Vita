@@ -19,7 +19,9 @@ namespace vmapfmt {
 // .vmap : one converted map region
 // ---------------------------------------------------------------------------------------
 constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
-constexpr uint32_t kVmapVersion  = 1;
+// v2 (task 8): Vertex::normal[3] carries the WorldVertexTransition blend factor; displacement
+// vertices have smooth normals. v1 files are rejected (reconvert with vmfconv).
+constexpr uint32_t kVmapVersion  = 2;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 
@@ -53,7 +55,7 @@ struct VmapHeader {
 struct Vertex {
     float  pos[3];
     float  uv[2];      // texture repeats; (0,0) = top-left texel, v grows downward
-    int8_t normal[4];  // xyz * 127, w = 0
+    int8_t normal[4];  // xyz * 127; [3] = blend * 127 (0 = $basetexture, 127 = $basetexture2)
 };
 
 struct Draw {

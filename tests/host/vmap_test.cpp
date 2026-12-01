@@ -123,11 +123,15 @@ TEST(fixture_roundtrip_geometry) {
     CHECK_EQ(h.materials.count, uint32_t(2));
     CHECK_EQ(h.textures.count, uint32_t(0));  // no library
     CHECK_EQ(std::string(v.str(h.source_name)), std::string("cube"));
-    CHECK_EQ(h.indices.count, uint32_t(6 * 2 * 3));  // 6 quads (5 cube + disp base), 2 tris each
+    CHECK_EQ(h.indices.count, uint32_t((5 * 2 + 32) * 3));  // 5 cube quads + 32 displacement triangles
     CHECK(mesh_tris(b.mesh) == file_tris(v));       // exact positions + UVs, winding preserved
-    // Cube faces of the same material share corners only when position, UV and normal match:
-    // 5 cube quads (4 corners each, distinct normals) + 1 disp quad.
-    CHECK_EQ(h.vertices.count, uint32_t(24));
+    // Vertices are shared only when position, UV and normal match: 5 cube quads x 4 corners
+    // (distinct face normals) + the 5x5 displacement grid (one smooth normal per grid point).
+    CHECK_EQ(h.vertices.count, uint32_t(20 + 25));
+    // Displacement vertices carry the blend factor in normal[3]: the centre has alpha 255.
+    int max_blend = 0;
+    for (uint32_t i = 0; i < h.vertices.count; ++i) max_blend = std::max(max_blend, int(v.vertices[i].normal[3]));
+    CHECK_EQ(max_blend, 127);
     for (uint32_t i = 0; i < h.materials.count; ++i) CHECK(v.materials[i].flags & MAT_NO_TEXTURE);
     // Bounds cover the cube and the displacement brush.
     CHECK_NEAR(h.bounds_max[0], 576.0f, 1e-3f);

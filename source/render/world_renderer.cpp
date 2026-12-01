@@ -1,7 +1,9 @@
 #include "world_renderer.h"
 
+#include <initializer_list>
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vitaGL.h>
@@ -16,11 +18,16 @@ namespace {
 // column-major with transpose = GL_FALSE and applied as mul(v, M), as in vitaGL's samples.
 // uMode: 0 = textured, 1 = flat colour lit, 2 = normals, 3 = flat colour (chunk) lit.
 // In non-textured modes the white 1x1 texture is bound, so one shader covers all modes.
-const char* kVertexShader = R"(
+//
+// Two programs: "base" (one texture) for almost everything, and "blend" (two textures mixed
+// by the per-vertex WorldVertexTransition factor) only for MAT_BLEND2 draws. A single shader
+// with `if (uBlend > 0.5)` made every pixel fetch both textures on the Vita GPU: the c1m4
+// saferoom, which has no blended material, went from 3.8 to 5.2-7.9 ms/frame (task 8 run 1).
+const char* kVsBase = R"(
 void main(
     float3 aPosition,
     float2 aTexCoord,
-    float3 aNormal,
+    float4 aNormal,
     uniform float4x4 uMVP,
     uniform float4 uColor,
     uniform float uMode,
@@ -29,7 +36,7 @@ void main(
     float4 out vColor : COLOR,
     float2 out vTex : TEXCOORD0)
 {
-    float3 n = normalize(aNormal);
+    float3 n = normalize(aNormal.xyz);
     float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));
     float4 c = float4(uColor.rgb * lit, uColor.a);
     if (uMode > 1.5 && uMode < 2.5) c = float4(n * 0.5 + 0.5, 1.0);
@@ -39,7 +46,7 @@ void main(
 }
 )";
 
-const char* kFragmentShader = R"(
+const char* kFsBase = R"(
 float4 main(
     float4 vColor : COLOR,
     float2 vTex : TEXCOORD0,
@@ -47,6 +54,46 @@ float4 main(
     uniform float uAlphaTest) : COLOR
 {
     float4 t = tex2D(uTex, vTex);
+    if (uAlphaTest > 0.5 && t.a < 0.5) discard;
+    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
+}
+)";
+
+const char* kVsBlend = R"(
+void main(
+    float3 aPosition,
+    float2 aTexCoord,
+    float4 aNormal,
+    uniform float4x4 uMVP,
+    uniform float4 uColor,
+    uniform float uMode,
+    uniform float3 uLight,
+    float4 out gl_Position : POSITION,
+    float4 out vColor : COLOR,
+    float2 out vTex : TEXCOORD0,
+    float out vBlend : TEXCOORD1)
+{
+    float3 n = normalize(aNormal.xyz);
+    float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));
+    vColor = float4(uColor.rgb * lit, uColor.a);
+    vTex = aTexCoord;
+    vBlend = aNormal.w;  // 0 = $basetexture, 1 = $basetexture2
+    gl_Position = mul(float4(aPosition, 1.0), uMVP);
+}
+)";
+
+const char* kFsBlend = R"(
+float4 main(
+    float4 vColor : COLOR,
+    float2 vTex : TEXCOORD0,
+    float vBlend : TEXCOORD1,
+    uniform sampler2D uTex,
+    uniform sampler2D uTex2,
+    uniform float uAlphaTest) : COLOR
+{
+    float4 t = tex2D(uTex, vTex);
+    float4 t2 = tex2D(uTex2, vTex);
+    t = lerp(t, t2, saturate(vBlend));
     if (uAlphaTest > 0.5 && t.a < 0.5) discard;
     return float4(t.rgb * vColor.rgb, t.a * vColor.a);
 }
@@ -90,32 +137,40 @@ const char* shade_mode_name(ShadeMode m) {
     }
 }
 
-bool WorldRenderer::init() {
-    const GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kVertexShader, "vertex");
-    const GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kFragmentShader, "fragment");
+bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* name, Program& p) {
+    char vname[48], fname[48];
+    snprintf(vname, sizeof vname, "%s vertex", name);
+    snprintf(fname, sizeof fname, "%s fragment", name);
+    const GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, vs_src, vname);
+    const GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, fs_src, fname);
     if (!vs || !fs) return false;
-    program_ = glCreateProgram();
-    glAttachShader(program_, vs);
-    glAttachShader(program_, fs);
-    glBindAttribLocation(program_, 0, "aPosition");
-    glBindAttribLocation(program_, 1, "aTexCoord");
-    glBindAttribLocation(program_, 2, "aNormal");
-    glLinkProgram(program_);
+    p.id = glCreateProgram();
+    glAttachShader(p.id, vs);
+    glAttachShader(p.id, fs);
+    glBindAttribLocation(p.id, 0, "aPosition");
+    glBindAttribLocation(p.id, 1, "aTexCoord");
+    glBindAttribLocation(p.id, 2, "aNormal");
+    glLinkProgram(p.id);
     GLint ok = 0;
-    glGetProgramiv(program_, GL_LINK_STATUS, &ok);
+    glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
     if (!ok) {
-        LOGI("world program link failed");
+        LOGI("%s program link failed", name);
         return false;
     }
-    u_mvp_ = glGetUniformLocation(program_, "uMVP");
-    u_color_ = glGetUniformLocation(program_, "uColor");
-    u_mode_ = glGetUniformLocation(program_, "uMode");
-    u_light_ = glGetUniformLocation(program_, "uLight");
-    u_tex_ = glGetUniformLocation(program_, "uTex");
-    u_alpha_test_ = glGetUniformLocation(program_, "uAlphaTest");
-    LOGI("world shaders ready (mvp %s, tex %s, alphatest %s)", u_mvp_ != -1 ? "ok" : "MISSING", u_tex_ != -1 ? "ok" : "MISSING",
-         u_alpha_test_ != -1 ? "ok" : "MISSING");
-    return u_mvp_ != -1;
+    p.mvp = glGetUniformLocation(p.id, "uMVP");
+    p.color = glGetUniformLocation(p.id, "uColor");
+    p.mode = glGetUniformLocation(p.id, "uMode");
+    p.light = glGetUniformLocation(p.id, "uLight");
+    p.tex = glGetUniformLocation(p.id, "uTex");
+    p.tex2 = glGetUniformLocation(p.id, "uTex2");
+    p.alpha_test = glGetUniformLocation(p.id, "uAlphaTest");
+    LOGI("%s program ready (mvp %s, tex %s, tex2 %s, alphatest %s)", name, p.mvp != -1 ? "ok" : "MISSING",
+         p.tex != -1 ? "ok" : "MISSING", p.tex2 != -1 ? "ok" : "-", p.alpha_test != -1 ? "ok" : "MISSING");
+    return p.mvp != -1;
+}
+
+bool WorldRenderer::init() {
+    return link(kVsBase, kFsBase, "base", base_) && link(kVsBlend, kFsBlend, "blend", blend_);
 }
 
 bool WorldRenderer::load(const vmapfmt::VmapView& v) {
@@ -146,18 +201,21 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     material_count_ = h.materials.count;
     mats_ = static_cast<MatInfo*>(malloc(sizeof(MatInfo) * (material_count_ ? material_count_ : 1)));
     any_translucent_ = false;
-    uint32_t n_alpha = 0, n_trans = 0;
+    uint32_t n_alpha = 0, n_trans = 0, n_blend = 0;
     for (uint32_t i = 0; i < material_count_; ++i) {
         const vmapfmt::Material& m = v.materials[i];
         for (int k = 0; k < 4; ++k) mats_[i].color[k] = m.color[k] / 255.f;
         mats_[i].texture = m.texture;
+        mats_[i].texture2 = m.texture2;
         mats_[i].flags = m.flags;
         if (m.flags & vmapfmt::MAT_TRANSLUCENT) { any_translucent_ = true; ++n_trans; }
         if (m.flags & vmapfmt::MAT_ALPHATEST) ++n_alpha;
+        if ((m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone) ++n_blend;
     }
-    LOGI("world loaded: %u verts (%u KB), %u indices (%u KB), %u chunks, %u draws, %u materials (%u alphatest, %u translucent)",
+    LOGI("world loaded: %u verts (%u KB), %u indices (%u KB), %u chunks, %u draws, %u materials (%u alphatest, %u translucent, "
+         "%u blended)",
          h.vertices.count, static_cast<unsigned>(h.vertices.count * sizeof(vmapfmt::Vertex) / 1024), h.indices.count,
-         static_cast<unsigned>(h.indices.count * 2 / 1024), chunk_count_, draw_count_, material_count_, n_alpha, n_trans);
+         static_cast<unsigned>(h.indices.count * 2 / 1024), chunk_count_, draw_count_, material_count_, n_alpha, n_trans, n_blend);
     return true;
 }
 
@@ -172,8 +230,9 @@ void WorldRenderer::unload() {
 
 void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const TextureCache& tex, bool translucent,
                               DrawStats& s) {
-    unsigned bound = 0;
-    float alpha_test = -1.f;
+    unsigned bound = 0, bound2 = 0;
+    const Program* cur = nullptr;
+    float alpha_test[2] = {-1.f, -1.f};  // cached uAlphaTest per program (base, blend)
     const bool textured = mode == ShadeMode::Textured;
     const float white[4] = {1, 1, 1, 1};
     for (uint32_t c = 0; c < chunk_count_; ++c) {
@@ -195,25 +254,44 @@ void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const Te
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, pos)));
                 glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::Vertex),
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, uv)));
-                glVertexAttribPointer(2, 3, GL_BYTE, GL_TRUE, sizeof(vmapfmt::Vertex),
+                glVertexAttribPointer(2, 4, GL_BYTE, GL_TRUE, sizeof(vmapfmt::Vertex),
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, normal)));
                 pointers_set = true;
             }
             if (!chunk_counted && !translucent) { ++s.chunks_drawn; chunk_counted = true; }
+
+            const bool two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
+            const Program& p = two ? blend_ : base_;
+            if (&p != cur) {
+                glUseProgram(p.id);
+                cur = &p;
+                ++s.program_switches;
+            }
             const unsigned t = textured ? tex.get(m.texture) : tex.white();
             if (t != bound) {
                 glBindTexture(GL_TEXTURE_2D, t);
                 bound = t;
                 ++s.texture_binds;
             }
-            const float at = (textured && (m.flags & vmapfmt::MAT_ALPHATEST)) ? 1.f : 0.f;
-            if (at != alpha_test) {
-                glUniform1f(u_alpha_test_, at);
-                alpha_test = at;
+            if (two) {  // second layer on texture unit 1, only for the blend program
+                const unsigned t2 = tex.get(m.texture2);
+                if (t2 != bound2) {
+                    glActiveTexture(GL_TEXTURE1);
+                    glBindTexture(GL_TEXTURE_2D, t2);
+                    glActiveTexture(GL_TEXTURE0);
+                    bound2 = t2;
+                    ++s.texture_binds;
+                }
             }
-            if (mode == ShadeMode::Chunks) glUniform4fv(u_color_, 1, cc);
-            else if (textured) glUniform4fv(u_color_, 1, white);
-            else glUniform4fv(u_color_, 1, m.color);
+            const float at = (textured && (m.flags & vmapfmt::MAT_ALPHATEST)) ? 1.f : 0.f;
+            float& cached = alpha_test[two ? 1 : 0];
+            if (at != cached) {
+                glUniform1f(p.alpha_test, at);
+                cached = at;
+            }
+            if (mode == ShadeMode::Chunks) glUniform4fv(p.color, 1, cc);
+            else if (textured) glUniform4fv(p.color, 1, white);
+            else glUniform4fv(p.color, 1, m.color);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
             ++s.draws;
@@ -236,12 +314,16 @@ void WorldRenderer::draw(const rmath::Mat4& vp, ShadeMode mode, const TextureCac
     glFrontFace(GL_CCW);
     glDisable(GL_BLEND);
 
-    glUseProgram(program_);
-    glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, vp.m);
+    // Per-frame uniforms for both programs.
     const rmath::Vec3 light = rmath::normalize({0.35f, 0.55f, 0.75f});
-    glUniform3f(u_light_, light.x, light.y, light.z);
-    glUniform1f(u_mode_, static_cast<float>(mode));
-    glUniform1i(u_tex_, 0);
+    for (const Program* p : {&base_, &blend_}) {
+        glUseProgram(p->id);
+        glUniformMatrix4fv(p->mvp, 1, GL_FALSE, vp.m);
+        glUniform3f(p->light, light.x, light.y, light.z);
+        if (p->mode != -1) glUniform1f(p->mode, static_cast<float>(mode));
+        glUniform1i(p->tex, 0);
+        if (p->tex2 != -1) glUniform1i(p->tex2, 1);
+    }
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
@@ -262,6 +344,9 @@ void WorldRenderer::draw(const rmath::Mat4& vp, ShadeMode mode, const TextureCac
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glUseProgram(0);

@@ -75,8 +75,6 @@
   way, which leaves the brush unbounded.
 - **Brush polygons are not T-junction-fixed.** vbsp does this when compiling; we don't. Expect
   small pixel cracks where brush edges meet mid-face once rendered on the GPU.
-- **WorldVertexTransition materials use only their first layer.** `$basetexture2` is resolved
-  but not blended yet (task 8).
 - **VMT details are simplified:**
   - Platform conditionals (`[$X360]`) are dropped, not evaluated, so the first value of a key wins.
   - Proxies, `$detail` and `$bumpmap` are ignored.
@@ -85,5 +83,10 @@
 - **Shading is unlit.** No lightmaps, so previews use a fake directional term.
 - **Loose-file lookup is case-sensitive on Linux filesystems.** It works on `/mnt/<drive>`, which
   is case-insensitive.
-- **Displacements are exported as their flat base face only.** They go in OBJ group
-  `displacement_base`. Tessellation is task 8.
+- **Displacement edges:** a few edges shared by neighbouring displacements don't coincide
+  (worst gap 2–7 units; for example c1m2 1 of 187). These are probably genuinely unsewn edges in
+  the source maps, but that isn't proven.
+- **Blended terrain doubles texture fetches** for those pixels: up to 11.4 ms per frame looking
+  down at the rooftop's blended roof, which is still inside 16.7 ms.
+- **Displacements are lit by the same fake directional term as brushes** (smooth normals); no
+  lightmaps yet.

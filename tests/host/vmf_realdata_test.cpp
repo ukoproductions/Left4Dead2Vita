@@ -2,6 +2,7 @@
 // third_party/left4dead2_decompiled_maps. Expected values were produced independently
 // by the Python prototype analyzer used for docs/AUDIT_001_environment.md.
 // Exits with 77 (ctest SKIP) when the submodule is not checked out.
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <filesystem>
 
 #include "assets.h"
+#include "disp.h"
 #include "gamefs.h"
 #include "mesh.h"
 #include "vmap_reader.h"
@@ -114,12 +116,13 @@ TEST(prototype_region_b_c1m4_saferoom) {
 // Every world + static-entity brush in Dead Center must polygonize into a closed solid.
 // Expected brush/face counts were recorded from vmf2obj on 2026-11-28 (all 0 failures).
 TEST(dead_center_brushes_all_polygonize) {
-    struct Exp { const char* file; size_t brushes, faces_with_tools; };
+    // faces = brush faces + displacement triangles (the flat displacement bases are replaced).
+    struct Exp { const char* file; size_t brushes, faces_with_tools, disps; };
     const Exp exp[] = {
-        {"c1m1_hotel_d.vmf", 3661, 22314},
-        {"c1m2_streets_d.vmf", 2012, 12019},
-        {"c1m3_mall_d.vmf", 4114, 24605},
-        {"c1m4_atrium_d.vmf", 1689, 10086},
+        {"c1m1_hotel_d.vmf", 3661, 25279, 43},
+        {"c1m2_streets_d.vmf", 2012, 18026, 169},
+        {"c1m3_mall_d.vmf", 4114, 25879, 38},
+        {"c1m4_atrium_d.vmf", 1689, 10675, 19},
     };
     for (const Exp& e : exp) {
         vmf::Map m = vmf::load_file(path_of(e.file));
@@ -135,6 +138,8 @@ TEST(dead_center_brushes_all_polygonize) {
         CHECK_EQ(st.brushes_failed, size_t(0));
         CHECK_EQ(st.faces, e.faces_with_tools);
         CHECK_EQ(st.redundant_sides, size_t(0));
+        CHECK_EQ(st.displacement_faces, e.disps);
+        CHECK_EQ(st.displacement_failed, size_t(0));
     }
 }
 
@@ -146,9 +151,67 @@ TEST(prototype_region_a_mesh) {
     mesh::Mesh me = mesh::build(m, o, st);
     CHECK_EQ(st.brushes, size_t(172));
     CHECK_EQ(st.brushes_failed, size_t(0));
-    CHECK_EQ(st.faces, size_t(760));  // == visible sides from compute_region
+    CHECK_EQ(st.faces, size_t(760 - 6 + 384));  // visible sides, with 6 flat bases -> 384 displacement tris
     CHECK_EQ(st.displacement_faces, size_t(6));
+    CHECK_EQ(st.displacement_tris, size_t(384));
     CHECK_EQ(me.materials.size(), size_t(27));
+}
+
+// Neighbouring displacements in Valve maps are sewn: edges they share must coincide after
+// tessellation. This pins down the VMF row/column -> grid mapping (with the transposed
+// mapping only ~19% of c5m3's shared edges coincide).
+static void seam_stats(const char* file, size_t& shared, size_t& continuous) {
+    vmf::Map m = vmf::load_file(path_of(file));
+    struct Edge { std::vector<vmf::Vec3> pts; int64_t side; };
+    std::vector<Edge> edges;
+    auto add = [&](const vmf::Solid& s) {
+        geom::BrushPolys bp = geom::build_brush(s);
+        if (!bp.ok) return;
+        for (const geom::Face& f : bp.faces) {
+            const vmf::Side& sd = s.sides[static_cast<size_t>(f.side_index)];
+            if (!sd.disp) continue;
+            disp::DispMesh dm;
+            std::string err;
+            if (!disp::build(sd, f, dm, &err)) continue;
+            const int n = dm.size;
+            Edge e[4];
+            for (int k = 0; k < n; ++k) {
+                e[0].pts.push_back(dm.pos[static_cast<size_t>(k)]);
+                e[1].pts.push_back(dm.pos[static_cast<size_t>((n - 1) * n + k)]);
+                e[2].pts.push_back(dm.pos[static_cast<size_t>(k * n)]);
+                e[3].pts.push_back(dm.pos[static_cast<size_t>(k * n + n - 1)]);
+            }
+            for (Edge& x : e) { x.side = sd.id; edges.push_back(std::move(x)); }
+        }
+    };
+    for (const vmf::Solid& s : m.world_solids) add(s);
+    for (const vmf::Entity& e : m.entities) for (const vmf::Solid& s : e.solids) add(s);
+    shared = continuous = 0;
+    for (size_t i = 0; i < edges.size(); ++i)
+        for (size_t j = i + 1; j < edges.size(); ++j) {
+            const Edge &a = edges[i], &b = edges[j];
+            if (a.side == b.side || a.pts.size() != b.pts.size()) continue;
+            const size_t n = a.pts.size();
+            const bool same = geom::length(a.pts[0] - b.pts[0]) < 0.5 && geom::length(a.pts[n - 1] - b.pts[n - 1]) < 0.5;
+            const bool rev = geom::length(a.pts[0] - b.pts[n - 1]) < 0.5 && geom::length(a.pts[n - 1] - b.pts[0]) < 0.5;
+            if (!same && !rev) continue;
+            double mx = 0;
+            for (size_t k = 0; k < n; ++k) mx = std::max(mx, geom::length(a.pts[k] - b.pts[same ? k : n - 1 - k]));
+            ++shared;
+            if (mx < 0.5) ++continuous;
+        }
+}
+
+TEST(displacement_seams_are_continuous) {
+    struct Exp { const char* file; size_t min_shared; double min_ratio; };
+    const Exp exp[] = {{"c1m2_streets_d.vmf", 150, 0.99}, {"c1m1_hotel_d.vmf", 35, 0.95}, {"c2m1_highway_d.vmf", 300, 0.99}};
+    for (const Exp& e : exp) {
+        size_t shared = 0, cont = 0;
+        seam_stats(e.file, shared, cont);
+        std::printf("  %s: %zu/%zu shared displacement edges continuous\n", e.file, cont, shared);
+        CHECK(shared >= e.min_shared);
+        CHECK(static_cast<double>(cont) >= e.min_ratio * static_cast<double>(shared));
+    }
 }
 
 // --- Against the local L4D2 install (L4D2_GAME_DIR); cases print SKIP if it is absent. ---
@@ -178,7 +241,7 @@ TEST(region_a_materials_resolve_in_game_install) {
     CHECK_EQ(found, size_t(27));
     CHECK_EQ(lmg, size_t(26));
     CHECK_EQ(wvt, size_t(1));
-    CHECK_EQ(lib.textures.size(), size_t(26));
+    CHECK_EQ(lib.textures.size(), size_t(27));  // 26 base textures + blend_roof_01's $basetexture2
     for (const auto& t : lib.textures) {
         CHECK(t.ok);
         if (!t.ok) std::printf("  %s: %s\n", t.name.c_str(), t.error.c_str());
@@ -202,8 +265,9 @@ TEST(dead_center_all_materials_resolve) {
     CHECK(gfs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err));
     // Materials of world + static brush entities, tools included; base textures (headers only).
     struct Exp { const char* file; size_t materials, textures; };
-    const Exp exp[] = {{"c1m1_hotel_d.vmf", 96, 94}, {"c1m2_streets_d.vmf", 109, 106},
-                       {"c1m3_mall_d.vmf", 82, 73}, {"c1m4_atrium_d.vmf", 63, 61}};
+    // textures = base textures + WorldVertexTransition $basetexture2 layers
+    const Exp exp[] = {{"c1m1_hotel_d.vmf", 96, 96}, {"c1m2_streets_d.vmf", 109, 109},
+                       {"c1m3_mall_d.vmf", 82, 73}, {"c1m4_atrium_d.vmf", 63, 62}};
     for (const Exp& e : exp) {
         vmf::Map m = vmf::load_file(path_of(e.file));
         mesh::BuildOptions o;
@@ -257,9 +321,9 @@ TEST(region_a_vmap_vtex_roundtrip) {
     vmapfmt::VmapView v;
     const char* perr = nullptr;
     CHECK(vmapfmt::parse_vmap(bytes.data(), bytes.size(), &v, &perr));
-    CHECK_EQ(v.header->indices.count, uint32_t(1532 * 3));
+    CHECK_EQ(v.header->indices.count, uint32_t(1904 * 3));  // 1532 brush tris - 12 flat bases + 384 displacement tris
     CHECK_EQ(v.header->materials.count, uint32_t(27));
-    CHECK_EQ(v.header->textures.count, uint32_t(26));
+    CHECK_EQ(v.header->textures.count, uint32_t(27));
     CHECK_EQ(v.header->coll_brushes.count, uint32_t(169));
     CHECK_EQ(vs.spawn_source, std::string("info_survivor_position"));
     // Every material with a resolved base texture references it.
@@ -281,7 +345,16 @@ TEST(region_a_vmap_vtex_roundtrip) {
         }
         ++dxt;
     }
-    CHECK_EQ(dxt, size_t(26));
+    CHECK_EQ(dxt, size_t(27));
+    // The WVT material references both layers.
+    bool saw_blend = false;
+    for (uint32_t i = 0; i < v.header->materials.count; ++i)
+        if (v.materials[i].flags & vmapfmt::MAT_BLEND2) {
+            saw_blend = true;
+            CHECK(v.materials[i].texture != vmapfmt::kNone);
+            CHECK(v.materials[i].texture2 != vmapfmt::kNone);
+        }
+    CHECK(saw_blend);
 }
 
 int main() {

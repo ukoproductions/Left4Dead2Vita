@@ -199,7 +199,12 @@ TEST(gamefs_search_order_vmt_patch_and_library) {
     o.max_dim = 4;
     assets::Library lib = assets::resolve(gfs, {"test/patched", "test/nonexistent", "test/wall"}, o);
     CHECK_EQ(lib.materials.size(), size_t(3));
-    CHECK_EQ(lib.textures.size(), size_t(2));  // test/patched (ok) + test/override (missing VTF)
+    // test/patched (ok), test/b2 (the WVT second layer, missing VTF), test/override (missing VTF)
+    CHECK_EQ(lib.textures.size(), size_t(3));
+    CHECK(lib.materials[0].texture2 >= 0);
+    CHECK(!lib.textures[static_cast<size_t>(lib.materials[0].texture2)].ok);
+    CHECK_EQ(lib.textures[static_cast<size_t>(lib.materials[0].texture2)].name, std::string("test/b2"));
+    CHECK_EQ(lib.materials[2].texture2, -1);  // LightmappedGeneric: no second layer
     const auto& t0 = lib.textures[static_cast<size_t>(lib.materials[0].texture)];
     CHECK(t0.ok);
     CHECK_EQ(t0.full_w, 8);

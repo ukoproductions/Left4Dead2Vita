@@ -140,8 +140,8 @@ int main(int argc, char** argv) {
     for (const mesh::Face& f : m.faces) tris += f.idx.size() - 2;
     std::printf("input           %s (load %.0f ms, polygonize %.0f ms)\n", in.c_str(), ms(t0, t1), ms(t1, t2));
     std::printf("brushes         %zu (%zu failed validation)\n", st.brushes, st.brushes_failed);
-    std::printf("faces           %zu exported (%zu displacement bases), %zu tool faces skipped, %zu redundant sides\n",
-                st.faces, st.displacement_faces, st.tool_faces_skipped, st.redundant_sides);
+    std::printf("faces           %zu exported (%zu displacements -> %zu triangles, %zu failed), %zu tool faces skipped, %zu redundant sides\n",
+                st.faces, st.displacement_faces, st.displacement_tris, st.displacement_failed, st.tool_faces_skipped, st.redundant_sides);
     std::printf("mesh            %zu vertices, %zu triangles (fan), %zu materials\n", m.verts.size(), tris, m.materials.size());
     for (const std::string& f : st.failures) std::printf("  invalid: %s\n", f.c_str());
 
@@ -177,7 +177,11 @@ int main(int argc, char** argv) {
             if (e.texture < 0) continue;
             const auto& t = lib.textures[static_cast<size_t>(e.texture)];
             if (!t.ok || t.rgba.empty()) continue;
-            views[i] = {t.full_w, t.full_h, t.w, t.h, t.rgba.data(), e.vmt.alphatest(), e.vmt.translucent()};
+            views[i] = {t.full_w, t.full_h, t.w, t.h, t.rgba.data(), e.vmt.alphatest(), e.vmt.translucent(), 0, 0, nullptr};
+            if (e.texture2 >= 0) {
+                const auto& t2 = lib.textures[static_cast<size_t>(e.texture2)];
+                if (t2.ok && !t2.rgba.empty()) { views[i].w2 = t2.w; views[i].h2 = t2.h; views[i].rgba2 = t2.rgba.data(); }
+            }
             map_kd[i] = "textures/" + t.name + ".png";
         }
     }

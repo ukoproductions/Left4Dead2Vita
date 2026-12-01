@@ -1,4 +1,4 @@
-// L4D2 Vita environment viewer: task 7, DXT-textured world rendering with a free-fly camera.
+// L4D2 Vita environment viewer: task 8, textured world with displacements and blended terrain.
 //
 // Loads converted maps from ux0:data/l4d2vita/maps/*.vmap (validated with the shared reader),
 // uploads them to static GPU buffers, loads their .vtex textures (DXT blocks straight to the
@@ -42,7 +42,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.3.0 (task 7 textured)";
+constexpr const char* kVersion = "0.4.1 (task 8, split blend shader)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -188,10 +188,10 @@ int main() {
         const float dt_ms = stats.tick(t);
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
-            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms | %u/%u chunks, %u draws, %u tris, %u binds | "
+            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms | %u/%u chunks, %u draws, %u tris, %u binds, %u prog | "
                  "pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f | %s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total,
-                 ds.draws, ds.triangles, ds.texture_binds, cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg,
+                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg,
                  render::shade_mode_name(shade), render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact",
                  vsync ? "on" : "off");
         }

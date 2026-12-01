@@ -145,15 +145,10 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         if (vmf::to_lower(m.materials[i]) == "tools/toolsskybox") mat.flags |= MAT_SKY;
         if (mat.texture == kNone) mat.flags |= MAT_NO_TEXTURE;
     }
-    // texture2 for WVT materials (needs the library's VMT, resolved by name).
-    if (in.lib) {
-        for (size_t i = 0; i < materials.size() && i < in.lib->materials.size(); ++i) {
-            if (!(materials[i].flags & MAT_BLEND2)) continue;
-            const std::string b2 = in.lib->materials[i].vmt.basetexture2();
-            for (size_t t = 0; t < in.lib->textures.size(); ++t)
-                if (in.lib->textures[t].name == b2) { materials[i].texture2 = tex_index(static_cast<int>(t)); break; }
-        }
-    }
+    // Second layer of WorldVertexTransition materials.
+    if (in.lib)
+        for (size_t i = 0; i < materials.size() && i < in.lib->materials.size(); ++i)
+            if (materials[i].flags & MAT_BLEND2) materials[i].texture2 = tex_index(in.lib->materials[i].texture2);
 
     // ---- chunks: bucket faces by grid cell of their centroid ------------------------
     using Cell = std::tuple<int, int, int>;
@@ -205,9 +200,12 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                     key.p[2] = static_cast<float>(p.z);
                     key.p[3] = f.uv.size() == f.idx.size() ? f.uv[c][0] : 0.f;
                     key.p[4] = f.uv.size() == f.idx.size() ? f.uv[c][1] : 0.f;
-                    key.n[0] = snorm8(f.normal.x);
-                    key.n[1] = snorm8(f.normal.y);
-                    key.n[2] = snorm8(f.normal.z);
+                    // Smooth corner normals on displacements, the face normal elsewhere.
+                    const vmf::Vec3& nn = f.corner_normals.size() == f.idx.size() ? f.corner_normals[c] : f.normal;
+                    key.n[0] = snorm8(nn.x);
+                    key.n[1] = snorm8(nn.y);
+                    key.n[2] = snorm8(nn.z);
+                    key.n[3] = f.blend.size() == f.idx.size() ? snorm8(f.blend[c]) : 0;
                     auto it = vmap.find(key);
                     if (it == vmap.end()) {
                         const uint16_t li = static_cast<uint16_t>(vmap.size());

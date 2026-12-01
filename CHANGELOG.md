@@ -125,5 +125,31 @@
   asynchronous `sceGxmTransferCopy` is still writing into it. Vita3K transfers synchronously
   and never showed it. Fixed by avoiding that path (see above).
 
+### Added (task 8: displacements and blended terrain)
+- `tools/l4d2conv/src/disp.{h,cpp}`: displacement tessellation.
+  - (2^p+1)² grid from the base face corners, starting at the corner nearest `startposition`.
+  - Checkerboard triangle split, wound to match the base face, smooth area-weighted normals.
+  - UVs projected from the undisplaced grid.
+- **VMF row mapping determined empirically:** VMF `[row r][column c]` feeds grid vertex
+  (i = c, j = r). Neighbouring displacement edges coincide for 96–99.7% of shared edges
+  (c5m3: 1,614/1,676), against 19% with the transposed mapping.
+- Mesh: displacement triangles replace the flat base face, with per-corner UV source position,
+  smooth normal and blend factor.
+- Assets: WorldVertexTransition `$basetexture2` is resolved and loaded.
+- `.vmap` **v2**: `Vertex::normal[3]` carries the blend factor; v1 files are rejected.
+- Preview: barycentric UVs and blending for displacement triangles.
+- Vita: separate **base** and **blend** shader programs. Blended materials sample `$basetexture2`
+  on texture unit 1, mixed by the per-vertex factor.
+- Third test map `c2m1_highway_start` (terrain).
+- Tests:
+  - `displacement_tessellation_fixture` and `displacement_rejects_non_quad` in `geom_test`
+  - `displacement_seams_are_continuous` in `vmf_realdata_test` (c1m2, c1m1, c2m1)
+  - updated counts elsewhere
+
+### Fixed (task 8)
+- A single shader with `if (uBlend > 0.5) t = lerp(t, tex2D(uTex2, …))` made every pixel fetch
+  both textures on the Vita GPU: the saferoom, which has no blending, went from 4.4 to 5.2–7.9
+  ms/frame. It is now split into two programs; the saferoom is back at 3.4–4.35 ms.
+
 ### Removed
 - Stray empty directories `git/`, `init/`, `mkdir/`.

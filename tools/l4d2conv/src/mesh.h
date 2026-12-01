@@ -16,7 +16,9 @@ namespace mesh {
 
 using vmf::Vec3;
 
-enum class FaceKind : uint8_t { Brush, DisplacementBase, Tool };
+// Displacement = one triangle of a tessellated displacement surface (the flat base face of a
+// displacement brush is not emitted).
+enum class FaceKind : uint8_t { Brush, Displacement, Tool };
 
 struct Face {
     uint32_t material = 0;          // index into Mesh::materials
@@ -29,6 +31,10 @@ struct Face {
     // Texture coordinates per corner (parallel to idx), in texture repeats: (0,0) is the
     // top-left texel, v grows downward as in the VTF image. Empty until compute_uvs().
     std::vector<std::array<float, 2>> uv;
+    // Displacement triangles only (parallel to idx, empty for brush faces):
+    std::vector<Vec3> uv_pos;          // undisplaced grid position; UVs are projected from it
+    std::vector<Vec3> corner_normals;  // smooth vertex normals
+    std::vector<float> blend;          // 0..1 WorldVertexTransition factor (0 = $basetexture)
 };
 
 struct Mesh {
@@ -68,7 +74,9 @@ struct BuildStats {
     size_t brushes_failed = 0;
     size_t faces = 0;
     size_t tool_faces_skipped = 0;
-    size_t displacement_faces = 0;
+    size_t displacement_faces = 0;      // displacement surfaces (one per dispinfo side)
+    size_t displacement_tris = 0;
+    size_t displacement_failed = 0;
     size_t redundant_sides = 0;
     std::vector<std::string> failures;  // "solid <id> (<owner>): <reason>", capped
 };
@@ -77,6 +85,7 @@ Mesh build(const vmf::Map& map, const BuildOptions& opt, BuildStats& stats);
 
 // Hammer texture projection:  u = (dot(P, uaxis.xyz) / uaxis.scale + uaxis.offset) / width
 //                             v = (dot(P, vaxis.xyz) / vaxis.scale + vaxis.offset) / height
+// P is the vertex position, or Face::uv_pos for displacement triangles.
 // `sizes[material]` = base texture pixel size; {0,0} falls back to 512x512.
 struct TexSize { int w = 0, h = 0; };
 void compute_uvs(Mesh& m, const std::vector<TexSize>& sizes);
@@ -88,7 +97,7 @@ struct ObjOptions {
 };
 
 // Writes `path` (.obj) and a sibling .mtl with one flat colour per material.
-// Faces are grouped by kind (g brushes / g displacement_base / g tools).
+// Faces are grouped by kind (g brushes / g displacements / g tools).
 // If faces have UVs they are written as vt (OBJ convention: v flipped, origin bottom-left).
 // `map_kd` (optional, parallel to materials) gives a texture path relative to the .mtl.
 bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, std::string* error,

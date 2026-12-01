@@ -3,6 +3,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "disp.h"
 #include "geom.h"
 #include "mesh.h"
 #include "preview.h"
@@ -171,18 +172,22 @@ TEST(mesh_build_on_fixture) {
     mesh::Mesh me = mesh::build(m, {}, st);
     CHECK_EQ(st.brushes, size_t(3));
     CHECK_EQ(st.brushes_failed, size_t(1));       // the deliberately unbounded func_detail
-    CHECK_EQ(st.faces, size_t(6));                // 5 cube faces + 1 displacement base
+    CHECK_EQ(st.faces, size_t(5 + 32));           // 5 cube faces + power-2 displacement (4x4 cells x 2 tris)
     CHECK_EQ(st.tool_faces_skipped, size_t(6));   // 1 cube nodraw + 5 nodraw on the disp brush
     CHECK_EQ(st.displacement_faces, size_t(1));
-    CHECK_EQ(me.verts.size(), size_t(8 + 4));     // welded: 8 cube corners + disp top quad
+    CHECK_EQ(st.displacement_tris, size_t(32));
+    CHECK_EQ(st.displacement_failed, size_t(0));
+    CHECK_EQ(me.verts.size(), size_t(8 + 25));    // welded: 8 cube corners + 5x5 displacement grid
     CHECK_EQ(me.materials.size(), size_t(2));
 
     mesh::BuildOptions with_tools;
     with_tools.include_tools = true;
     mesh::BuildStats st2;
     mesh::Mesh me2 = mesh::build(m, with_tools, st2);
-    CHECK_EQ(st2.faces, size_t(12));
-    CHECK_EQ(me2.verts.size(), size_t(16));
+    CHECK_EQ(st2.faces, size_t(5 + 1 + 32 + 5));
+    // The disp brush's nodraw sides add only its 4 bottom corners: their top corners are the
+    // displacement grid corners (zero distance at the edges).
+    CHECK_EQ(me2.verts.size(), size_t(8 + 25 + 4));
 }
 
 TEST(obj_export_roundtrip_counts_and_axes) {
@@ -211,7 +216,7 @@ TEST(obj_export_roundtrip_counts_and_axes) {
     CHECK_EQ(f, me.faces.size());
     CHECK(saw_corner);
     CHECK(obj.find("mtllib geom_test_cube.mtl") != std::string::npos);
-    CHECK(obj.find("g displacement_base") != std::string::npos);
+    CHECK(obj.find("g displacements") != std::string::npos);
     const std::string mtl = slurp(std::string(TEST_TMP_DIR) + "/geom_test_cube.mtl");
     CHECK(mtl.find("newmtl dev/dev_measuregeneric01") != std::string::npos);
 }
@@ -257,10 +262,74 @@ TEST(preview_renders_cube_from_inside_and_outside) {
     preview::render(me, inside, 200, 120, &rs2);
     CHECK_EQ(rs2.faces_drawn, size_t(0));
 
-    inside.yaw_deg = 0;  // and the +X case: exactly the displacement top face
+    inside.yaw_deg = 0;  // and the +X case: the displacement, seen from far above its plane
     preview::RenderStats rs3;
     preview::render(me, inside, 200, 120, &rs3);
-    CHECK_EQ(rs3.faces_drawn, size_t(1));
+    // 32 triangles; the far slopes of the fixture's central bump face away from this low,
+    // distant camera and are correctly back-face culled, leaving 16.
+    CHECK_EQ(rs3.faces_drawn, size_t(16));
+}
+
+TEST(displacement_tessellation_fixture) {
+    vmf::Map m = vmf::load_file(std::string(TEST_DATA_DIR) + "/cube.vmf");
+    const vmf::Solid& s = m.world_solids[1];
+    geom::BrushPolys bp = geom::build_brush(s);
+    CHECK(bp.ok);
+    const geom::Face* top = nullptr;
+    for (const geom::Face& f : bp.faces) if (s.sides[static_cast<size_t>(f.side_index)].disp) top = &f;
+    CHECK(top != nullptr);
+    if (!top) return;
+    disp::DispMesh dm;
+    std::string err;
+    CHECK(disp::build(s.sides[static_cast<size_t>(top->side_index)], *top, dm, &err));
+    CHECK_EQ(dm.size, 5);
+    CHECK_EQ(dm.pos.size(), size_t(25));
+    CHECK_EQ(dm.tris.size(), size_t(32 * 3));
+    // Corner 0 is the base corner nearest startposition (512 0 16).
+    CHECK_NEAR(dm.flat[0].x, 512.0, 1e-9); CHECK_NEAR(dm.flat[0].y, 0.0, 1e-9);
+    // Grid edges keep zero displacement in the fixture, so corners stay on the base face.
+    for (int k : {0, 4, 20, 24}) CHECK_NEAR(dm.pos[static_cast<size_t>(k)].z, 16.0, 1e-9);
+    // Centre: distance 16 along +Z.
+    CHECK_NEAR(dm.pos[12].z, 32.0, 1e-9);
+    CHECK_NEAR(dm.alpha[12], 255.0f, 1e-6);
+    // VMF [row r][column c] feeds grid vertex (i = c, j = r). The fixture's distances are
+    // symmetric, so use the normals row: transpose would flip this check only for asymmetric
+    // data; instead verify the documented index mapping directly on a modified copy.
+    vmf::Side side;  // built from scratch (copying a Side trips a GCC 15 -Wmaybe-uninitialized false positive)
+    side.disp.emplace();
+    side.disp->power = 2;
+    side.disp->start_position = s.sides[static_cast<size_t>(top->side_index)].disp->start_position;
+    side.disp->normals.assign(25, vmf::Vec3{0, 0, 1});
+    side.disp->distances.assign(25, 0.f);
+    side.disp->alphas.assign(25, 0.f);
+    side.disp->distances[1 * 5 + 3] = 40;  // VMF row 1, column 3
+    disp::DispMesh dm2;
+    CHECK(disp::build(side, *top, dm2, &err));
+    CHECK_NEAR(dm2.pos[3 * 5 + 1].z, 56.0, 1e-9);  // our (i=3, j=1)
+    CHECK_NEAR(dm2.pos[1 * 5 + 3].z, 16.0, 1e-9);  // the transposed vertex stays flat
+    // All triangles face up (same side as the base face) and normals are unit length.
+    for (size_t t = 0; t < dm.tris.size(); t += 3) {
+        const vmf::Vec3 n = geom::cross(dm.pos[dm.tris[t + 1]] - dm.pos[dm.tris[t]], dm.pos[dm.tris[t + 2]] - dm.pos[dm.tris[t]]);
+        CHECK(n.z > 0);
+    }
+    for (const vmf::Vec3& n : dm.normal) CHECK_NEAR(geom::length(n), 1.0, 1e-9);
+    CHECK_NEAR(dm.normal[12].z, 1.0, 1e-9);  // symmetric bump: centre normal points straight up
+    // A slope vertex next to the centre tilts away from the bump (whatever world axis the
+    // grid index runs along).
+    const vmf::Vec3 away = dm.pos[11] - dm.pos[12];
+    CHECK(dm.normal[11].x * away.x + dm.normal[11].y * away.y > 0);
+}
+
+TEST(displacement_rejects_non_quad) {
+    vmf::Map m = vmf::load_file(std::string(TEST_DATA_DIR) + "/cube.vmf");
+    const vmf::Solid& s = m.world_solids[1];
+    geom::BrushPolys bp = geom::build_brush(s);
+    geom::Face tri = bp.faces[0];
+    tri.verts.resize(3);
+    disp::DispMesh dm;
+    std::string err;
+    CHECK(!disp::build(s.sides[0], tri, dm, &err));
+    CHECK(err.find("corners") != std::string::npos);
 }
 
 TEST_MAIN()
