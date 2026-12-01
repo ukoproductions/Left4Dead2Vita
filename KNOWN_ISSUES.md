@@ -86,8 +86,12 @@
 - **Displacement edges:** a few edges shared by neighbouring displacements don't coincide
   (worst gap 2–7 units; for example c1m2 1 of 187). These are probably genuinely unsewn edges in
   the source maps, but that isn't proven.
-- **Blended terrain doubles texture fetches** for those pixels: up to 11.4 ms per frame looking
-  down at the rooftop's blended roof, which is still inside 16.7 ms.
+- **Blended terrain doubles texture fetches** for those pixels. After task 10 the worst view
+  (rooftop's blended roof) is 4.0 ms per frame; it was 11.1 ms.
+- **Occasional single-frame hitches** of 9–17 ms with vsync off (seen in the task 10 benchmark
+  max column; averages unaffected). Cause unknown.
+- **The legacy shader programs are still compiled** at startup (about 0.3 s), so the benchmark
+  can A/B against them. They can be removed once that comparison is no longer needed.
 - **Displacements are lit by the same fake directional term as brushes** (smooth normals); no
   lightmaps yet.
 - **Visible shading seam between neighbouring terrain displacements** (seen on PS Vita in

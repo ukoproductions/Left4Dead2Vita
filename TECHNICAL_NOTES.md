@@ -268,3 +268,43 @@ Raw logs are in `build/hwlog/log_task8*.txt`. Vsync on: 59.9 fps locked througho
   line). The collision grid builds in 0.15–4.4 ms per map.
 - **Player clips** (`CONTENTS_PLAYERCLIP`) are left out of the walk mask by default (L toggles them). They
   bound the play area and back props, and we draw no props, so they look like invisible walls.
+
+## Performance pass (task 10, PS Vita 1000, 2026-12-01)
+
+Method: `tools/bench/task10.txt` copied to `ux0:data/l4d2vita/bench.txt`.
+- Each run uses 9 fixed views and, per config, 45 warm-up + 180 measured frames.
+- vsync is off, and frame time is the time between frame starts.
+- Run 1: compact overlay with the old text renderer.
+- Run 2: the new text renderer.
+
+Average frame time in ms ("old" = pre-task-10 shaders, "new" = shader split, both with the
+compact overlay; run 2):
+
+| View | old | new | new, no overlay | new, untextured, no overlay |
+|---|---|---|---|---|
+| rooftop spawn | 4.61 | 2.10 | 1.95 | 1.78 |
+| rooftop, blended roof looking down | 11.01 | 3.99 | 3.90 | 2.02 |
+| rooftop, roof edge | 8.44 | 3.37 | 3.29 | 1.93 |
+| rooftop, north side | 5.11 | 2.30 | 2.12 | 1.64 |
+| saferoom spawn | 4.33 | 1.85 | 1.74 | 1.67 |
+| saferoom, across | 3.72 | 1.82 | 1.67 | 1.61 |
+| highway spawn | 5.25 | 3.03 | 2.94 | 1.68 |
+| highway, high over terrain | 7.67 | 4.13 | 4.03 | 1.74 |
+| highway, low across terrain | 7.02 | 3.86 | 3.77 | 1.89 |
+
+Findings:
+- **`discard` anywhere in a fragment program is expensive on this GPU**, even when it sits behind
+  a uniform that is false. The PowerVR GPU treats every draw using such a program as
+  punch-through, which loses hidden-surface removal. Keep `discard` in separate programs, used
+  only by alpha-tested materials, and draw them after opaque geometry.
+- **Front-to-back sorting: no effect** (run 1, all views within noise). The tile-based GPU
+  already removes hidden surfaces for opaque draws.
+- **CPU per frame** after the changes, without the overlay: 0.25–0.9 ms. World submission is
+  0.16–0.85 ms for 20–127 draws, so about 6–7 µs per draw.
+  - Overlay: compact 0.5 ms, full 2.0 ms (was about 1–1.5 and 4 ms).
+- **Remaining cost is texture sampling** (textured vs untextured: up to +2 ms on blended terrain)
+  plus a fixed floor of about 1.6 ms (clear, fill, swap).
+  - Every view is now under 4.2 ms against the 16.7 ms budget at 60 Hz, which leaves room for
+    props and larger regions.
+- **Isolated hitches:** single frames up to 9–17 ms appear occasionally (max column), with
+  averages unaffected. Cause not investigated.

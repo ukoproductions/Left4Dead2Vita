@@ -102,6 +102,11 @@ if(L4D2CONV_TESTS)
   add_test(NAME movement_test COMMAND movement_test)
   set_tests_properties(movement_test PROPERTIES TIMEOUT 300)
 
+  add_executable(bench_script_test ${TEST_DIR}/bench_script_test.cpp ${L4D2VITA_ROOT}/source/app/bench.cpp)
+  target_include_directories(bench_script_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)
+  target_compile_options(bench_script_test PRIVATE -Wall -Wextra)
+  add_test(NAME bench_script_test COMMAND bench_script_test)
+
   # The shared runtime-format headers must also compile for the Vita (same layout asserts).
   find_program(VITA_CXX arm-vita-eabi-g++ HINTS "$ENV{VITASDK}/bin" "$ENV{HOME}/vitasdk/bin")
   if(VITA_CXX)

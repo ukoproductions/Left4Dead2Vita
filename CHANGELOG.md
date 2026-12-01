@@ -205,3 +205,29 @@
   - L toggled clips on all three maps.
   - Walking stayed at 59.9 FPS with vsync on.
   - Movement update: 0.016–0.157 ms per frame.
+
+### Added (task 10: performance pass)
+- On-device benchmark (`source/app/bench.{h,cpp}`):
+  - If `ux0:data/l4d2vita/bench.txt` exists, the viewer renders fixed viewpoints under each
+    listed renderer config with vsync off. It logs average, minimum and maximum frame time plus
+    CPU, world and overlay time, then renames the script and exits.
+  - Script: `tools/bench/task10.txt`. Parser test: `bench_script_test`.
+- `RenderTweaks` (shader split, front-to-back chunk sort), switchable at runtime for A/B runs.
+
+### Changed (task 10)
+- **Opaque surfaces use fragment programs without `discard`.**
+  - Alpha-tested materials get their own base and blend programs and are drawn after opaque
+    ones (opaque, then alpha-test, then translucent).
+  - On PS Vita 1000 this cut frame time by 1.7–2.8x. Worst view (rooftop blended roof): 11.1 → 4.0 ms.
+- **Overlay text is drawn from a 64x32 font texture**, one quad per character, instead of one
+  quad per run of font pixels.
+  - Compact overlay: about 1.0–1.5 → 0.5 ms CPU per frame.
+  - Full overlay: about 4 → 2 ms.
+- Front-to-back chunk sorting is implemented but **off by default**: it had no measurable
+  effect on hardware.
+- Viewer 0.6.0.
+
+### Verified (task 10)
+- PS Vita 1000, two benchmark runs (logs `build/hwlog/log_task10_bench{1,2}.txt`); results in
+  TECHNICAL_NOTES.
+- Vita3K: benchmark runs to completion, rendering and overlay text look unchanged.

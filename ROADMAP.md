@@ -12,5 +12,5 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [x] 7. Vita: DXT textures (verified in Vita3K and on PS Vita 1000)
 - [x] 8. Displacements and WorldVertexTransition blend (verified in Vita3K and on PS Vita 1000)
 - [x] 9. Collision: AABB against brushes, gravity, slide, step-up (verified in Vita3K and on PS Vita 1000)
-- [ ] 10. Performance pass on hardware
+- [x] 10. Performance pass on hardware (on-device benchmark; worst view 11.1 -> 4.0 ms on PS Vita 1000)
 - [ ] 11. Later: skybox, static props, BSP lightmaps, overlays, larger regions

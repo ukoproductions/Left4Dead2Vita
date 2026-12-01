@@ -1,4 +1,4 @@
-// L4D2 Vita environment viewer: task 8, textured world with displacements and blended terrain.
+// L4D2 Vita environment viewer: textured world, displacements, collision and walking (task 10).
 //
 // Loads converted maps from ux0:data/l4d2vita/maps/*.vmap (validated with the shared reader),
 // uploads them to static GPU buffers, loads their .vtex textures (DXT blocks straight to the
@@ -23,6 +23,10 @@
 #include <string.h>
 #include <vitaGL.h>
 
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+
+#include "bench.h"
 #include "../platform/file.h"
 #include "../platform/input.h"
 #include "../platform/log.h"
@@ -44,7 +48,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.5.1 (milestone 9, clips optional)";
+constexpr const char* kVersion = "0.6.0 (task 10 perf pass)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -202,6 +206,7 @@ int main() {
     render::ShadeMode shade = render::ShadeMode::Textured;
     textures.set_filter(render::TexFilter::Bilinear);  // trilinear looked the same on hardware and cost more
     bool full_overlay = false;  // the full overlay costs ~4 ms/frame on hardware (task 5)
+    bool overlay_off = false;   // benchmark only
     bool vsync = true;
     plat::InputState in;
     plat::FrameStats stats;
@@ -209,6 +214,51 @@ int main() {
     uint64_t frames = 0;
     uint32_t last_report = 0;
     float cpu_ms = 0, move_ms = 0;
+
+    // Benchmark script (see bench.h): runs instead of interactive control when present.
+    bench::Script bs;
+    bool benching = false;
+    int b_view = 0, b_cfg = 0, b_frame = 0;
+    bench::Result b_res;
+    char bench_path[128];
+    snprintf(bench_path, sizeof bench_path, "%s/bench.txt", kDataDir);
+    {
+        plat::FileData bf;
+        if (plat::read_file(bench_path, &bf)) {
+            benching = bench::parse(reinterpret_cast<const char*>(bf.data), bf.size, &bs) > 0;
+            bf.release();
+            LOGI("bench: %d views x %d configs, %d warmup + %d measured frames each%s", bs.view_count, bs.config_count, bs.warmup,
+                 bs.measured, benching ? "" : " (nothing to run)");
+        }
+    }
+    auto bench_apply = [&]() {  // sets up the current (view, config) pair
+        const bench::View& v = bs.views[b_view];
+        if (strcmp(map.name, v.map) != 0 || !map.ok) {
+            int idx = -1;
+            for (int i = 0; i < maps.count; ++i)
+                if (strcmp(maps.names[i], v.map) == 0) idx = i;
+            if (idx < 0) LOGI("bench: map %s not found", v.map);
+            else { map_idx = idx; enter_map(maps.names[idx]); }
+        }
+        const bench::Config& c = bs.configs[b_cfg];
+        shade = static_cast<render::ShadeMode>(c.shade);
+        world.tweaks().split_alphatest = c.split_alphatest;
+        world.tweaks().front_to_back = c.front_to_back;
+        overlay_off = c.overlay == 0;
+        full_overlay = c.overlay == 2;
+        walk = false;
+        cam.pos = {v.pos[0], v.pos[1], v.pos[2]};
+        cam.yaw_deg = v.yaw;
+        cam.pitch_deg = v.pitch;
+        b_frame = 0;
+        b_res = bench::Result();
+    };
+    if (benching) {
+        vsync = false;
+        vglWaitVblankStart(GL_FALSE);
+        bench_apply();
+    }
+    float world_ms = 0, overlay_ms = 0;
 
     for (;;) {
         const uint64_t t = plat::now_us();
@@ -224,6 +274,29 @@ int main() {
         }
 
         plat::input_update(in);
+        if (benching) {
+            // dt_ms is the previous frame's duration; the first `warmup` frames are discarded.
+            if (b_frame > bs.warmup) b_res.add(dt_ms, cpu_ms, world_ms, overlay_ms);
+            if (++b_frame > bs.warmup + bs.measured) {
+                const bench::View& v = bs.views[b_view];
+                LOGI("bench | %-20s view %2d | %-10s | avg %6.2f ms  min %6.2f  max %6.2f | cpu %5.2f  world %5.2f  overlay %5.2f | %u chunks %u draws "
+                     "%u tris %u binds %u prog",
+                     v.map, b_view, bs.configs[b_cfg].name, b_res.avg(), b_res.min_ms, b_res.max_ms, b_res.avg_cpu(),
+                     b_res.avg_world(), b_res.avg_overlay(), ds.chunks_drawn, ds.draws, ds.triangles, ds.texture_binds, ds.program_switches);
+                if (++b_cfg == bs.config_count) { b_cfg = 0; ++b_view; }
+                if (b_view == bs.view_count) {
+                    char done[140];
+                    snprintf(done, sizeof done, "%s.done", bench_path);
+                    sceIoRemove(done);
+                    sceIoRename(bench_path, done);
+                    LOGI("bench finished; script renamed to %s", done);
+                    break;
+                }
+                bench_apply();
+            }
+            // Ignore the pads while benchmarking, except the START+SELECT exit chord.
+            if (!((in.held & SCE_CTRL_START) && (in.held & SCE_CTRL_SELECT))) in = plat::InputState();
+        }
         const bool start_select = (in.held & SCE_CTRL_START) && (in.held & SCE_CTRL_SELECT);
         if (start_select) {
             LOGI("exit requested (START+SELECT) after %llu frames", static_cast<unsigned long long>(frames));
@@ -296,37 +369,44 @@ int main() {
         glClearColor(0.42f, 0.47f, 0.55f, 1.f);  // overcast sky stand-in
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         const rmath::Mat4 vp = rmath::mul(proj, rcam::view_matrix(cam));
-        world.draw(vp, shade, textures, &ds);
+        const float eye[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
+        const uint64_t tw = plat::now_us();
+        world.draw(vp, eye, shade, textures, &ds);
+        world_ms = (plat::now_us() - tw) / 1000.f;
 
-        render::debug_begin(kScreenW, kScreenH);
-        using render::rgba;
-        const float s = 2, lh = 7 * s;
-        float y = 8;
-        render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS", stats.fps(),
-                            stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles);
-        y += lh;
-        const float hs = sqrtf(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
-        render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s %s]  %s%s%s %3.0f U/S", map.status,
-                            render::shade_mode_name(shade), render::tex_filter_name(textures.filter()), walk ? "WALK" : "FLY",
-                            walk ? (player.on_ground ? " GROUND" : " AIR") : "", walk && clips ? " CLIPS" : "", walk ? hs : 0.f);
-        y += lh;
-        if (full_overlay) {
-            render::debug_textf(8, y, s, rgba(220, 220, 220), "EYE %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
-                                cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg, vsync ? "ON" : "OFF");
+        const uint64_t to = plat::now_us();
+        if (!overlay_off) {
+            render::debug_begin(kScreenW, kScreenH);
+            using render::rgba;
+            const float s = 2, lh = 7 * s;
+            float y = 8;
+            render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS", stats.fps(),
+                                stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles);
             y += lh;
-            render::debug_textf(8, y, s, rgba(220, 220, 220), "COLLISION %u BRUSHES  LAST TRACE %u TESTS  MOVE %.3f MS",
-                                collision.brush_count(), collision.last_tests(), move_ms);
+            const float hs = sqrtf(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
+            render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s %s]  %s%s%s %3.0f U/S", map.status,
+                                render::shade_mode_name(shade), render::tex_filter_name(textures.filter()), walk ? "WALK" : "FLY",
+                                walk ? (player.on_ground ? " GROUND" : " AIR") : "", walk && clips ? " CLIPS" : "", walk ? hs : 0.f);
             y += lh;
-            render::debug_textf(8, y, s, rgba(220, 220, 220), "MAP %d/%d  BUILD %s", map_idx + 1, maps.count, kVersion);
-            y += lh;
-            render::debug_textf(8, y, s, rgba(220, 220, 220), "TEXTURES %u KB IN %.0f MS  FREE VRAM %u KB  BINDS %u", map.tex.bytes / 1024,
-                                map.tex.ms, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), ds.texture_binds);
-            y += lh;
-            render::debug_text(8, kScreenH - 2 * lh - 4, s, rgba(255, 220, 120),
-                               "LSTICK MOVE  RSTICK LOOK  X JUMP  L CLIPS  TRIANGLE WALK/FLY  O SPAWN  R/L UP/DOWN  SQUARE FAST\n"
-                               "DPAD L/R MAP  UP VSYNC  DOWN SHADE  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
+            if (full_overlay) {
+                render::debug_textf(8, y, s, rgba(220, 220, 220), "EYE %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
+                                    cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg, vsync ? "ON" : "OFF");
+                y += lh;
+                render::debug_textf(8, y, s, rgba(220, 220, 220), "COLLISION %u BRUSHES  LAST TRACE %u TESTS  MOVE %.3f MS",
+                                    collision.brush_count(), collision.last_tests(), move_ms);
+                y += lh;
+                render::debug_textf(8, y, s, rgba(220, 220, 220), "MAP %d/%d  BUILD %s", map_idx + 1, maps.count, kVersion);
+                y += lh;
+                render::debug_textf(8, y, s, rgba(220, 220, 220), "TEXTURES %u KB IN %.0f MS  FREE VRAM %u KB  BINDS %u", map.tex.bytes / 1024,
+                                    map.tex.ms, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), ds.texture_binds);
+                y += lh;
+                render::debug_text(8, kScreenH - 2 * lh - 4, s, rgba(255, 220, 120),
+                                   "LSTICK MOVE  RSTICK LOOK  X JUMP  L CLIPS  TRIANGLE WALK/FLY  O SPAWN  R/L UP/DOWN  SQUARE FAST\n"
+                                   "DPAD L/R MAP  UP VSYNC  DOWN SHADE  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
+            }
+            render::debug_end();
         }
-        render::debug_end();
+        overlay_ms = (plat::now_us() - to) / 1000.f;
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
 
         vglSwapBuffers(GL_FALSE);

@@ -46,7 +46,11 @@ void main(
 }
 )";
 
-const char* kFsBase = R"(
+// Task 10: fragment programs come in variants with and without `discard`. On the Vita's
+// PowerVR GPU a program that can discard is treated as punch-through for every draw that uses
+// it, which defeats hidden-surface removal; opaque surfaces must use a program without it.
+// "legacy" is the pre-task-10 program (discard behind a uniform), kept for A/B benchmarks.
+const char* kFsBaseLegacy = R"(
 float4 main(
     float4 vColor : COLOR,
     float2 vTex : TEXCOORD0,
@@ -55,6 +59,29 @@ float4 main(
 {
     float4 t = tex2D(uTex, vTex);
     if (uAlphaTest > 0.5 && t.a < 0.5) discard;
+    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
+}
+)";
+
+const char* kFsBase = R"(
+float4 main(
+    float4 vColor : COLOR,
+    float2 vTex : TEXCOORD0,
+    uniform sampler2D uTex) : COLOR
+{
+    float4 t = tex2D(uTex, vTex);
+    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
+}
+)";
+
+const char* kFsBaseAlpha = R"(
+float4 main(
+    float4 vColor : COLOR,
+    float2 vTex : TEXCOORD0,
+    uniform sampler2D uTex) : COLOR
+{
+    float4 t = tex2D(uTex, vTex);
+    if (t.a < 0.5) discard;
     return float4(t.rgb * vColor.rgb, t.a * vColor.a);
 }
 )";
@@ -82,7 +109,7 @@ void main(
 }
 )";
 
-const char* kFsBlend = R"(
+const char* kFsBlendLegacy = R"(
 float4 main(
     float4 vColor : COLOR,
     float2 vTex : TEXCOORD0,
@@ -95,6 +122,37 @@ float4 main(
     float4 t2 = tex2D(uTex2, vTex);
     t = lerp(t, t2, saturate(vBlend));
     if (uAlphaTest > 0.5 && t.a < 0.5) discard;
+    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
+}
+)";
+
+const char* kFsBlend = R"(
+float4 main(
+    float4 vColor : COLOR,
+    float2 vTex : TEXCOORD0,
+    float vBlend : TEXCOORD1,
+    uniform sampler2D uTex,
+    uniform sampler2D uTex2) : COLOR
+{
+    float4 t = tex2D(uTex, vTex);
+    float4 t2 = tex2D(uTex2, vTex);
+    t = lerp(t, t2, saturate(vBlend));
+    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
+}
+)";
+
+const char* kFsBlendAlpha = R"(
+float4 main(
+    float4 vColor : COLOR,
+    float2 vTex : TEXCOORD0,
+    float vBlend : TEXCOORD1,
+    uniform sampler2D uTex,
+    uniform sampler2D uTex2) : COLOR
+{
+    float4 t = tex2D(uTex, vTex);
+    float4 t2 = tex2D(uTex2, vTex);
+    t = lerp(t, t2, saturate(vBlend));
+    if (t.a < 0.5) discard;
     return float4(t.rgb * vColor.rgb, t.a * vColor.a);
 }
 )";
@@ -170,7 +228,10 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
 }
 
 bool WorldRenderer::init() {
-    return link(kVsBase, kFsBase, "base", base_) && link(kVsBlend, kFsBlend, "blend", blend_);
+    return link(kVsBase, kFsBase, "base", prog_[kBase]) && link(kVsBase, kFsBaseAlpha, "base alphatest", prog_[kBaseAlpha]) &&
+           link(kVsBlend, kFsBlend, "blend", prog_[kBlend]) && link(kVsBlend, kFsBlendAlpha, "blend alphatest", prog_[kBlendAlpha]) &&
+           link(kVsBase, kFsBaseLegacy, "legacy base", prog_[kLegacyBase]) &&
+           link(kVsBlend, kFsBlendLegacy, "legacy blend", prog_[kLegacyBlend]);
 }
 
 bool WorldRenderer::load(const vmapfmt::VmapView& v) {
@@ -187,6 +248,9 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
 
     chunk_count_ = h.chunks.count;
     chunks_ = static_cast<ChunkInfo*>(malloc(sizeof(ChunkInfo) * (chunk_count_ ? chunk_count_ : 1)));
+    visible_ = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * (chunk_count_ ? chunk_count_ : 1)));
+    visible_dist_ = static_cast<float*>(malloc(sizeof(float) * (chunk_count_ ? chunk_count_ : 1)));
+    visible_count_ = 0;
     for (uint32_t i = 0; i < chunk_count_; ++i) {
         const vmapfmt::Chunk& c = v.chunks[i];
         memcpy(chunks_[i].mn, c.bounds_min, sizeof c.bounds_min);
@@ -224,21 +288,23 @@ void WorldRenderer::unload() {
     if (ibo_) glDeleteBuffers(1, &ibo_);
     vbo_ = ibo_ = 0;
     free(chunks_); chunks_ = nullptr; chunk_count_ = 0;
+    free(visible_); visible_ = nullptr;
+    free(visible_dist_); visible_dist_ = nullptr;
+    visible_count_ = 0;
     free(draws_); draws_ = nullptr; draw_count_ = 0;
     free(mats_); mats_ = nullptr; material_count_ = 0;
 }
 
-void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const TextureCache& tex, bool translucent,
-                              DrawStats& s) {
+void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s) {
     unsigned bound = 0, bound2 = 0;
     const Program* cur = nullptr;
-    float alpha_test[2] = {-1.f, -1.f};  // cached uAlphaTest per program (base, blend)
+    float legacy_at[2] = {-1.f, -1.f};  // cached uAlphaTest for the legacy programs
     const bool textured = mode == ShadeMode::Textured;
     const float white[4] = {1, 1, 1, 1};
-    for (uint32_t c = 0; c < chunk_count_; ++c) {
+    const bool back_to_front = pass == Pass::Translucent;
+    for (uint32_t k = 0; k < visible_count_; ++k) {
+        const uint32_t c = visible_[back_to_front ? visible_count_ - 1 - k : k];
         const ChunkInfo& ch = chunks_[c];
-        if (rmath::aabb_outside(fr, ch.mn, ch.mx)) continue;
-        bool chunk_counted = false;
         bool pointers_set = false;
         float cc[4];
         if (mode == ShadeMode::Chunks) chunk_color(c, cc);
@@ -246,7 +312,13 @@ void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const Te
             const DrawInfo& dr = draws_[ch.first_draw + d];
             const MatInfo& m = mats_[dr.material];
             const bool is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
-            if (is_trans != translucent) continue;
+            const bool is_alpha = textured && !is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
+            switch (pass) {
+                case Pass::All: if (is_trans) continue; break;
+                case Pass::Opaque: if (is_trans || is_alpha) continue; break;
+                case Pass::AlphaTest: if (!is_alpha) continue; break;
+                case Pass::Translucent: if (!is_trans) continue; break;
+            }
             if (!pointers_set) {
                 // Chunk-relative 16-bit indices: point the attributes at the chunk's first vertex.
                 const uintptr_t base = ch.first_vertex * sizeof(vmapfmt::Vertex);
@@ -258,10 +330,12 @@ void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const Te
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, normal)));
                 pointers_set = true;
             }
-            if (!chunk_counted && !translucent) { ++s.chunks_drawn; chunk_counted = true; }
 
             const bool two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
-            const Program& p = two ? blend_ : base_;
+            int pi;
+            if (!tweaks_.split_alphatest) pi = two ? kLegacyBlend : kLegacyBase;
+            else pi = two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase);
+            const Program& p = prog_[pi];
             if (&p != cur) {
                 glUseProgram(p.id);
                 cur = &p;
@@ -273,7 +347,7 @@ void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const Te
                 bound = t;
                 ++s.texture_binds;
             }
-            if (two) {  // second layer on texture unit 1, only for the blend program
+            if (two) {  // second layer on texture unit 1, only for the blend programs
                 const unsigned t2 = tex.get(m.texture2);
                 if (t2 != bound2) {
                     glActiveTexture(GL_TEXTURE1);
@@ -283,11 +357,13 @@ void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const Te
                     ++s.texture_binds;
                 }
             }
-            const float at = (textured && (m.flags & vmapfmt::MAT_ALPHATEST)) ? 1.f : 0.f;
-            float& cached = alpha_test[two ? 1 : 0];
-            if (at != cached) {
-                glUniform1f(p.alpha_test, at);
-                cached = at;
+            if (!tweaks_.split_alphatest) {
+                const float at = is_alpha ? 1.f : 0.f;
+                float& cached = legacy_at[two ? 1 : 0];
+                if (at != cached) {
+                    glUniform1f(p.alpha_test, at);
+                    cached = at;
+                }
             }
             if (mode == ShadeMode::Chunks) glUniform4fv(p.color, 1, cc);
             else if (textured) glUniform4fv(p.color, 1, white);
@@ -300,11 +376,39 @@ void WorldRenderer::draw_pass(const rmath::Frustum& fr, ShadeMode mode, const Te
     }
 }
 
-void WorldRenderer::draw(const rmath::Mat4& vp, ShadeMode mode, const TextureCache& tex, DrawStats* st) {
+void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* st) {
     DrawStats s;
     s.chunks_total = chunk_count_;
     if (!vbo_) { if (st) *st = s; return; }
     const rmath::Frustum fr = rmath::frustum_from(vp);
+
+    // Visible chunks, optionally sorted front to back by the distance from the eye to the
+    // nearest point of each chunk's box (translucent draws walk the list backwards).
+    visible_count_ = 0;
+    for (uint32_t c = 0; c < chunk_count_; ++c) {
+        const ChunkInfo& ch = chunks_[c];
+        if (rmath::aabb_outside(fr, ch.mn, ch.mx)) continue;
+        float d2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float v = eye[a] < ch.mn[a] ? ch.mn[a] - eye[a] : (eye[a] > ch.mx[a] ? eye[a] - ch.mx[a] : 0.f);
+            d2 += v * v;
+        }
+        visible_dist_[visible_count_] = d2;
+        visible_[visible_count_++] = c;
+    }
+    if (tweaks_.front_to_back)
+        for (uint32_t i = 1; i < visible_count_; ++i) {  // insertion sort: tens of chunks
+            const uint32_t c = visible_[i];
+            const float d = visible_dist_[i];
+            uint32_t j = i;
+            for (; j > 0 && visible_dist_[j - 1] > d; --j) {
+                visible_[j] = visible_[j - 1];
+                visible_dist_[j] = visible_dist_[j - 1];
+            }
+            visible_[j] = c;
+            visible_dist_[j] = d;
+        }
+    s.chunks_drawn = visible_count_;
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -316,7 +420,8 @@ void WorldRenderer::draw(const rmath::Mat4& vp, ShadeMode mode, const TextureCac
 
     // Per-frame uniforms for both programs.
     const rmath::Vec3 light = rmath::normalize({0.35f, 0.55f, 0.75f});
-    for (const Program* p : {&base_, &blend_}) {
+    for (const Program& pr : prog_) {
+        const Program* p = &pr;
         glUseProgram(p->id);
         glUniformMatrix4fv(p->mvp, 1, GL_FALSE, vp.m);
         glUniform3f(p->light, light.x, light.y, light.z);
@@ -331,12 +436,18 @@ void WorldRenderer::draw(const rmath::Mat4& vp, ShadeMode mode, const TextureCac
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
 
-    draw_pass(fr, mode, tex, false, s);
+    if (tweaks_.split_alphatest) {
+        // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
+        draw_pass(Pass::Opaque, mode, tex, s);
+        draw_pass(Pass::AlphaTest, mode, tex, s);
+    } else {
+        draw_pass(Pass::All, mode, tex, s);
+    }
     if (any_translucent_) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
-        draw_pass(fr, mode, tex, true, s);
+        draw_pass(Pass::Translucent, mode, tex, s);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
     }

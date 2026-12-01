@@ -1,6 +1,6 @@
 // Draws a loaded .vmap: one static VBO (all vertices) + one static IBO (all indices),
 // chunk-level frustum culling, one glDrawElements per material draw.
-// Pass 1: opaque + alpha-tested materials (depth write on). Pass 2: translucent materials
+// Passes: opaque, then alpha-tested (separate discard programs), then translucent materials
 // (alpha blend, depth write off), drawn after all opaque geometry.
 #pragma once
 
@@ -27,6 +27,14 @@ struct DrawStats {
     uint32_t draws = 0, triangles = 0, texture_binds = 0, program_switches = 0;
 };
 
+// Renderer options, switchable at runtime so the on-device benchmark can A/B them.
+struct RenderTweaks {
+    bool split_alphatest = true;  // discard only in alpha-tested programs, drawn after opaque
+    // Sort visible chunks by distance from the eye. Measured on PS Vita 1000 (task 10): no
+    // effect on opaque geometry (the GPU removes hidden surfaces itself), so off by default.
+    bool front_to_back = false;
+};
+
 class WorldRenderer {
 public:
     // Compiles the shaders (runtime, via vitaGL/libshacccg). Returns false and logs on error.
@@ -36,7 +44,9 @@ public:
     void unload();
     bool loaded() const { return vbo_ != 0; }
 
-    void draw(const rmath::Mat4& view_proj, ShadeMode mode, const TextureCache& tex, DrawStats* stats);
+    void draw(const rmath::Mat4& view_proj, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* stats);
+
+    RenderTweaks& tweaks() { return tweaks_; }
 
 private:
     struct ChunkInfo {
@@ -58,10 +68,17 @@ private:
         int mvp = -1, color = -1, mode = -1, light = -1, tex = -1, tex2 = -1, alpha_test = -1;
     };
 
-    bool link(const char* vs, const char* fs, const char* name, Program& p);
-    void draw_pass(const rmath::Frustum& fr, ShadeMode mode, const TextureCache& tex, bool translucent, DrawStats& s);
+    enum class Pass { All, Opaque, AlphaTest, Translucent };
+    enum { kBase, kBaseAlpha, kBlend, kBlendAlpha, kLegacyBase, kLegacyBlend, kProgramCount };
 
-    Program base_, blend_;
+    bool link(const char* vs, const char* fs, const char* name, Program& p);
+    void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s);
+
+    Program prog_[kProgramCount];
+    RenderTweaks tweaks_;
+    uint32_t* visible_ = nullptr;  // visible chunk indices this frame (sorted if front_to_back)
+    float* visible_dist_ = nullptr;
+    uint32_t visible_count_ = 0;
     unsigned vbo_ = 0, ibo_ = 0;
     ChunkInfo* chunks_ = nullptr;
     uint32_t chunk_count_ = 0;
