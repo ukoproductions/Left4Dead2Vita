@@ -324,7 +324,8 @@ TEST(region_a_vmap_vtex_roundtrip) {
     CHECK_EQ(v.header->indices.count, uint32_t(1904 * 3));  // 1532 brush tris - 12 flat bases + 384 displacement tris
     CHECK_EQ(v.header->materials.count, uint32_t(27));
     CHECK_EQ(v.header->textures.count, uint32_t(27));
-    CHECK_EQ(v.header->coll_brushes.count, uint32_t(169));
+    // VMF collision path (no BSP passed): 169 brushes + 384 displacement-triangle prisms.
+    CHECK_EQ(v.header->coll_brushes.count, uint32_t(169 + 384));
     CHECK_EQ(vs.spawn_source, std::string("info_survivor_position"));
     // Every material with a resolved base texture references it.
     for (uint32_t i = 0; i < v.header->materials.count; ++i) CHECK(v.materials[i].texture != vmapfmt::kNone);

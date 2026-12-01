@@ -25,6 +25,7 @@ add_library(l4d2conv_core STATIC
   src/vmf_stats.cpp
   src/geom.cpp
   src/disp.cpp
+  src/bsp.cpp
   src/mesh.cpp
   src/preview.cpp
   src/vpk.cpp
@@ -89,6 +90,17 @@ if(L4D2CONV_TESTS)
   target_include_directories(render_math_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/render)
   target_compile_options(render_math_test PRIVATE -Wall -Wextra)
   add_test(NAME render_math_test COMMAND render_math_test)
+
+  # Collision + movement (source/game) on worlds built through the converter.
+  add_executable(movement_test ${TEST_DIR}/movement_test.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
+  target_include_directories(movement_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(movement_test PRIVATE l4d2conv_core)
+  target_compile_options(movement_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(movement_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
+    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
+  add_test(NAME movement_test COMMAND movement_test)
+  set_tests_properties(movement_test PROPERTIES TIMEOUT 300)
 
   # The shared runtime-format headers must also compile for the Vita (same layout asserts).
   find_program(VITA_CXX arm-vita-eabi-g++ HINTS "$ENV{VITASDK}/bin" "$ENV{HOME}/vitasdk/bin")

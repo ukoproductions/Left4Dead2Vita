@@ -153,3 +153,55 @@
 
 ### Removed
 - Stray empty directories `git/`, `init/`, `mkdir/`.
+
+## 2026-12-01
+
+### Added (task 9: collision and walking)
+- `tools/l4d2conv/src/bsp.{h,cpp}`: reader for L4D2 BSP v21 (planes, brushes, brush sides with
+  bevel flags, models, nodes, leaves, leaf brushes, texinfo/texdata, entities). Struct sizes are
+  checked against lump lengths and cross-references are validated. World brushes are collected
+  from model 0's node tree.
+- `.vmap` **v3**: collision contents use Source `CONTENTS_*` values, `MASK_PLAYERSOLID` is
+  defined, and collision planes include bevels. v2 files are rejected.
+- Collision source: the compiled map's brushes (with vbsp's bevel planes) when the matching
+  `maps/<name>.bsp` is found through the game mounts; otherwise the old VMF heuristic.
+  `vmfconv --bsp PATH` / `--no-bsp`.
+- Displacement collision: each triangle becomes a 4-unit-thick prism (top, bottom, 3 edges,
+  6 axial bevels). Displacements flagged "no hull collision" are skipped.
+- `geom::build_convex` (plane list -> convex polygons), now shared by `build_brush`.
+- `source/game/collision.{h,cpp}`: box sweep against brushes (plane expansion, 1/32-unit
+  epsilon) with a uniform-grid broadphase.
+- `source/game/movement.{h,cpp}`: Source-style walking (friction, acceleration, air control,
+  gravity 800, jump, 18-unit stair step, 0.7 walkable slope, 32x32x71 hull, 64-unit eye).
+- Viewer 0.5.0: walk mode (default) and fly mode.
+  - Walk/fly: TRIANGLE switches mode, CROSS jumps.
+  - Display: SELECT (tap) switches overlays, START (tap) changes filtering, D-pad DOWN changes shading.
+  - Falling below the region respawns.
+  - The overlay shows the mode, ground/air state and speed.
+- Tests: `movement_test` (synthetic stairs, wall, block and playerclip, plus real-map landing and
+  walking on c1m1 and the c2m1 terrain); collision counts updated in `vmap_test` and
+  `vmf_realdata_test`.
+
+### Verified (task 9)
+- Host: all 11 ctest targets pass.
+- Vita3K, c1m1_rooftop:
+  - Lands on the roof at feet z 2848 (eye 2912) and walks.
+  - Is stopped by the wall ahead.
+  - Movement update costs about 0.03 ms per frame.
+- PS Vita 1000 (0.5.0), log `build/hwlog/log_task9.txt`:
+  - Walked on all three maps; landing, slopes, jumping and respawn after falling off the rooftop
+    all worked.
+  - Movement update: 0.01–0.20 ms per frame.
+  - Collision grid build: 0.14–4.1 ms per map.
+
+### Fixed (task 9)
+- **Invisible walls on hardware** (highway at y ≈ 7168; across the c1m4 saferoom at x ≈ −1858).
+  These are the map's own PLAYERCLIP brushes, which back props or bound the play area. The viewer
+  (0.5.1) now ignores player clips by default; L toggles them in walk mode.
+  - Regression test: `highway_player_clip_blocks_only_with_clip_mask`.
+- **Verified on PS Vita 1000 (0.5.1)**, log `build/hwlog/log_task9b.txt`:
+  - The user walked freely over the highway's sloped and dipped terrain.
+  - The saferoom's far half was reached (x −1648).
+  - L toggled clips on all three maps.
+  - Walking stayed at 59.9 FPS with vsync on.
+  - Movement update: 0.016–0.157 ms per frame.

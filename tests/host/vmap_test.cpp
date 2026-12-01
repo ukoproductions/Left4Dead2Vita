@@ -150,9 +150,11 @@ TEST(fixture_collision_and_spawn) {
     CHECK(parse_vmap(a.data(), b.bytes.size(), &v, nullptr));
     const VmapHeader& h = *v.header;
     // cube + displacement brush; the unbounded func_detail is rejected.
-    CHECK_EQ(h.coll_brushes.count, uint32_t(2));
+    // cube + displacement brush + 32 displacement-triangle prisms (milestone 9)
+    CHECK_EQ(h.coll_brushes.count, uint32_t(2 + 32));
+    CHECK_EQ(b.stats.coll_disp_tris, size_t(32));
     CHECK_EQ(b.stats.coll_skipped, size_t(1));
-    CHECK_EQ(h.coll_planes.count, uint32_t(12));
+    CHECK_EQ(h.coll_planes.count, uint32_t(12 + 32 * 11));  // prism: top, bottom, 3 edges, 6 axial bevels
     const CollisionBrush& cube = v.coll_brushes[0];
     CHECK_EQ(cube.contents, uint32_t(CONTENTS_SOLID));
     CHECK_NEAR(cube.bounds_max[2], 128.0f, 1e-4f);

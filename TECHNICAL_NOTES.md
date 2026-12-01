@@ -242,3 +242,29 @@ Raw logs are in `build/hwlog/log_task8*.txt`. Vsync on: 59.9 fps locked througho
 - The log is `K:\Emulators\vita 3k\vita3k.log` (log-level 0 = trace). The on-disk file lags behind
   the in-app log panel.
 - Default keyboard mapping: START is Enter.
+
+## Collision and movement (task 9)
+
+- **Data source:** the compiled BSP, not the VMF. vbsp adds bevel planes, which keep the box
+  sweep from snagging on brush edges, and the BSP stores the final contents (playerclip etc.).
+  - Our local BSPs match Tsuey's manifest (MD5).
+  - Every world brush has its 6 axial planes, so brush AABBs come from those. Polygonizing BSP
+    brushes is not needed and fails on some near-duplicate float planes.
+- **Contents kept:**
+  - SOLID, WINDOW, GRATE, WATER, MOVEABLE, PLAYERCLIP, MONSTERCLIP and LADDER.
+  - The player uses `MASK_PLAYERSOLID` = SOLID|WINDOW|GRATE|PLAYERCLIP|MOVEABLE.
+- **Trace:**
+  - Each plane is pushed out by the box support (corner furthest against the normal), and the
+    origin segment is then clipped. This is the classic Quake/Source method.
+  - The epsilon is 1/32 unit.
+  - The broadphase is a 256-unit uniform grid (CSR arrays) with per-brush stamps, so no brush is
+    tested twice per trace.
+- **Movement:** Source-like.
+  - Ground and air acceleration, then a slide move (4 bumps, crease handling).
+  - Stair stepping: compare a plain move against up 18 / move / down, and keep whichever goes
+    further.
+  - Gravity is applied half before and half after the air move.
+- **Cost:** movement takes 0.016–0.157 ms per frame on PS Vita 1000 (logged as `move` in the perf
+  line). The collision grid builds in 0.15–4.4 ms per map.
+- **Player clips** (`CONTENTS_PLAYERCLIP`) are left out of the walk mask by default (L toggles them). They
+  bound the play area and back props, and we draw no props, so they look like invisible walls.

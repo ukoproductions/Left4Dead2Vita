@@ -1,0 +1,62 @@
+// Box-sweep collision against the convex brushes of a .vmap (Source CONTENTS_* bits, planes
+// including bevels). Platform-independent: used by the Vita viewer and the host tests.
+//
+// Method (as in the Quake/Source "trace through brush" family): for an axis-aligned box
+// [mins, maxs] around the moving origin, each brush plane is pushed out by the box's support
+// distance, then the swept origin segment is clipped against the brush's half-spaces.
+// Bevel planes in the data make box corners stop correctly at brush edges.
+#pragma once
+
+#include <stdint.h>
+
+#include <vector>
+
+#include "vmap_reader.h"
+
+namespace coll {
+
+struct Trace {
+    float fraction = 1.f;       // 0..1 of the way from start to end
+    float end[3] = {0, 0, 0};   // start + fraction * (end - start)
+    float normal[3] = {0, 0, 0};  // plane hit (valid if fraction < 1)
+    uint32_t contents = 0;      // contents of the brush hit
+    int brush = -1;
+    bool start_solid = false;   // started inside a brush
+    bool all_solid = false;     // never left it
+};
+
+class World {
+public:
+    // Keeps pointers into the view; the .vmap buffer must outlive the World.
+    void init(const vmapfmt::VmapView& v, float cell_size = 256.f);
+    void clear();
+
+    // Sweep a box (mins/maxs relative to the origin) from start to end, against brushes with
+    // (contents & mask) != 0. mins = maxs = 0 gives a point/ray trace.
+    void trace(const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
+               Trace* tr) const;
+
+    uint32_t brush_count() const { return brush_count_; }
+    // Number of brush tests done by the last trace (broadphase effectiveness, for stats).
+    uint32_t last_tests() const { return last_tests_; }
+
+private:
+    void trace_brush(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3],
+                     Trace* tr) const;
+
+    const vmapfmt::CollisionBrush* brushes_ = nullptr;
+    const vmapfmt::Plane* planes_ = nullptr;
+    uint32_t brush_count_ = 0;
+
+    // Uniform grid over brush AABBs: cell -> list of brush indices.
+    float cell_ = 256.f;
+    float origin_[3] = {0, 0, 0};
+    int dims_[3] = {0, 0, 0};
+    std::vector<uint32_t> cell_start_;  // size cells + 1
+    std::vector<uint32_t> cell_items_;
+    mutable std::vector<uint32_t> stamp_;  // per brush: last trace id that tested it
+    mutable uint32_t trace_id_ = 0;
+    mutable uint32_t last_tests_ = 0;
+};
+
+}  // namespace coll

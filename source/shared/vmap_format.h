@@ -20,8 +20,11 @@ namespace vmapfmt {
 // ---------------------------------------------------------------------------------------
 constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // v2 (task 8): Vertex::normal[3] carries the WorldVertexTransition blend factor; displacement
-// vertices have smooth normals. v1 files are rejected (reconvert with vmfconv).
-constexpr uint32_t kVmapVersion  = 2;
+// vertices have smooth normals.
+// v3 (milestone 9): CollisionBrush::contents holds Source CONTENTS_* bits (exact, from the
+// compiled BSP when available) and brushes include vbsp's bevel planes.
+// Older files are rejected (reconvert with vmfconv).
+constexpr uint32_t kVmapVersion  = 3;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 
@@ -95,10 +98,20 @@ struct TextureRef {
     uint16_t full_height;
 };
 
+// Source engine CONTENTS_* values (public/bspflags.h), stored unchanged.
 enum ContentsFlags : uint32_t {
-    CONTENTS_SOLID      = 1u << 0,  // blocks everything
-    CONTENTS_PLAYERCLIP = 1u << 1,  // blocks players only
+    CONTENTS_SOLID       = 0x1,
+    CONTENTS_WINDOW      = 0x2,
+    CONTENTS_GRATE       = 0x8,
+    CONTENTS_WATER       = 0x20,
+    CONTENTS_MOVEABLE    = 0x4000,
+    CONTENTS_PLAYERCLIP  = 0x10000,
+    CONTENTS_MONSTERCLIP = 0x20000,
+    CONTENTS_DETAIL      = 0x8000000,
+    CONTENTS_LADDER      = 0x20000000,
 };
+// What blocks a player (Source MASK_PLAYERSOLID without the runtime-only MONSTER bit).
+constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_PLAYERCLIP | CONTENTS_MOVEABLE;
 
 struct CollisionBrush {
     float    bounds_min[3];
@@ -111,6 +124,8 @@ struct CollisionBrush {
 struct Plane {
     float n[3];  // unit outward normal
     float d;     // dot(n, p) == d on the plane; inside the brush: dot(n, p) - d <= 0
+    // Collision brushes include bevel planes (axial and edge planes added by vbsp so that
+    // box-shaped traces stop at the right place); they never form visible faces.
 };
 
 // ---------------------------------------------------------------------------------------

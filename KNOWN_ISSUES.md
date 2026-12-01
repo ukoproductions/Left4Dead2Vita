@@ -90,3 +90,20 @@
   down at the rooftop's blended roof, which is still inside 16.7 ms.
 - **Displacements are lit by the same fake directional term as brushes** (smooth normals); no
   lightmaps yet.
+- **Visible shading seam between neighbouring terrain displacements** (seen on PS Vita in
+  c2m1_highway_start, from above; slight). Probable cause: each displacement computes its own
+  smooth normals, so shared edge vertices get different normals. Possible fix: average normals
+  of coincident edge vertices across displacements, with an angle limit.
+- **Collision is approximate:**
+  - Movement values are typical Source defaults, not L4D2's exact cvars.
+  - No ladders, water movement, crouching or moving brush entities.
+  - Displacement collision is a 4-unit-thick shell per triangle, so a very fast fall could in
+    principle pass through it (not seen so far).
+  - Regions are cut from whole maps, so walking past the region edge can fall out of the world.
+    The player respawns once 1024 units below the region.
+- **Player-clip brushes are ignored by default in walk mode** (L toggles them). They are the
+  map's own invisible walls, for example `tools/toolsclip` on the c2m1 highway at y 7152 and a
+  clip across the c1m4 saferoom at x −1858 that backs a prop. With clips off you can walk out of
+  bounds, and props still have no collision.
+- **Maps without a matching BSP** fall back to the VMF contents heuristic and have no bevel
+  planes. Box corners can then snag slightly on brush edges.

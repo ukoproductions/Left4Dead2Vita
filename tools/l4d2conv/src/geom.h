@@ -75,6 +75,9 @@ struct BuildOptions {
 };
 
 BrushPolys build_brush(const vmf::Solid& s, const BuildOptions& opt = {});
+// Same, from explicit outward planes (e.g. compiled BSP brushes). Face::side_index indexes
+// `planes`.
+BrushPolys build_convex(const std::vector<Plane>& planes, const BuildOptions& opt = {});
 
 // Signed volume via the divergence theorem; positive for outward-facing windings.
 double brush_volume(const BrushPolys& b);

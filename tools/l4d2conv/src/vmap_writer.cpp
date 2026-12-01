@@ -7,6 +7,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "disp.h"
 #include "geom.h"
 #include "vmap_format.h"
 
@@ -88,7 +89,7 @@ uint32_t brush_contents(const vmf::Solid& s) {
     }
     if (all_nonsolid) return 0;
     if (all_playerclip) return CONTENTS_PLAYERCLIP;
-    return CONTENTS_SOLID;
+    return CONTENTS_SOLID;  // (toolsclip brushes are PLAYERCLIP|MONSTERCLIP in the BSP; the VMF path can't tell)
 }
 
 bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_bytes, Stats* stats, std::string* err) {
@@ -237,10 +238,55 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         }
     }
 
-    // ---- collision ------------------------------------------------------------------
+    // ---- collision ----------------------------------------------------------------
     std::vector<CollisionBrush> cbrushes;
     std::vector<Plane> cplanes;
-    if (opt.collision && in.map) {
+    auto push_brush = [&](const vmf::Bounds& bb, uint32_t contents, const std::vector<Plane>& planes) {
+        CollisionBrush b{};
+        b.bounds_min[0] = static_cast<float>(bb.lo.x); b.bounds_min[1] = static_cast<float>(bb.lo.y); b.bounds_min[2] = static_cast<float>(bb.lo.z);
+        b.bounds_max[0] = static_cast<float>(bb.hi.x); b.bounds_max[1] = static_cast<float>(bb.hi.y); b.bounds_max[2] = static_cast<float>(bb.hi.z);
+        b.first_plane = static_cast<uint32_t>(cplanes.size());
+        cplanes.insert(cplanes.end(), planes.begin(), planes.end());
+        b.plane_count = static_cast<uint32_t>(planes.size());
+        b.contents = contents;
+        cbrushes.push_back(b);
+    };
+    if (opt.collision && in.bsp) {
+        // Exact compiled brushes of the world model (includes merged func_detail and all clip
+        // brushes), with vbsp's bevel planes. Every L4D2 world brush carries its 6 axial planes
+        // (checked on Dead Center + c2m1), so the AABB comes straight from them.
+        st.coll_source = "bsp";
+        const bsp::Map& bm = *in.bsp;
+        for (int bi : bm.world_brushes()) {
+            const bsp::Brush& br = bm.brushes[static_cast<size_t>(bi)];
+            const uint32_t contents = br.contents & kCollisionContents;
+            if (!contents) { ++st.coll_skipped; continue; }
+            vmf::Bounds bb;
+            bb.lo = {-1e30, -1e30, -1e30};
+            bb.hi = {1e30, 1e30, 1e30};
+            int axial = 0;
+            size_t bevels = 0;
+            std::vector<Plane> planes;
+            for (int k = 0; k < br.num_sides; ++k) {
+                const bsp::BrushSide& sd = bm.sides[static_cast<size_t>(br.first_side + k)];
+                const bsp::Plane& p = bm.planes[sd.plane];
+                planes.push_back({{static_cast<float>(p.n.x), static_cast<float>(p.n.y), static_cast<float>(p.n.z)}, p.d});
+                if (sd.bevel) ++bevels;
+                if (p.n.x == 1) { bb.hi.x = p.d; ++axial; } else if (p.n.x == -1) { bb.lo.x = -p.d; ++axial; }
+                if (p.n.y == 1) { bb.hi.y = p.d; ++axial; } else if (p.n.y == -1) { bb.lo.y = -p.d; ++axial; }
+                if (p.n.z == 1) { bb.hi.z = p.d; ++axial; } else if (p.n.z == -1) { bb.lo.z = -p.d; ++axial; }
+            }
+            if (axial < 6 || bb.lo.x > bb.hi.x || bb.lo.y > bb.hi.y || bb.lo.z > bb.hi.z) { ++st.coll_skipped; continue; }
+            if (in.bbox) {  // keep brushes that overlap the region (floors spanning its edge stay)
+                const vmf::Bounds& r = *in.bbox;
+                if (bb.hi.x < r.lo.x || bb.lo.x > r.hi.x || bb.hi.y < r.lo.y || bb.lo.y > r.hi.y || bb.hi.z < r.lo.z || bb.lo.z > r.hi.z) continue;
+            }
+            push_brush(bb, contents, planes);
+            st.coll_bevel_planes += bevels;
+        }
+    } else if (opt.collision && in.map) {
+        // Fallback: VMF brushes with contents guessed from materials, no bevel planes.
+        st.coll_source = "vmf";
         auto add = [&](const vmf::Solid& s, bool entity_is_solid) {
             if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) return;
             uint32_t contents = brush_contents(s);
@@ -248,24 +294,72 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             if (!contents) { ++st.coll_skipped; return; }
             geom::BrushPolys bp = geom::build_brush(s);
             if (!bp.ok) { ++st.coll_skipped; return; }
-            CollisionBrush b{};
             vmf::Bounds bb;
             for (const geom::Face& f : bp.faces) for (const vmf::Vec3& v : f.verts) bb.add(v);
-            b.bounds_min[0] = static_cast<float>(bb.lo.x); b.bounds_min[1] = static_cast<float>(bb.lo.y); b.bounds_min[2] = static_cast<float>(bb.lo.z);
-            b.bounds_max[0] = static_cast<float>(bb.hi.x); b.bounds_max[1] = static_cast<float>(bb.hi.y); b.bounds_max[2] = static_cast<float>(bb.hi.z);
-            b.first_plane = static_cast<uint32_t>(cplanes.size());
+            std::vector<Plane> planes;
             for (const geom::Face& f : bp.faces)
-                cplanes.push_back({{static_cast<float>(f.plane.n.x), static_cast<float>(f.plane.n.y), static_cast<float>(f.plane.n.z)},
-                                   static_cast<float>(f.plane.d)});
-            b.plane_count = static_cast<uint32_t>(cplanes.size()) - b.first_plane;
-            b.contents = contents;
-            cbrushes.push_back(b);
+                planes.push_back({{static_cast<float>(f.plane.n.x), static_cast<float>(f.plane.n.y), static_cast<float>(f.plane.n.z)},
+                                  static_cast<float>(f.plane.d)});
+            push_brush(bb, contents, planes);
         };
         for (const vmf::Solid& s : in.map->world_solids) add(s, true);
         if (opt.include_entities)
             for (const vmf::Entity& e : in.map->entities)
                 if (vmf::is_static_brush_class(e.classname))
                     for (const vmf::Solid& s : e.solids) add(s, !kv::iequals(e.classname, "func_illusionary"));
+    }
+
+    // Displacements collide as their triangles (Source does the same: displacement collision is
+    // not part of the brush lump). Each triangle becomes a thin convex prism so the same box
+    // trace handles it: surface plane, back plane kDispThickness below, three edge planes and
+    // the prism's six axial bevel planes. Hammer's "no hull collision" flag (0x4) is honoured.
+    if (opt.collision && opt.disp_collision && in.map) {
+        constexpr double kDispThickness = 4.0;
+        auto add_disp = [&](const vmf::Solid& s) {
+            if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) return;
+            bool any = false;
+            for (const vmf::Side& sd : s.sides) any = any || sd.disp.has_value();
+            if (!any) return;
+            geom::BrushPolys bp = geom::build_brush(s);
+            if (!bp.ok) return;
+            for (const geom::Face& gf : bp.faces) {
+                const vmf::Side& sd = s.sides[static_cast<size_t>(gf.side_index)];
+                if (!sd.disp) continue;
+                if (sd.disp->flags & 0x4) { ++st.coll_disp_skipped; continue; }  // no hull collision
+                disp::DispMesh dm;
+                if (!disp::build(sd, gf, dm, nullptr)) continue;
+                for (size_t t = 0; t + 2 < dm.tris.size(); t += 3) {
+                    const vmf::Vec3 a = dm.pos[dm.tris[t]], b = dm.pos[dm.tris[t + 1]], c = dm.pos[dm.tris[t + 2]];
+                    vmf::Vec3 n = geom::cross(b - a, c - a);
+                    if (geom::length(n) < 1e-6) continue;
+                    n = geom::normalize(n);
+                    std::vector<vmf::Vec3> pts = {a, b, c, a - n * kDispThickness, b - n * kDispThickness, c - n * kDispThickness};
+                    std::vector<Plane> planes;
+                    auto add_plane = [&](const vmf::Vec3& pn, const vmf::Vec3& on) {
+                        planes.push_back({{static_cast<float>(pn.x), static_cast<float>(pn.y), static_cast<float>(pn.z)},
+                                          static_cast<float>(geom::dot(pn, on))});
+                    };
+                    add_plane(n, a);
+                    add_plane(n * -1.0, a - n * kDispThickness);
+                    const vmf::Vec3 tri[3] = {a, b, c};
+                    for (int e = 0; e < 3; ++e) {  // edge planes, facing out of the triangle (CCW)
+                        const vmf::Vec3 en = geom::normalize(geom::cross(tri[(e + 1) % 3] - tri[e], n));
+                        add_plane(en, tri[e]);
+                    }
+                    vmf::Bounds bb;
+                    for (const vmf::Vec3& p : pts) bb.add(p);
+                    add_plane({1, 0, 0}, bb.hi); add_plane({-1, 0, 0}, bb.lo);
+                    add_plane({0, 1, 0}, bb.hi); add_plane({0, -1, 0}, bb.lo);
+                    add_plane({0, 0, 1}, bb.hi); add_plane({0, 0, -1}, bb.lo);
+                    push_brush(bb, CONTENTS_SOLID, planes);
+                    ++st.coll_disp_tris;
+                }
+            }
+        };
+        for (const vmf::Solid& s : in.map->world_solids) add_disp(s);
+        for (const vmf::Entity& e : in.map->entities)
+            if (vmf::is_static_brush_class(e.classname))
+                for (const vmf::Solid& s : e.solids) add_disp(s);
     }
 
     // ---- spawn --------------------------------------------------------------------

@@ -2,7 +2,11 @@
 //
 //   vmfconv <in.vmf> [--bbox x0,y0,z0,x1,y1,z1] [--name NAME] [-o OUTDIR]
 //           [--game-dir DIR] [--mod left4dead2] [--tex-max N] [--chunk N]
-//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision]
+//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision] [--bsp PATH | --no-bsp]
+//
+// Collision comes from the compiled map (<search path>/maps/<vmf base name>.bsp, found through
+// gameinfo.txt) when available: exact contents flags and vbsp bevel planes. Otherwise it falls
+// back to the VMF brushes with contents guessed from materials.
 //
 // Writes OUTDIR/maps/NAME.vmap and OUTDIR/textures/<texture>.vtex
 // (default OUTDIR: <repo>/assets/converted, which is git-ignored).
@@ -17,6 +21,7 @@
 #include <vector>
 
 #include "assets.h"
+#include "bsp.h"
 #include "gamefs.h"
 #include "mesh.h"
 #include "vmap_reader.h"
@@ -46,7 +51,9 @@ void usage() {
                  "  --chunk N                 render chunk size in Source units (default 512)\n"
                  "  --spawn x,y,z,yaw         camera start (eye position); default: survivor spawn in region\n"
                  "  --no-textures             skip game assets (flat colours, 512x512 UV space)\n"
-                 "  --no-collision            omit collision brushes\n");
+                 "  --no-collision            omit collision brushes\n"
+                 "  --bsp PATH                compiled map for collision (default: found via the game dir)\n"
+                 "  --no-bsp                  use VMF brushes for collision (contents guessed)\n");
 }
 
 bool parse_list(const std::string& s, std::vector<double>& v) {
@@ -77,6 +84,8 @@ int main(int argc, char** argv) {
     vmapw::Input vin;
     int tex_max = 512;
     bool textures = true;
+    bool use_bsp = true;
+    std::string bsp_path;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -102,6 +111,8 @@ int main(int argc, char** argv) {
             vin.spawn = vmapw::Spawn{{v[0], v[1], v[2]}, v[3]};
         } else if (a == "--no-textures") textures = false;
         else if (a == "--no-collision") vopt.collision = false;
+        else if (a == "--bsp") bsp_path = next();
+        else if (a == "--no-bsp") use_bsp = false;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 1; }
         else if (in.empty()) in = a;
@@ -131,12 +142,42 @@ int main(int argc, char** argv) {
     std::printf("input           %s -> %s\n", in.c_str(), name.c_str());
     std::printf("brushes         %zu (%zu invalid, skipped), %zu render faces\n", bst.brushes, bst.brushes_failed, bst.faces);
 
+    // Base map name of the VMF: "c1m1_hotel_d.vmf" -> "c1m1_hotel".
+    std::string base = fs::path(in).filename().string();
+    for (const char* suf : {"_d.vmf", ".vmf"}) {
+        const std::string s(suf);
+        if (base.size() > s.size() && base.compare(base.size() - s.size(), s.size(), s) == 0) { base.resize(base.size() - s.size()); break; }
+    }
+    gamefs::GameFS gfs;
+    bool gfs_ok = false;
+    std::string gfs_err;
+    if (!game_dir.empty()) gfs_ok = gfs.mount_gameinfo(game_dir, mod, &gfs_err);
+    bsp::Map bmap;
+    bool have_bsp = false;
+    if (use_bsp && vopt.collision) {
+        if (bsp_path.empty() && gfs_ok)
+            for (const auto& mi : gfs.mounts()) {
+                const fs::path p = fs::path(mi.dir) / "maps" / (base + ".bsp");
+                std::error_code ec;
+                if (fs::is_regular_file(p, ec)) { bsp_path = p.string(); break; }
+            }
+        if (!bsp_path.empty()) {
+            try {
+                bmap = bsp::load(bsp_path);
+                have_bsp = true;
+                std::printf("compiled map    %s (revision %d)\n", bsp_path.c_str(), bmap.map_revision);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "bsp: %s (falling back to VMF collision)\n", e.what());
+            }
+        } else {
+            std::printf("compiled map    %s.bsp not found; VMF collision fallback\n", base.c_str());
+        }
+    }
+
     assets::Library lib;
     if (textures) {
-        gamefs::GameFS gfs;
-        std::string err;
-        if (game_dir.empty() || !gfs.mount_gameinfo(game_dir, mod, &err)) {
-            std::fprintf(stderr, "game filesystem: %s (use --game-dir, or --no-textures)\n", err.empty() ? "no game dir" : err.c_str());
+        if (!gfs_ok) {
+            std::fprintf(stderr, "game filesystem: %s (use --game-dir, or --no-textures)\n", gfs_err.empty() ? "no game dir" : gfs_err.c_str());
             return 2;
         }
         assets::Options ao;
@@ -159,6 +200,7 @@ int main(int argc, char** argv) {
 
     vin.mesh = &m;
     vin.map = &map;
+    if (have_bsp) vin.bsp = &bmap;
     vin.bbox = bopt.bbox;
     vin.source_name = name;
     vopt.include_entities = bopt.include_entities;
@@ -195,7 +237,10 @@ int main(int argc, char** argv) {
 
     std::printf("render          %zu vertices, %zu indices (%zu triangles), %zu draws, %zu chunks\n", vst.vertices, vst.indices,
                 vst.indices / 3, vst.draws, vst.chunks);
-    std::printf("collision       %zu brushes, %zu planes (%zu non-solid/invalid skipped)\n", vst.coll_brushes, vst.coll_planes, vst.coll_skipped);
+    std::printf("collision       %zu brushes, %zu planes incl. %zu bevel (source: %s; %zu non-solid/invalid skipped)\n", vst.coll_brushes,
+                vst.coll_planes, vst.coll_bevel_planes, vst.coll_source.c_str(), vst.coll_skipped);
+    std::printf("                + %zu displacement triangles as prisms (%zu displacements without hull collision)\n", vst.coll_disp_tris,
+                vst.coll_disp_skipped);
     std::printf("spawn           (%.0f %.0f %.0f) yaw %.1f from %s\n", vst.spawn.origin.x, vst.spawn.origin.y, vst.spawn.origin.z,
                 vst.spawn.yaw_deg, vst.spawn_source.c_str());
     std::printf("wrote           %s (%zu bytes)\n", vmap_path.string().c_str(), vst.file_size);

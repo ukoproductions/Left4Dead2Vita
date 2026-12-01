@@ -18,7 +18,7 @@ endif()
 
 set(VITA_APP_NAME "L4D2 Vita Viewer")
 set(VITA_TITLEID  "LFDV00010")
-set(VITA_VERSION  "00.40")
+set(VITA_VERSION  "00.50")
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(VITA_PREFIX "${REPO_ROOT}/third_party/vita-prefix")
@@ -39,6 +39,8 @@ add_executable(l4d2vita
   render/debug_draw.cpp
   render/world_renderer.cpp
   render/texture_cache.cpp
+  game/collision.cpp
+  game/movement.cpp
 )
 target_include_directories(l4d2vita PRIVATE ${VITA_PREFIX}/include ${CMAKE_CURRENT_SOURCE_DIR}/shared)
 target_link_directories(l4d2vita PRIVATE ${VITA_PREFIX}/lib)

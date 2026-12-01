@@ -5,20 +5,20 @@
 // GPU) and draws them with chunk frustum culling.
 //
 // Controls:
-//   Left stick      move (forward/back along the view, strafe)
-//   Right stick     look
-//   R / L           up / down
-//   SQUARE (hold)   3x speed
-//   CROSS           shading mode (textured / material / normals / chunks)
-//   D-pad DOWN      texture filtering (trilinear / bilinear / nearest)
-//   CIRCLE          return to the map's spawn point
-//   D-pad L/R       previous / next map
-//   D-pad UP        vsync on/off
-//   TRIANGLE        full / compact overlay
+// Milestone 9: walking with collision (default) or free flight.
+//   Left stick      walk / move          Right stick     look
+//   CROSS           jump (walk mode)     TRIANGLE        walk <-> fly
+//   R / L           up / down (fly)      SQUARE (hold)   3x speed (fly)
+//   L (walk)        player clips on/off (off by default: they block areas whose props we do not draw)
+//   CIRCLE          respawn at the map's spawn point
+//   D-pad L/R       previous / next map  D-pad UP        vsync on/off
+//   D-pad DOWN      shading mode (textured / material / normals / chunks)
+//   START (tap)     texture filtering    SELECT (tap)    full / compact overlay
 //   START + SELECT  exit
 #include <psp2/ctrl.h>
 #include <psp2/io/dirent.h>
 #include <psp2/kernel/processmgr.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <vitaGL.h>
@@ -27,6 +27,8 @@
 #include "../platform/input.h"
 #include "../platform/log.h"
 #include "../platform/timer.h"
+#include "../game/collision.h"
+#include "../game/movement.h"
 #include "../render/camera.h"
 #include "../render/debug_draw.h"
 #include "../render/mat4.h"
@@ -42,7 +44,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.4.1 (task 8, split blend shader)";
+constexpr const char* kVersion = "0.5.1 (milestone 9, clips optional)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -166,7 +168,31 @@ int main() {
         if (strcmp(maps.names[i], "c1m1_rooftop") == 0) map_idx = i;
     LoadedMap map;
     rcam::Camera cam;
-    if (maps.count && shaders_ok && load_map(map, maps.names[map_idx], world, textures)) cam = map.spawn;
+    coll::World collision;
+    move::Params mp;
+    move::State player;
+    bool walk = true;  // walking with collision; TRIANGLE switches to free flight
+    // Player-clip brushes are invisible walls the game uses for map bounds and to back props.
+    // We draw no props, so by default the viewer ignores them (L toggles them in walk mode).
+    bool clips = false;
+    mp.mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
+    // Puts the player on the map's spawn (eye position stored in the .vmap).
+    auto respawn = [&]() {
+        cam = map.spawn;
+        const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - mp.eye_height};
+        move::spawn(player, feet, collision, mp);
+        LOGI("spawn at (%.0f %.0f %.0f), on ground %d, stuck %d", player.pos[0], player.pos[1], player.pos[2], player.on_ground,
+             player.stuck);
+    };
+    auto enter_map = [&](const char* name) {
+        collision.clear();  // points into the old map buffer
+        if (!load_map(map, name, world, textures)) return;
+        const uint64_t t0 = plat::now_us();
+        collision.init(map.view);
+        LOGI("collision: %u brushes, grid built in %.2f ms", collision.brush_count(), (plat::now_us() - t0) / 1000.0);
+        respawn();
+    };
+    if (maps.count && shaders_ok) enter_map(maps.names[map_idx]);
     LOGI("after load: free VRAM %u KB, RAM %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
          static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
 
@@ -174,6 +200,7 @@ int main() {
     const rmath::Mat4 proj = rmath::perspective(rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect), aspect, 4.f, 16384.f);
 
     render::ShadeMode shade = render::ShadeMode::Textured;
+    textures.set_filter(render::TexFilter::Bilinear);  // trilinear looked the same on hardware and cost more
     bool full_overlay = false;  // the full overlay costs ~4 ms/frame on hardware (task 5)
     bool vsync = true;
     plat::InputState in;
@@ -181,39 +208,51 @@ int main() {
     render::DrawStats ds;
     uint64_t frames = 0;
     uint32_t last_report = 0;
-    float cpu_ms = 0;
+    float cpu_ms = 0, move_ms = 0;
 
     for (;;) {
         const uint64_t t = plat::now_us();
         const float dt_ms = stats.tick(t);
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
-            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms | %u/%u chunks, %u draws, %u tris, %u binds, %u prog | "
-                 "pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f | %s, %s, overlay %s, vsync %s",
-                 stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total,
-                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg,
-                 render::shade_mode_name(shade), render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact",
-                 vsync ? "on" : "off");
+            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks, %u draws, %u tris, "
+                 "%u binds, %u prog | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s, %s, overlay %s, vsync %s",
+                 stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
+                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
+                 cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
+                 render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
         }
 
         plat::input_update(in);
-        if ((in.held & SCE_CTRL_START) && (in.held & SCE_CTRL_SELECT)) {
+        const bool start_select = (in.held & SCE_CTRL_START) && (in.held & SCE_CTRL_SELECT);
+        if (start_select) {
             LOGI("exit requested (START+SELECT) after %llu frames", static_cast<unsigned long long>(frames));
             break;
         }
-        if (in.pressed & SCE_CTRL_CROSS) {
-            shade = static_cast<render::ShadeMode>((static_cast<int>(shade) + 1) % static_cast<int>(render::ShadeMode::Count));
-            LOGI("shade -> %s", render::shade_mode_name(shade));
-        }
-        if (in.pressed & SCE_CTRL_CIRCLE) {
-            cam = map.spawn;
-            LOGI("camera reset to spawn");
-        }
-        if (in.pressed & SCE_CTRL_TRIANGLE) full_overlay = !full_overlay;
-        if (in.pressed & SCE_CTRL_DOWN) {
+        // START / SELECT act on release, so the exit chord does not also trigger them.
+        if ((in.released & SCE_CTRL_START) && !(in.held & SCE_CTRL_SELECT)) {
             textures.set_filter(static_cast<render::TexFilter>((static_cast<int>(textures.filter()) + 1) %
                                                                static_cast<int>(render::TexFilter::Count)));
             LOGI("filter -> %s", render::tex_filter_name(textures.filter()));
+        }
+        if ((in.released & SCE_CTRL_SELECT) && !(in.held & SCE_CTRL_START)) full_overlay = !full_overlay;
+        if (in.pressed & SCE_CTRL_DOWN) {
+            shade = static_cast<render::ShadeMode>((static_cast<int>(shade) + 1) % static_cast<int>(render::ShadeMode::Count));
+            LOGI("shade -> %s", render::shade_mode_name(shade));
+        }
+        if (in.pressed & SCE_CTRL_CIRCLE) respawn();
+        if (in.pressed & SCE_CTRL_TRIANGLE) {
+            walk = !walk;
+            if (walk) {  // drop in where the camera is
+                const float feet[3] = {cam.pos.x, cam.pos.y, cam.pos.z - mp.eye_height};
+                move::spawn(player, feet, collision, mp);
+            }
+            LOGI("mode -> %s", walk ? "walk" : "fly");
+        }
+        if (walk && (in.pressed & SCE_CTRL_LTRIGGER)) {
+            clips = !clips;
+            mp.mask = clips ? vmapfmt::MASK_PLAYERSOLID : (vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP);
+            LOGI("player clips -> %s", clips ? "on" : "off");
         }
         if (in.pressed & SCE_CTRL_UP) {
             vsync = !vsync;
@@ -222,18 +261,36 @@ int main() {
         }
         if (maps.count > 1 && (in.pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) {
             map_idx = (map_idx + ((in.pressed & SCE_CTRL_RIGHT) ? 1 : maps.count - 1)) % maps.count;
-            if (load_map(map, maps.names[map_idx], world, textures)) cam = map.spawn;
+            enter_map(maps.names[map_idx]);
         }
 
         const float dt = dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f;
         rcam::FlyInput fi;
-        fi.move_x = in.lx;
-        fi.move_y = in.ly;
         fi.look_x = in.rx;
         fi.look_y = in.ry;
-        fi.rise = ((in.held & SCE_CTRL_RTRIGGER) ? 1.f : 0.f) - ((in.held & SCE_CTRL_LTRIGGER) ? 1.f : 0.f);
-        fi.fast = (in.held & SCE_CTRL_SQUARE) != 0;
-        rcam::fly_update(cam, fi, dt);
+        if (walk) {
+            rcam::fly_update(cam, fi, dt);  // look only (no movement fields set)
+            move::Input mi;
+            mi.forward = -in.ly;
+            mi.right = in.lx;
+            mi.yaw_deg = cam.yaw_deg;
+            mi.jump = (in.pressed & SCE_CTRL_CROSS) != 0;
+            const uint64_t tm = plat::now_us();
+            move::update(player, mi, dt, collision, mp);
+            move_ms = (plat::now_us() - tm) / 1000.f;
+            if (map.ok && player.pos[2] < map.view.header->bounds_min[2] - 1024.f) {
+                LOGI("fell out of the region at (%.0f %.0f %.0f): respawn", player.pos[0], player.pos[1], player.pos[2]);
+                respawn();
+            }
+            cam.pos = {player.pos[0], player.pos[1], player.pos[2] + mp.eye_height};
+        } else {
+            fi.move_x = in.lx;
+            fi.move_y = in.ly;
+            fi.rise = ((in.held & SCE_CTRL_RTRIGGER) ? 1.f : 0.f) - ((in.held & SCE_CTRL_LTRIGGER) ? 1.f : 0.f);
+            fi.fast = (in.held & SCE_CTRL_SQUARE) != 0;
+            rcam::fly_update(cam, fi, dt);
+            move_ms = 0;
+        }
 
         glViewport(0, 0, kScreenW, kScreenH);
         glClearColor(0.42f, 0.47f, 0.55f, 1.f);  // overcast sky stand-in
@@ -248,12 +305,17 @@ int main() {
         render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS", stats.fps(),
                             stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles);
         y += lh;
-        render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s %s]", map.status,
-                            render::shade_mode_name(shade), render::tex_filter_name(textures.filter()));
+        const float hs = sqrtf(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
+        render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s %s]  %s%s%s %3.0f U/S", map.status,
+                            render::shade_mode_name(shade), render::tex_filter_name(textures.filter()), walk ? "WALK" : "FLY",
+                            walk ? (player.on_ground ? " GROUND" : " AIR") : "", walk && clips ? " CLIPS" : "", walk ? hs : 0.f);
         y += lh;
         if (full_overlay) {
-            render::debug_textf(8, y, s, rgba(220, 220, 220), "POS %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
+            render::debug_textf(8, y, s, rgba(220, 220, 220), "EYE %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
                                 cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg, vsync ? "ON" : "OFF");
+            y += lh;
+            render::debug_textf(8, y, s, rgba(220, 220, 220), "COLLISION %u BRUSHES  LAST TRACE %u TESTS  MOVE %.3f MS",
+                                collision.brush_count(), collision.last_tests(), move_ms);
             y += lh;
             render::debug_textf(8, y, s, rgba(220, 220, 220), "MAP %d/%d  BUILD %s", map_idx + 1, maps.count, kVersion);
             y += lh;
@@ -261,8 +323,8 @@ int main() {
                                 map.tex.ms, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), ds.texture_binds);
             y += lh;
             render::debug_text(8, kScreenH - 2 * lh - 4, s, rgba(255, 220, 120),
-                               "LSTICK MOVE  RSTICK LOOK  R/L UP/DOWN  SQUARE FAST  X SHADE  O SPAWN\n"
-                               "DPAD L/R MAP  UP VSYNC  DOWN FILTER  TRIANGLE OVERLAY  START+SELECT EXIT");
+                               "LSTICK MOVE  RSTICK LOOK  X JUMP  L CLIPS  TRIANGLE WALK/FLY  O SPAWN  R/L UP/DOWN  SQUARE FAST\n"
+                               "DPAD L/R MAP  UP VSYNC  DOWN SHADE  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
         }
         render::debug_end();
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame

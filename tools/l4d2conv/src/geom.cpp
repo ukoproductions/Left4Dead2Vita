@@ -160,20 +160,12 @@ size_t count_open_edges(const BrushPolys& b, double tol) {
     return open;
 }
 
-BrushPolys build_brush(const vmf::Solid& s, const BuildOptions& opt) {
+BrushPolys build_convex(const std::vector<Plane>& planes, const BuildOptions& opt) {
     BrushPolys out;
-    std::vector<Plane> planes(s.sides.size());
-    std::vector<bool> valid(s.sides.size(), false);
-    for (size_t i = 0; i < s.sides.size(); ++i) {
-        valid[i] = plane_from_points(s.sides[i].plane, planes[i]);
-        if (!valid[i]) ++out.degenerate_planes;
-    }
-
-    for (size_t i = 0; i < s.sides.size(); ++i) {
-        if (!valid[i]) continue;
+    for (size_t i = 0; i < planes.size(); ++i) {
         Winding w = base_winding(planes[i], opt.extent);
-        for (size_t j = 0; j < s.sides.size() && !w.empty(); ++j) {
-            if (j == i || !valid[j]) continue;
+        for (size_t j = 0; j < planes.size() && !w.empty(); ++j) {
+            if (j == i) continue;
             // A second copy of the same plane would not clip anything; let the first
             // occurrence own the face and drop the duplicate entirely.
             if (dot(planes[i].n, planes[j].n) > 1 - 1e-9 && std::fabs(planes[i].d - planes[j].d) < opt.clip_epsilon) {
@@ -209,6 +201,25 @@ BrushPolys build_brush(const vmf::Solid& s, const BuildOptions& opt) {
         return out;
     }
     out.ok = true;
+    return out;
+}
+
+BrushPolys build_brush(const vmf::Solid& s, const BuildOptions& opt) {
+    std::vector<Plane> planes;
+    std::vector<int> index;  // planes[k] comes from s.sides[index[k]]
+    int degenerate = 0;
+    for (size_t i = 0; i < s.sides.size(); ++i) {
+        Plane p;
+        if (plane_from_points(s.sides[i].plane, p)) {
+            planes.push_back(p);
+            index.push_back(static_cast<int>(i));
+        } else {
+            ++degenerate;
+        }
+    }
+    BrushPolys out = build_convex(planes, opt);
+    out.degenerate_planes = degenerate;
+    for (Face& f : out.faces) f.side_index = index[static_cast<size_t>(f.side_index)];
     return out;
 }
 
