@@ -40,9 +40,11 @@ struct Face {
     // point P are s = dot(P, lm_s.axis) + lm_s.offset, t likewise (both planar, so they stay valid
     // on clipped polygons; scale is 1). kFakeLit: no baked lighting yet (viewer's directional
     // term). kFullbright: the map marks the surface unlit (drawn at full brightness).
-    static constexpr int kFakeLit = -1, kFullbright = -2;
+    // kVertexLit: per-corner baked colours in corner_rgba (props, task 12c).
+    static constexpr int kFakeLit = -1, kFullbright = -2, kVertexLit = -3;
     int lightmap = kFakeLit;
     vmf::TexAxis lm_s, lm_t;
+    std::vector<std::array<uint8_t, 4>> corner_rgba;  // kVertexLit: tone-mapped colour per corner (half brightness)
 };
 
 // One face's lightmap from the compiled map: (w x h) samples, tone-mapped to 8-bit RGBA and

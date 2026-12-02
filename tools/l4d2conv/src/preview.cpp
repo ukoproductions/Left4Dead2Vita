@@ -37,6 +37,7 @@ struct SV {  // projected vertex
     double u, v;  // texture coordinates (repeats)
     double b;     // blend factor (second texture layer)
     double ls = 0, lt = 0;  // lightmap luxel coordinates (lit faces)
+    double cr = 1, cg = 1, cb = 1;  // vertex colour (vertex-lit props)
 };
 
 struct Affine {  // a*x + b*y + c over the screen
@@ -118,6 +119,8 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         const bool propf = f.kind == mesh::FaceKind::Prop && f.uv.size() == 3 && f.idx.size() == 3;
         const bool dispf = propf || (f.uv_pos.size() == f.idx.size() && f.idx.size() == 3);
         double cu[3] = {0, 0, 0}, cv[3] = {0, 0, 0}, cb[3] = {0, 0, 0}, cls[3] = {0, 0, 0}, clt[3] = {0, 0, 0};
+        double crgb[3][3] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}};  // vertex-lit corners (x2 applied)
+        const bool vlit = f.lightmap == mesh::Face::kVertexLit && f.corner_rgba.size() == 3;
         Vec3 P0, E1, E2;
         double d00 = 0, d01 = 0, d11 = 0, den = 1;
         if (dispf) {
@@ -125,6 +128,8 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                 if (propf) {  // model UVs, already in texture repeats
                     cu[k] = f.uv[k][0];
                     cv[k] = f.uv[k][1];
+                    if (vlit)
+                        for (int ch = 0; ch < 3; ++ch) crgb[k][ch] = 2.0 * f.corner_rgba[static_cast<size_t>(k)][static_cast<size_t>(ch)] / 255.0;
                     continue;
                 }
                 if (f.lightmap >= 0) {  // displacement lightmaps map over the flat grid
@@ -145,7 +150,7 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
 
         sv.clear();
         for (const Vec3& v : poly) {
-            double tu, tv, tb = 0, lsb = 0, ltb = 0;
+            double tu, tv, tb = 0, lsb = 0, ltb = 0, vr = 1, vg = 1, vb = 1;
             if (dispf) {
                 const Vec3 dp = v - P0;
                 const double d20 = dot(dp, E1), d21 = dot(dp, E2);
@@ -154,6 +159,9 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                 tv = ba * cv[0] + bb * cv[1] + bc * cv[2];
                 tb = ba * cb[0] + bb * cb[1] + bc * cb[2];
                 lsb = ba * cls[0] + bb * cls[1] + bc * cls[2];
+                vr = ba * crgb[0][0] + bb * crgb[1][0] + bc * crgb[2][0];
+                vg = ba * crgb[0][1] + bb * crgb[1][1] + bc * crgb[2][1];
+                vb = ba * crgb[0][2] + bb * crgb[1][2] + bc * crgb[2][2];
                 ltb = ba * clt[0] + bb * clt[1] + bc * clt[2];
             } else {
                 // Planar texture projection evaluated at every (possibly clipped) vertex.
@@ -166,9 +174,9 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
             if (persp) {
                 const Vec3 p = v - cam.eye;
                 const double cz = dot(p, B.fwd);
-                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz, 1.0 / cz, tu, tv, tb, ls, lt});
+                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz, 1.0 / cz, tu, tv, tb, ls, lt, vr, vg, vb});
             } else {
-                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd), 1.0, tu, tv, tb, ls, lt});
+                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd), 1.0, tu, tv, tb, ls, lt, vr, vg, vb});
             }
         }
 
@@ -209,6 +217,9 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         const Affine bf = fit(p0.b * p0.wgt, p1.b * p1.wgt, p2.b * p2.wgt);
         const Affine lsf = fit(p0.ls * p0.wgt, p1.ls * p1.wgt, p2.ls * p2.wgt);
         const Affine ltf = fit(p0.lt * p0.wgt, p1.lt * p1.wgt, p2.lt * p2.wgt);
+        const Affine crf = fit(p0.cr * p0.wgt, p1.cr * p1.wgt, p2.cr * p2.wgt);
+        const Affine cgf = fit(p0.cg * p0.wgt, p1.cg * p1.wgt, p2.cg * p2.wgt);
+        const Affine cbf = fit(p0.cb * p0.wgt, p1.cb * p1.wgt, p2.cb * p2.wgt);
         const mesh::Lightmap* lmap = f.lightmap >= 0 && static_cast<size_t>(f.lightmap) < m.lightmaps.size() ? &m.lightmaps[static_cast<size_t>(f.lightmap)] : nullptr;
 
         double rgbf[3];
@@ -293,6 +304,12 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                     if (tex->alphatest && t[3] < 128) continue;
                     double s = (cam.outline && dmin < 1.0) ? shade * 0.6 : shade;
                     double lmc[3] = {1, 1, 1};
+                    if (vlit) {
+                        const double wg3 = wf.at(px, py);
+                        lmc[0] = crf.at(px, py) / wg3;
+                        lmc[1] = cgf.at(px, py) / wg3;
+                        lmc[2] = cbf.at(px, py) / wg3;
+                    }
                     if (lmap) {  // bilinear lightmap sample, x2 (stored at half brightness)
                         const double wg2 = wf.at(px, py);
                         const double fs = std::clamp(lsf.at(px, py) / wg2, 0.0, double(lmap->w - 1));

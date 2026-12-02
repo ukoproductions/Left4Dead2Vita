@@ -127,12 +127,15 @@
   LODs are not used yet.
 - **Animated props are shown in their bind pose** (for example the rescue helicopter on the
   rooftop, hovering where the map places it at the start).
-- **Baked shadows without a visible caster:** the user saw hard shadows in a back corner of the
-  c2m1 region with nothing casting them. The lightmaps were baked with the whole map, so the
-  casters are probably props or brushes outside the region box, or entities we skip (for
-  example ones that start disabled). Not investigated yet.
-- **Props are not lit yet:**
-  - They still use the directional fake light (until lightmap stage 3), so they can look
-    brighter than the lit world around them, especially on the c2m1 highway at night.
+- **Baked shadows without a visible caster:** lightmaps are baked with the whole map, so props
+  just outside a region (for example cars near the c2m1 region's corner, seen in the lit
+  preview) still cast shadows inside it.
+- **Prop lighting is partly approximated:**
+  - Props without baked lighting (static props without a `.vhv`, and all physics, dynamic and
+    door props) get the ambient cube scaled by a per-region factor instead of the game's runtime
+    direct lights.
+  - Most of the c1m4 saferoom's props are in this group.
+  - Baked (`.vhv`) prop brightness is scaled per region to match the nearby lightmaps, because
+    the raw values read 2-3x brighter than the ground beside them for a reason not yet found.
 - **Exposure is fixed per region,** not adaptive as in the game: rooms much darker or brighter
   than the region's average can look too dark or washed out.

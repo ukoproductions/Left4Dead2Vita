@@ -161,7 +161,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     std::vector<Place> place(m.lightmaps.size());
     std::vector<std::vector<uint8_t>> pages;
     bool any_lit = false;
-    for (const mesh::Face& f : m.faces) any_lit = any_lit || f.lightmap != mesh::Face::kFakeLit;
+    for (const mesh::Face& f : m.faces) any_lit = any_lit || (f.lightmap != mesh::Face::kFakeLit && f.lightmap != mesh::Face::kVertexLit);
     if (any_lit) {
         std::vector<size_t> order(m.lightmaps.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -200,6 +200,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     }
     // Per face: lightmap texture (kNone = fake-lit) and a function giving a corner's coordinates.
     auto face_page = [&](const mesh::Face& f) -> uint32_t {
+        if (f.lightmap == mesh::Face::kVertexLit) return kVertexColor;
         if (f.lightmap == mesh::Face::kFakeLit || page_tex.empty()) return kNone;
         if (f.lightmap == mesh::Face::kFullbright) return page_tex[0];
         return page_tex[static_cast<size_t>(place[static_cast<size_t>(f.lightmap)].page)];
@@ -275,7 +276,10 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                     key.p[2] = static_cast<float>(p.z);
                     key.p[3] = f.uv.size() == f.idx.size() ? f.uv[c][0] : 0.f;
                     key.p[4] = f.uv.size() == f.idx.size() ? f.uv[c][1] : 0.f;
-                    corner_lm(f, f.uv_pos.size() == f.idx.size() ? f.uv_pos[c] : p, key.lm);
+                    if (f.lightmap == mesh::Face::kVertexLit && f.corner_rgba.size() == f.idx.size())
+                        std::memcpy(key.lm, f.corner_rgba[c].data(), 4);  // R G B A bytes
+                    else
+                        corner_lm(f, f.uv_pos.size() == f.idx.size() ? f.uv_pos[c] : p, key.lm);
                     // Smooth corner normals on displacements, the face normal elsewhere.
                     const vmf::Vec3& nn = f.corner_normals.size() == f.idx.size() ? f.corner_normals[c] : f.normal;
                     key.n[0] = snorm8(nn.x);

@@ -16,6 +16,7 @@
 #include "mdl.h"
 #include "mesh.h"
 #include "phy.h"
+#include "proplight.h"
 #include "vmf.h"
 
 namespace props {
@@ -41,6 +42,10 @@ struct Options {
     // (task 11c hardware report: stuck on rooftop debris). Taller ones (crates, carts) stay solid.
     double min_physics_collision_height = 24.0;
     std::function<double(double x, double y, double z)> ground_below;
+    // Baked lighting (task 12c): if set, props get per-vertex colours (FaceKind::Prop faces
+    // with lightmap = kVertexLit), scaled by `exposure` and tone-mapped like the lightmaps.
+    proplight::Lighting* lighting = nullptr;
+    double exposure = 1.0;
 };
 
 // One convex collision piece of a placed prop, in world space: outward planes (faces plus

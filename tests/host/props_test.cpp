@@ -9,6 +9,10 @@
 #include "mdl.h"
 #include "phy.h"
 #include "props.h"
+#include "proplight.h"
+#include "bsp.h"
+#include <map>
+#include <tuple>
 #include "test.h"
 
 namespace {
@@ -170,6 +174,55 @@ TEST(physics_props_settle_onto_the_ground) {
             CHECK(bottom > 90);
         }
     }
+}
+
+// Task 12c hardware report: colour streaks on baked props. .vhv colours are a stream for the
+// VTX hardware vertex order, so they must be read per triangle corner; corners sharing position
+// and normal (texture seams) then get identical colours.
+TEST(baked_prop_lighting_is_aligned_per_corner) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    gamefs::GameFS fs;
+    CHECK(mount(fs));
+    const bsp::Map bm = bsp::load(std::string(L4D2_GAME_DIR) + "/left4dead2/maps/c2m1_highway.bsp");
+    std::string err;
+    CHECK(fs.add_pakfile(bm.pakfile, "pak", &err));
+    vmf::Bounds b;
+    b.lo = {8700, 5800, -1500};
+    b.hi = {12700, 9900, 1000};
+    proplight::Lighting L(bm, fs, b);
+    const vmf::Map map = vmf::load_file(std::string(VMF_DIR) + "/c2m1_highway_d.vmf");
+    size_t props = 0, pairs = 0;
+    double diff = 0;
+    for (const vmf::Entity& e : map.entities) {
+        if (e.classname != "prop_static" || !e.origin || !b.contains(*e.origin)) continue;
+        const std::string model(e.get("model"));
+        mdl::Model md;
+        if (!mdl::load(fs, model, &md, &err)) continue;
+        double ang[3] = {0, 0, 0};
+        std::sscanf(std::string(e.get("angles")).c_str(), "%lf %lf %lf", &ang[0], &ang[1], &ang[2]);
+        double m[3][3];
+        props::angle_matrix(ang[0], ang[1], ang[2], m);
+        std::vector<std::vector<std::array<float, 3>>> lin;
+        const size_t before = L.baked;
+        L.vertex_light(e.classname, model, *e.origin, m, *e.origin, md, lin);
+        if (L.baked == before) continue;
+        ++props;
+        std::map<std::tuple<long, long, long, long, long, long>, std::array<float, 3>> seen;
+        for (size_t mi = 0; mi < md.meshes.size(); ++mi)
+            for (size_t k = 0; k < md.meshes[mi].tris.size(); ++k) {
+                const mdl::Vertex& v = md.verts[md.meshes[mi].tris[k]];
+                const auto key = std::make_tuple(std::lround(v.pos.x * 8), std::lround(v.pos.y * 8), std::lround(v.pos.z * 8),
+                                                 std::lround(v.normal.x * 20), std::lround(v.normal.y * 20), std::lround(v.normal.z * 20));
+                auto it = seen.find(key);
+                if (it == seen.end()) { seen.emplace(key, lin[mi][k]); continue; }
+                for (int ch = 0; ch < 3; ++ch) diff += std::fabs(it->second[size_t(ch)] - lin[mi][k][size_t(ch)]);
+                ++pairs;
+            }
+    }
+    std::printf("  %zu baked props, %zu shared corners, mean colour difference %.5f\n", props, pairs, pairs ? diff / double(pairs) : 0.0);
+    CHECK(props >= 40);
+    CHECK(pairs > 1000);
+    CHECK(diff / double(pairs) < 0.001);
 }
 
 TEST_MAIN()

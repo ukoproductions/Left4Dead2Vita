@@ -45,15 +45,26 @@ const char* kVsFake =
     "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
     "}\n";
 
+// Lit and vertex-colour programs read no normal: the normals view uses the fake-lit programs
+// (task 12c: dropping the normal fetch and normalize from the 300k-triangle highway view).
+#define WR_VS_LIT_IN "    float3 aPosition,\n    float2 aTexCoord,\n    uniform float4x4 uMVP,\n    uniform float4 uColor,\n"
 const char* kVsLit =
-    "void main(\n" WR_VS_COMMON_IN "    float2 aLightmap,\n"
+    "void main(\n" WR_VS_LIT_IN "    float2 aLightmap,\n"
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
     "    float2 out vLm : TEXCOORD1)\n"
     "{\n"
-    "    float3 n = normalize(aNormal.xyz);\n"
-    "    float4 c = uColor;\n"
-    "    if (uMode > 1.5 && uMode < 2.5) c = float4(n * 0.5 + 0.5, 1.0);\n"
-    "    vColor = c;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n"
+    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "}\n";
+
+// Task 12c: props with baked per-vertex lighting (Draw::lightmap == kVertexColor). The colour
+// is the 4 bytes of Vertex::lm read as normalised RGBA on attribute 4 (stored at half
+// brightness, so x2); the fragment programs are the fake-lit ones (texture x vColor).
+const char* kVsVcol =
+    "void main(\n" WR_VS_LIT_IN "    float4 aColor,\n"
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0)\n"
+    "{\n"
+    "    vColor = float4(uColor.rgb * aColor.rgb * 2.0, uColor.a);\n    vTex = aTexCoord;\n"
     "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
     "}\n";
 
@@ -70,7 +81,7 @@ const char* kVsBlendFake =
     "}\n";
 
 const char* kVsBlendLit =
-    "void main(\n" WR_VS_COMMON_IN "    float2 aLightmap,\n"
+    "void main(\n" WR_VS_LIT_IN "    float4 aNormal,\n    float2 aLightmap,\n"
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
     "    float out vBlend : TEXCOORD1,\n    float2 out vLm : TEXCOORD2)\n"
     "{\n"
@@ -171,6 +182,7 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
     glBindAttribLocation(p.id, 1, "aTexCoord");
     glBindAttribLocation(p.id, 2, "aNormal");
     glBindAttribLocation(p.id, 3, "aLightmap");
+    glBindAttribLocation(p.id, 4, "aColor");
     glLinkProgram(p.id);
     GLint ok = 0;
     glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
@@ -196,7 +208,9 @@ bool WorldRenderer::init() {
            link(kVsBlendFake, kFsBlendFakeAlpha, "blend alphatest", prog_[kBlendAlpha]) &&
            link(kVsLit, kFsLit, "lit base", prog_[kLitBase]) && link(kVsLit, kFsLitAlpha, "lit base alphatest", prog_[kLitBaseAlpha]) &&
            link(kVsBlendLit, kFsBlendLit, "lit blend", prog_[kLitBlend]) &&
-           link(kVsBlendLit, kFsBlendLitAlpha, "lit blend alphatest", prog_[kLitBlendAlpha]) && prog_[kLitBase].lightmap != -1;
+           link(kVsBlendLit, kFsBlendLitAlpha, "lit blend alphatest", prog_[kLitBlendAlpha]) &&
+           link(kVsVcol, kFsFake, "vertex-lit", prog_[kVcolBase]) && link(kVsVcol, kFsFakeAlpha, "vertex-lit alphatest", prog_[kVcolBaseAlpha]) &&
+           prog_[kLitBase].lightmap != -1;
 }
 
 bool WorldRenderer::load(const vmapfmt::VmapView& v) {
@@ -236,7 +250,7 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     lit_draws_ = 0;
     for (uint32_t i = 0; i < draw_count_; ++i) {
         draws_[i] = {v.draws[i].material, v.draws[i].lightmap, v.draws[i].first_index, v.draws[i].index_count};
-        if (v.draws[i].lightmap != vmapfmt::kNone) ++lit_draws_;
+        if (v.draws[i].lightmap != vmapfmt::kNone) ++lit_draws_;  // lightmap pages and vertex colours
     }
     material_count_ = h.materials.count;
     mats_ = static_cast<MatInfo*>(malloc(sizeof(MatInfo) * (material_count_ ? material_count_ : 1)));
@@ -307,12 +321,16 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, normal)));
                 glVertexAttribPointer(3, 2, GL_UNSIGNED_SHORT, GL_TRUE, sizeof(vmapfmt::Vertex),
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, lm)));
+                glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(vmapfmt::Vertex),
+                                      reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, lm)));
                 pointers_set = true;
             }
 
             const bool two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
-            const bool lit = use_lightmaps && dr.lightmap != vmapfmt::kNone;
-            const int pi = (two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase)) + (lit ? kLitBase : 0);
+            const bool vcol = use_lightmaps && dr.lightmap == vmapfmt::kVertexColor && !two;
+            const bool lit = use_lightmaps && dr.lightmap != vmapfmt::kNone && dr.lightmap != vmapfmt::kVertexColor;
+            const int pi = vcol ? (is_alpha ? kVcolBaseAlpha : kVcolBase)
+                                : (two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase)) + (lit ? kLitBase : 0);
             const Program& p = prog_[pi];
             if (&p != cur) {
                 glUseProgram(p.id);
@@ -404,7 +422,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         const Program* p = &pr;
         glUseProgram(p->id);
         glUniformMatrix4fv(p->mvp, 1, GL_FALSE, vp.m);
-        glUniform3f(p->light, light.x, light.y, light.z);
+        if (p->light != -1) glUniform3f(p->light, light.x, light.y, light.z);
         if (p->mode != -1) glUniform1f(p->mode, static_cast<float>(mode));
         glUniform1i(p->tex, 0);
         if (p->tex2 != -1) glUniform1i(p->tex2, 1);
@@ -416,6 +434,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
+    glEnableVertexAttribArray(4);
 
     // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
     draw_pass(Pass::Opaque, mode, tex, s);
@@ -433,6 +452,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
     glDisableVertexAttribArray(3);
+    glDisableVertexAttribArray(4);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE1);

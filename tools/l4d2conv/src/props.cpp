@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <memory>
 
+#include "bspmesh.h"
+
 namespace props {
 
 void angle_matrix(double pitch, double yaw, double roll, double m[3][3]) {
@@ -125,9 +127,24 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         }
 
         const int skin = std::atoi(std::string(e.get("skin")).c_str());
+        // Per-vertex lighting (baked .vhv or the ambient cube at the prop's centre).
+        std::vector<std::vector<std::array<uint8_t, 4>>> vcol;  // per mesh, per triangle corner
+        if (opt.lighting) {
+            std::vector<std::vector<std::array<float, 3>>> lin;
+            if (opt.lighting->vertex_light(e.classname, model, o, m, (wb.lo + wb.hi) * 0.5, c.model, lin)) {
+                vcol.resize(lin.size());
+                for (size_t mi = 0; mi < lin.size(); ++mi)
+                    for (const auto& q : lin[mi])
+                        vcol[mi].push_back({bspmesh::tonemap(q[0] * opt.exposure), bspmesh::tonemap(q[1] * opt.exposure),
+                                            bspmesh::tonemap(q[2] * opt.exposure), 255});
+            }
+        }
+        size_t mesh_i = 0;
         std::vector<uint32_t> vidx(c.model.verts.size());
         for (size_t i = 0; i < c.model.verts.size(); ++i) vidx[i] = out.add_vertex(o + rotate(m, c.model.verts[i].pos));
         for (const mdl::Mesh& me : c.model.meshes) {
+            const std::vector<std::array<uint8_t, 4>>* mc = mesh_i < vcol.size() && vcol[mesh_i].size() == me.tris.size() ? &vcol[mesh_i] : nullptr;
+            ++mesh_i;
             const int tex = c.model.texture_for(skin, me.material);
             auto it = c.materials.find(tex);
             if (it == c.materials.end()) it = c.materials.emplace(tex, mdl::resolve_material(fs, c.model, tex)).first;
@@ -141,8 +158,10 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 mesh::Face f;
                 f.material = mi;
                 f.kind = mesh::FaceKind::Prop;
+                if (mc) f.lightmap = mesh::Face::kVertexLit;
                 for (int k = 0; k < 3; ++k) {
                     const mdl::Vertex& v = c.model.verts[me.tris[t + static_cast<size_t>(k)]];
+                    if (mc) f.corner_rgba.push_back((*mc)[t + static_cast<size_t>(k)]);
                     f.idx.push_back(vidx[me.tris[t + static_cast<size_t>(k)]]);
                     f.uv.push_back({v.u, v.v});
                     f.corner_normals.push_back(rotate(m, v.normal));

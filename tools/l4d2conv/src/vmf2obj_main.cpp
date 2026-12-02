@@ -20,6 +20,8 @@
 #include "gamefs.h"
 #include "mesh.h"
 #include "props.h"
+#include "proplight.h"
+#include <memory>
 #include "bsp.h"
 #include "bspmesh.h"
 #include "preview.h"
@@ -145,6 +147,7 @@ int main(int argc, char** argv) {
     if (!lightmap_bsp.empty()) bopt.brush_faces = false;
     mesh::Mesh m = mesh::build(map, bopt, st);
     bsp::Map lbsp;
+    double lexposure = 1.0;
     if (!lightmap_bsp.empty()) {
         lbsp = bsp::load(lightmap_bsp);
         bspmesh::Options lo;
@@ -156,6 +159,7 @@ int main(int argc, char** argv) {
                     ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.skipped_flags, ls.skipped_tool, ls.skipped_disp, ls.outside);
         std::printf("lighting        p90 %.3f linear, exposure %.1fx; %zu displacements lit, %zu unmatched\n", ls.p90, ls.exposure,
                     ls.disp_lit, ls.disp_unmatched);
+        lexposure = ls.exposure;
     }
     const auto t2 = clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -182,9 +186,13 @@ int main(int argc, char** argv) {
             std::string perr;
             if (!gfs.add_pakfile(lbsp.pakfile, "map pakfile", &perr)) std::fprintf(stderr, "pakfile: %s\n", perr.c_str());
         }
+        std::unique_ptr<proplight::Lighting> plight;
+        if (with_props && !lightmap_bsp.empty()) plight = std::make_unique<proplight::Lighting>(lbsp, gfs, bopt.bbox);
         if (with_props) {
             props::Options po;
             po.bbox = bopt.bbox;
+            po.lighting = plight.get();
+            po.exposure = lexposure;
             props::Stats ps;
             props::add_props(map, gfs, po, m, ps);
             std::printf("props           %zu placed (%zu triangles), %zu outside region, %zu failed\n", ps.placed, ps.triangles, ps.outside,

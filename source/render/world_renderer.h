@@ -70,7 +70,8 @@ private:
 
     enum class Pass { Opaque, AlphaTest, Translucent };
     // Fake-lit programs, then the same four with lightmaps (index + kLitBase).
-    enum { kBase, kBaseAlpha, kBlend, kBlendAlpha, kLitBase, kLitBaseAlpha, kLitBlend, kLitBlendAlpha, kProgramCount };
+    enum { kBase, kBaseAlpha, kBlend, kBlendAlpha, kLitBase, kLitBaseAlpha, kLitBlend, kLitBlendAlpha, kVcolBase, kVcolBaseAlpha,
+           kProgramCount };
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
     void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s);

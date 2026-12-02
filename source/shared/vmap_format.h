@@ -25,10 +25,14 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // compiled BSP when available) and brushes include vbsp's bevel planes.
 // v4: sky_texture names the map's 2D skybox (six consecutive TextureRefs).
 // v5: baked lighting. Vertex gains lightmap coordinates, Draw a lightmap texture (atlas page).
+// v6: Draw::lightmap may be kVertexColor (props: Vertex::lm holds an RGBA8 colour).
 // Older files are rejected (reconvert with vmfconv).
-constexpr uint32_t kVmapVersion  = 5;
+constexpr uint32_t kVmapVersion  = 6;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
+// Draw::lightmap value: per-vertex baked colour. The 4 bytes of Vertex::lm are R G B A (half
+// brightness, like lightmap pages: multiply by 2).
+constexpr uint32_t kVertexColor  = 0xFFFFFFFEu;
 
 struct Section {
     uint32_t offset;  // absolute file offset (0 when count == 0)

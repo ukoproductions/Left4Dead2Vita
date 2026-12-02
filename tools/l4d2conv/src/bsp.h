@@ -38,7 +38,8 @@ constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENT
 
 enum Lump : int {
     LUMP_ENTITIES = 0, LUMP_PLANES = 1, LUMP_TEXDATA = 2, LUMP_VERTEXES = 3, LUMP_NODES = 5, LUMP_TEXINFO = 6,
-    LUMP_FACES = 7, LUMP_LIGHTING = 8, LUMP_LEAFS = 10, LUMP_FACEIDS = 11, LUMP_EDGES = 12, LUMP_SURFEDGES = 13, LUMP_DISPINFO = 26,
+    LUMP_FACES = 7, LUMP_LIGHTING = 8, LUMP_LEAFS = 10, LUMP_FACEIDS = 11, LUMP_EDGES = 12, LUMP_SURFEDGES = 13, LUMP_DISPINFO = 26, LUMP_GAME_LUMP = 35, LUMP_LEAF_AMBIENT_INDEX_HDR = 51, LUMP_LEAF_AMBIENT_INDEX = 52,
+    LUMP_LEAF_AMBIENT_LIGHTING_HDR = 55, LUMP_LEAF_AMBIENT_LIGHTING = 56,
     LUMP_MODELS = 14, LUMP_LEAFBRUSHES = 17, LUMP_BRUSHES = 18, LUMP_BRUSHSIDES = 19, LUMP_PAKFILE = 40,
     LUMP_TEXDATA_STRING_DATA = 43, LUMP_TEXDATA_STRING_TABLE = 44, LUMP_LIGHTING_HDR = 53, LUMP_FACES_HDR = 58,
 };
@@ -108,6 +109,16 @@ struct Map {
     std::vector<BrushSide> sides;
     std::vector<Model> models;
     std::vector<std::array<int, 2>> node_children;  // nodes: child index, negative = -(leaf + 1)
+    std::vector<int> node_plane;                     // nodes: splitting plane (front = child 0)
+    std::vector<std::array<int16_t, 6>> leaf_bounds; // leaves: mins xyz, maxs xyz
+    // Leaf ambient lighting (HDR when present): per leaf {count, first} into ambient_samples;
+    // each sample is a light cube (+x -x +y -y +z -z, linear RGB) at a position inside the leaf.
+    struct AmbientSample {
+        float cube[6][3];
+        vmf::Vec3 pos;
+    };
+    std::vector<std::array<uint16_t, 2>> leaf_ambient;
+    std::vector<AmbientSample> ambient_samples;
     std::vector<uint16_t> leaf_first_brush, leaf_num_brushes;
     std::vector<uint16_t> leafbrushes;
     std::vector<std::string> texinfo_material;  // per texinfo, lower-cased material name
@@ -121,6 +132,15 @@ struct Map {
     bool lighting_hdr = false;
     std::vector<uint8_t> pakfile;   // embedded zip (cubemap-patched materials, static prop lighting)
     std::vector<vmf::Vec3> disp_start;  // per dispinfo (176 bytes): startPosition
+    // Static props (game lump "sprp", versions 4-11 share the leading fields). The index in
+    // this list is N of the pakfile's baked lighting file sp_hdr_N.vhv.
+    struct StaticProp {
+        vmf::Vec3 origin, angles;
+        std::string model;  // lower-cased, as in the dictionary
+        int skin = 0;
+    };
+    std::vector<StaticProp> static_props;
+    int static_prop_version = 0;
     std::string entities;                       // raw entity lump text
 
     // Brushes reachable from model 0 (the world, including merged func_detail): unique,
@@ -130,6 +150,11 @@ struct Map {
 
 // Throws std::runtime_error on unreadable/invalid files.
 Map load(const std::string& path);
+
+// Leaf containing point p (walks model 0's node tree), or -1.
+int find_leaf(const Map& m, const vmf::Vec3& p);
+// Ambient light cube at p: the leaf's sample nearest to p. False if the leaf has none.
+bool ambient_cube(const Map& m, const vmf::Vec3& p, float cube[6][3]);
 
 // Polygon of a face (vertex positions in edge order).
 std::vector<vmf::Vec3> face_polygon(const Map& m, const Face& f);

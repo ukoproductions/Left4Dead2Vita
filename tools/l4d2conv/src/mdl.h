@@ -22,11 +22,22 @@ struct Vertex {
     Vec3 pos;     // model space, inches
     Vec3 normal;
     float u = 0, v = 0;  // texture repeats, (0,0) top-left
+    // Source of the vertex: mesh ordinal (body parts in order, sub-model 0, meshes in order,
+    // counting every mesh) and its index within that mesh. Baked static prop lighting (.vhv)
+    // is stored per mesh in this order.
+    int mesh_ordinal = -1, mesh_vertex = -1;
+    int lod0_index = -1;  // index in the LOD0 (fixed-up) vertex list
+    int raw_index = -1;   // index in the .vvd vertex data (before fixups)
 };
 
 struct Mesh {
     int material = 0;             // skin reference (index into the skin table's columns)
     std::vector<uint32_t> tris;   // indices into Model::verts, 3 per triangle, CCW front faces
+    // Per triangle corner (parallel to tris): the corner's hardware vertex index within the mesh,
+    // i.e. strip-group base + position in the VTX strip-group vertex list. Baked static prop
+    // lighting (.vhv) is a colour stream for this vertex buffer, not for the model's vertices.
+    std::vector<uint32_t> tri_hw;
+    int ordinal = -1;             // mesh ordinal (see Vertex::mesh_ordinal)
 };
 
 struct Model {
@@ -43,6 +54,7 @@ struct Model {
     std::vector<float> lod_switch;  // per level: VTX switch point (Valve's screen-size metric)
     std::vector<Vertex> verts;  // vertices of this LOD actually referenced
     std::vector<Mesh> meshes;
+    std::vector<int> mesh_vertex_counts;  // per mesh ordinal: mstudiomesh numvertices
     size_t triangle_count() const;
     // Texture index for skin family `skin` and mesh skin reference `ref` (out of range -> 0).
     int texture_for(int skin, int ref) const;

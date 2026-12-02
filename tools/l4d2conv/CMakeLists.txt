@@ -30,6 +30,7 @@ add_library(l4d2conv_core STATIC
   src/mdl.cpp
   src/phy.cpp
   src/props.cpp
+  src/proplight.cpp
   src/mesh.cpp
   src/preview.cpp
   src/vpk.cpp

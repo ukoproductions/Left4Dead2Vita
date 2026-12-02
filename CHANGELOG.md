@@ -442,3 +442,60 @@
   - rooftop 4.6-8.9 ms
   - saferoom 3.4-4.2 ms
   - highway 11.6-15.8 ms (stage 1: 11.3-15.5)
+
+### Added (task 12c: prop lighting)
+- `bsp`:
+  - static prop lump (`sprp` v9: origin, angles, model, skin);
+  - node planes and leaf bounds;
+  - leaf ambient lighting (HDR light cubes); `find_leaf`, `ambient_cube`.
+- `mdl`: each vertex records its source mesh ordinal and its index within the mesh;
+  `Model::mesh_vertex_counts`.
+- `proplight::Lighting` (per-vertex linear colours for every placed prop):
+  - Static props with `sp_hdr_N.vhv` in the pakfile use it. N comes from matching the VMF
+    prop to the static prop lump by model and origin (+/- 1 unit). The colours are linear 0..255,
+    the same range as the lightmaps (checked on all three regions).
+  - All others (static props without a `.vhv`, physics, dynamic and door props) use the leaf
+    ambient cube at the prop's centre, weighted by the squared normal components. It is scaled
+    by the region's median `.vhv`/ambient ratio (rooftop 2.9x, highway 10.9x, saferoom 3x by
+    default), because the game adds direct lights at runtime and those are not in the cube.
+  - Per region: rooftop 103 baked + 62 ambient; saferoom 2 + 41 (1 unlit); highway 54 + 72.
+- `.vmap` **v6**: `Draw::lightmap == kVertexColor` means `Vertex::lm` holds RGBA8 at half
+  brightness. Props are written that way.
+- Vita: vertex-lit programs, with the colour read from the same 4 bytes as attribute 4.
+- Viewer 0.12.1.
+
+### Fixed (task 12c)
+- **Prop lighting over budget:** the first build pushed the highway's 300k-triangle view to
+  17.2 ms. The lit and vertex-lit shaders still fetched and normalised the normal, which only
+  the debug normals view uses. They no longer read it, and that view falls back to the fake-lit
+  programs. Now 15.5 ms.
+- **Ambient cube scale:** decoded as c * 2^exp, without the lightmaps' /255. With /255 the
+  cubes were about 255x below the baked prop lighting at the same spots.
+- **Colour streaks on baked props** (reported on the Vita: highway guardrails, billboard post,
+  semi trailer):
+  - `.vhv` colours are in Direct3D order B G R A, not RGBA.
+  - They are a stream for the VTX hardware vertex order of each mesh, not for the model's
+    vertices. `mdl::Mesh` now records the hardware vertex of each triangle corner (`tri_hw`:
+    strip-group base + strip-group vertex index), and colours are looked up per corner.
+  - Test `baked_prop_lighting_is_aligned_per_corner`: over 55 highway props, corners sharing
+    position and normal now get identical colours (mean difference 0.00000; indexed by model
+    vertex they differed like random pairs).
+- **Hue blotches on dark baked props** (cyan / pink / yellow on the far c2m1 trailer): the
+  moonlit colours are coarsely quantised per channel (0, 5, 7, 9 of 255), and exposure
+  magnifies one-step channel differences. Below 24/255 a vertex keeps its own brightness with
+  the prop's average hue, blending back to its own hue by 40/255.
+- **Baked props brighter than the world** (reported on the Vita: c2m1 bus and box truck): in
+  open moonlight, up-facing prop corners measured 2.75x the up-facing ground beside them
+  (median of 39 props, spread 2.0-2.9). Decoding the bytes as gamma instead makes props 5-15x
+  too dark, so they are linear, and the cause of the offset is not known. Baked colours are now
+  scaled per region by the median lit-ground / lit-prop-top ratio (clamped 0.25..1, 1 with
+  fewer than 5 props): highway 0.36x, rooftop 1x (measured >= 1), saferoom 1x (2 props). The
+  ambient-cube scale is calibrated against the scaled colours (highway 10.9x -> 4.0x).
+- Viewer 0.12.3.
+
+### Verified (task 12c)
+- PS Vita 1000 (0.12.1, log `build/hwlog/log_task12e.txt`). Benchmark averages:
+  - rooftop 4.4-8.4 ms
+  - saferoom 3.2-4.1 ms
+  - highway 11.2-15.5 ms
+  - all at or below the pre-prop-lighting build

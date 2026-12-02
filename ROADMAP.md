@@ -21,5 +21,5 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [ ] 12. Lightmaps
   - [x] 12a. Brush surfaces from the compiled map with HDR lightmaps (verified in Vita3K and on PS Vita 1000)
   - [x] 12b. Displacement (terrain) lightmaps (verified in Vita3K and on PS Vita 1000)
-  - [ ] 12c. Props lit by the baked static prop lighting (sp_hdr_*.vhv)
+  - [ ] 12c. Props lit by baked static prop lighting (sp_hdr_*.vhv) or the ambient cube (done on host, Vita3K and PS Vita perf; visual check pending)
 - [ ] Later: overlays/decals, larger regions

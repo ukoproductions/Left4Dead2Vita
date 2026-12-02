@@ -27,6 +27,8 @@
 #include "gamefs.h"
 #include "mesh.h"
 #include "props.h"
+#include "proplight.h"
+#include <memory>
 #include "vmap_reader.h"
 #include "vmap_writer.h"
 #include "vmf.h"
@@ -193,6 +195,8 @@ int main(int argc, char** argv) {
 
     // Lightmaps (task 12): brush surfaces come from the compiled map's faces, which carry the
     // lightmaps; the VMF still provides displacements (stage 1), props, collision fallback, spawn.
+    double lm_exposure = 1.0;
+    std::unique_ptr<proplight::Lighting> prop_lighting;
     if (lightmaps && have_bsp && textures && gfs_ok) {
         std::string perr;
         if (!gfs.add_pakfile(bmap.pakfile, base + ".bsp pakfile", &perr)) std::printf("pakfile         %s\n", perr.c_str());
@@ -208,6 +212,8 @@ int main(int argc, char** argv) {
                     ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.brush_models, ls.skipped_flags, ls.skipped_tool, ls.outside);
         std::printf("lighting        p90 %.3f linear, exposure %.1fx; %zu displacements lit, %zu unmatched\n", ls.p90, ls.exposure,
                     ls.disp_lit, ls.disp_unmatched);
+        lm_exposure = ls.exposure;
+        prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
     } else if (lightmaps) {
         std::printf("lighting        none (needs the compiled map and game textures)\n");
     }
@@ -216,6 +222,8 @@ int main(int argc, char** argv) {
     if (with_props && textures && gfs_ok) {
         props::Options po;
         po.bbox = bopt.bbox;
+        po.lighting = prop_lighting.get();
+        po.exposure = lm_exposure;
         // Settling physics props needs the world's solid surfaces: compiled brushes (exact).
         struct GroundBrush { vmf::Bounds bb; std::vector<phy::Plane> planes; };
         std::vector<GroundBrush> ground;
@@ -273,6 +281,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < heavy.size() && i < 6; ++i) std::printf("                %7zu tris  %s\n", heavy[i].first, heavy[i].second.c_str());
         std::printf("                %zu physics props settled onto the surface below (largest drop %.1f units)\n", pst.settled,
                     pst.settled_max);
+        if (prop_lighting)
+            std::printf("prop lighting   %zu baked (.vhv, scale %.2fx from %zu props), %zu ambient cube (scale %.1fx from %zu props), %zu unlit\n",
+                        prop_lighting->baked, prop_lighting->baked_scale(), prop_lighting->baked_calibration_props(), prop_lighting->ambient,
+                        prop_lighting->ambient_scale(), prop_lighting->calibration_props(), prop_lighting->unlit);
         for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
         for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
         (void)faces_before;

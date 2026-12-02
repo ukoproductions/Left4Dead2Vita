@@ -353,5 +353,20 @@ Findings:
     c0->c3.
   - luxel s = v * lm_size[0], t = u * lm_size[1].
   - Verified by lighting continuity between neighbouring displacements (see CHANGELOG 12b).
-- **Vita cost:** see CHANGELOG 12a. Never make unlit draws pay for the lightmap (attribute,
+- **Prop lighting:**
+  - `sp_hdr_N.vhv` (pakfile): a 40-byte header (version 2, checksum, flags, vertexSize 4,
+    vertexCount, numMeshes, 4 unused), then numMeshes x {lod, vertexCount, offset, 4 unused},
+    then 4-byte colours in **B G R A** order (linear, 0..255 ~ lightmap linear).
+  - The colours are indexed by **hardware vertex** (VTX strip-group order: strip-group base +
+    index in the strip group's vertex list), one stream per LOD 0 mesh, so they must be looked
+    up per triangle corner. The LOD 0 count is smaller than the model's vertex count (c2m1
+    semi trailer: 3685 vs 4589); reading by model vertex gives streaks.
+  - Baked colours read brighter than the lightmaps around them (c2m1 open moonlight: 2.75x at
+    equal orientation; cause unknown). The converter scales them per region against nearby lit
+    ground (`Lighting::calibrate_baked`).
+  - Dark colours are quantised coarsely per channel; below ~24/255 the converter keeps only the
+    brightness and uses the prop's average hue.
+  - Static props without one, and all non-static props, are lit by the leaf ambient cube
+    (c * 2^exp, no /255), scaled per region (see CHANGELOG 12c).
+- **Vita cost:** see CHANGELOG 12a and 12c. Lit shaders must not fetch attributes they do not use. Never make unlit draws pay for the lightmap (attribute,
   varying, sample); keep separate programs.

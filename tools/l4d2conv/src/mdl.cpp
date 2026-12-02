@@ -225,6 +225,7 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
     const size_t body_index = static_cast<size_t>(h.i32(kHdrBodyPartIndex));
     if (nbody < 0 || nbody != nbody_vtx) return fail("MDL/VTX body part count mismatch");
     std::vector<int> remap(lod0.size(), -1);  // LOD0 vertex -> out->verts index
+    int mesh_ordinal_base = 0;
     for (int bp = 0; bp < nbody; ++bp) {
         const size_t b = body_index + static_cast<size_t>(bp) * kBodyPartSize;
         const int nmodels = h.i32(b + 4);
@@ -259,20 +260,27 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
             const size_t mm = meshes + static_cast<size_t>(me) * kMeshSize;
             Mesh mesh;
             mesh.material = h.i32(mm);
+            const int ordinal = mesh_ordinal_base + me;
+            if (static_cast<int>(out->mesh_vertex_counts.size()) <= ordinal) out->mesh_vertex_counts.resize(static_cast<size_t>(ordinal) + 1, 0);
+            out->mesh_vertex_counts[static_cast<size_t>(ordinal)] = h.i32(mm + 8);
             const int mesh_vert_off = h.i32(mm + 12);
             const size_t mh = vmeshes + static_cast<size_t>(me) * kVtxMesh;
             const int ngroups = x.i32(mh);
             size_t goff = 0;
             rel(mh, x.i32(mh + 4), vtx_bytes.size(), &goff);
+            uint32_t group_base = 0;  // hardware vertex index of this strip group's first vertex
             for (int g = 0; g < ngroups; ++g) {
                 const size_t gh = goff + static_cast<size_t>(g) * layout.strip_group;
                 const int nidx = x.i32(gh + 8), nstrips = x.i32(gh + 16);
+                const uint32_t group_verts = static_cast<uint32_t>(std::max(0, x.i32(gh)));
                 size_t vo = 0, io = 0, so = 0;
                 rel(gh, x.i32(gh + 4), vtx_bytes.size(), &vo);
                 rel(gh, x.i32(gh + 12), vtx_bytes.size(), &io);
                 rel(gh, x.i32(gh + 20), vtx_bytes.size(), &so);
-                auto out_vertex = [&](int group_index, uint32_t* oi) {
+                uint32_t hw[3] = {0, 0, 0};
+                auto out_vertex = [&](int group_index, uint32_t* oi, uint32_t* hwi) {
                     const uint16_t vtx_vert = x.u16(io + static_cast<size_t>(group_index) * 2);
+                    *hwi = group_base + vtx_vert;
                     const uint16_t orig = x.u16(vo + static_cast<size_t>(vtx_vert) * kVtxVertex + 4);
                     const long long l0 = static_cast<long long>(model_first) + mesh_vert_off + orig;
                     if (!x.ok || l0 < 0 || static_cast<size_t>(l0) >= lod0.size()) return false;
@@ -280,6 +288,10 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
                     if (r < 0) {
                         Vertex v;
                         if (!vvd_vertex(lod0[static_cast<size_t>(l0)], &v)) return false;
+                        v.mesh_ordinal = ordinal;
+                        v.mesh_vertex = orig;
+                        v.lod0_index = static_cast<int>(l0);
+                        v.raw_index = lod0[static_cast<size_t>(l0)];
                         r = static_cast<int>(out->verts.size());
                         out->verts.push_back(v);
                     }
@@ -294,25 +306,29 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
                     if (flags & 2) {  // triangle strip
                         for (int k = 0; k + 2 < sn; ++k) {
                             uint32_t a, bb, c;
-                            if (!out_vertex(si + k, &a) || !out_vertex(si + k + 1, &bb) || !out_vertex(si + k + 2, &c))
+                            if (!out_vertex(si + k, &a, &hw[0]) || !out_vertex(si + k + 1, &bb, &hw[1]) || !out_vertex(si + k + 2, &c, &hw[2]))
                                 return fail("VTX index out of range");
                             if (a == bb || bb == c || a == c) continue;
                             // Strips alternate winding; Source front faces are clockwise.
-                            if (k & 1) { mesh.tris.insert(mesh.tris.end(), {a, bb, c}); }
-                            else { mesh.tris.insert(mesh.tris.end(), {a, c, bb}); }
+                            if (k & 1) { mesh.tris.insert(mesh.tris.end(), {a, bb, c}); mesh.tri_hw.insert(mesh.tri_hw.end(), {hw[0], hw[1], hw[2]}); }
+                            else { mesh.tris.insert(mesh.tris.end(), {a, c, bb}); mesh.tri_hw.insert(mesh.tri_hw.end(), {hw[0], hw[2], hw[1]}); }
                         }
                     } else {  // triangle list
                         for (int k = 0; k + 2 < sn; k += 3) {
                             uint32_t a, bb, c;
-                            if (!out_vertex(si + k, &a) || !out_vertex(si + k + 1, &bb) || !out_vertex(si + k + 2, &c))
+                            if (!out_vertex(si + k, &a, &hw[0]) || !out_vertex(si + k + 1, &bb, &hw[1]) || !out_vertex(si + k + 2, &c, &hw[2]))
                                 return fail("VTX index out of range");
                             mesh.tris.insert(mesh.tris.end(), {a, c, bb});  // clockwise -> CCW
+                            mesh.tri_hw.insert(mesh.tri_hw.end(), {hw[0], hw[2], hw[1]});
                         }
                     }
                 }
+                group_base += group_verts;
             }
+            mesh.ordinal = ordinal;
             if (!mesh.tris.empty()) out->meshes.push_back(std::move(mesh));
         }
+        mesh_ordinal_base += nmeshes;
     }
     if (!h.ok || !x.ok || !d.ok) return fail("model data out of range");
     return true;
