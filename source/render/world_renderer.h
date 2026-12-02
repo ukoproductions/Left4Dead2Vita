@@ -29,7 +29,6 @@ struct DrawStats {
 
 // Renderer options, switchable at runtime so the on-device benchmark can A/B them.
 struct RenderTweaks {
-    bool split_alphatest = true;  // discard only in alpha-tested programs, drawn after opaque
     // Sort visible chunks by distance from the eye. Measured on PS Vita 1000 (task 10): no
     // effect on opaque geometry (the GPU removes hidden surfaces itself), so off by default.
     bool front_to_back = false;
@@ -55,7 +54,7 @@ private:
         unsigned vbo;  // this chunk's vertices (see load() for why not one shared VBO)
     };
     struct DrawInfo {
-        uint32_t material, first_index, index_count;
+        uint32_t material, lightmap, first_index, index_count;
     };
     struct MatInfo {
         float color[4];
@@ -66,11 +65,12 @@ private:
 
     struct Program {
         unsigned id = 0;
-        int mvp = -1, color = -1, mode = -1, light = -1, tex = -1, tex2 = -1, alpha_test = -1;
+        int mvp = -1, color = -1, mode = -1, light = -1, tex = -1, tex2 = -1, lightmap = -1;
     };
 
-    enum class Pass { All, Opaque, AlphaTest, Translucent };
-    enum { kBase, kBaseAlpha, kBlend, kBlendAlpha, kLegacyBase, kLegacyBlend, kProgramCount };
+    enum class Pass { Opaque, AlphaTest, Translucent };
+    // Fake-lit programs, then the same four with lightmaps (index + kLitBase).
+    enum { kBase, kBaseAlpha, kBlend, kBlendAlpha, kLitBase, kLitBaseAlpha, kLitBlend, kLitBlendAlpha, kProgramCount };
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
     void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s);
@@ -88,6 +88,7 @@ private:
     MatInfo* mats_ = nullptr;
     uint32_t material_count_ = 0;
     bool any_translucent_ = false;
+    uint32_t lit_draws_ = 0;
 };
 
 }  // namespace render

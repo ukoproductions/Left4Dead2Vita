@@ -36,12 +36,27 @@ struct Face {
     std::vector<Vec3> uv_pos;          // undisplaced grid position; UVs are projected from it
     std::vector<Vec3> corner_normals;  // smooth vertex normals
     std::vector<float> blend;          // 0..1 WorldVertexTransition factor (0 = $basetexture)
+    // Lighting (task 12). lightmap >= 0: index into Mesh::lightmaps; the luxel coordinates of a
+    // point P are s = dot(P, lm_s.axis) + lm_s.offset, t likewise (both planar, so they stay valid
+    // on clipped polygons; scale is 1). kFakeLit: no baked lighting yet (viewer's directional
+    // term). kFullbright: the map marks the surface unlit (drawn at full brightness).
+    static constexpr int kFakeLit = -1, kFullbright = -2;
+    int lightmap = kFakeLit;
+    vmf::TexAxis lm_s, lm_t;
+};
+
+// One face's lightmap from the compiled map: (w x h) samples, tone-mapped to 8-bit RGBA and
+// stored at half brightness (the shader doubles it, keeping Source's overbright range).
+struct Lightmap {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
 };
 
 struct Mesh {
     std::vector<Vec3> verts;
     std::vector<std::string> materials;  // lower-cased material paths
     std::vector<Face> faces;
+    std::vector<Lightmap> lightmaps;
 
     uint32_t add_vertex(const Vec3& v);          // welds within 1/256 unit
     uint32_t material_index(const std::string& m);
@@ -70,6 +85,9 @@ struct BuildOptions {
     // invisible). Displacement surfaces are kept whole. Without it: the old centroid rule.
     std::optional<vmf::Bounds> bbox;
     bool clip_overlapping = true;
+    // false: skip ordinary brush faces and keep only displacements (task 12: brush surfaces
+    // then come from the compiled map, see bspmesh.h).
+    bool brush_faces = true;
     bool include_tools = false;       // tools/* faces (nodraw, clip, ...)
     bool include_entities = true;     // static brush entities (func_detail, ...)
     geom::BuildOptions geom;

@@ -36,6 +36,7 @@ struct SV {  // projected vertex
     double wgt;   // perspective weight: 1/depth (perspective) or 1 (ortho)
     double u, v;  // texture coordinates (repeats)
     double b;     // blend factor (second texture layer)
+    double ls = 0, lt = 0;  // lightmap luxel coordinates (lit faces)
 };
 
 struct Affine {  // a*x + b*y + c over the screen
@@ -153,12 +154,14 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                 tu = (dot(v, f.uaxis.axis) / us + f.uaxis.offset) / tw;
                 tv = (dot(v, f.vaxis.axis) / vs + f.vaxis.offset) / th;
             }
+            const double ls = f.lightmap >= 0 ? dot(v, f.lm_s.axis) + f.lm_s.offset : 0;
+            const double lt = f.lightmap >= 0 ? dot(v, f.lm_t.axis) + f.lm_t.offset : 0;
             if (persp) {
                 const Vec3 p = v - cam.eye;
                 const double cz = dot(p, B.fwd);
-                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz, 1.0 / cz, tu, tv, tb});
+                sv.push_back({w * 0.5 + dot(p, B.right) / cz * focal, h * 0.5 - dot(p, B.up) / cz * focal, 1.0 / cz, 1.0 / cz, tu, tv, tb, ls, lt});
             } else {
-                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd), 1.0, tu, tv, tb});
+                sv.push_back({ox + dot(v, B.right) * oscale, oy - dot(v, B.up) * oscale, -dot(v, B.fwd), 1.0, tu, tv, tb, ls, lt});
             }
         }
 
@@ -197,10 +200,14 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         const Affine uf = fit(p0.u * p0.wgt, p1.u * p1.wgt, p2.u * p2.wgt);
         const Affine vf = fit(p0.v * p0.wgt, p1.v * p1.wgt, p2.v * p2.wgt);
         const Affine bf = fit(p0.b * p0.wgt, p1.b * p1.wgt, p2.b * p2.wgt);
+        const Affine lsf = fit(p0.ls * p0.wgt, p1.ls * p1.wgt, p2.ls * p2.wgt);
+        const Affine ltf = fit(p0.lt * p0.wgt, p1.lt * p1.wgt, p2.lt * p2.wgt);
+        const mesh::Lightmap* lmap = f.lightmap >= 0 && static_cast<size_t>(f.lightmap) < m.lightmaps.size() ? &m.lightmaps[static_cast<size_t>(f.lightmap)] : nullptr;
 
         double rgbf[3];
         mesh::material_color(m.materials[f.material], rgbf);
-        const double shade = 0.45 + 0.55 * (0.5 + 0.5 * dot(f.normal, light));
+        // Baked lighting replaces the fake directional term (fullbright faces: 1).
+        const double shade = f.lightmap == mesh::Face::kFakeLit ? 0.45 + 0.55 * (0.5 + 0.5 * dot(f.normal, light)) : 1.0;
         // Subtle per-face variation so coplanar neighbours are distinguishable.
         const double jitter = 0.94 + 0.06 * static_cast<double>((static_cast<uint64_t>(f.side_id) * 2654435761u >> 8) & 0xFF) / 255.0;
         uint8_t col[3], edge[3];
@@ -277,14 +284,27 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                         t = mixed;
                     }
                     if (tex->alphatest && t[3] < 128) continue;
-                    const double s = (cam.outline && dmin < 1.0) ? shade * 0.6 : shade;
+                    double s = (cam.outline && dmin < 1.0) ? shade * 0.6 : shade;
+                    double lmc[3] = {1, 1, 1};
+                    if (lmap) {  // bilinear lightmap sample, x2 (stored at half brightness)
+                        const double wg2 = wf.at(px, py);
+                        const double fs = std::clamp(lsf.at(px, py) / wg2, 0.0, double(lmap->w - 1));
+                        const double ft = std::clamp(ltf.at(px, py) / wg2, 0.0, double(lmap->h - 1));
+                        const int s0 = std::min(lmap->w - 1, int(fs)), t0 = std::min(lmap->h - 1, int(ft));
+                        const int s1 = std::min(lmap->w - 1, s0 + 1), t1 = std::min(lmap->h - 1, t0 + 1);
+                        const double as = fs - s0, at = ft - t0;
+                        for (int c = 0; c < 3; ++c) {
+                            auto L = [&](int ss, int tt) { return lmap->rgba[(size_t(tt) * lmap->w + ss) * 4 + c] / 255.0; };
+                            lmc[c] = 2.0 * ((L(s0, t0) * (1 - as) + L(s1, t0) * as) * (1 - at) + (L(s0, t1) * (1 - as) + L(s1, t1) * as) * at);
+                        }
+                    }
                     if (tex->translucent) {
                         const double a = t[3] / 255.0;
                         for (int c = 0; c < 3; ++c)
-                            p[c] = static_cast<uint8_t>(std::clamp(p[c] * (1 - a) + t[c] * s * a, 0.0, 255.0));
+                            p[c] = static_cast<uint8_t>(std::clamp(p[c] * (1 - a) + t[c] * s * lmc[c] * a, 0.0, 255.0));
                     } else {
                         zbuf[k] = iz;
-                        for (int c = 0; c < 3; ++c) p[c] = static_cast<uint8_t>(std::clamp(t[c] * s, 0.0, 255.0));
+                        for (int c = 0; c < 3; ++c) p[c] = static_cast<uint8_t>(std::clamp(t[c] * s * lmc[c], 0.0, 255.0));
                     }
                 } else {
                     zbuf[k] = iz;

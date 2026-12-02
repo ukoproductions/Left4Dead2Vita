@@ -24,8 +24,9 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // v3 (milestone 9): CollisionBrush::contents holds Source CONTENTS_* bits (exact, from the
 // compiled BSP when available) and brushes include vbsp's bevel planes.
 // v4: sky_texture names the map's 2D skybox (six consecutive TextureRefs).
+// v5: baked lighting. Vertex gains lightmap coordinates, Draw a lightmap texture (atlas page).
 // Older files are rejected (reconvert with vmfconv).
-constexpr uint32_t kVmapVersion  = 4;
+constexpr uint32_t kVmapVersion  = 5;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 
@@ -64,13 +65,16 @@ struct VmapHeader {
 constexpr uint32_t kSkyFaces = 6;
 
 struct Vertex {
-    float  pos[3];
-    float  uv[2];      // texture repeats; (0,0) = top-left texel, v grows downward
-    int8_t normal[4];  // xyz * 127; [3] = blend * 127 (0 = $basetexture, 127 = $basetexture2)
+    float    pos[3];
+    float    uv[2];      // texture repeats; (0,0) = top-left texel, v grows downward
+    uint16_t lm[2];      // lightmap page coordinates, 0..65535 = 0..1 (unused when the draw has none)
+    int8_t   normal[4];  // xyz * 127; [3] = blend * 127 (0 = $basetexture, 127 = $basetexture2)
 };
 
 struct Draw {
     uint32_t material;     // index into materials
+    uint32_t lightmap;     // texture index of the lightmap page (RGBA8, stored at half
+                           // brightness: multiply by 2), or kNone = no baked lighting
     uint32_t first_index;  // into indices (absolute index into the uint16 array)
     uint32_t index_count;  // multiple of 3 (triangle list)
 };
@@ -184,8 +188,8 @@ inline uint32_t tex_mip_size(uint32_t format, uint32_t w, uint32_t h) {
 
 static_assert(sizeof(Section) == 8, "layout");
 static_assert(sizeof(VmapHeader) == 144, "layout");
-static_assert(sizeof(Vertex) == 24, "layout");
-static_assert(sizeof(Draw) == 12, "layout");
+static_assert(sizeof(Vertex) == 28, "layout");
+static_assert(sizeof(Draw) == 16, "layout");
 static_assert(sizeof(Chunk) == 40, "layout");
 static_assert(sizeof(Material) == 20, "layout");
 static_assert(sizeof(TextureRef) == 8, "layout");

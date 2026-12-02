@@ -56,6 +56,15 @@ struct Stats {
     size_t coll_bevel_planes = 0;
     size_t coll_disp_tris = 0, coll_disp_skipped = 0;
     size_t coll_prop_hulls = 0;
+    // Lightmap atlas pages (RGBA8, page_size x page_size), already in the texture table as
+    // "lightmaps/<source_name>_<i>"; the caller writes them as .vtex files.
+    struct LightmapPage {
+        std::string texture;
+        int size = 0;
+        std::vector<uint8_t> rgba;
+    };
+    std::vector<LightmapPage> lightmap_pages;
+    size_t lightmaps_packed = 0;
     std::string coll_source;  // "bsp" or "vmf"
     Spawn spawn;
     std::string spawn_source;  // "info_survivor_position", "bounds centre", "override", ...
@@ -69,6 +78,8 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out, 
 // factor in alpha, as used by $hdrcompressedtexture skies). Each texel becomes
 // rgb * (a / 255) * scale, clamped, opaque RGBA8.
 bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err, float hdr_compressed_scale = 0);
+// RGBA8 image (rows top first) as a single-mip RGBA8 .vtex (lightmap pages).
+bool build_vtex_rgba(int w, int h, const std::vector<uint8_t>& rgba, std::vector<uint8_t>& out);
 // The per-texel expansion used above (exposed for tests).
 void hdr_expand(std::vector<uint8_t>& rgba, float scale);
 

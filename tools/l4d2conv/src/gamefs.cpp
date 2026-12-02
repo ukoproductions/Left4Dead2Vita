@@ -86,8 +86,53 @@ bool GameFS::mount_gameinfo(const std::string& game_root, const std::string& mod
     return true;
 }
 
+bool GameFS::add_pakfile(std::vector<uint8_t> zip, const std::string& label, std::string* error) {
+    auto fail = [&](const char* why) {
+        if (error) *error = why;
+        return false;
+    };
+    auto u16 = [&](size_t o) { return static_cast<size_t>(zip[o] | (zip[o + 1] << 8)); };
+    auto u32 = [&](size_t o) {
+        return static_cast<size_t>(zip[o] | (zip[o + 1] << 8) | (zip[o + 2] << 16) | (static_cast<uint32_t>(zip[o + 3]) << 24));
+    };
+    if (zip.size() < 22) return fail("pakfile too small");
+    // End of central directory: last occurrence of PK\5\6 (comment up to 64 KB).
+    size_t eocd = std::string::npos;
+    for (size_t i = zip.size() - 22 + 1; i-- > 0 && zip.size() - i <= 22 + 65535;)
+        if (zip[i] == 'P' && zip[i + 1] == 'K' && zip[i + 2] == 5 && zip[i + 3] == 6) { eocd = i; break; }
+    if (eocd == std::string::npos) return fail("pakfile: no end of central directory");
+    const size_t count = u16(eocd + 10), cd = u32(eocd + 16);
+    Pak pak;
+    pak.label = label;
+    size_t p = cd;
+    for (size_t n = 0; n < count; ++n) {
+        if (p + 46 > zip.size() || u32(p) != 0x02014b50) return fail("pakfile: bad central directory entry");
+        const size_t method = u16(p + 10), csize = u32(p + 20), usize = u32(p + 24), nlen = u16(p + 28), xlen = u16(p + 30),
+                     clen = u16(p + 32), lofs = u32(p + 42);
+        if (p + 46 + nlen > zip.size()) return fail("pakfile: name out of range");
+        std::string name(reinterpret_cast<const char*>(&zip[p + 46]), nlen);
+        p += 46 + nlen + xlen + clen;
+        if (method != 0 || csize != usize) continue;  // compressed: not supported, skip
+        if (lofs + 30 > zip.size() || u32(lofs) != 0x04034b50) return fail("pakfile: bad local header");
+        const size_t data = lofs + 30 + u16(lofs + 26) + u16(lofs + 28);
+        if (data + usize > zip.size()) return fail("pakfile: data out of range");
+        pak.files[vpk::normalize_path(name)] = {data, usize};
+    }
+    pak.data = std::move(zip);
+    paks_.insert(paks_.begin(), std::move(pak));
+    return true;
+}
+
 bool GameFS::read(std::string_view path, std::vector<uint8_t>& out, std::string* source) const {
     const std::string p = vpk::normalize_path(path);
+    for (const Pak& k : paks_) {
+        auto it = k.files.find(p);
+        if (it == k.files.end()) continue;
+        out.assign(k.data.begin() + static_cast<std::ptrdiff_t>(it->second.first),
+                   k.data.begin() + static_cast<std::ptrdiff_t>(it->second.first + it->second.second));
+        if (source) *source = k.label;
+        return true;
+    }
     for (const Mount& m : mounts_) {
         std::string loose;
         if (find_loose(m.dir, p, loose)) {
@@ -110,6 +155,8 @@ bool GameFS::read(std::string_view path, std::vector<uint8_t>& out, std::string*
 
 bool GameFS::exists(std::string_view path) const {
     const std::string p = vpk::normalize_path(path);
+    for (const Pak& k : paks_)
+        if (k.files.count(p)) return true;
     for (const Mount& m : mounts_) {
         std::string loose;
         if (find_loose(m.dir, p, loose)) return true;

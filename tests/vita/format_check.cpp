@@ -5,7 +5,9 @@
 
 static_assert(alignof(vmapfmt::VmapHeader) == 4, "align");
 static_assert(offsetof(vmapfmt::VmapHeader, vertices) == 56, "offset");
-static_assert(offsetof(vmapfmt::Vertex, normal) == 20, "offset");
+static_assert(offsetof(vmapfmt::Vertex, lm) == 20, "offset");
+static_assert(offsetof(vmapfmt::Vertex, normal) == 24, "offset");
+static_assert(offsetof(vmapfmt::Draw, first_index) == 8, "offset");
 static_assert(offsetof(vmapfmt::VtexHeader, data_offset) == 32, "offset");
 
 extern "C" int vmap_vertex_count(const void* p, unsigned n) {

@@ -26,6 +26,7 @@ add_library(l4d2conv_core STATIC
   src/geom.cpp
   src/disp.cpp
   src/bsp.cpp
+  src/bspmesh.cpp
   src/mdl.cpp
   src/phy.cpp
   src/props.cpp

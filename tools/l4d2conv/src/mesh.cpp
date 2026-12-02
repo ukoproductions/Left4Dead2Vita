@@ -126,6 +126,7 @@ void add_solid(Mesh& m, const vmf::Solid& s, const std::string& owner, const Bui
             }
             continue;
         }
+        if (!opt.brush_faces) continue;
         Face f;
         f.kind = tool ? FaceKind::Tool : FaceKind::Brush;
         f.material = m.material_index(vmf::to_lower(side.material));

@@ -49,7 +49,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.9.4 (task 11c mips stop at 4x4)";
+constexpr const char* kVersion = "0.10.1 (task 12 lightmaps, split programs)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -248,7 +248,6 @@ int main() {
         }
         const bench::Config& c = bs.configs[b_cfg];
         shade = static_cast<render::ShadeMode>(c.shade);
-        world.tweaks().split_alphatest = c.split_alphatest;
         world.tweaks().front_to_back = c.front_to_back;
         overlay_off = c.overlay == 0;
         full_overlay = c.overlay == 2;

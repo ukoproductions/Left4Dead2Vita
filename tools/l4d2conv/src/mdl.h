@@ -38,7 +38,10 @@ struct Model {
     std::vector<std::string> textures;    // material names (without directory)
     std::vector<std::string> cdtextures;  // search directories, e.g. "models/props/cs_office/"
     std::vector<std::vector<int16_t>> skins;  // [family][reference] -> texture index
-    std::vector<Vertex> verts;  // LOD0 vertices actually referenced
+    int lod = 0;                // level of detail these triangles are from
+    int lod_count = 1;          // levels in the .vtx (sub-model 0 of body part 0)
+    std::vector<float> lod_switch;  // per level: VTX switch point (Valve's screen-size metric)
+    std::vector<Vertex> verts;  // vertices of this LOD actually referenced
     std::vector<Mesh> meshes;
     size_t triangle_count() const;
     // Texture index for skin family `skin` and mesh skin reference `ref` (out of range -> 0).
@@ -46,11 +49,12 @@ struct Model {
 };
 
 // Parses the three files. Throws nothing; returns false with *err on malformed data.
+// `lod` selects the level of detail (clamped to the levels the file has).
 bool parse(const std::vector<uint8_t>& mdl, const std::vector<uint8_t>& vvd, const std::vector<uint8_t>& vtx, Model* out,
-           std::string* err);
+           std::string* err, int lod = 0);
 
 // Loads "models/....mdl" and its .vvd / .dx90.vtx through the game filesystem.
-bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err);
+bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err, int lod = 0);
 
 // Material path for texture index `tex`: the first "<cdtexture><name>" whose .vmt exists in
 // the game filesystem (lower-case, '/'-separated, no extension), or "" if none does.

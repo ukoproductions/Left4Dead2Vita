@@ -127,6 +127,72 @@ Map load(const std::string& path) {
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         m.texinfo_material[i] = s;
     }
+    m.texinfo.resize(texinfo.size() / 72);
+    for (size_t i = 0; i < m.texinfo.size(); ++i) {
+        const uint8_t* p = &texinfo[i * 72];
+        TexInfo& t = m.texinfo[i];
+        std::memcpy(t.tex, p, 32);
+        std::memcpy(t.lm, p + 32, 32);
+        t.flags = rd<int32_t>(p + 64);
+        t.texdata = rd<int32_t>(p + 68);
+    }
+    m.texdata.resize(texdata.size() / 32);
+    for (size_t i = 0; i < m.texdata.size(); ++i) {
+        m.texdata[i].width = rd<int32_t>(&texdata[i * 32 + 16]);
+        m.texdata[i].height = rd<int32_t>(&texdata[i * 32 + 20]);
+    }
+    for (size_t i = 0; i < m.texinfo.size(); ++i) {
+        const int td = m.texinfo[i].texdata;
+        if (td >= 0 && static_cast<size_t>(td) < m.texdata.size()) m.texdata[static_cast<size_t>(td)].material = m.texinfo_material[i];
+    }
+
+    // Geometry for drawing: vertexes (12), edges (2 x u16), surfedges (s32), faces (56).
+    auto verts = read_lump(LUMP_VERTEXES, 12, "VERTEXES");
+    m.vertexes.resize(verts.size() / 12);
+    for (size_t i = 0; i < m.vertexes.size(); ++i)
+        m.vertexes[i] = {rd<float>(&verts[i * 12]), rd<float>(&verts[i * 12 + 4]), rd<float>(&verts[i * 12 + 8])};
+    auto edges = read_lump(LUMP_EDGES, 4, "EDGES");
+    m.edges.resize(edges.size() / 4);
+    for (size_t i = 0; i < m.edges.size(); ++i) m.edges[i] = {rd<uint16_t>(&edges[i * 4]), rd<uint16_t>(&edges[i * 4 + 2])};
+    auto se = read_lump(LUMP_SURFEDGES, 4, "SURFEDGES");
+    m.surfedges.resize(se.size() / 4);
+    std::memcpy(m.surfedges.data(), se.data(), se.size());
+    m.lighting_hdr = lumps[LUMP_LIGHTING_HDR].len > 0;
+    auto faces = read_lump(m.lighting_hdr ? LUMP_FACES_HDR : LUMP_FACES, 56, "FACES");
+    if (faces.empty() && m.lighting_hdr) faces = read_lump(LUMP_FACES, 56, "FACES");
+    m.faces.resize(faces.size() / 56);
+    for (size_t i = 0; i < m.faces.size(); ++i) {
+        const uint8_t* p = &faces[i * 56];
+        Face& fc = m.faces[i];
+        fc.plane = rd<uint16_t>(p);
+        fc.side = p[2];
+        fc.first_edge = rd<int32_t>(p + 4);
+        fc.num_edges = rd<int16_t>(p + 8);
+        fc.texinfo = rd<int16_t>(p + 10);
+        fc.dispinfo = rd<int16_t>(p + 12);
+        std::memcpy(fc.styles, p + 16, 4);
+        fc.light_ofs = rd<int32_t>(p + 20);
+        fc.lm_mins[0] = rd<int32_t>(p + 28);
+        fc.lm_mins[1] = rd<int32_t>(p + 32);
+        fc.lm_size[0] = rd<int32_t>(p + 36);
+        fc.lm_size[1] = rd<int32_t>(p + 40);
+        fc.orig_face = rd<int32_t>(p + 44);
+    }
+    auto fids = read_lump(LUMP_FACEIDS, 2, "FACEIDS");
+    if (fids.size() / 2 == m.faces.size())
+        for (size_t i = 0; i < m.faces.size(); ++i) m.faces[i].hammer_face = rd<uint16_t>(&fids[i * 2]);
+    m.lighting = read_lump(m.lighting_hdr ? LUMP_LIGHTING_HDR : LUMP_LIGHTING, 0, "LIGHTING");
+    m.pakfile = read_lump(LUMP_PAKFILE, 0, "PAKFILE");
+    for (const Face& fc : m.faces) {
+        if (fc.first_edge < 0 || fc.num_edges < 3 || static_cast<size_t>(fc.first_edge) + static_cast<size_t>(fc.num_edges) > m.surfedges.size())
+            throw std::runtime_error("face edges out of range");
+        if (fc.plane >= m.planes.size() || fc.texinfo >= static_cast<int>(m.texinfo.size())) throw std::runtime_error("face plane/texinfo out of range");
+    }
+    for (int32_t e : m.surfedges)
+        if (static_cast<size_t>(e < 0 ? -static_cast<int64_t>(e) : e) >= m.edges.size()) throw std::runtime_error("surfedge out of range");
+    for (const auto& e : m.edges)
+        if (e[0] >= m.vertexes.size() || e[1] >= m.vertexes.size()) throw std::runtime_error("edge vertex out of range");
+
     auto ent = read_lump(LUMP_ENTITIES, 0, "ENTITIES");
     m.entities.assign(ent.begin(), ent.end());
 
@@ -166,6 +232,16 @@ std::vector<int> Map::world_brushes() const {
     std::vector<int> out;
     for (size_t i = 0; i < seen.size(); ++i)
         if (seen[i]) out.push_back(static_cast<int>(i));
+    return out;
+}
+
+std::vector<vmf::Vec3> face_polygon(const Map& m, const Face& f) {
+    std::vector<vmf::Vec3> out;
+    out.reserve(static_cast<size_t>(f.num_edges));
+    for (int i = 0; i < f.num_edges; ++i) {
+        const int32_t e = m.surfedges[static_cast<size_t>(f.first_edge + i)];
+        out.push_back(m.vertexes[e >= 0 ? m.edges[static_cast<size_t>(e)][0] : m.edges[static_cast<size_t>(-e)][1]]);
+    }
     return out;
 }
 

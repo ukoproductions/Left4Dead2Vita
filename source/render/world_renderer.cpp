@@ -23,139 +23,101 @@ namespace {
 // by the per-vertex WorldVertexTransition factor) only for MAT_BLEND2 draws. A single shader
 // with `if (uBlend > 0.5)` made every pixel fetch both textures on the Vita GPU: the c1m4
 // saferoom, which has no blended material, went from 3.8 to 5.2-7.9 ms/frame (task 8 run 1).
-const char* kVsBase = R"(
-void main(
-    float3 aPosition,
-    float2 aTexCoord,
-    float4 aNormal,
-    uniform float4x4 uMVP,
-    uniform float4 uColor,
-    uniform float uMode,
-    uniform float3 uLight,
-    float4 out gl_Position : POSITION,
-    float4 out vColor : COLOR,
-    float2 out vTex : TEXCOORD0)
-{
-    float3 n = normalize(aNormal.xyz);
-    float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));
-    float4 c = float4(uColor.rgb * lit, uColor.a);
-    if (uMode > 1.5 && uMode < 2.5) c = float4(n * 0.5 + 0.5, 1.0);
-    vColor = c;
-    vTex = aTexCoord;
-    gl_Position = mul(float4(aPosition, 1.0), uMVP);
-}
-)";
+// Task 12 (lightmaps): two program sets. "lit" programs (draws with a lightmap page) read the
+// page on texture unit 2 at aLightmap and multiply by 2 (pages store half brightness); they do
+// no directional lighting. "fake" programs (draws without baked lighting: terrain and props
+// until lightmap stages 2-3) are the pre-lightmap shaders and never touch the lightmap
+// attribute: a single shared set that read a white page for those draws cost up to 3.7 ms per
+// frame on the 300k-triangle highway view (PS Vita 1000, task 12 run 1).
+#define WR_VS_COMMON_IN \
+    "    float3 aPosition,\n    float2 aTexCoord,\n    float4 aNormal,\n" \
+    "    uniform float4x4 uMVP,\n    uniform float4 uColor,\n    uniform float uMode,\n    uniform float3 uLight,\n"
+
+const char* kVsFake =
+    "void main(\n" WR_VS_COMMON_IN
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0)\n"
+    "{\n"
+    "    float3 n = normalize(aNormal.xyz);\n"
+    "    float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));\n"
+    "    float4 c = float4(uColor.rgb * lit, uColor.a);\n"
+    "    if (uMode > 1.5 && uMode < 2.5) c = float4(n * 0.5 + 0.5, 1.0);\n"
+    "    vColor = c;\n    vTex = aTexCoord;\n"
+    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "}\n";
+
+const char* kVsLit =
+    "void main(\n" WR_VS_COMMON_IN "    float2 aLightmap,\n"
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float2 out vLm : TEXCOORD1)\n"
+    "{\n"
+    "    float3 n = normalize(aNormal.xyz);\n"
+    "    float4 c = uColor;\n"
+    "    if (uMode > 1.5 && uMode < 2.5) c = float4(n * 0.5 + 0.5, 1.0);\n"
+    "    vColor = c;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n"
+    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "}\n";
+
+const char* kVsBlendFake =
+    "void main(\n" WR_VS_COMMON_IN
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float out vBlend : TEXCOORD1)\n"
+    "{\n"
+    "    float3 n = normalize(aNormal.xyz);\n"
+    "    float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));\n"
+    "    vColor = float4(uColor.rgb * lit, uColor.a);\n"
+    "    vTex = aTexCoord;\n    vBlend = aNormal.w;\n"
+    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "}\n";
+
+const char* kVsBlendLit =
+    "void main(\n" WR_VS_COMMON_IN "    float2 aLightmap,\n"
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float out vBlend : TEXCOORD1,\n    float2 out vLm : TEXCOORD2)\n"
+    "{\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vBlend = aNormal.w;\n    vLm = aLightmap;\n"
+    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "}\n";
 
 // Task 10: fragment programs come in variants with and without `discard`. On the Vita's
 // PowerVR GPU a program that can discard is treated as punch-through for every draw that uses
 // it, which defeats hidden-surface removal; opaque surfaces must use a program without it.
-// "legacy" is the pre-task-10 program (discard behind a uniform), kept for A/B benchmarks.
-const char* kFsBaseLegacy = R"(
-float4 main(
-    float4 vColor : COLOR,
-    float2 vTex : TEXCOORD0,
-    uniform sampler2D uTex,
-    uniform float uAlphaTest) : COLOR
-{
-    float4 t = tex2D(uTex, vTex);
-    if (uAlphaTest > 0.5 && t.a < 0.5) discard;
-    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
-}
-)";
-
-const char* kFsBase = R"(
-float4 main(
-    float4 vColor : COLOR,
-    float2 vTex : TEXCOORD0,
-    uniform sampler2D uTex) : COLOR
-{
-    float4 t = tex2D(uTex, vTex);
-    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
-}
-)";
-
-const char* kFsBaseAlpha = R"(
-float4 main(
-    float4 vColor : COLOR,
-    float2 vTex : TEXCOORD0,
-    uniform sampler2D uTex) : COLOR
-{
-    float4 t = tex2D(uTex, vTex);
-    if (t.a < 0.5) discard;
-    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
-}
-)";
-
-const char* kVsBlend = R"(
-void main(
-    float3 aPosition,
-    float2 aTexCoord,
-    float4 aNormal,
-    uniform float4x4 uMVP,
-    uniform float4 uColor,
-    uniform float uMode,
-    uniform float3 uLight,
-    float4 out gl_Position : POSITION,
-    float4 out vColor : COLOR,
-    float2 out vTex : TEXCOORD0,
-    float out vBlend : TEXCOORD1)
-{
-    float3 n = normalize(aNormal.xyz);
-    float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));
-    vColor = float4(uColor.rgb * lit, uColor.a);
-    vTex = aTexCoord;
-    vBlend = aNormal.w;  // 0 = $basetexture, 1 = $basetexture2
-    gl_Position = mul(float4(aPosition, 1.0), uMVP);
-}
-)";
-
-const char* kFsBlendLegacy = R"(
-float4 main(
-    float4 vColor : COLOR,
-    float2 vTex : TEXCOORD0,
-    float vBlend : TEXCOORD1,
-    uniform sampler2D uTex,
-    uniform sampler2D uTex2,
-    uniform float uAlphaTest) : COLOR
-{
-    float4 t = tex2D(uTex, vTex);
-    float4 t2 = tex2D(uTex2, vTex);
-    t = lerp(t, t2, saturate(vBlend));
-    if (uAlphaTest > 0.5 && t.a < 0.5) discard;
-    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
-}
-)";
-
-const char* kFsBlend = R"(
-float4 main(
-    float4 vColor : COLOR,
-    float2 vTex : TEXCOORD0,
-    float vBlend : TEXCOORD1,
-    uniform sampler2D uTex,
-    uniform sampler2D uTex2) : COLOR
-{
-    float4 t = tex2D(uTex, vTex);
-    float4 t2 = tex2D(uTex2, vTex);
-    t = lerp(t, t2, saturate(vBlend));
-    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
-}
-)";
-
-const char* kFsBlendAlpha = R"(
-float4 main(
-    float4 vColor : COLOR,
-    float2 vTex : TEXCOORD0,
-    float vBlend : TEXCOORD1,
-    uniform sampler2D uTex,
-    uniform sampler2D uTex2) : COLOR
-{
-    float4 t = tex2D(uTex, vTex);
-    float4 t2 = tex2D(uTex2, vTex);
-    t = lerp(t, t2, saturate(vBlend));
-    if (t.a < 0.5) discard;
-    return float4(t.rgb * vColor.rgb, t.a * vColor.a);
-}
-)";
+const char* kFsFake =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, uniform sampler2D uTex) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+const char* kFsFakeAlpha =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, uniform sampler2D uTex) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+const char* kFsLit =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1,\n"
+    "            uniform sampler2D uTex, uniform sampler2D uLightmap) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n"
+    "    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
+const char* kFsLitAlpha =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1,\n"
+    "            uniform sampler2D uTex, uniform sampler2D uLightmap) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n    float4 l = tex2D(uLightmap, vLm);\n"
+    "    float3 lit = l.rgb * 2.0;\n    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
+const char* kFsBlendFake =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1,\n"
+    "            uniform sampler2D uTex, uniform sampler2D uTex2) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
+    "    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+const char* kFsBlendFakeAlpha =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1,\n"
+    "            uniform sampler2D uTex, uniform sampler2D uTex2) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
+    "    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+const char* kFsBlendLit =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2,\n"
+    "            uniform sampler2D uTex, uniform sampler2D uTex2, uniform sampler2D uLightmap) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
+    "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
+const char* kFsBlendLitAlpha =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2,\n"
+    "            uniform sampler2D uTex, uniform sampler2D uTex2, uniform sampler2D uLightmap) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
+    "    if (t.a < 0.5) discard;\n    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n"
+    "    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
 
 GLuint compile(GLenum type, const char* src, const char* what) {
     GLuint s = glCreateShader(type);
@@ -208,6 +170,7 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
     glBindAttribLocation(p.id, 0, "aPosition");
     glBindAttribLocation(p.id, 1, "aTexCoord");
     glBindAttribLocation(p.id, 2, "aNormal");
+    glBindAttribLocation(p.id, 3, "aLightmap");
     glLinkProgram(p.id);
     GLint ok = 0;
     glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
@@ -221,17 +184,19 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
     p.light = glGetUniformLocation(p.id, "uLight");
     p.tex = glGetUniformLocation(p.id, "uTex");
     p.tex2 = glGetUniformLocation(p.id, "uTex2");
-    p.alpha_test = glGetUniformLocation(p.id, "uAlphaTest");
-    LOGI("%s program ready (mvp %s, tex %s, tex2 %s, alphatest %s)", name, p.mvp != -1 ? "ok" : "MISSING",
-         p.tex != -1 ? "ok" : "MISSING", p.tex2 != -1 ? "ok" : "-", p.alpha_test != -1 ? "ok" : "MISSING");
-    return p.mvp != -1;
+    p.lightmap = glGetUniformLocation(p.id, "uLightmap");
+    LOGI("%s program ready (mvp %s, tex %s, tex2 %s, lightmap %s)", name, p.mvp != -1 ? "ok" : "MISSING", p.tex != -1 ? "ok" : "MISSING",
+         p.tex2 != -1 ? "ok" : "-", p.lightmap != -1 ? "ok" : "-");
+    return p.mvp != -1 && p.tex != -1;
 }
 
 bool WorldRenderer::init() {
-    return link(kVsBase, kFsBase, "base", prog_[kBase]) && link(kVsBase, kFsBaseAlpha, "base alphatest", prog_[kBaseAlpha]) &&
-           link(kVsBlend, kFsBlend, "blend", prog_[kBlend]) && link(kVsBlend, kFsBlendAlpha, "blend alphatest", prog_[kBlendAlpha]) &&
-           link(kVsBase, kFsBaseLegacy, "legacy base", prog_[kLegacyBase]) &&
-           link(kVsBlend, kFsBlendLegacy, "legacy blend", prog_[kLegacyBlend]);
+    return link(kVsFake, kFsFake, "base", prog_[kBase]) && link(kVsFake, kFsFakeAlpha, "base alphatest", prog_[kBaseAlpha]) &&
+           link(kVsBlendFake, kFsBlendFake, "blend", prog_[kBlend]) &&
+           link(kVsBlendFake, kFsBlendFakeAlpha, "blend alphatest", prog_[kBlendAlpha]) &&
+           link(kVsLit, kFsLit, "lit base", prog_[kLitBase]) && link(kVsLit, kFsLitAlpha, "lit base alphatest", prog_[kLitBaseAlpha]) &&
+           link(kVsBlendLit, kFsBlendLit, "lit blend", prog_[kLitBlend]) &&
+           link(kVsBlendLit, kFsBlendLitAlpha, "lit blend alphatest", prog_[kLitBlendAlpha]) && prog_[kLitBase].lightmap != -1;
 }
 
 bool WorldRenderer::load(const vmapfmt::VmapView& v) {
@@ -268,7 +233,11 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     draw_count_ = h.draws.count;
     draws_ = static_cast<DrawInfo*>(malloc(sizeof(DrawInfo) * (draw_count_ ? draw_count_ : 1)));
-    for (uint32_t i = 0; i < draw_count_; ++i) draws_[i] = {v.draws[i].material, v.draws[i].first_index, v.draws[i].index_count};
+    lit_draws_ = 0;
+    for (uint32_t i = 0; i < draw_count_; ++i) {
+        draws_[i] = {v.draws[i].material, v.draws[i].lightmap, v.draws[i].first_index, v.draws[i].index_count};
+        if (v.draws[i].lightmap != vmapfmt::kNone) ++lit_draws_;
+    }
     material_count_ = h.materials.count;
     mats_ = static_cast<MatInfo*>(malloc(sizeof(MatInfo) * (material_count_ ? material_count_ : 1)));
     any_translucent_ = false;
@@ -283,10 +252,10 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
         if (m.flags & vmapfmt::MAT_ALPHATEST) ++n_alpha;
         if ((m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone) ++n_blend;
     }
-    LOGI("world loaded: %u verts (%u KB), %u indices (%u KB), %u chunks, %u draws, %u materials (%u alphatest, %u translucent, "
-         "%u blended)",
+    LOGI("world loaded: %u verts (%u KB), %u indices (%u KB), %u chunks, %u draws (%u lightmapped), %u materials (%u alphatest, "
+         "%u translucent, %u blended)",
          h.vertices.count, static_cast<unsigned>(h.vertices.count * sizeof(vmapfmt::Vertex) / 1024), h.indices.count,
-         static_cast<unsigned>(h.indices.count * 2 / 1024), chunk_count_, draw_count_, material_count_, n_alpha, n_trans, n_blend);
+         static_cast<unsigned>(h.indices.count * 2 / 1024), chunk_count_, draw_count_, lit_draws_, material_count_, n_alpha, n_trans, n_blend);
     return true;
 }
 
@@ -304,10 +273,10 @@ void WorldRenderer::unload() {
 }
 
 void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s) {
-    unsigned bound = 0, bound2 = 0;
+    unsigned bound = 0, bound2 = 0, bound_lm = 0;
     const Program* cur = nullptr;
-    float legacy_at[2] = {-1.f, -1.f};  // cached uAlphaTest for the legacy programs
     const bool textured = mode == ShadeMode::Textured;
+    const bool use_lightmaps = mode == ShadeMode::Textured || mode == ShadeMode::MaterialLit;
     const float white[4] = {1, 1, 1, 1};
     const bool back_to_front = pass == Pass::Translucent;
     for (uint32_t k = 0; k < visible_count_; ++k) {
@@ -322,7 +291,6 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
             const bool is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
             const bool is_alpha = textured && !is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
             switch (pass) {
-                case Pass::All: if (is_trans) continue; break;
                 case Pass::Opaque: if (is_trans || is_alpha) continue; break;
                 case Pass::AlphaTest: if (!is_alpha) continue; break;
                 case Pass::Translucent: if (!is_trans) continue; break;
@@ -337,13 +305,14 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, uv)));
                 glVertexAttribPointer(2, 4, GL_BYTE, GL_TRUE, sizeof(vmapfmt::Vertex),
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, normal)));
+                glVertexAttribPointer(3, 2, GL_UNSIGNED_SHORT, GL_TRUE, sizeof(vmapfmt::Vertex),
+                                      reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, lm)));
                 pointers_set = true;
             }
 
             const bool two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
-            int pi;
-            if (!tweaks_.split_alphatest) pi = two ? kLegacyBlend : kLegacyBase;
-            else pi = two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase);
+            const bool lit = use_lightmaps && dr.lightmap != vmapfmt::kNone;
+            const int pi = (two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase)) + (lit ? kLitBase : 0);
             const Program& p = prog_[pi];
             if (&p != cur) {
                 glUseProgram(p.id);
@@ -366,12 +335,14 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                     ++s.texture_binds;
                 }
             }
-            if (!tweaks_.split_alphatest) {
-                const float at = is_alpha ? 1.f : 0.f;
-                float& cached = legacy_at[two ? 1 : 0];
-                if (at != cached) {
-                    glUniform1f(p.alpha_test, at);
-                    cached = at;
+            if (lit) {  // baked lighting: lightmap page on unit 2
+                const unsigned lm = tex.get(dr.lightmap);
+                if (lm != bound_lm) {
+                    glActiveTexture(GL_TEXTURE2);
+                    glBindTexture(GL_TEXTURE_2D, lm);
+                    glActiveTexture(GL_TEXTURE0);
+                    bound_lm = lm;
+                    ++s.texture_binds;
                 }
             }
             if (mode == ShadeMode::Chunks) glUniform4fv(p.color, 1, cc);
@@ -437,20 +408,18 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         if (p->mode != -1) glUniform1f(p->mode, static_cast<float>(mode));
         glUniform1i(p->tex, 0);
         if (p->tex2 != -1) glUniform1i(p->tex2, 1);
+        if (p->lightmap != -1) glUniform1i(p->lightmap, 2);
     }
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
+    glEnableVertexAttribArray(3);
 
-    if (tweaks_.split_alphatest) {
-        // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
-        draw_pass(Pass::Opaque, mode, tex, s);
-        draw_pass(Pass::AlphaTest, mode, tex, s);
-    } else {
-        draw_pass(Pass::All, mode, tex, s);
-    }
+    // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
+    draw_pass(Pass::Opaque, mode, tex, s);
+    draw_pass(Pass::AlphaTest, mode, tex, s);
     if (any_translucent_) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -463,6 +432,9 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE0);

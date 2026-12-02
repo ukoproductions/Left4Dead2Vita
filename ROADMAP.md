@@ -17,4 +17,9 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
   - [x] 11a. 2D skybox (verified in Vita3K and on PS Vita 1000)
   - [x] 11b. Props (verified in Vita3K and on PS Vita 1000)
   - [x] 11c. Prop collision, region and terrain fixes (verified in Vita3K and on PS Vita 1000)
-  - [ ] 11d+. Prop LODs, BSP lightmaps, overlays/decals, larger regions (order to be agreed)
+  - [-] 11d. Prop LODs: investigated, not done (heavy L4D2 props have one LOD; see TECHNICAL_NOTES)
+- [ ] 12. Lightmaps
+  - [x] 12a. Brush surfaces from the compiled map with HDR lightmaps (verified in Vita3K and on PS Vita 1000)
+  - [ ] 12b. Displacements from the compiled map with their lightmaps
+  - [ ] 12c. Props lit by the baked static prop lighting (sp_hdr_*.vhv)
+- [ ] Later: overlays/decals, larger regions

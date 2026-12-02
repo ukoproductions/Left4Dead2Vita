@@ -352,3 +352,62 @@
   - The user confirmed the white branch specks are gone and collision behaves.
   - 51 of 52 perf samples at 59.9 FPS; the other was during a map load.
   - Movement update at most 0.12 ms per frame.
+
+## 2026-12-02
+
+### Investigated (task 11d: prop LODs, not implemented)
+- `mdl` reader can load any LOD (`mdl::load(..., lod)`, `Model::lod_count`, `lod_switch`).
+- The heaviest props in the test regions have one LOD only (trees, shrub walls, guardrails,
+  trucks). Lowest LODs cut highway prop triangles by only 8% (331k -> 305k); the map's fade
+  distances by 5-16%. Skipped in favour of lightmaps.
+
+### Added (task 12a: lightmaps, stage 1)
+- `bsp` reader: vertexes, edges, surfedges, faces (`FACES_HDR`), face IDs, texinfo vectors and
+  flags, texdata sizes, HDR lighting, pakfile.
+- `GameFS::add_pakfile`: a map's embedded (stored) zip is searched first. Cubemap-patched
+  materials (`maps/<map>/...`) resolve through it to their base textures.
+- `bspmesh`: brush surfaces from the compiled map's faces.
+  - Covers model 0 plus static brush entity models; tools and nodraw/sky/hint/skip faces are
+    skipped.
+  - Faces are clipped to the region.
+  - The texinfo texture vectors become the planar UV projection.
+  - Lightmap: style 0, flat page. HDR ColorRGBExp32 samples are converted to linear, then given
+    an automatic exposure per region (90th percentile -> 0.6, clamped 1-32x), gamma 2.2, and
+    stored at half brightness.
+- `.vmap` **v5**:
+  - `Vertex` gains `lm[2]` (u16 normalised) and grows to 28 bytes.
+  - `Draw` gains `lightmap` (atlas page texture, or none) and grows to 16 bytes.
+- Writer:
+  - Lightmaps are packed into 512x512 RGBA8 pages, with a copied 1-texel border and a white
+    block for fullbright faces.
+  - Draws are grouped by (class, material, page). The pages are written as
+    `textures/lightmaps/<map>_<n>.vtex`.
+- vmfconv uses compiled faces + lightmaps by default (`--no-lightmaps` for the old VMF brush
+  polygons). The VMF still provides displacements, props, spawn and the collision fallback.
+- vmf2obj `--lightmaps PATH.bsp [--exposure X]`: the preview renderer applies lightmaps.
+- Vita: separate lit programs (texture x lightmap x 2, on unit 2) and the previous "fake-lit"
+  programs for draws without a lightmap (terrain and props for now). The task 10 legacy A/B
+  programs are removed.
+- Viewer 0.10.1.
+
+### Fixed (task 12a)
+- **Inside-out walls:** the dface `side` flag disagrees with the face winding on 42% of c1m4's
+  world faces, and the winding is the reliable one (checked on the saferoom floor and the
+  hallway wall). Front faces are now taken from the clockwise winding.
+- **Too dark:** retail L4D2 HDR lightmaps are dark (c1m4 saferoom median 0.005 linear); the
+  automatic exposure is the fix.
+- **Lightmap overhead on unlit draws:** with a single program set, every draw read the
+  lightmap attribute and sampled a white page. That cost up to 3.7 ms per frame on the
+  300k-triangle highway view, which became 18.8 ms. The split program sets brought it back to
+  15.5 ms.
+
+### Verified (task 12a)
+- Host: all 13 ctest targets pass.
+- PC previews of the saferoom and rooftop match the expected lighting (lantern light and
+  shadows in the saferoom, a shaded stairwell housing on the rooftop).
+- Vita3K: the saferoom matches the preview.
+- PS Vita 1000 (0.10.1, logs `build/hwlog/log_task12{a,b}.txt`). Benchmark averages:
+  - rooftop 4.6-8.9 ms
+  - saferoom 3.4-4.2 ms
+  - highway 11.3-15.5 ms
+  - before lightmaps: 4.3-8.7 / 3.9 / 11.0-15.2

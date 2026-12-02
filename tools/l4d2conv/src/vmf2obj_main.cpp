@@ -20,6 +20,8 @@
 #include "gamefs.h"
 #include "mesh.h"
 #include "props.h"
+#include "bsp.h"
+#include "bspmesh.h"
 #include "preview.h"
 #include "vmf.h"
 
@@ -68,6 +70,8 @@ int main(int argc, char** argv) {
     int pw = 1280, ph = 720;
     bool textures = false;
     bool with_props = false;
+    std::string lightmap_bsp;  // --lightmaps PATH.bsp: brush surfaces + lightmaps from the compiled map
+    double exposure = 0;  // automatic
     std::string game_dir, mod = "left4dead2";
     assets::Options aopt;
     if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
@@ -95,6 +99,8 @@ int main(int argc, char** argv) {
         else if (a == "--preview") out_png = next();
         else if (a == "--textures") textures = true;
         else if (a == "--props") with_props = true;
+        else if (a == "--lightmaps") lightmap_bsp = next();
+        else if (a == "--exposure") exposure = std::atof(next().c_str());
         else if (a == "--game-dir") game_dir = next();
         else if (a == "--mod") mod = next();
         else if (a == "--tex-max") aopt.max_dim = std::atoi(next().c_str());
@@ -136,7 +142,20 @@ int main(int argc, char** argv) {
     }
     const auto t1 = clock::now();
     mesh::BuildStats st;
+    if (!lightmap_bsp.empty()) bopt.brush_faces = false;
     mesh::Mesh m = mesh::build(map, bopt, st);
+    bsp::Map lbsp;
+    if (!lightmap_bsp.empty()) {
+        lbsp = bsp::load(lightmap_bsp);
+        bspmesh::Options lo;
+        lo.bbox = bopt.bbox;
+        lo.exposure = exposure;
+        bspmesh::Stats ls;
+        bspmesh::add_faces(lbsp, lo, m, ls);
+        std::printf("compiled faces  %zu (%zu lit, %zu fullbright; %zu luxels), skipped %zu flags, %zu tools, %zu displacement, %zu outside\n",
+                    ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.skipped_flags, ls.skipped_tool, ls.skipped_disp, ls.outside);
+        std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
+    }
     const auto t2 = clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
 
@@ -158,6 +177,10 @@ int main(int argc, char** argv) {
         std::string err;
         const auto t3 = clock::now();
         if (!gfs.mount_gameinfo(game_dir, mod, &err)) { std::fprintf(stderr, "game filesystem: %s\n", err.c_str()); return 2; }
+        if (!lightmap_bsp.empty()) {
+            std::string perr;
+            if (!gfs.add_pakfile(lbsp.pakfile, "map pakfile", &perr)) std::fprintf(stderr, "pakfile: %s\n", perr.c_str());
+        }
         if (with_props) {
             props::Options po;
             po.bbox = bopt.bbox;

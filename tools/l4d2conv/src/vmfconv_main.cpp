@@ -23,6 +23,7 @@
 
 #include "assets.h"
 #include "bsp.h"
+#include "bspmesh.h"
 #include "gamefs.h"
 #include "mesh.h"
 #include "props.h"
@@ -59,6 +60,7 @@ void usage() {
                  "  --bsp PATH                compiled map for collision (default: found via the game dir)\n"
                  "  --no-bsp                  use VMF brushes for collision (contents guessed)\n"
                  "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n"
+                 "  --no-lightmaps            brush surfaces from the VMF, unlit (default: compiled faces + lightmaps)\n"
                  "  --no-props                omit studio-model props (prop_static, prop_dynamic, ...)\n"
                  "  --chunk-verts N           max vertices per render chunk (default 65536)\n");
 }
@@ -93,6 +95,7 @@ int main(int argc, char** argv) {
     bool textures = true;
     bool sky = true;
     bool with_props = true;
+    bool lightmaps = true;
     bool use_bsp = true;
     std::string bsp_path;
 
@@ -120,6 +123,7 @@ int main(int argc, char** argv) {
             vin.spawn = vmapw::Spawn{{v[0], v[1], v[2]}, v[3]};
         } else if (a == "--no-textures") textures = false;
         else if (a == "--no-sky") sky = false;
+        else if (a == "--no-lightmaps") lightmaps = false;
         else if (a == "--no-props") with_props = false;
         else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--no-collision") vopt.collision = false;
@@ -185,6 +189,26 @@ int main(int argc, char** argv) {
         } else {
             std::printf("compiled map    %s.bsp not found; VMF collision fallback\n", base.c_str());
         }
+    }
+
+    // Lightmaps (task 12): brush surfaces come from the compiled map's faces, which carry the
+    // lightmaps; the VMF still provides displacements (stage 1), props, collision fallback, spawn.
+    if (lightmaps && have_bsp && textures && gfs_ok) {
+        std::string perr;
+        if (!gfs.add_pakfile(bmap.pakfile, base + ".bsp pakfile", &perr)) std::printf("pakfile         %s\n", perr.c_str());
+        mesh::BuildOptions bo2 = bopt;
+        bo2.brush_faces = false;
+        mesh::BuildStats bst2;
+        m = mesh::build(map, bo2, bst2);
+        bspmesh::Options lo;
+        lo.bbox = bopt.bbox;
+        bspmesh::Stats ls;
+        bspmesh::add_faces(bmap, lo, m, ls);
+        std::printf("compiled faces  %zu (%zu lit, %zu fullbright; %zu luxels; %zu brush entity models), skipped %zu flags, %zu tools, %zu outside\n",
+                    ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.brush_models, ls.skipped_flags, ls.skipped_tool, ls.outside);
+        std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
+    } else if (lightmaps) {
+        std::printf("lighting        none (needs the compiled map and game textures)\n");
     }
 
     std::vector<props::CollisionHull> prop_hulls;
@@ -355,6 +379,19 @@ int main(int argc, char** argv) {
         ++tex_written;
         tex_bytes += vt.size();
     }
+    for (const vmapw::Stats::LightmapPage& pg : vst.lightmap_pages) {
+        std::vector<uint8_t> vt;
+        if (!vmapw::build_vtex_rgba(pg.size, pg.size, pg.rgba, vt) ||
+            !write_file(fs::path(out_dir) / "textures" / (pg.texture + ".vtex"), vt, &err)) {
+            std::fprintf(stderr, "lightmap page %s: %s\n", pg.texture.c_str(), err.c_str());
+            return 3;
+        }
+        ++tex_written;
+        tex_bytes += vt.size();
+    }
+    if (!vst.lightmap_pages.empty())
+        std::printf("lightmaps       %zu packed into %zu page(s) of %dx%d\n", vst.lightmaps_packed, vst.lightmap_pages.size(), vst.lightmap_pages[0].size,
+                    vst.lightmap_pages[0].size);
     for (const SkyTex& st : sky_tex) {
         std::vector<uint8_t> vt;
         if (!vmapw::build_vtex(st.vtf, tex_max, vt, &err, st.hdr_scale)) { std::fprintf(stderr, "vtex %s: %s\n", st.name.c_str(), err.c_str()); return 3; }

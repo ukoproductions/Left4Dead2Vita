@@ -119,6 +119,7 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
     for (uint32_t i = 0; i < h->draws.count; ++i) {
         const Draw& d = v->draws[i];
         if (d.material >= h->materials.count) { *err = "draw material out of range"; return false; }
+        if (d.lightmap != kNone && d.lightmap >= h->textures.count) { *err = "draw lightmap out of range"; return false; }
         if (d.index_count % 3 != 0) { *err = "draw index count not a multiple of 3"; return false; }
         if (uint64_t(d.first_index) + d.index_count > h->indices.count) { *err = "draw indices out of range"; return false; }
     }

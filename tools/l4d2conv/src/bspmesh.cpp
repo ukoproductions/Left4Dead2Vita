@@ -1,0 +1,181 @@
+#include "bspmesh.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <sstream>
+
+#include "geom.h"
+
+namespace bspmesh {
+
+double luxel_linear(uint8_t c, int8_t exponent) { return c * std::ldexp(1.0, exponent) / 255.0; }
+
+uint8_t tonemap(double linear) {
+    const double g = std::pow(std::max(0.0, linear), 1.0 / 2.2) * 0.5;  // half: shader doubles
+    return static_cast<uint8_t>(std::lround(std::clamp(g, 0.0, 1.0) * 255.0));
+}
+
+namespace {
+
+// Static brush entities in the compiled map's entity lump: "model" "*N" plus origin.
+struct BrushModelRef {
+    int model = -1;
+    vmf::Vec3 origin;
+};
+
+std::vector<BrushModelRef> static_brush_models(const bsp::Map& bm) {
+    std::vector<BrushModelRef> out;
+    const std::string& t = bm.entities;
+    size_t pos = 0;
+    while ((pos = t.find('{', pos)) != std::string::npos) {
+        const size_t end = t.find('}', pos);
+        if (end == std::string::npos) break;
+        const std::string block = t.substr(pos + 1, end - pos - 1);
+        pos = end + 1;
+        std::string cls, model, origin;
+        size_t q = 0;
+        std::vector<std::string> tok;
+        while ((q = block.find('"', q)) != std::string::npos) {
+            const size_t q2 = block.find('"', q + 1);
+            if (q2 == std::string::npos) break;
+            tok.push_back(block.substr(q + 1, q2 - q - 1));
+            q = q2 + 1;
+        }
+        for (size_t i = 0; i + 1 < tok.size(); i += 2) {
+            if (tok[i] == "classname") cls = tok[i + 1];
+            else if (tok[i] == "model") model = tok[i + 1];
+            else if (tok[i] == "origin") origin = tok[i + 1];
+        }
+        if (model.size() < 2 || model[0] != '*' || !vmf::is_static_brush_class(cls)) continue;
+        BrushModelRef r;
+        r.model = std::atoi(model.c_str() + 1);
+        std::istringstream os(origin);
+        os >> r.origin.x >> r.origin.y >> r.origin.z;
+        out.push_back(r);
+    }
+    return out;
+}
+
+}  // namespace
+
+void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& st) {
+    // Linear samples are collected first (exposure needs the whole region), tone-mapped at the end.
+    std::vector<std::vector<float>> linear;  // per new lightmap: (w*h*3) linear RGB
+    const size_t first_lightmap = out.lightmaps.size();
+    std::vector<BrushModelRef> models = {{0, {0, 0, 0}}};
+    for (const BrushModelRef& r : static_brush_models(bm))
+        if (r.model > 0 && static_cast<size_t>(r.model) < bm.models.size()) {
+            models.push_back(r);
+            ++st.brush_models;
+        }
+    constexpr int32_t kSkipFlags = bsp::SURF_NODRAW | bsp::SURF_SKY | bsp::SURF_SKY2D | bsp::SURF_HINT | bsp::SURF_SKIP | bsp::SURF_TRIGGER;
+
+    for (const BrushModelRef& mr : models) {
+        const bsp::Model& md = bm.models[static_cast<size_t>(mr.model)];
+        for (int fi = md.first_face; fi < md.first_face + md.num_faces; ++fi) {
+            const bsp::Face& f = bm.faces[static_cast<size_t>(fi)];
+            if (f.texinfo < 0) { ++st.skipped_flags; continue; }
+            const bsp::TexInfo& ti = bm.texinfo[static_cast<size_t>(f.texinfo)];
+            if (ti.flags & kSkipFlags) { ++st.skipped_flags; continue; }
+            if (f.dispinfo >= 0) { ++st.skipped_disp; continue; }
+            const std::string& mat = bm.texinfo_material[static_cast<size_t>(f.texinfo)];
+            if (mat.rfind("tools/", 0) == 0) { ++st.skipped_tool; continue; }
+
+            // Front side: vbsp emits face windings clockwise seen from the front (consistent on
+            // every face). The dface side flag is not: on c1m4, 42% of model-0 faces have a
+            // plane/side normal opposite to their winding, and checked cases (the saferoom
+            // hallway wall) show the winding is right. So the normal comes from the winding and
+            // the polygon is reversed to our CCW-from-front convention.
+            std::vector<vmf::Vec3> poly = bsp::face_polygon(bm, f);
+            for (vmf::Vec3& p : poly) p = p + mr.origin;
+            vmf::Vec3 pn{0, 0, 0};
+            for (size_t i = 1; i + 1 < poly.size(); ++i) pn = pn + geom::cross(poly[i] - poly[0], poly[i + 1] - poly[0]);
+            if (geom::length(pn) < 1e-9) { ++st.outside; continue; }
+            const vmf::Vec3 n = pn * -1.0;
+            std::reverse(poly.begin(), poly.end());
+            if (opt.bbox) {
+                const vmf::Bounds& r = *opt.bbox;
+                const geom::Plane box[6] = {{{1, 0, 0}, r.hi.x}, {{-1, 0, 0}, -r.lo.x}, {{0, 1, 0}, r.hi.y},
+                                            {{0, -1, 0}, -r.lo.y}, {{0, 0, 1}, r.hi.z}, {{0, 0, -1}, -r.lo.z}};
+                for (const geom::Plane& p : box) geom::clip_winding(poly, p, 1e-6);
+                geom::clean_winding(poly, 1e-4);
+                if (poly.size() < 3) { ++st.outside; continue; }
+            }
+
+            mesh::Face mf;
+            mf.kind = mesh::FaceKind::Brush;
+            mf.material = out.material_index(mat);
+            mf.solid_id = -fi - 1;  // compiled face (negative: not a VMF solid id)
+            mf.side_id = f.hammer_face;
+            mf.normal = geom::normalize(n);
+            // Texture projection: u = (dot(P, tex[0].xyz) + tex[0].w) / width (texels), as Hammer.
+            mf.uaxis = {{ti.tex[0][0], ti.tex[0][1], ti.tex[0][2]}, ti.tex[0][3], 1.0};
+            mf.vaxis = {{ti.tex[1][0], ti.tex[1][1], ti.tex[1][2]}, ti.tex[1][3], 1.0};
+            for (const vmf::Vec3& p : poly) {
+                const uint32_t i = out.add_vertex(p);
+                if (mf.idx.empty() || mf.idx.back() != i) mf.idx.push_back(i);
+            }
+            if (mf.idx.size() > 1 && mf.idx.front() == mf.idx.back()) mf.idx.pop_back();
+            if (mf.idx.size() < 3) { ++st.outside; continue; }
+
+            // Lightmap: style 0, first page (bumped faces store 4 pages: flat + 3 bump bases).
+            const int lw = f.lm_size[0] + 1, lh = f.lm_size[1] + 1;
+            const size_t samples = static_cast<size_t>(lw) * static_cast<size_t>(lh);
+            const bool has_lm = !(ti.flags & bsp::SURF_NOLIGHT) && f.light_ofs >= 0 && f.styles[0] != 255 && lw > 0 && lh > 0 &&
+                                static_cast<size_t>(f.light_ofs) + samples * 4 <= bm.lighting.size();
+            if (has_lm) {
+                mesh::Lightmap lm;
+                lm.w = lw;
+                lm.h = lh;
+                const uint8_t* src = bm.lighting.data() + f.light_ofs;
+                std::vector<float> lin(samples * 3);
+                for (size_t k = 0; k < samples; ++k) {
+                    const int8_t e = static_cast<int8_t>(src[k * 4 + 3]);
+                    for (size_t c = 0; c < 3; ++c) lin[k * 3 + c] = static_cast<float>(luxel_linear(src[k * 4 + c], e));
+                }
+                linear.push_back(std::move(lin));
+                mf.lightmap = static_cast<int>(out.lightmaps.size());
+                out.lightmaps.push_back(std::move(lm));
+                mf.lm_s = {{ti.lm[0][0], ti.lm[0][1], ti.lm[0][2]}, ti.lm[0][3] - f.lm_mins[0], 1.0};
+                mf.lm_t = {{ti.lm[1][0], ti.lm[1][1], ti.lm[1][2]}, ti.lm[1][3] - f.lm_mins[1], 1.0};
+                if (mr.origin.x != 0 || mr.origin.y != 0 || mr.origin.z != 0) {  // projections were for the model's own space
+                    mf.lm_s.offset -= geom::dot(mf.lm_s.axis, mr.origin);
+                    mf.lm_t.offset -= geom::dot(mf.lm_t.axis, mr.origin);
+                }
+                ++st.lit;
+                st.luxels += samples;
+            } else {
+                mf.lightmap = mesh::Face::kFullbright;
+                ++st.fullbright;
+            }
+            if (mr.origin.x != 0 || mr.origin.y != 0 || mr.origin.z != 0) {
+                mf.uaxis.offset -= geom::dot(mf.uaxis.axis, mr.origin);
+                mf.vaxis.offset -= geom::dot(mf.vaxis.axis, mr.origin);
+            }
+            out.faces.push_back(std::move(mf));
+            ++st.faces;
+        }
+    }
+
+    // Exposure and tone mapping.
+    std::vector<float> lum;
+    for (const auto& lin : linear)
+        for (size_t k = 0; k + 2 < lin.size(); k += 3) lum.push_back((lin[k] + lin[k + 1] + lin[k + 2]) / 3.0f);
+    if (!lum.empty()) {
+        const size_t q = (lum.size() - 1) * 9 / 10;
+        std::nth_element(lum.begin(), lum.begin() + static_cast<std::ptrdiff_t>(q), lum.end());
+        st.p90 = lum[q];
+    }
+    st.exposure = opt.exposure > 0 ? opt.exposure : std::clamp(st.p90 > 0 ? opt.auto_target / st.p90 : 32.0, 1.0, 32.0);
+    for (size_t i = 0; i < linear.size(); ++i) {
+        mesh::Lightmap& lm = out.lightmaps[first_lightmap + i];
+        lm.rgba.resize(static_cast<size_t>(lm.w) * static_cast<size_t>(lm.h) * 4);
+        for (size_t k = 0; k * 3 + 2 < linear[i].size(); ++k) {
+            for (size_t c = 0; c < 3; ++c) lm.rgba[k * 4 + c] = tonemap(linear[i][k * 3 + c] * st.exposure);
+            lm.rgba[k * 4 + 3] = 255;
+        }
+    }
+}
+
+}  // namespace bspmesh

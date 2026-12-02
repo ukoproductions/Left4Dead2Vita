@@ -37,9 +37,44 @@ enum Contents : uint32_t {
 constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_PLAYERCLIP | CONTENTS_MOVEABLE;
 
 enum Lump : int {
-    LUMP_ENTITIES = 0, LUMP_PLANES = 1, LUMP_TEXDATA = 2, LUMP_NODES = 5, LUMP_TEXINFO = 6, LUMP_LEAFS = 10,
-    LUMP_MODELS = 14, LUMP_LEAFBRUSHES = 17, LUMP_BRUSHES = 18, LUMP_BRUSHSIDES = 19,
-    LUMP_TEXDATA_STRING_DATA = 43, LUMP_TEXDATA_STRING_TABLE = 44,
+    LUMP_ENTITIES = 0, LUMP_PLANES = 1, LUMP_TEXDATA = 2, LUMP_VERTEXES = 3, LUMP_NODES = 5, LUMP_TEXINFO = 6,
+    LUMP_FACES = 7, LUMP_LIGHTING = 8, LUMP_LEAFS = 10, LUMP_FACEIDS = 11, LUMP_EDGES = 12, LUMP_SURFEDGES = 13,
+    LUMP_MODELS = 14, LUMP_LEAFBRUSHES = 17, LUMP_BRUSHES = 18, LUMP_BRUSHSIDES = 19, LUMP_PAKFILE = 40,
+    LUMP_TEXDATA_STRING_DATA = 43, LUMP_TEXDATA_STRING_TABLE = 44, LUMP_LIGHTING_HDR = 53, LUMP_FACES_HDR = 58,
+};
+
+// texinfo flags (public/bspflags.h SURF_*).
+enum SurfFlags : int32_t {
+    SURF_LIGHT = 0x1, SURF_SKY2D = 0x2, SURF_SKY = 0x4, SURF_WARP = 0x8, SURF_TRANS = 0x10, SURF_NOPORTAL = 0x20,
+    SURF_TRIGGER = 0x40, SURF_NODRAW = 0x80, SURF_HINT = 0x100, SURF_SKIP = 0x200, SURF_NOLIGHT = 0x400,
+    SURF_BUMPLIGHT = 0x800,
+};
+
+struct TexInfo {
+    float tex[2][4] = {};   // texture u/v vectors (xyz, offset), in texels
+    float lm[2][4] = {};    // lightmap s/t vectors (xyz, offset), in luxels
+    int32_t flags = 0;
+    int32_t texdata = -1;
+};
+
+struct TexData {
+    int width = 0, height = 0;
+    std::string material;  // lower-cased
+};
+
+// dface_t (56 bytes). Faces of model 0 are the world's drawn surfaces (vbsp splits each
+// Hammer side into several faces); dispinfo >= 0 marks a displacement's base face.
+struct Face {
+    uint16_t plane = 0;
+    uint8_t side = 0;          // 1: the face's normal is the plane normal negated
+    int first_edge = 0, num_edges = 0;
+    int16_t texinfo = -1, dispinfo = -1;
+    uint8_t styles[4] = {255, 255, 255, 255};
+    int32_t light_ofs = -1;    // byte offset into Map::lighting (ColorRGBExp32 samples), -1 = none
+    int32_t lm_mins[2] = {0, 0};
+    int32_t lm_size[2] = {0, 0};  // samples are (size + 1) per axis
+    int32_t orig_face = -1;
+    uint16_t hammer_face = 0;  // FACEIDS: low 16 bits of the VMF side id
 };
 
 struct Plane {
@@ -76,6 +111,15 @@ struct Map {
     std::vector<uint16_t> leaf_first_brush, leaf_num_brushes;
     std::vector<uint16_t> leafbrushes;
     std::vector<std::string> texinfo_material;  // per texinfo, lower-cased material name
+    std::vector<TexInfo> texinfo;
+    std::vector<TexData> texdata;
+    std::vector<vmf::Vec3> vertexes;
+    std::vector<std::array<uint16_t, 2>> edges;
+    std::vector<int32_t> surfedges;
+    std::vector<Face> faces;        // FACES_HDR when the map has HDR lighting, else FACES
+    std::vector<uint8_t> lighting;  // LIGHTING_HDR (L4D2 ships HDR only) or LIGHTING
+    bool lighting_hdr = false;
+    std::vector<uint8_t> pakfile;   // embedded zip (cubemap-patched materials, static prop lighting)
     std::string entities;                       // raw entity lump text
 
     // Brushes reachable from model 0 (the world, including merged func_detail): unique,
@@ -85,6 +129,9 @@ struct Map {
 
 // Throws std::runtime_error on unreadable/invalid files.
 Map load(const std::string& path);
+
+// Polygon of a face (vertex positions in edge order).
+std::vector<vmf::Vec3> face_polygon(const Map& m, const Face& f);
 
 // Brush side materials joined for diagnostics (e.g. "tools/toolsclip").
 std::string side_material(const Map& m, const BrushSide& s);

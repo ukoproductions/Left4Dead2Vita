@@ -328,3 +328,24 @@ Findings:
   - It never showed before props because the largest world VBO was 72 KB.
   - Fix: one VBO per chunk, so attribute offsets are 0/12/20.
   - Rule: never rely on vertex attribute offsets of 64 KB or more with vitaGL.
+
+## Lightmaps (task 12)
+
+- **Data:** retail L4D2 maps ship HDR lighting only: `LIGHTING` (8) is empty, while
+  `LIGHTING_HDR` (53) and `FACES_HDR` (58) are present.
+  - Samples are ColorRGBExp32: linear = c * 2^exp / 255.
+  - Bumped faces (`SURF_BUMPLIGHT`) store 4 pages per style; page 0 (flat) is used.
+- **Mapping:** luxel s = dot(P, lightmapVecs[0].xyz) + lightmapVecs[0].w - LightmapTextureMinsInLuxels[0].
+  Samples are (size + 1) per axis. Both the texture and the lightmap mappings are planar, so they
+  stay valid on polygons clipped to the region.
+- **Winding:** vbsp writes face windings clockwise seen from the front. The `side` byte of dface
+  is not reliable for this (42% of c1m4 world faces disagree with their winding; the winding is
+  right).
+- **Brightness:** the lightmaps are dark (c1m4 saferoom: median 0.005, 90th percentile 0.026),
+  and the game relies on auto exposure. The converter picks a fixed exposure per region:
+  90th percentile -> 0.6 linear, clamped 1-32x (rooftop 1.5x, saferoom 23x, highway 14x).
+- **Pakfile:** stored zip (method 0) with about 1,700 entries per map:
+  - cubemap-patched VMTs (`patch` + `include`) and their cubemap VTFs;
+  - `sp_hdr_N.vhv` static prop vertex lighting, for stage 3.
+- **Vita cost:** see CHANGELOG 12a. Never make unlit draws pay for the lightmap (attribute,
+  varying, sample); keep separate programs.

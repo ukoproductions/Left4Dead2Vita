@@ -79,10 +79,11 @@ bool vtx_layout_fits(Buf& x, size_t body_off, int nbody, const VtxLayout& L) {
             const int nlods = x.i32(mo);
             size_t loff = 0;
             if (!x.ok || nlods < 0 || nlods > 8 || !rel(mo, x.i32(mo + 4), size, &loff)) return false;
-            if (nlods == 0) continue;
-            const int nmeshes = x.i32(loff);  // LOD 0 only
+            for (int li = 0; li < nlods; ++li) {  // every level of detail
+            const size_t lh = loff + static_cast<size_t>(li) * kVtxLod;
+            const int nmeshes = x.i32(lh);
             size_t meoff = 0;
-            if (!x.ok || nmeshes < 0 || nmeshes > 4096 || !rel(loff, x.i32(loff + 4), size, &meoff)) return false;
+            if (!x.ok || nmeshes < 0 || nmeshes > 4096 || !rel(lh, x.i32(lh + 4), size, &meoff)) return false;
             for (int me = 0; me < nmeshes; ++me) {
                 const size_t mh = meoff + static_cast<size_t>(me) * kVtxMesh;
                 const int ngroups = x.i32(mh);
@@ -106,6 +107,7 @@ bool vtx_layout_fits(Buf& x, size_t body_off, int nbody, const VtxLayout& L) {
                     }
                 }
             }
+            }
         }
     }
     return x.ok;
@@ -126,7 +128,7 @@ int Model::texture_for(int skin, int ref) const {
 }
 
 bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vvd_bytes, const std::vector<uint8_t>& vtx_bytes,
-           Model* out, std::string* err) {
+           Model* out, std::string* err, int want_lod) {
     auto fail = [&](const char* why) {
         if (err) *err = why;
         return false;
@@ -171,7 +173,9 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
     }
     if (!h.ok) return fail("MDL header data out of range");
 
-    // VVD: LOD0 vertex list (fixups applied).
+    // VVD: LOD0 vertex list (fixups applied). Every level of detail draws from this list: the
+    // VTX index data of LOD n refers to the same mesh vertices (fixups only matter when an
+    // engine trims vertex memory for a higher root LOD).
     Buf d{vvd_bytes};
     if (vvd_bytes.size() < 64 || std::memcmp(vvd_bytes.data(), "IDSV", 4) != 0) return fail("not an IDSV vertex file");
     if (d.i32(4) != 4) return fail("unsupported VVD version");
@@ -238,7 +242,15 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
         size_t vmods = 0, vlods = 0, vmeshes = 0;
         rel(vb, x.i32(vb + 4), vtx_bytes.size(), &vmods);
         if (x.i32(vmods) <= 0) continue;  // no LODs for this sub-model
+        const int nlods = x.i32(vmods);
         rel(vmods, x.i32(vmods + 4), vtx_bytes.size(), &vlods);
+        const int lod = std::max(0, std::min(want_lod, nlods - 1));
+        if (bp == 0) {
+            out->lod_count = nlods;
+            out->lod = lod;
+            for (int li = 0; li < nlods; ++li) out->lod_switch.push_back(x.f32(vlods + static_cast<size_t>(li) * kVtxLod + 8));
+        }
+        vlods += static_cast<size_t>(lod) * kVtxLod;
         const int vtx_nmeshes = x.i32(vlods);
         rel(vlods, x.i32(vlods + 4), vtx_bytes.size(), &vmeshes);
         if (vtx_nmeshes != nmeshes) return fail("MDL/VTX mesh count mismatch");
@@ -306,7 +318,7 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
     return true;
 }
 
-bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err) {
+bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err, int lod) {
     std::string p = mdl_path;
     std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return static_cast<char>(c == '\\' ? '/' : std::tolower(c)); });
     if (p.size() < 4 || p.compare(p.size() - 4, 4, ".mdl") != 0) {
@@ -318,7 +330,7 @@ bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std
     if (!fs.read(p, a)) { if (err) *err = "missing " + p; return false; }
     if (!fs.read(base + ".vvd", b)) { if (err) *err = "missing " + base + ".vvd"; return false; }
     if (!fs.read(base + ".dx90.vtx", c)) { if (err) *err = "missing " + base + ".dx90.vtx"; return false; }
-    return parse(a, b, c, out, err);
+    return parse(a, b, c, out, err, lod);
 }
 
 std::string resolve_material(const gamefs::GameFS& fs, const Model& m, int tex) {

@@ -52,6 +52,7 @@ int8_t snorm8(double v) { return static_cast<int8_t>(std::lround(std::clamp(v, -
 
 struct VKey {
     float p[5];
+    uint16_t lm[2];
     int8_t n[4];
     bool operator==(const VKey& o) const { return std::memcmp(this, &o, sizeof(VKey)) == 0; }
 };
@@ -151,6 +152,72 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         for (size_t i = 0; i < materials.size() && i < in.lib->materials.size(); ++i)
             if (materials[i].flags & MAT_BLEND2) materials[i].texture2 = tex_index(in.lib->materials[i].texture2);
 
+    // ---- lightmap atlas --------------------------------------------------------------
+    // Each face lightmap gets a 1-texel border (copied edge) so bilinear filtering at its edge
+    // never reads a neighbour. Shelf packing into kPage x kPage pages; page 0 starts with a
+    // 4x4 white block used by fullbright faces.
+    constexpr int kPage = 512;
+    struct Place { int page = -1, x = 0, y = 0; };
+    std::vector<Place> place(m.lightmaps.size());
+    std::vector<std::vector<uint8_t>> pages;
+    bool any_lit = false;
+    for (const mesh::Face& f : m.faces) any_lit = any_lit || f.lightmap != mesh::Face::kFakeLit;
+    if (any_lit) {
+        std::vector<size_t> order(m.lightmaps.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return m.lightmaps[a].h > m.lightmaps[b].h; });
+        int cx = 4, cy = 0, shelf = 4;  // page 0: white block at (0,0)-(4,4)
+        pages.emplace_back(static_cast<size_t>(kPage) * kPage * 4, 0);
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) std::memset(&pages[0][(static_cast<size_t>(y) * kPage + x) * 4], 255, 4);
+        for (size_t i : order) {
+            const mesh::Lightmap& lm = m.lightmaps[i];
+            const int w = lm.w + 2, h = lm.h + 2;
+            if (w > kPage || h > kPage) { if (err) *err = "lightmap larger than an atlas page"; return false; }
+            if (cx + w > kPage) { cx = 0; cy += shelf; shelf = 0; }
+            if (cy + h > kPage) { pages.emplace_back(static_cast<size_t>(kPage) * kPage * 4, 0); cx = cy = shelf = 0; }
+            place[i] = {static_cast<int>(pages.size()) - 1, cx, cy};
+            std::vector<uint8_t>& pg = pages.back();
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const int sx = std::clamp(x - 1, 0, lm.w - 1), sy = std::clamp(y - 1, 0, lm.h - 1);
+                    std::memcpy(&pg[(static_cast<size_t>(cy + y) * kPage + cx + x) * 4], &lm.rgba[(static_cast<size_t>(sy) * lm.w + sx) * 4], 4);
+                }
+            cx += w;
+            shelf = std::max(shelf, h);
+            ++st.lightmaps_packed;
+        }
+    }
+    std::vector<uint32_t> page_tex(pages.size());
+    for (size_t p = 0; p < pages.size(); ++p) {
+        TextureRef r;
+        const std::string name = "lightmaps/" + (in.source_name.empty() ? std::string("map") : in.source_name) + "_" + std::to_string(p);
+        r.name = strings.add(name);
+        r.full_width = r.full_height = static_cast<uint16_t>(kPage);
+        page_tex[p] = static_cast<uint32_t>(textures.size());
+        textures.push_back(r);
+        st.lightmap_pages.push_back({name, kPage, std::move(pages[p])});
+    }
+    // Per face: lightmap texture (kNone = fake-lit) and a function giving a corner's coordinates.
+    auto face_page = [&](const mesh::Face& f) -> uint32_t {
+        if (f.lightmap == mesh::Face::kFakeLit || page_tex.empty()) return kNone;
+        if (f.lightmap == mesh::Face::kFullbright) return page_tex[0];
+        return page_tex[static_cast<size_t>(place[static_cast<size_t>(f.lightmap)].page)];
+    };
+    auto corner_lm = [&](const mesh::Face& f, const vmf::Vec3& p, uint16_t out_lm[2]) {
+        double u = 0, v = 0;
+        if (f.lightmap == mesh::Face::kFullbright) {
+            u = v = 2.0 / kPage;
+        } else if (f.lightmap >= 0) {
+            const Place& pl = place[static_cast<size_t>(f.lightmap)];
+            const double s = geom::dot(p, f.lm_s.axis) + f.lm_s.offset, t = geom::dot(p, f.lm_t.axis) + f.lm_t.offset;
+            u = (pl.x + 1 + s + 0.5) / kPage;  // luxel i is the centre of texel x0 + 1 + i
+            v = (pl.y + 1 + t + 0.5) / kPage;
+        }
+        out_lm[0] = static_cast<uint16_t>(std::lround(std::clamp(u, 0.0, 1.0) * 65535.0));
+        out_lm[1] = static_cast<uint16_t>(std::lround(std::clamp(v, 0.0, 1.0) * 65535.0));
+    };
+
     // ---- chunks: bucket faces by grid cell of their centroid ------------------------
     using Cell = std::tuple<int, int, int>;
     std::map<Cell, std::vector<size_t>> cells;
@@ -173,7 +240,9 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         std::stable_sort(faces.begin(), faces.end(), [&](size_t a, size_t b) {
             const uint32_t ma = m.faces[a].material, mb = m.faces[b].material;
             const int ca = draw_class(materials[ma].flags), cb = draw_class(materials[mb].flags);
-            return ca != cb ? ca < cb : ma < mb;
+            if (ca != cb) return ca < cb;
+            if (ma != mb) return ma < mb;
+            return face_page(m.faces[a]) < face_page(m.faces[b]);
         });
         size_t k = 0;
         while (k < faces.size()) {
@@ -183,13 +252,17 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             ch.first_vertex = static_cast<uint32_t>(verts.size());
             ch.first_draw = static_cast<uint32_t>(draws.size());
             std::unordered_map<VKey, uint16_t, VKeyHash> vmap;
-            uint32_t cur_mat = kNone;
+            uint32_t cur_mat = kNone, cur_lm = kNone;
+            bool first_draw = true;
             for (; k < faces.size(); ++k) {
                 const mesh::Face& f = m.faces[faces[k]];
                 if (vmap.size() + f.idx.size() > std::min<size_t>(opt.max_chunk_vertices, 65536)) break;
-                if (f.material != cur_mat) {
-                    draws.push_back({f.material, static_cast<uint32_t>(indices.size()), 0});
+                const uint32_t lm_tex = face_page(f);
+                if (first_draw || f.material != cur_mat || lm_tex != cur_lm) {
+                    draws.push_back({f.material, lm_tex, static_cast<uint32_t>(indices.size()), 0});
                     cur_mat = f.material;
+                    cur_lm = lm_tex;
+                    first_draw = false;
                 }
                 std::vector<uint16_t> local(f.idx.size());
                 for (size_t c = 0; c < f.idx.size(); ++c) {
@@ -201,6 +274,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                     key.p[2] = static_cast<float>(p.z);
                     key.p[3] = f.uv.size() == f.idx.size() ? f.uv[c][0] : 0.f;
                     key.p[4] = f.uv.size() == f.idx.size() ? f.uv[c][1] : 0.f;
+                    corner_lm(f, p, key.lm);
                     // Smooth corner normals on displacements, the face normal elsewhere.
                     const vmf::Vec3& nn = f.corner_normals.size() == f.idx.size() ? f.corner_normals[c] : f.normal;
                     key.n[0] = snorm8(nn.x);
@@ -214,6 +288,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                         Vertex v{};
                         std::memcpy(v.pos, key.p, sizeof v.pos);
                         std::memcpy(v.uv, key.p + 3, sizeof v.uv);
+                        std::memcpy(v.lm, key.lm, sizeof v.lm);
                         std::memcpy(v.normal, key.n, sizeof v.normal);
                         verts.push_back(v);
                         local[c] = li;
@@ -483,6 +558,24 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     st.file_size = out_bytes.size();
     st.spawn = spawn;
     if (stats) *stats = st;
+    return true;
+}
+
+bool build_vtex_rgba(int w, int h, const std::vector<uint8_t>& rgba, std::vector<uint8_t>& out) {
+    if (w <= 0 || h <= 0 || rgba.size() != static_cast<size_t>(w) * static_cast<size_t>(h) * 4) return false;
+    VtexHeader hd{};
+    std::memcpy(hd.magic, kVtexMagic, 4);
+    hd.version = kVtexVersion;
+    hd.format = TEX_RGBA8;
+    hd.width = hd.full_width = static_cast<uint16_t>(w);
+    hd.height = hd.full_height = static_cast<uint16_t>(h);
+    hd.mip_count = 1;
+    hd.data_offset = sizeof(VtexHeader);
+    hd.data_size = static_cast<uint32_t>(rgba.size());
+    hd.file_size = static_cast<uint32_t>(sizeof(VtexHeader) + rgba.size());
+    out.resize(sizeof hd);
+    std::memcpy(out.data(), &hd, sizeof hd);
+    out.insert(out.end(), rgba.begin(), rgba.end());
     return true;
 }
 
