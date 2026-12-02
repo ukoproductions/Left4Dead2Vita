@@ -329,6 +329,17 @@ Findings:
   - Fix: one VBO per chunk, so attribute offsets are 0/12/20.
   - Rule: never rely on vertex attribute offsets of 64 KB or more with vitaGL.
 
+## Fog (task 13a)
+
+- **Source data:** `env_fog_controller` (fogcolor, fogstart, fogend, fogmaxdensity, farz,
+  spawnflags 1 = master); `fog_volume` brush entities name a controller (`FogName`) for their
+  volume, `StartDisabled 1` until triggered. Linear fog: clamp((d - start) / (end - start)) *
+  max density, blended toward the gamma-space colour.
+- **Vita cost:** every fragment instruction costs about 0.3-0.5 ms at 960x544 with overdraw,
+  and every extra varying costs about 1-2 ms on the 200-300k-triangle highway views. Fog
+  therefore has its own program set (fog off pays nothing) and rides in `vColor.a`, which is
+  free in the textured view. See CHANGELOG 13a for the four measured variants.
+
 ## Lightmaps (task 12)
 
 - **Data:** retail L4D2 maps ship HDR lighting only: `LIGHTING` (8) is empty, while

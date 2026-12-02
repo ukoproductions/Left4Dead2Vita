@@ -11,6 +11,7 @@
 #include "bsp.h"
 #include "mesh.h"
 #include "props.h"
+#include "vmap_format.h"
 #include "vmf.h"
 #include "vmf_stats.h"
 #include "vtf.h"
@@ -37,6 +38,8 @@ struct Input {
         int full_w = 0, full_h = 0;
     };
     std::vector<SkyFace> sky;
+    // Distance fog and far clip (task 13a), or none.
+    std::optional<vmapfmt::Fog> fog;
     // Extra convex collision hulls (props), world space; added as CONTENTS_SOLID brushes.
     const std::vector<props::CollisionHull>* prop_hulls = nullptr;
 };

@@ -9,6 +9,7 @@
 #include <vitaGL.h>
 
 #include "../platform/log.h"
+#include "fog_math.h"
 
 namespace render {
 
@@ -29,32 +30,43 @@ namespace {
 // until lightmap stages 2-3) are the pre-lightmap shaders and never touch the lightmap
 // attribute: a single shared set that read a white page for those draws cost up to 3.7 ms per
 // frame on the 300k-triangle highway view (PS Vita 1000, task 12 run 1).
+// Task 13a: distance fog. Every program source has /*FOG...*/ markers; init() links each one
+// twice, with the markers removed (fog off: exactly the pre-fog shaders) and with them
+// replaced by the fog code (expand_fog). The fog set computes the amount per vertex from the
+// clip-space w (view depth; Source uses the radial distance, which differs only towards the
+// screen edges), f = clamp((w - start) / (end - start), 0, 1) * max density with uFog = (start,
+// 1 / (end - start), max density), scales vColor.rgb by 1 - f and puts f in vColor.a; the
+// fragment adds uFogColor * f to its final colour (one multiply-add, no extra varying).
+// Measured on PS Vita 1000 (task 13a runs 1-2): a single program set with the fog in every
+// shader cost 1-3 ms per frame even with density 0 (rooftop 8.4 -> 10.0 ms), because every
+// extra fragment instruction costs about 0.3-0.5 ms at 960x544 with overdraw; fog off must not
+// pay for it. Passing uFogColor * f as an extra float3 varying cost 2.2-3.9 ms on the
+// 200-300k-triangle highway views (run 3), so the amount rides in vColor.a instead.
 #define WR_VS_COMMON_IN \
     "    float3 aPosition,\n    float2 aTexCoord,\n    float4 aNormal,\n" \
-    "    uniform float4x4 uMVP,\n    uniform float4 uColor,\n    uniform float uMode,\n    uniform float3 uLight,\n"
+    "    uniform float4x4 uMVP,\n    uniform float4 uColor,\n    uniform float uMode,\n    uniform float3 uLight,\n/*FOGIN*/"
+#define WR_VS_POS "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n/*FOGCODE*/"
 
 const char* kVsFake =
     "void main(\n" WR_VS_COMMON_IN
-    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0)\n"
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0/*FOGOUT*/)\n"
     "{\n"
     "    float3 n = normalize(aNormal.xyz);\n"
     "    float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));\n"
     "    float4 c = float4(uColor.rgb * lit, uColor.a);\n"
     "    if (uMode > 1.5 && uMode < 2.5) c = float4(n * 0.5 + 0.5, 1.0);\n"
-    "    vColor = c;\n    vTex = aTexCoord;\n"
-    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "    vColor = c;\n    vTex = aTexCoord;\n" WR_VS_POS
     "}\n";
 
 // Lit and vertex-colour programs read no normal: the normals view uses the fake-lit programs
 // (task 12c: dropping the normal fetch and normalize from the 300k-triangle highway view).
-#define WR_VS_LIT_IN "    float3 aPosition,\n    float2 aTexCoord,\n    uniform float4x4 uMVP,\n    uniform float4 uColor,\n"
+#define WR_VS_LIT_IN "    float3 aPosition,\n    float2 aTexCoord,\n    uniform float4x4 uMVP,\n    uniform float4 uColor,\n/*FOGIN*/"
 const char* kVsLit =
     "void main(\n" WR_VS_LIT_IN "    float2 aLightmap,\n"
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
-    "    float2 out vLm : TEXCOORD1)\n"
+    "    float2 out vLm : TEXCOORD1/*FOGOUT*/)\n"
     "{\n"
-    "    vColor = uColor;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n"
-    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n" WR_VS_POS
     "}\n";
 
 // Task 12c: props with baked per-vertex lighting (Draw::lightmap == kVertexColor). The colour
@@ -62,73 +74,109 @@ const char* kVsLit =
 // brightness, so x2); the fragment programs are the fake-lit ones (texture x vColor).
 const char* kVsVcol =
     "void main(\n" WR_VS_LIT_IN "    float4 aColor,\n"
-    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0)\n"
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0/*FOGOUT*/)\n"
     "{\n"
-    "    vColor = float4(uColor.rgb * aColor.rgb * 2.0, uColor.a);\n    vTex = aTexCoord;\n"
-    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "    vColor = float4(uColor.rgb * aColor.rgb * 2.0, uColor.a);\n    vTex = aTexCoord;\n" WR_VS_POS
     "}\n";
 
 const char* kVsBlendFake =
     "void main(\n" WR_VS_COMMON_IN
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
-    "    float out vBlend : TEXCOORD1)\n"
+    "    float out vBlend : TEXCOORD1/*FOGOUT*/)\n"
     "{\n"
     "    float3 n = normalize(aNormal.xyz);\n"
     "    float lit = 0.45 + 0.55 * (0.5 + 0.5 * dot(n, uLight));\n"
     "    vColor = float4(uColor.rgb * lit, uColor.a);\n"
-    "    vTex = aTexCoord;\n    vBlend = aNormal.w;\n"
-    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "    vTex = aTexCoord;\n    vBlend = aNormal.w;\n" WR_VS_POS
     "}\n";
 
 const char* kVsBlendLit =
     "void main(\n" WR_VS_LIT_IN "    float4 aNormal,\n    float2 aLightmap,\n"
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
-    "    float out vBlend : TEXCOORD1,\n    float2 out vLm : TEXCOORD2)\n"
+    "    float out vBlend : TEXCOORD1,\n    float2 out vLm : TEXCOORD2/*FOGOUT*/)\n"
     "{\n"
-    "    vColor = uColor;\n    vTex = aTexCoord;\n    vBlend = aNormal.w;\n    vLm = aLightmap;\n"
-    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vBlend = aNormal.w;\n    vLm = aLightmap;\n" WR_VS_POS
     "}\n";
 
 // Task 10: fragment programs come in variants with and without `discard`. On the Vita's
 // PowerVR GPU a program that can discard is treated as punch-through for every draw that uses
 // it, which defeats hidden-surface removal; opaque surfaces must use a program without it.
 const char* kFsFake =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, uniform sampler2D uTex) : COLOR\n"
-    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n";
 const char* kFsFakeAlpha =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, uniform sampler2D uTex) : COLOR\n"
-    "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n";
 const char* kFsLit =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1,\n"
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uLightmap) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n"
-    "    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
+    "    return float4(t.rgb * vColor.rgb * lit/*FOGADD*/, t.a/*FOGA*/);\n}\n";
 const char* kFsLitAlpha =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1,\n"
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uLightmap) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n    float4 l = tex2D(uLightmap, vLm);\n"
-    "    float3 lit = l.rgb * 2.0;\n    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
+    "    float3 lit = l.rgb * 2.0;\n    return float4(t.rgb * vColor.rgb * lit/*FOGADD*/, t.a/*FOGA*/);\n}\n";
 const char* kFsBlendFake =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1,\n"
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uTex2) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
-    "    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+    "    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n";
 const char* kFsBlendFakeAlpha =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1,\n"
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uTex2) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
-    "    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb, t.a * vColor.a);\n}\n";
+    "    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n";
 const char* kFsBlendLit =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2,\n"
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uTex2, uniform sampler2D uLightmap) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
-    "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
+    "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n    return float4(t.rgb * vColor.rgb * lit/*FOGADD*/, t.a/*FOGA*/);\n}\n";
 const char* kFsBlendLitAlpha =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2,\n"
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uTex2, uniform sampler2D uLightmap) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
     "    if (t.a < 0.5) discard;\n    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n"
-    "    return float4(t.rgb * vColor.rgb * lit, t.a * vColor.a);\n}\n";
+    "    return float4(t.rgb * vColor.rgb * lit/*FOGADD*/, t.a/*FOGA*/);\n}\n";
+
+// Marker replacements: off (fog off) and on. The fog programs are only used in the textured
+// view, where uColor is white, so vColor.a (otherwise uColor.a) is free to carry the fog amount
+// and the fragment alpha is the texture's alone.
+struct FogText {
+    const char* marker;
+    const char* off;
+    const char* on;
+};
+const FogText kFogVs[] = {
+    {"/*FOGIN*/", "", "    uniform float3 uFog,\n"},
+    {"/*FOGOUT*/", "", ""},
+    {"/*FOGCODE*/", "",
+     "    float f = saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z;\n    vColor = float4(vColor.rgb * (1.0 - f), f);\n"},
+};
+const FogText kFogFs[] = {
+    {"/*FOGIN*/", "", ", uniform float3 uFogColor"},
+    {"/*FOGADD*/", "", " + uFogColor * vColor.a"},
+    {"/*FOGA*/", " * vColor.a", ""},
+};
+
+// Copy of `src` with every marker replaced (malloc'd; caller frees). `semantic` fills %s.
+char* expand_fog(const char* src, const FogText* t, int n, bool fog, const char* semantic) {
+    size_t cap = strlen(src) + 1;
+    for (int i = 0; i < n; ++i) cap += 4 * (strlen(t[i].on) + 16);
+    char* out = static_cast<char*>(malloc(cap));
+    size_t o = 0;
+    for (const char* p = src; *p;) {
+        int hit = -1;
+        for (int i = 0; i < n; ++i)
+            if (strncmp(p, t[i].marker, strlen(t[i].marker)) == 0) hit = i;
+        if (hit < 0) { out[o++] = *p++; continue; }
+        const char* rep = fog ? t[hit].on : t[hit].off;
+        o += static_cast<size_t>(snprintf(out + o, cap - o, rep, semantic));
+        p += strlen(t[hit].marker);
+    }
+    out[o] = 0;
+    return out;
+}
 
 GLuint compile(GLenum type, const char* src, const char* what) {
     GLuint s = glCreateShader(type);
@@ -197,25 +245,53 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
     p.tex = glGetUniformLocation(p.id, "uTex");
     p.tex2 = glGetUniformLocation(p.id, "uTex2");
     p.lightmap = glGetUniformLocation(p.id, "uLightmap");
+
+    p.fog = glGetUniformLocation(p.id, "uFog");
+    p.fog_color = glGetUniformLocation(p.id, "uFogColor");
     LOGI("%s program ready (mvp %s, tex %s, tex2 %s, lightmap %s)", name, p.mvp != -1 ? "ok" : "MISSING", p.tex != -1 ? "ok" : "MISSING",
          p.tex2 != -1 ? "ok" : "-", p.lightmap != -1 ? "ok" : "-");
     return p.mvp != -1 && p.tex != -1;
 }
 
 bool WorldRenderer::init() {
-    return link(kVsFake, kFsFake, "base", prog_[kBase]) && link(kVsFake, kFsFakeAlpha, "base alphatest", prog_[kBaseAlpha]) &&
-           link(kVsBlendFake, kFsBlendFake, "blend", prog_[kBlend]) &&
-           link(kVsBlendFake, kFsBlendFakeAlpha, "blend alphatest", prog_[kBlendAlpha]) &&
-           link(kVsLit, kFsLit, "lit base", prog_[kLitBase]) && link(kVsLit, kFsLitAlpha, "lit base alphatest", prog_[kLitBaseAlpha]) &&
-           link(kVsBlendLit, kFsBlendLit, "lit blend", prog_[kLitBlend]) &&
-           link(kVsBlendLit, kFsBlendLitAlpha, "lit blend alphatest", prog_[kLitBlendAlpha]) &&
-           link(kVsVcol, kFsFake, "vertex-lit", prog_[kVcolBase]) && link(kVsVcol, kFsFakeAlpha, "vertex-lit alphatest", prog_[kVcolBaseAlpha]) &&
-           prog_[kLitBase].lightmap != -1;
+    struct Def { const char* vs; const char* fs; const char* name; int index; };
+    const Def defs[] = {
+        {kVsFake, kFsFake, "base", kBase},
+        {kVsFake, kFsFakeAlpha, "base alphatest", kBaseAlpha},
+        {kVsBlendFake, kFsBlendFake, "blend", kBlend},
+        {kVsBlendFake, kFsBlendFakeAlpha, "blend alphatest", kBlendAlpha},
+        {kVsLit, kFsLit, "lit base", kLitBase},
+        {kVsLit, kFsLitAlpha, "lit base alphatest", kLitBaseAlpha},
+        {kVsBlendLit, kFsBlendLit, "lit blend", kLitBlend},
+        {kVsBlendLit, kFsBlendLitAlpha, "lit blend alphatest", kLitBlendAlpha},
+        {kVsVcol, kFsFake, "vertex-lit", kVcolBase},
+        {kVsVcol, kFsFakeAlpha, "vertex-lit alphatest", kVcolBaseAlpha},
+    };
+    auto link_set = [&](bool fog, const char* semantic) {
+        for (const Def& d : defs) {
+            char* vs = expand_fog(d.vs, kFogVs, 3, fog, semantic);
+            char* fs = expand_fog(d.fs, kFogFs, 3, fog, semantic);
+            char name[48];
+            snprintf(name, sizeof name, "%s%s", d.name, fog ? " +fog" : "");
+            const bool ok = link(vs, fs, name, prog_[fog ? 1 : 0][d.index]);
+            free(vs);
+            free(fs);
+            if (!ok || (fog && (prog_[1][d.index].fog == -1 || prog_[1][d.index].fog_color == -1))) return false;
+        }
+        return true;
+    };
+    if (!link_set(false, "") || prog_[0][kLitBase].lightmap == -1) return false;
+    have_fog_ = link_set(true, "");
+    LOGI("fog programs: %s", have_fog_ ? "ready" : "unavailable (fog off)");
+    return true;
 }
 
 bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     unload();
     const vmapfmt::VmapHeader& h = *v.header;
+    fog_ = h.fog;
+    LOGI("fog: %s, colour %.0f %.0f %.0f, %.0f-%.0f, max density %.2f, far clip %.0f", fog_.enabled ? "on" : "off", fog_.color[0] * 255,
+         fog_.color[1] * 255, fog_.color[2] * 255, fog_.start, fog_.end, fog_.max_density, fog_.far_z);
     // One vertex buffer per chunk. With a single shared VBO, each chunk's attribute pointers
     // carried a byte offset of first_vertex * 24; vitaGL stores the offset of packed VBO
     // attributes in SceGxmVertexAttribute::offset, which is 16 bits, so every chunk starting
@@ -331,7 +407,7 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
             const bool lit = use_lightmaps && dr.lightmap != vmapfmt::kNone && dr.lightmap != vmapfmt::kVertexColor;
             const int pi = vcol ? (is_alpha ? kVcolBaseAlpha : kVcolBase)
                                 : (two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase)) + (lit ? kLitBase : 0);
-            const Program& p = prog_[pi];
+            const Program& p = prog_[set_][pi];
             if (&p != cur) {
                 glUseProgram(p.id);
                 cur = &p;
@@ -383,6 +459,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     // Visible chunks, optionally sorted front to back by the distance from the eye to the
     // nearest point of each chunk's box (translucent draws walk the list backwards).
     visible_count_ = 0;
+    const float far = far_z(0.f);
     for (uint32_t c = 0; c < chunk_count_; ++c) {
         const ChunkInfo& ch = chunks_[c];
         if (rmath::aabb_outside(fr, ch.mn, ch.mx)) continue;
@@ -391,6 +468,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
             const float v = eye[a] < ch.mn[a] ? ch.mn[a] - eye[a] : (eye[a] > ch.mx[a] ? eye[a] - ch.mx[a] : 0.f);
             d2 += v * v;
         }
+        if (far > 0 && d2 > far * far) continue;  // wholly beyond the far clip
         visible_dist_[visible_count_] = d2;
         visible_[visible_count_++] = c;
     }
@@ -418,7 +496,11 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
 
     // Per-frame uniforms for both programs.
     const rmath::Vec3 light = rmath::normalize({0.35f, 0.55f, 0.75f});
-    for (const Program& pr : prog_) {
+    const bool fog_on = have_fog_ && fog_.enabled && tweaks_.fog && mode == ShadeMode::Textured;
+    set_ = fog_on ? 1 : 0;
+    float fog[3];
+    rmath::fog_params(fog_on, fog_.start, fog_.end, fog_.max_density, fog);
+    for (const Program& pr : prog_[set_]) {
         const Program* p = &pr;
         glUseProgram(p->id);
         glUniformMatrix4fv(p->mvp, 1, GL_FALSE, vp.m);
@@ -427,6 +509,8 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         glUniform1i(p->tex, 0);
         if (p->tex2 != -1) glUniform1i(p->tex2, 1);
         if (p->lightmap != -1) glUniform1i(p->lightmap, 2);
+        if (p->fog != -1) glUniform3f(p->fog, fog[0], fog[1], fog[2]);
+        if (p->fog_color != -1) glUniform3f(p->fog_color, fog_.color[0], fog_.color[1], fog_.color[2]);
     }
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);

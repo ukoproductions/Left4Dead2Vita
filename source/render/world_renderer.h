@@ -32,6 +32,10 @@ struct RenderTweaks {
     // Sort visible chunks by distance from the eye. Measured on PS Vita 1000 (task 10): no
     // effect on opaque geometry (the GPU removes hidden surfaces itself), so off by default.
     bool front_to_back = false;
+    // Task 13a: the map's distance fog, and its far clip (chunks beyond far_z are skipped;
+    // the caller also uses far_z() for the projection).
+    bool fog = true;
+    bool far_clip = true;
 };
 
 class WorldRenderer {
@@ -46,6 +50,9 @@ public:
     void draw(const rmath::Mat4& view_proj, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* stats);
 
     RenderTweaks& tweaks() { return tweaks_; }
+    // Far clip distance in use (the map's farz when far_clip is on), or `fallback`.
+    float far_z(float fallback) const { return tweaks_.far_clip && fog_.far_z > 0 ? fog_.far_z : fallback; }
+    const vmapfmt::Fog& fog() const { return fog_; }
 
 private:
     struct ChunkInfo {
@@ -66,6 +73,7 @@ private:
     struct Program {
         unsigned id = 0;
         int mvp = -1, color = -1, mode = -1, light = -1, tex = -1, tex2 = -1, lightmap = -1;
+        int fog = -1, fog_color = -1;
     };
 
     enum class Pass { Opaque, AlphaTest, Translucent };
@@ -76,7 +84,9 @@ private:
     bool link(const char* vs, const char* fs, const char* name, Program& p);
     void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s);
 
-    Program prog_[kProgramCount];
+    Program prog_[2][kProgramCount];  // [0] without fog, [1] with fog (task 13a)
+    int set_ = 0;                     // program set used this frame
+    bool have_fog_ = false;
     RenderTweaks tweaks_;
     uint32_t* visible_ = nullptr;  // visible chunk indices this frame (sorted if front_to_back)
     float* visible_dist_ = nullptr;
@@ -89,6 +99,7 @@ private:
     MatInfo* mats_ = nullptr;
     uint32_t material_count_ = 0;
     bool any_translucent_ = false;
+    vmapfmt::Fog fog_{};
     uint32_t lit_draws_ = 0;
 };
 

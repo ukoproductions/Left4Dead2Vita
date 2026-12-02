@@ -24,6 +24,7 @@
 #include <memory>
 #include "bsp.h"
 #include "bspmesh.h"
+#include "fog.h"
 #include "preview.h"
 #include "vmf.h"
 
@@ -52,6 +53,7 @@ void usage() {
                  "  --view iso|top|camera    preview projection (default iso)\n"
                  "  --props                  add studio-model props (needs --textures for the game files)\n"
                  "  --camera x,y,z,yaw,pitch[,fov]  perspective camera (implies --view camera)\n"
+                 "  --fog                    preview: apply the region's distance fog and far clip\n"
                  "  --cut-z Z                preview: drop geometry above Z (see inside rooms)\n"
                  "  --size WxH               preview size (default 1280x720)\n");
 }
@@ -72,6 +74,7 @@ int main(int argc, char** argv) {
     int pw = 1280, ph = 720;
     bool textures = false;
     bool with_props = false;
+    bool want_fog = false;     // --fog: preview with the region's fog and far clip (as vmfconv picks them)
     std::string lightmap_bsp;  // --lightmaps PATH.bsp: brush surfaces + lightmaps from the compiled map
     double exposure = 0;  // automatic
     std::string game_dir, mod = "left4dead2";
@@ -120,6 +123,7 @@ int main(int argc, char** argv) {
             cam.pitch_deg = v[4];
             if (v.size() == 6) cam.fov_deg = v[5];
         } else if (a == "--cut-z") cam.cut_above_z = std::atof(next().c_str());
+        else if (a == "--fog") want_fog = true;
         else if (a == "--size") {
             const std::string s = next();
             if (std::sscanf(s.c_str(), "%dx%d", &pw, &ph) != 2 || pw < 16 || ph < 16 || pw > 8192 || ph > 8192) {
@@ -260,6 +264,8 @@ int main(int argc, char** argv) {
         preview::RenderStats rs;
         const auto t3 = clock::now();
         if (textures) cam.outline = false;
+        if (want_fog)
+            if (const auto fc = fog::pick(map, bopt.bbox)) cam.fog = fc->fog;
         preview::Image img = preview::render(m, cam, pw, ph, &rs, textures ? &views : nullptr);
         const auto t4 = clock::now();
         std::string err;

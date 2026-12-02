@@ -534,6 +534,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             textures.push_back(r);
         }
     }
+    if (in.fog) h.fog = *in.fog;
     if (strings.data.empty()) strings.data.push_back(0);
 
     Out o;

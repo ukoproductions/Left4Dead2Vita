@@ -18,8 +18,11 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
   - [x] 11b. Props (verified in Vita3K and on PS Vita 1000)
   - [x] 11c. Prop collision, region and terrain fixes (verified in Vita3K and on PS Vita 1000)
   - [-] 11d. Prop LODs: investigated, not done (heavy L4D2 props have one LOD; see TECHNICAL_NOTES)
-- [ ] 12. Lightmaps
+- [x] 12. Lightmaps
   - [x] 12a. Brush surfaces from the compiled map with HDR lightmaps (verified in Vita3K and on PS Vita 1000)
   - [x] 12b. Displacement (terrain) lightmaps (verified in Vita3K and on PS Vita 1000)
-  - [ ] 12c. Props lit by baked static prop lighting (sp_hdr_*.vhv) or the ambient cube (done on host, Vita3K and PS Vita perf; visual check pending)
+  - [x] 12c. Props lit by baked static prop lighting (sp_hdr_*.vhv) or the ambient cube (verified on PS Vita 1000)
+- [ ] 13. Atmosphere
+  - [x] 13a. Distance fog and far clip from env_fog_controller (verified on PS Vita 1000)
+  - [ ] 13b. Brightness of shaded areas (compare with the PC reference)
 - [ ] Later: overlays/decals, larger regions

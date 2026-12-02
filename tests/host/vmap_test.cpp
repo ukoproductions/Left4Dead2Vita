@@ -84,7 +84,7 @@ struct Built {
     vmapw::Stats stats;
 };
 
-Built build_fixture(double chunk = 512, bool with_sky = false) {
+Built build_fixture(double chunk = 512, bool with_sky = false, const vmapfmt::Fog* fog = nullptr) {
     Built b;
     b.map = vmf::load_file(std::string(TEST_DATA_DIR) + "/cube.vmf");
     mesh::BuildStats bs;
@@ -96,6 +96,7 @@ Built build_fixture(double chunk = 512, bool with_sky = false) {
     in.source_name = "cube";
     if (with_sky)
         for (const char* f : {"rt", "lf", "bk", "ft", "up", "dn"}) in.sky.push_back({std::string("skybox/test") + f, 512, 256});
+    if (fog) in.fog = *fog;
     vmapw::Options o;
     o.chunk_size = chunk;
     std::string err;
@@ -367,6 +368,27 @@ TEST(sky_faces_are_appended_in_order) {
     hp->sky_texture = 1;
     const char* err = nullptr;
     CHECK(!parse_vmap(a.data(), b.bytes.size(), &v, &err));
+}
+
+// v7 (task 13a): the header carries the region's fog; without one it is all zero (off, no far clip).
+TEST(fog_is_written_to_the_header) {
+    {
+        Built b = build_fixture();
+        std::vector<uint32_t> a = aligned(b.bytes);
+        VmapView v;
+        CHECK(parse_vmap(a.data(), b.bytes.size(), &v, nullptr));
+        CHECK_EQ(v.header->version, uint32_t(7));
+        CHECK_EQ(v.header->fog.enabled, uint32_t(0));
+        CHECK_EQ(v.header->fog.far_z, 0.f);
+    }
+    vmapfmt::Fog f{};
+    f.color[0] = 18 / 255.f; f.color[1] = 29 / 255.f; f.color[2] = 33 / 255.f;
+    f.start = 300; f.end = 3000; f.max_density = 1; f.far_z = 3000; f.enabled = 1;
+    Built b = build_fixture(512, false, &f);
+    std::vector<uint32_t> a = aligned(b.bytes);
+    VmapView v;
+    CHECK(parse_vmap(a.data(), b.bytes.size(), &v, nullptr));
+    CHECK_EQ(std::memcmp(&v.header->fog, &f, sizeof f), 0);
 }
 
 TEST(hdr_compressed_expands_by_alpha_and_clamps) {

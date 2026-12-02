@@ -26,8 +26,9 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // v4: sky_texture names the map's 2D skybox (six consecutive TextureRefs).
 // v5: baked lighting. Vertex gains lightmap coordinates, Draw a lightmap texture (atlas page).
 // v6: Draw::lightmap may be kVertexColor (props: Vertex::lm holds an RGBA8 colour).
+// v7 (task 13a): VmapHeader::fog, the region's env_fog_controller settings.
 // Older files are rejected (reconvert with vmfconv).
-constexpr uint32_t kVmapVersion  = 6;
+constexpr uint32_t kVmapVersion  = 7;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 // Draw::lightmap value: per-vertex baked colour. The 4 bytes of Vertex::lm are R G B A (half
@@ -37,6 +38,17 @@ constexpr uint32_t kVertexColor  = 0xFFFFFFFEu;
 struct Section {
     uint32_t offset;  // absolute file offset (0 when count == 0)
     uint32_t count;   // number of elements
+};
+
+// Distance fog (Source env_fog_controller). Fog amount at distance d from the eye:
+// clamp((d - start) / (end - start), 0, 1) * max_density, blended toward `color` (0..1, as
+// the map's gamma-space colour bytes / 255). far_z > 0: the map's far clip distance.
+struct Fog {
+    float    color[3];
+    float    start, end;
+    float    max_density;
+    float    far_z;
+    uint32_t enabled;  // 0: no fog (colour and distances unused; far_z still applies)
 };
 
 struct VmapHeader {
@@ -64,6 +76,7 @@ struct VmapHeader {
     // bottom row.
     uint32_t sky_texture;
     uint32_t reserved[2];
+    Fog      fog;  // v7
 };
 
 constexpr uint32_t kSkyFaces = 6;
@@ -191,7 +204,8 @@ inline uint32_t tex_mip_size(uint32_t format, uint32_t w, uint32_t h) {
 }
 
 static_assert(sizeof(Section) == 8, "layout");
-static_assert(sizeof(VmapHeader) == 144, "layout");
+static_assert(sizeof(Fog) == 32, "layout");
+static_assert(sizeof(VmapHeader) == 176, "layout");
 static_assert(sizeof(Vertex) == 28, "layout");
 static_assert(sizeof(Draw) == 16, "layout");
 static_assert(sizeof(Chunk) == 40, "layout");

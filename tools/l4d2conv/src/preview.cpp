@@ -342,6 +342,26 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         if (drew) ++st.faces_drawn;
         else ++st.faces_culled;
     }
+    if (cam.fog && persp) {
+        const vmapfmt::Fog& f = *cam.fog;
+        const double th = std::tan(cam.fov_deg * 0.5 * 3.14159265358979 / 180.0), tv = th * h / w;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const size_t k = static_cast<size_t>(y) * w + x;
+                if (!std::isfinite(zbuf[k]) || zbuf[k] <= 0) continue;
+                const double nx = (x + 0.5 - w * 0.5) / (w * 0.5), ny = (y + 0.5 - h * 0.5) / (h * 0.5);
+                const double d = (1.0 / zbuf[k]) * std::sqrt(1 + nx * nx * th * th + ny * ny * tv * tv);
+                uint8_t* p = &img.rgb[k * 3];
+                if (f.far_z > 0 && d > f.far_z) {
+                    const uint8_t g = static_cast<uint8_t>(28 + 20 * y / std::max(1, h - 1));  // background, as above
+                    p[0] = g; p[1] = g; p[2] = static_cast<uint8_t>(g + 8);
+                    continue;
+                }
+                if (!f.enabled) continue;
+                const double a = std::clamp((d - f.start) / (f.end - f.start), 0.0, 1.0) * f.max_density;
+                for (int c = 0; c < 3; ++c) p[c] = static_cast<uint8_t>(std::clamp(p[c] * (1 - a) + f.color[c] * 255.0 * a, 0.0, 255.0));
+            }
+    }
     if (stats) *stats = st;
     return img;
 }

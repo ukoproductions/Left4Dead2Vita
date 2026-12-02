@@ -137,5 +137,9 @@
   - Most of the c1m4 saferoom's props are in this group.
   - Baked (`.vhv`) prop brightness is scaled per region to match the nearby lightmaps, because
     the raw values read 2-3x brighter than the ground beside them for a reason not yet found.
+- **Fog is fixed per region:** the game switches fog controllers as the player moves between
+  `fog_volume`s; the viewer uses the one at the region centre. Fog distance is view depth, not
+  Source's radial distance, so fog is slightly lighter towards the screen edges. The 3D
+  skybox's own fog (`sky_camera`) is not drawn (no 3D skybox).
 - **Exposure is fixed per region,** not adaptive as in the game: rooms much darker or brighter
   than the region's average can look too dark or washed out.

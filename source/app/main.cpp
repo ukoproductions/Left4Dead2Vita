@@ -49,7 +49,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.12.3 (task 12c prop lighting: baked colours calibrated to lightmaps)";
+constexpr const char* kVersion = "0.13.3 (task 13a fog in vColor.a, no-fog set, far clip)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -207,7 +207,10 @@ int main() {
          static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
 
     const float aspect = static_cast<float>(kScreenW) / kScreenH;
-    const rmath::Mat4 proj = rmath::perspective(rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect), aspect, 4.f, 16384.f);
+    // Projection: the far plane follows the map's far clip (task 13a) when the renderer uses it.
+    auto projection = [&]() {
+        return rmath::perspective(rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect), aspect, 4.f, world.far_z(16384.f));
+    };
 
     render::ShadeMode shade = render::ShadeMode::Textured;
     textures.set_filter(render::TexFilter::Bilinear);  // trilinear looked the same on hardware and cost more
@@ -249,6 +252,8 @@ int main() {
         const bench::Config& c = bs.configs[b_cfg];
         shade = static_cast<render::ShadeMode>(c.shade);
         world.tweaks().front_to_back = c.front_to_back;
+        world.tweaks().fog = c.fog;
+        world.tweaks().far_clip = c.far_clip;
         overlay_off = c.overlay == 0;
         full_overlay = c.overlay == 2;
         walk = false;
@@ -271,11 +276,11 @@ int main() {
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
             LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks, %u draws, %u tris, "
-                 "%u binds, %u prog | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s, %s, overlay %s, vsync %s",
+                 "%u binds, %u prog | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
                  ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
                  cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
-                 render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
+                 world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
         }
 
         plat::input_update(in);
@@ -314,9 +319,14 @@ int main() {
             LOGI("filter -> %s", render::tex_filter_name(textures.filter()));
         }
         if ((in.released & SCE_CTRL_SELECT) && !(in.held & SCE_CTRL_START)) full_overlay = !full_overlay;
-        if (in.pressed & SCE_CTRL_DOWN) {
-            shade = static_cast<render::ShadeMode>((static_cast<int>(shade) + 1) % static_cast<int>(render::ShadeMode::Count));
-            LOGI("shade -> %s", render::shade_mode_name(shade));
+        if (in.pressed & SCE_CTRL_DOWN) {  // TEXTURED, TEXTURED without fog, MATERIAL, NORMALS, CHUNKS
+            bool& fog = world.tweaks().fog;
+            if (shade == render::ShadeMode::Textured && fog) fog = false;
+            else {
+                fog = true;
+                shade = static_cast<render::ShadeMode>((static_cast<int>(shade) + 1) % static_cast<int>(render::ShadeMode::Count));
+            }
+            LOGI("shade -> %s%s", render::shade_mode_name(shade), shade == render::ShadeMode::Textured && !fog ? " (no fog)" : "");
         }
         if (in.pressed & SCE_CTRL_CIRCLE) respawn();
         if (in.pressed & SCE_CTRL_TRIANGLE) {
@@ -373,6 +383,7 @@ int main() {
         glViewport(0, 0, kScreenW, kScreenH);
         glClearColor(0.42f, 0.47f, 0.55f, 1.f);  // overcast sky stand-in
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const rmath::Mat4 proj = projection();
         const rmath::Mat4 vp = rmath::mul(proj, rcam::view_matrix(cam));
         if (shade == render::ShadeMode::Textured && sky.has_sky()) {
             rcam::Camera at_origin = cam;
@@ -394,8 +405,8 @@ int main() {
                                 stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles);
             y += lh;
             const float hs = sqrtf(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
-            render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s %s]  %s%s%s %3.0f U/S", map.status,
-                                render::shade_mode_name(shade), render::tex_filter_name(textures.filter()), walk ? "WALK" : "FLY",
+            render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s%s %s]  %s%s%s %3.0f U/S", map.status,
+                                render::shade_mode_name(shade), world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), walk ? "WALK" : "FLY",
                                 walk ? (player.on_ground ? " GROUND" : " AIR") : "", walk && clips ? " CLIPS" : "", walk ? hs : 0.f);
             y += lh;
             if (full_overlay) {
@@ -412,7 +423,7 @@ int main() {
                 y += lh;
                 render::debug_text(8, kScreenH - 2 * lh - 4, s, rgba(255, 220, 120),
                                    "LSTICK MOVE  RSTICK LOOK  X JUMP  L CLIPS  TRIANGLE WALK/FLY  O SPAWN  R/L UP/DOWN  SQUARE FAST\n"
-                                   "DPAD L/R MAP  UP VSYNC  DOWN SHADE  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
+                                   "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
             }
             render::debug_end();
         }

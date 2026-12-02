@@ -499,3 +499,37 @@
   - saferoom 3.2-4.1 ms
   - highway 11.2-15.5 ms
   - all at or below the pre-prop-lighting build
+
+### Added (task 13a: distance fog and far clip)
+- `fog::pick`: the region's fog from the map's `env_fog_controller` entities. The smallest enabled
+  `fog_volume` containing the region centre names the controller; else the master controller
+  (spawnflags 1); else the first. Rooftop `fog_rooftop` (216 201 169, 1-4500, far 5000),
+  saferoom `foginteriorcontroller` (5 11 13, 1-1500, far 5000), highway `fog_master`
+  (18 29 33, 300-3000, far 3000).
+- `.vmap` **v7**: `VmapHeader::fog` (colour, start, end, max density, far clip, enabled).
+  `vmfconv --no-fog`; `vmf2obj --fog` applies it to the software preview.
+- Vita:
+  - Each world program is linked twice from one source: without fog (the pre-fog shaders) and
+    with fog. The fog set puts the fog amount, from clip-space w, in `vColor.a` and darkens
+    `vColor.rgb` by it; the fragment adds `uFogColor * amount`.
+  - The far plane and chunk culling use the map's far clip.
+  - D-pad down cycles TEXTURED, TEXTURED NOFOG, MATERIAL, NORMALS, CHUNKS.
+  - Benchmark config keys `fog=0|1` and `farclip=0|1`; script `tools/bench/task13a.txt`.
+- Tests: region fog for the three regions, the v7 header round trip, the fog maths.
+- Viewer 0.13.3.
+
+### Fixed (task 13a)
+- **Fog cost when off, then when on** (PS Vita 1000, frame times in ms):
+  - 0.13.0: fog in every program as an extra varying from sqrt(distance): rooftop view 1
+    8.4 -> 10.2, highway view 7 11.6 -> 14.7, the same with fog off.
+  - 0.13.1: amount in `vColor.a`, depth instead of sqrt: rooftop 10.0, still the same off.
+  - 0.13.2: separate no-fog set (fog off now equals 0.12.1); fog colour as an extra float3
+    varying: +0.4-1.2 rooftop/saferoom, +2.2-3.9 highway.
+  - 0.13.3: amount in `vColor.a`, one multiply-add per pixel: +0.4-0.9, highway view 7 +2.0.
+
+### Verified (task 13a)
+- PS Vita 1000 (0.13.3, log `build/hwlog/log_task13d.txt`), fog on / fog off:
+  - rooftop 4.8-9.4 / 4.4-8.4 ms
+  - saferoom 3.6-4.5 / 3.2-4.0 ms
+  - highway 11.8-14.8 / 11.2-14.2 ms; the heaviest view is faster than 0.12 (15.5 ms) because
+    the far clip drops 28 of 107 chunks.

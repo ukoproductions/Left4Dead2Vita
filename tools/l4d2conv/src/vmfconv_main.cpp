@@ -30,6 +30,7 @@
 #include "proplight.h"
 #include <memory>
 #include "vmap_reader.h"
+#include "fog.h"
 #include "vmap_writer.h"
 #include "vmf.h"
 #include "vmt.h"
@@ -62,6 +63,7 @@ void usage() {
                  "  --bsp PATH                compiled map for collision (default: found via the game dir)\n"
                  "  --no-bsp                  use VMF brushes for collision (contents guessed)\n"
                  "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n"
+                 "  --no-fog                  omit distance fog and far clip (env_fog_controller)\n"
                  "  --no-lightmaps            brush surfaces from the VMF, unlit (default: compiled faces + lightmaps)\n"
                  "  --no-props                omit studio-model props (prop_static, prop_dynamic, ...)\n"
                  "  --chunk-verts N           max vertices per render chunk (default 65536)\n");
@@ -96,6 +98,7 @@ int main(int argc, char** argv) {
     int tex_max = 512;
     bool textures = true;
     bool sky = true;
+    bool fog = true;
     bool with_props = true;
     bool lightmaps = true;
     bool use_bsp = true;
@@ -125,6 +128,7 @@ int main(int argc, char** argv) {
             vin.spawn = vmapw::Spawn{{v[0], v[1], v[2]}, v[3]};
         } else if (a == "--no-textures") textures = false;
         else if (a == "--no-sky") sky = false;
+        else if (a == "--no-fog") fog = false;
         else if (a == "--no-lightmaps") lightmaps = false;
         else if (a == "--no-props") with_props = false;
         else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
@@ -361,6 +365,16 @@ int main(int argc, char** argv) {
     if (have_bsp) vin.bsp = &bmap;
     vin.bbox = bopt.bbox;
     vin.source_name = name;
+    if (fog) {
+        if (const auto fc = fog::pick(map, bopt.bbox)) {
+            vin.fog = fc->fog;
+            const vmapfmt::Fog& f = fc->fog;
+            std::printf("fog             %s (%s): %s, colour %.0f %.0f %.0f, %.0f-%.0f, max density %.2f, far clip %.0f\n",
+                        fc->controller.c_str(), fc->reason.c_str(), f.enabled ? "on" : "off", f.color[0] * 255, f.color[1] * 255,
+                        f.color[2] * 255, f.start, f.end, f.max_density, f.far_z);
+        } else
+            std::printf("fog             none (no env_fog_controller)\n");
+    }
     vopt.include_entities = bopt.include_entities;
     vopt.clip_overlapping = bopt.clip_overlapping;
     std::vector<uint8_t> bytes;

@@ -51,7 +51,10 @@ int parse(const char* text, size_t len, Script* out) {
                 else if (strcmp(tok, "overlay=none") == 0) c.overlay = 0;
                 else if (strcmp(tok, "overlay=compact") == 0) c.overlay = 1;
                 else if (strcmp(tok, "overlay=full") == 0) c.overlay = 2;
-                else if (!parse_flag(tok, "split", &c.split_alphatest)) parse_flag(tok, "f2b", &c.front_to_back);
+                else if (parse_flag(tok, "split", &c.split_alphatest)) {}
+                else if (parse_flag(tok, "fog", &c.fog)) {}
+                else if (parse_flag(tok, "farclip", &c.far_clip)) {}
+                else parse_flag(tok, "f2b", &c.front_to_back);
             }
             out->configs[out->config_count++] = c;
         } else if (strcmp(cmd, "view") == 0 && out->view_count < kMaxViews) {

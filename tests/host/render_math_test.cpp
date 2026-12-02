@@ -1,6 +1,7 @@
 // Host tests for source/render/mat4.h and camera.h: projection conventions, front-face
 // winding, frustum culling and free-fly controls.
 #include "camera.h"
+#include "fog_math.h"
 #include "mat4.h"
 #include "test.h"
 
@@ -116,6 +117,23 @@ TEST(frustum_culls_boxes_correctly) {
     CHECK(out(100, 300, -10, 110, 310, 10));     // far to the left (+Y)
     CHECK(!out(-50, -50, -50, 50, 50, 50));      // camera inside the box
     CHECK(!out(100, 95, -5, 110, 120, 5));       // straddles the left edge: kept
+}
+
+// Task 13a: Source's linear fog, as the shaders get it.
+TEST(fog_amount_is_linear_and_capped) {
+    float p[3];
+    rmath::fog_params(true, 300, 3000, 1, p);
+    CHECK_NEAR(rmath::fog_amount(p, 0), 0.0, 1e-6);
+    CHECK_NEAR(rmath::fog_amount(p, 300), 0.0, 1e-6);
+    CHECK_NEAR(rmath::fog_amount(p, 1650), 0.5, 1e-6);
+    CHECK_NEAR(rmath::fog_amount(p, 3000), 1.0, 1e-6);
+    CHECK_NEAR(rmath::fog_amount(p, 9000), 1.0, 1e-6);
+    rmath::fog_params(true, 128, 3000, 0.8f, p);  // fog_lobby: max density 0.8
+    CHECK_NEAR(rmath::fog_amount(p, 5000), 0.8, 1e-6);
+    rmath::fog_params(false, 300, 3000, 1, p);  // off: zero everywhere
+    CHECK_NEAR(rmath::fog_amount(p, 9000), 0.0, 1e-6);
+    rmath::fog_params(true, 500, 500, 1, p);  // degenerate range: off
+    CHECK_NEAR(rmath::fog_amount(p, 9000), 0.0, 1e-6);
 }
 
 TEST(fly_controls) {

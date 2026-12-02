@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "mesh.h"
+#include "vmap_format.h"
 
 namespace preview {
 
@@ -21,6 +22,10 @@ struct Camera {
     double fov_deg = 75;    // horizontal, perspective only
     std::optional<double> cut_above_z;  // drop geometry above this Z (Source units)
     bool outline = true;                // dark 1-px polygon outlines
+    // Distance fog and far clip as the Vita viewer applies them (perspective only): radial
+    // distance from the eye, blended toward the fog colour; pixels past far_z show the
+    // background.
+    std::optional<vmapfmt::Fog> fog;
 };
 
 // Texture for one material. `full_w/full_h` = mip-0 size used by the UV projection;

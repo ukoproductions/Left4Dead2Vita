@@ -4,7 +4,8 @@
 // starts a comment):
 //
 //   frames <warmup> <measured>                      default 45 180
-//   config <name> [shade=textured|material] [split=0|1] [f2b=0|1] [overlay=none|compact|full]
+//   config <name> [shade=textured|material] [split=0|1] [f2b=0|1] [fog=0|1] [farclip=0|1]
+//          [overlay=none|compact|full]
 //   view <map> <x> <y> <z> <yaw> <pitch>            eye position, degrees
 //
 // Every view is measured under every config (views are grouped by map in file order).
@@ -23,6 +24,8 @@ struct Config {
     int shade = 0;  // render::ShadeMode value
     bool split_alphatest = true;
     bool front_to_back = false;
+    bool fog = true;       // task 13a
+    bool far_clip = true;  // task 13a
     int overlay = 1;  // 0 none, 1 compact, 2 full
 };
 

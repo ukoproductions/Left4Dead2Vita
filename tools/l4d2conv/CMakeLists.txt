@@ -39,6 +39,7 @@ add_library(l4d2conv_core STATIC
   src/vtf.cpp
   src/assets.cpp
   src/vmap_writer.cpp
+  src/fog.cpp
 )
 target_include_directories(l4d2conv_core PUBLIC src ${L4D2VITA_ROOT}/source/shared)
 target_compile_options(l4d2conv_core PRIVATE -Wall -Wextra -Wpedantic)

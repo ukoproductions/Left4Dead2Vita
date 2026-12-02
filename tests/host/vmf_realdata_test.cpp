@@ -12,6 +12,7 @@
 
 #include "assets.h"
 #include "disp.h"
+#include "fog.h"
 #include "gamefs.h"
 #include "mesh.h"
 #include "vmap_reader.h"
@@ -401,6 +402,34 @@ TEST(overlapping_brushes_are_clipped_into_the_region) {
     };
     CHECK(floor_at(me, -1900, -4850, 536));
     CHECK(!floor_at(me0, -1900, -4850, 536));
+}
+
+// Task 13a: fog per test region. Rooftop and saferoom centres are inside fog_volumes (the
+// saferoom's names the interior controller); the highway centre is only inside the disabled
+// intro volume, so it gets the master controller.
+TEST(region_fog_comes_from_the_right_controller) {
+    struct Case { const char* file; double b[6]; const char* controller; const char* reason; float end, far_z; int r; };
+    const Case cases[] = {
+        {"c1m1_hotel_d.vmf", {0, 5000, 2780, 1300, 6400, 3050}, "fog_rooftop", "fog_volume", 4500, 5000, 216},
+        {"c1m4_atrium_d.vmf", {-2400, -5000, 450, -1700, -4300, 800}, "foginteriorcontroller", "fog_volume", 1500, 5000, 5},
+        {"c2m1_highway_d.vmf", {8700, 5800, -1500, 12700, 9900, 1000}, "fog_master", "master", 3000, 3000, 18},
+    };
+    for (const Case& c : cases) {
+        const vmf::Map map = vmf::load_file(path_of(c.file));
+        vmf::Bounds b;
+        b.lo = {c.b[0], c.b[1], c.b[2]};
+        b.hi = {c.b[3], c.b[4], c.b[5]};
+        const auto f = fog::pick(map, b);
+        CHECK(f.has_value());
+        if (!f) continue;
+        std::printf("  %s: fog %s (%s)\n", c.file, f->controller.c_str(), f->reason.c_str());
+        CHECK_EQ(f->controller, std::string(c.controller));
+        CHECK_EQ(f->reason, std::string(c.reason));
+        CHECK_EQ(f->fog.enabled, uint32_t(1));
+        CHECK_NEAR(f->fog.end, c.end, 1e-3);
+        CHECK_NEAR(f->fog.far_z, c.far_z, 1e-3);
+        CHECK_NEAR(f->fog.color[0] * 255, c.r, 1e-3);
+    }
 }
 
 int main() {
