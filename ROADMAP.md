@@ -15,4 +15,6 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [x] 10. Performance pass on hardware (on-device benchmark; worst view 11.1 -> 4.0 ms on PS Vita 1000)
 - [ ] 11. Visual completeness, one step at a time:
   - [x] 11a. 2D skybox (verified in Vita3K and on PS Vita 1000)
-  - [ ] 11b+. Static props, BSP lightmaps, overlays/decals, larger regions (order to be agreed)
+  - [x] 11b. Props (verified in Vita3K and on PS Vita 1000)
+  - [x] 11c. Prop collision, region and terrain fixes (verified in Vita3K and on PS Vita 1000)
+  - [ ] 11d+. Prop LODs, BSP lightmaps, overlays/decals, larger regions (order to be agreed)

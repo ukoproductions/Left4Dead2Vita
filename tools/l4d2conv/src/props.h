@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -14,6 +15,7 @@
 #include "gamefs.h"
 #include "mdl.h"
 #include "mesh.h"
+#include "phy.h"
 #include "vmf.h"
 
 namespace props {
@@ -25,6 +27,27 @@ struct Options {
     std::set<std::string> classes = {"prop_static", "prop_dynamic", "prop_dynamic_override", "prop_physics",
                                      "prop_physics_override", "prop_physics_multiplayer", "prop_door_rotating",
                                      "prop_door_rotating_checkpoint"};
+    // Collect collision hulls from each placed prop's .phy (see add_props).
+    bool collision = true;
+    // Physics props are placed where the mapper left them, often hovering a little; in the game
+    // physics settles them. With settle_physics they are dropped straight down (at most
+    // max_settle units) onto the highest surface below: world brushes via ground_below
+    // (returns the top z of solid world geometry at (x, y) not above z, or -inf) and the
+    // collision hulls of props placed before them (physics props are placed last).
+    bool settle_physics = true;
+    double max_settle = 24.0;
+    // Physics props lower than this (cans, bottles, bags, luggage) get no collision: in the game
+    // the player pushes them or steps over them, and as fixed solids they trapped the player
+    // (task 11c hardware report: stuck on rooftop debris). Taller ones (crates, carts) stay solid.
+    double min_physics_collision_height = 24.0;
+    std::function<double(double x, double y, double z)> ground_below;
+};
+
+// One convex collision piece of a placed prop, in world space: outward planes (faces plus
+// axial bevels) and bounds.
+struct CollisionHull {
+    std::vector<phy::Plane> planes;
+    vmf::Bounds bounds;
 };
 
 struct Stats {
@@ -34,6 +57,14 @@ struct Stats {
     size_t failed = 0;            // model could not be loaded
     size_t triangles = 0;
     size_t unresolved_materials = 0;  // meshes whose material was not found (drawn untextured)
+    size_t coll_props = 0;        // props that contributed collision hulls
+    size_t coll_hulls = 0;
+    size_t coll_no_phy = 0;       // solid props whose model has no .phy (no collision)
+    size_t coll_not_solid = 0;    // doors (cannot be opened here), solid 0, ragdoll models
+    size_t coll_bad_hulls = 0;    // convex pieces rejected as degenerate
+    size_t coll_debris = 0;       // small physics props left without collision
+    size_t settled = 0;           // physics props dropped onto a surface
+    double settled_max = 0;       // largest drop
     std::map<std::string, size_t> by_class;
     std::map<std::string, size_t> tris_by_model;  // triangles contributed per model
     std::vector<std::string> failures;  // "model: reason", capped
@@ -43,6 +74,14 @@ struct Stats {
 // forward (+X), left (+Y) and up (+Z) axes in world space (mathlib AngleMatrix).
 void angle_matrix(double pitch, double yaw, double roll, double m[3][3]);
 
-void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt, mesh::Mesh& out, Stats& st);
+// Top z of a convex solid (outward planes) along the vertical line through (x, y), if the line
+// crosses it; otherwise -inf. Used to find the surface under a prop.
+double vertical_top(const std::vector<phy::Plane>& planes, double x, double y);
+
+// Collision (when `hulls` is non-null and opt.collision): every placed prop except doors (the
+// viewer cannot open them), "solid" "0" props and multi-solid (ragdoll) models contributes the
+// convex pieces of its .phy, transformed to world space.
+void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt, mesh::Mesh& out, Stats& st,
+               std::vector<CollisionHull>* hulls = nullptr);
 
 }  // namespace props

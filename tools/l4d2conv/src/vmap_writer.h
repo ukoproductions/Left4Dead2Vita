@@ -10,6 +10,7 @@
 #include "assets.h"
 #include "bsp.h"
 #include "mesh.h"
+#include "props.h"
 #include "vmf.h"
 #include "vmf_stats.h"
 #include "vtf.h"
@@ -36,6 +37,8 @@ struct Input {
         int full_w = 0, full_h = 0;
     };
     std::vector<SkyFace> sky;
+    // Extra convex collision hulls (props), world space; added as CONTENTS_SOLID brushes.
+    const std::vector<props::CollisionHull>* prop_hulls = nullptr;
 };
 
 struct Options {
@@ -44,6 +47,7 @@ struct Options {
     bool collision = true;
     bool include_entities = true;  // static brush entities in collision (matches mesh build)
     bool disp_collision = true;    // displacement triangles as thin collision prisms
+    bool clip_overlapping = true;  // must match mesh::BuildOptions::clip_overlapping
 };
 
 struct Stats {
@@ -51,6 +55,7 @@ struct Stats {
     size_t coll_brushes = 0, coll_planes = 0, coll_skipped = 0, file_size = 0;
     size_t coll_bevel_planes = 0;
     size_t coll_disp_tris = 0, coll_disp_skipped = 0;
+    size_t coll_prop_hulls = 0;
     std::string coll_source;  // "bsp" or "vmf"
     Spawn spawn;
     std::string spawn_source;  // "info_survivor_position", "bounds centre", "override", ...

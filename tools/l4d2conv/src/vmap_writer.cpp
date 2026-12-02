@@ -241,6 +241,18 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     // ---- collision ----------------------------------------------------------------
     std::vector<CollisionBrush> cbrushes;
     std::vector<Plane> cplanes;
+    // Region clipping (same rule as the render mesh): brushes reaching past the region box get
+    // the box's planes, so there is no collision beyond the drawn edge.
+    auto clip_to_region = [&](vmf::Bounds& bb, std::vector<Plane>& planes) {
+        if (!in.bbox || !opt.clip_overlapping) return;
+        const vmf::Bounds& r = *in.bbox;
+        if (bb.hi.x > r.hi.x) { planes.push_back({{1, 0, 0}, float(r.hi.x)}); bb.hi.x = r.hi.x; }
+        if (bb.lo.x < r.lo.x) { planes.push_back({{-1, 0, 0}, float(-r.lo.x)}); bb.lo.x = r.lo.x; }
+        if (bb.hi.y > r.hi.y) { planes.push_back({{0, 1, 0}, float(r.hi.y)}); bb.hi.y = r.hi.y; }
+        if (bb.lo.y < r.lo.y) { planes.push_back({{0, -1, 0}, float(-r.lo.y)}); bb.lo.y = r.lo.y; }
+        if (bb.hi.z > r.hi.z) { planes.push_back({{0, 0, 1}, float(r.hi.z)}); bb.hi.z = r.hi.z; }
+        if (bb.lo.z < r.lo.z) { planes.push_back({{0, 0, -1}, float(-r.lo.z)}); bb.lo.z = r.lo.z; }
+    };
     auto push_brush = [&](const vmf::Bounds& bb, uint32_t contents, const std::vector<Plane>& planes) {
         CollisionBrush b{};
         b.bounds_min[0] = static_cast<float>(bb.lo.x); b.bounds_min[1] = static_cast<float>(bb.lo.y); b.bounds_min[2] = static_cast<float>(bb.lo.z);
@@ -281,6 +293,8 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                 const vmf::Bounds& r = *in.bbox;
                 if (bb.hi.x < r.lo.x || bb.lo.x > r.hi.x || bb.hi.y < r.lo.y || bb.lo.y > r.hi.y || bb.hi.z < r.lo.z || bb.lo.z > r.hi.z) continue;
             }
+            clip_to_region(bb, planes);
+            if (bb.lo.x >= bb.hi.x || bb.lo.y >= bb.hi.y || bb.lo.z >= bb.hi.z) continue;  // only touches the box
             push_brush(bb, contents, planes);
             st.coll_bevel_planes += bevels;
         }
@@ -288,7 +302,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         // Fallback: VMF brushes with contents guessed from materials, no bevel planes.
         st.coll_source = "vmf";
         auto add = [&](const vmf::Solid& s, bool entity_is_solid) {
-            if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) return;
+            if (in.bbox && !opt.clip_overlapping && !in.bbox->contains(vmf::solid_centroid(s))) return;
             uint32_t contents = brush_contents(s);
             if (!entity_is_solid) contents = 0;
             if (!contents) { ++st.coll_skipped; return; }
@@ -300,6 +314,12 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             for (const geom::Face& f : bp.faces)
                 planes.push_back({{static_cast<float>(f.plane.n.x), static_cast<float>(f.plane.n.y), static_cast<float>(f.plane.n.z)},
                                   static_cast<float>(f.plane.d)});
+            if (in.bbox && opt.clip_overlapping) {
+                const vmf::Bounds& r = *in.bbox;
+                if (bb.hi.x <= r.lo.x || bb.lo.x >= r.hi.x || bb.hi.y <= r.lo.y || bb.lo.y >= r.hi.y || bb.hi.z <= r.lo.z || bb.lo.z >= r.hi.z)
+                    return;
+                clip_to_region(bb, planes);
+            }
             push_brush(bb, contents, planes);
         };
         for (const vmf::Solid& s : in.map->world_solids) add(s, true);
@@ -316,12 +336,22 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     if (opt.collision && opt.disp_collision && in.map) {
         constexpr double kDispThickness = 4.0;
         auto add_disp = [&](const vmf::Solid& s) {
-            if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) return;
             bool any = false;
             for (const vmf::Side& sd : s.sides) any = any || sd.disp.has_value();
             if (!any) return;
             geom::BrushPolys bp = geom::build_brush(s);
             if (!bp.ok) return;
+            // Same region rule as the render mesh: centroid inside, or (with clipping) overlapping.
+            if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) {
+                if (!opt.clip_overlapping) return;
+                vmf::Bounds bb;
+                for (const geom::Face& f : bp.faces)
+                    for (const vmf::Vec3& v : f.verts) bb.add(v);
+                const vmf::Bounds& r = *in.bbox;
+                if (bb.hi.x <= r.lo.x || bb.lo.x >= r.hi.x || bb.hi.y <= r.lo.y || bb.lo.y >= r.hi.y || bb.hi.z <= r.lo.z ||
+                    bb.lo.z >= r.hi.z)
+                    return;
+            }
             for (const geom::Face& gf : bp.faces) {
                 const vmf::Side& sd = s.sides[static_cast<size_t>(gf.side_index)];
                 if (!sd.disp) continue;
@@ -361,6 +391,16 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             if (vmf::is_static_brush_class(e.classname))
                 for (const vmf::Solid& s : e.solids) add_disp(s);
     }
+
+    // Prop collision: convex .phy pieces placed in world space by props::add_props.
+    if (opt.collision && in.prop_hulls)
+        for (const props::CollisionHull& h : *in.prop_hulls) {
+            std::vector<Plane> planes;
+            for (const phy::Plane& q : h.planes)
+                planes.push_back({{static_cast<float>(q.n.x), static_cast<float>(q.n.y), static_cast<float>(q.n.z)}, static_cast<float>(q.d)});
+            push_brush(h.bounds, CONTENTS_SOLID, planes);
+            ++st.coll_prop_hulls;
+        }
 
     // ---- spawn --------------------------------------------------------------------
     Spawn spawn;
@@ -470,6 +510,11 @@ bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, s
         default: fmt = TEX_RGBA8; raw = false; break;
     }
     const int first = t.pick_mip(max_dim);
+    // Stop the chain once the larger side drops below 4 (one DXT block). Mips below that are never needed for quality,
+    // and some L4D2 foliage ("*_mip0") stores hand-made tiny mips that are opaque white: thin
+    // distant branches sampled them and showed white specks on PS Vita (task 11c).
+    int last = first;
+    while (last + 1 < t.mip_count && std::max(t.mip_width(last + 1), t.mip_height(last + 1)) >= 4) ++last;
     VtexHeader h{};
     std::memcpy(h.magic, kVtexMagic, 4);
     h.version = kVtexVersion;
@@ -478,14 +523,14 @@ bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, s
     h.height = static_cast<uint16_t>(t.mip_height(first));
     h.full_width = static_cast<uint16_t>(t.width);
     h.full_height = static_cast<uint16_t>(t.height);
-    h.mip_count = static_cast<uint32_t>(t.mip_count - first);
+    h.mip_count = static_cast<uint32_t>(last - first + 1);
     const uint32_t onebit = 0x1000, eightbit = 0x2000;  // VTF flags
     if (hdr_compressed_scale <= 0 && (fmt != TEX_DXT1 || t.format == vtf::DXT1_ONEBITALPHA || (t.flags & (onebit | eightbit))))
         h.flags |= TEXF_HAS_ALPHA;
     h.data_offset = static_cast<uint32_t>(sizeof(VtexHeader));
 
     std::vector<uint8_t> data;
-    for (int l = first; l < t.mip_count; ++l) {
+    for (int l = first; l <= last; ++l) {
         if (raw) {
             const size_t off = t.mip_offset(l), sz = t.mip_size(l);
             if (sz != tex_mip_size(fmt, static_cast<uint32_t>(t.mip_width(l)), static_cast<uint32_t>(t.mip_height(l)))) {

@@ -13,6 +13,7 @@
 // Exit codes: 0 ok, 1 usage, 2 input error, 3 write error.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -151,7 +152,8 @@ int main(int argc, char** argv) {
     mesh::BuildStats bst;
     mesh::Mesh m = mesh::build(map, bopt, bst);
     std::printf("input           %s -> %s\n", in.c_str(), name.c_str());
-    std::printf("brushes         %zu (%zu invalid, skipped), %zu render faces\n", bst.brushes, bst.brushes_failed, bst.faces);
+    std::printf("brushes         %zu (%zu invalid, skipped; %zu outside-centred, clipped to the region), %zu render faces\n", bst.brushes,
+                bst.brushes_failed, bst.brushes_clipped, bst.faces);
 
     // Base map name of the VMF: "c1m1_hotel_d.vmf" -> "c1m1_hotel".
     std::string base = fs::path(in).filename().string();
@@ -163,22 +165,6 @@ int main(int argc, char** argv) {
     bool gfs_ok = false;
     std::string gfs_err;
     if (!game_dir.empty()) gfs_ok = gfs.mount_gameinfo(game_dir, mod, &gfs_err);
-    if (with_props && textures && gfs_ok) {
-        props::Options po;
-        po.bbox = bopt.bbox;
-        props::Stats pst;
-        const size_t faces_before = m.faces.size();
-        props::add_props(map, gfs, po, m, pst);
-        std::printf("props           %zu placed (%zu triangles), %zu outside region, %zu start disabled, %zu failed, %zu meshes untextured\n",
-                    pst.placed, pst.triangles, pst.outside, pst.disabled, pst.failed, pst.unresolved_materials);
-        std::vector<std::pair<size_t, std::string>> heavy;
-        for (const auto& [mdl_name, n] : pst.tris_by_model) heavy.push_back({n, mdl_name});
-        std::sort(heavy.rbegin(), heavy.rend());
-        for (size_t i = 0; i < heavy.size() && i < 6; ++i) std::printf("                %7zu tris  %s\n", heavy[i].first, heavy[i].second.c_str());
-        for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
-        for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
-        (void)faces_before;
-    }
     bsp::Map bmap;
     bool have_bsp = false;
     if (use_bsp && vopt.collision) {
@@ -201,6 +187,71 @@ int main(int argc, char** argv) {
         }
     }
 
+    std::vector<props::CollisionHull> prop_hulls;
+    if (with_props && textures && gfs_ok) {
+        props::Options po;
+        po.bbox = bopt.bbox;
+        // Settling physics props needs the world's solid surfaces: compiled brushes (exact).
+        struct GroundBrush { vmf::Bounds bb; std::vector<phy::Plane> planes; };
+        std::vector<GroundBrush> ground;
+        if (have_bsp)
+            for (int bi : bmap.world_brushes()) {
+                const bsp::Brush& br = bmap.brushes[static_cast<size_t>(bi)];
+                if (!(br.contents & (bsp::CONTENTS_SOLID | bsp::CONTENTS_WINDOW | bsp::CONTENTS_GRATE))) continue;
+                GroundBrush g;
+                for (int k2 = 0; k2 < br.num_sides; ++k2) {
+                    const bsp::Plane& pl = bmap.planes[bmap.sides[static_cast<size_t>(br.first_side + k2)].plane];
+                    g.planes.push_back({pl.n, pl.d});
+                    // axial planes give the bounds
+                    if (pl.n.x == 1) g.bb.hi.x = pl.d;
+                    if (pl.n.x == -1) g.bb.lo.x = -pl.d;
+                    if (pl.n.y == 1) g.bb.hi.y = pl.d;
+                    if (pl.n.y == -1) g.bb.lo.y = -pl.d;
+                }
+                ground.push_back(std::move(g));
+            }
+        // Displacement surfaces (terrain, the rooftop's blended roof) as triangles.
+        struct GroundTri { vmf::Vec3 a, b, c; };
+        std::vector<GroundTri> disp_tris;
+        for (const mesh::Face& f : m.faces)
+            if (f.kind == mesh::FaceKind::Displacement && f.idx.size() == 3)
+                disp_tris.push_back({m.verts[f.idx[0]], m.verts[f.idx[1]], m.verts[f.idx[2]]});
+        po.ground_below = [&ground, &disp_tris](double x, double y, double z) {
+            double best = -1e300;
+            for (const GroundTri& t : disp_tris) {  // vertical line vs triangle (barycentric in XY)
+                const double d = (t.b.y - t.c.y) * (t.a.x - t.c.x) + (t.c.x - t.b.x) * (t.a.y - t.c.y);
+                if (std::fabs(d) < 1e-9) continue;
+                const double l1 = ((t.b.y - t.c.y) * (x - t.c.x) + (t.c.x - t.b.x) * (y - t.c.y)) / d;
+                const double l2 = ((t.c.y - t.a.y) * (x - t.c.x) + (t.a.x - t.c.x) * (y - t.c.y)) / d;
+                const double l3 = 1 - l1 - l2;
+                if (l1 < 0 || l2 < 0 || l3 < 0) continue;
+                const double tz = l1 * t.a.z + l2 * t.b.z + l3 * t.c.z;
+                if (tz <= z && tz > best) best = tz;
+            }
+            for (const GroundBrush& g : ground) {
+                if (x < g.bb.lo.x || x > g.bb.hi.x || y < g.bb.lo.y || y > g.bb.hi.y) continue;
+                const double top = props::vertical_top(g.planes, x, y);
+                if (top <= z && top > best) best = top;
+            }
+            return best;
+        };
+        props::Stats pst;
+        const size_t faces_before = m.faces.size();
+        props::add_props(map, gfs, po, m, pst, &prop_hulls);
+        std::printf("prop collision  %zu hulls from %zu props (%zu without .phy, %zu doors/non-solid/ragdolls, %zu small debris, %zu bad hulls)\n",
+                    pst.coll_hulls, pst.coll_props, pst.coll_no_phy, pst.coll_not_solid, pst.coll_debris, pst.coll_bad_hulls);
+        std::printf("props           %zu placed (%zu triangles), %zu outside region, %zu start disabled, %zu failed, %zu meshes untextured\n",
+                    pst.placed, pst.triangles, pst.outside, pst.disabled, pst.failed, pst.unresolved_materials);
+        std::vector<std::pair<size_t, std::string>> heavy;
+        for (const auto& [mdl_name, n] : pst.tris_by_model) heavy.push_back({n, mdl_name});
+        std::sort(heavy.rbegin(), heavy.rend());
+        for (size_t i = 0; i < heavy.size() && i < 6; ++i) std::printf("                %7zu tris  %s\n", heavy[i].first, heavy[i].second.c_str());
+        std::printf("                %zu physics props settled onto the surface below (largest drop %.1f units)\n", pst.settled,
+                    pst.settled_max);
+        for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
+        for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
+        (void)faces_before;
+    }
     assets::Library lib;
     if (textures) {
         if (!gfs_ok) {
@@ -268,11 +319,13 @@ int main(int argc, char** argv) {
     }
 
     vin.mesh = &m;
+    vin.prop_hulls = &prop_hulls;
     vin.map = &map;
     if (have_bsp) vin.bsp = &bmap;
     vin.bbox = bopt.bbox;
     vin.source_name = name;
     vopt.include_entities = bopt.include_entities;
+    vopt.clip_overlapping = bopt.clip_overlapping;
     std::vector<uint8_t> bytes;
     vmapw::Stats vst;
     std::string err;

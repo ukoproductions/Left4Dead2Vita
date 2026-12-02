@@ -94,10 +94,11 @@
   can A/B against them. They can be removed once that comparison is no longer needed.
 - **Displacements are lit by the same fake directional term as brushes** (smooth normals); no
   lightmaps yet.
-- **Visible shading seam between neighbouring terrain displacements** (seen on PS Vita in
-  c2m1_highway_start, from above; slight). Probable cause: each displacement computes its own
-  smooth normals, so shared edge vertices get different normals. Possible fix: average normals
-  of coincident edge vertices across displacements, with an angle limit.
+- **Terrain edges:** the reported grass "seam"/strips were the drawn sides of displacement
+  brushes (fixed in task 11c). Where the map's terrain simply ends (for example north of
+  y 9088 on c2m1), you can see through to the sky; in the game the 3D skybox and props hide it.
+  Per-displacement smooth normals could still show a faint lighting change at shared edges;
+  not observed since the fix.
 - **Collision is approximate:**
   - Movement values are typical Source defaults, not L4D2's exact cvars.
   - No ladders, water movement, crouching or moving brush entities.
@@ -118,7 +119,10 @@
   started again before the log is fetched.
 - **Sky brightness is an approximation:** compressed-HDR texels are expanded with scale 16 and
   clamped, with no tone mapping or exposure, so bright clouds near the sun may clip.
-- **Props have no collision yet;** you walk through them.
+- **Prop collision gaps:**
+  - Doors have no collision (they can't be opened in the viewer).
+  - Ragdoll-style models such as dead bodies, and the few models without a `.phy`, have no
+    collision either.
 - **Props use their highest-detail model (LOD0).** The highway region is 376k triangles; lower
   LODs are not used yet.
 - **Animated props are shown in their bind pose** (for example the rescue helicopter on the

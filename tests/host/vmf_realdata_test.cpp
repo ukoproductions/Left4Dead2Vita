@@ -18,6 +18,7 @@
 #include "vmap_writer.h"
 #include "vmf.h"
 #include "vmf_stats.h"
+#include <cmath>
 
 #ifndef VMF_DIR
 #error "VMF_DIR must be defined"
@@ -136,7 +137,8 @@ TEST(dead_center_brushes_all_polygonize) {
         for (const auto& f : st.failures) std::printf("    %s\n", f.c_str());
         CHECK_EQ(st.brushes, e.brushes);
         CHECK_EQ(st.brushes_failed, size_t(0));
-        CHECK_EQ(st.faces, e.faces_with_tools);
+        // Task 11c: non-displacement sides of displacement brushes are no longer emitted.
+        CHECK_EQ(st.faces + st.disp_brush_sides_skipped, e.faces_with_tools);
         CHECK_EQ(st.redundant_sides, size_t(0));
         CHECK_EQ(st.displacement_faces, e.disps);
         CHECK_EQ(st.displacement_failed, size_t(0));
@@ -147,11 +149,15 @@ TEST(prototype_region_a_mesh) {
     vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
     mesh::BuildOptions o;
     o.bbox = box(0, 5000, 2780, 1300, 6400, 3050);
+    o.clip_overlapping = false;  // counts below are for the centroid rule (task 3)
     mesh::BuildStats st;
     mesh::Mesh me = mesh::build(m, o, st);
     CHECK_EQ(st.brushes, size_t(172));
     CHECK_EQ(st.brushes_failed, size_t(0));
-    CHECK_EQ(st.faces, size_t(760 - 6 + 384));  // visible sides, with 6 flat bases -> 384 displacement tris
+    // Visible sides, with 6 flat bases -> 384 displacement tris; the displacement brushes' other
+    // (non-tool) sides are not drawn since task 11c.
+    CHECK_EQ(st.faces + st.disp_brush_sides_skipped, size_t(760 - 6 + 384));
+    CHECK(st.disp_brush_sides_skipped > 0);
     CHECK_EQ(st.displacement_faces, size_t(6));
     CHECK_EQ(st.displacement_tris, size_t(384));
     CHECK_EQ(me.materials.size(), size_t(27));
@@ -227,6 +233,7 @@ TEST(region_a_materials_resolve_in_game_install) {
     vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
     mesh::BuildOptions o;
     o.bbox = box(0, 5000, 2780, 1300, 6400, 3050);
+    o.clip_overlapping = false;  // counts below are for the centroid rule (task 3)
     mesh::BuildStats st;
     mesh::Mesh me = mesh::build(m, o, st);
     assets::Options ao;
@@ -302,6 +309,7 @@ TEST(region_a_vmap_vtex_roundtrip) {
     vmf::Map m = vmf::load_file(path_of("c1m1_hotel_d.vmf"));
     mesh::BuildOptions o;
     o.bbox = box(0, 5000, 2780, 1300, 6400, 3050);
+    o.clip_overlapping = false;  // counts below are for the centroid rule (task 3)
     mesh::BuildStats st;
     mesh::Mesh me = mesh::build(m, o, st);
     assets::Options ao;
@@ -317,11 +325,15 @@ TEST(region_a_vmap_vtex_roundtrip) {
     in.source_name = "c1m1_rooftop";
     std::vector<uint8_t> bytes;
     vmapw::Stats vs;
-    CHECK(vmapw::build_vmap(in, {}, bytes, &vs, &err));
+    vmapw::Options vo;
+    vo.clip_overlapping = false;  // same region rule as the mesh above
+    CHECK(vmapw::build_vmap(in, vo, bytes, &vs, &err));
     vmapfmt::VmapView v;
     const char* perr = nullptr;
     CHECK(vmapfmt::parse_vmap(bytes.data(), bytes.size(), &v, &perr));
-    CHECK_EQ(v.header->indices.count, uint32_t(1904 * 3));  // 1532 brush tris - 12 flat bases + 384 displacement tris
+    // 1532 brush tris - 12 flat bases + 384 displacement tris, minus the displacement brushes'
+    // other sides (not drawn since task 11c).
+    CHECK_EQ(v.header->indices.count, uint32_t(1844 * 3));
     CHECK_EQ(v.header->materials.count, uint32_t(27));
     CHECK_EQ(v.header->textures.count, uint32_t(27));
     // VMF collision path (no BSP passed): 169 brushes + 384 displacement-triangle prisms.
@@ -356,6 +368,39 @@ TEST(region_a_vmap_vtex_roundtrip) {
             CHECK(v.materials[i].texture2 != vmapfmt::kNone);
         }
     CHECK(saw_blend);
+}
+
+// Task 11c: brushes centred outside the region but overlapping it are added clipped to the
+// box. The c1m4 saferoom's hallway floor (one brush from x -3936 to -1760, centred at -2969)
+// was missing from the render although the player stood on it (collision includes it).
+TEST(overlapping_brushes_are_clipped_into_the_region) {
+    const vmf::Map map = vmf::load_file(path_of("c1m4_atrium_d.vmf"));
+    mesh::BuildOptions o;
+    o.bbox = box(-2400, -5000, 450, -1700, -4300, 800);
+    mesh::BuildStats st;
+    const mesh::Mesh me = mesh::build(map, o, st);
+    o.clip_overlapping = false;
+    mesh::BuildStats st0;
+    const mesh::Mesh me0 = mesh::build(map, o, st0);
+    std::printf("  %zu brushes (%zu clipped in), centroid rule %zu\n", st.brushes, st.brushes_clipped, st0.brushes);
+    CHECK_EQ(st.brushes, st0.brushes + st.brushes_clipped);
+    CHECK(st.brushes_clipped > 0);
+    // An upward-facing face covers the hallway floor point only with clipping.
+    auto floor_at = [](const mesh::Mesh& m, double x, double y, double z) {
+        for (const mesh::Face& f : m.faces) {
+            if (f.normal.z < 0.99 || f.idx.size() < 3) continue;
+            if (std::fabs(m.verts[f.idx[0]].z - z) > 1) continue;
+            double lx = 1e30, hx = -1e30, ly = 1e30, hy = -1e30;
+            for (uint32_t i : f.idx) {
+                lx = std::min(lx, m.verts[i].x); hx = std::max(hx, m.verts[i].x);
+                ly = std::min(ly, m.verts[i].y); hy = std::max(hy, m.verts[i].y);
+            }
+            if (x >= lx && x <= hx && y >= ly && y <= hy) return true;
+        }
+        return false;
+    };
+    CHECK(floor_at(me, -1900, -4850, 536));
+    CHECK(!floor_at(me0, -1900, -4850, 536));
 }
 
 int main() {

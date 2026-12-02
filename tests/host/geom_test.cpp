@@ -173,7 +173,8 @@ TEST(mesh_build_on_fixture) {
     CHECK_EQ(st.brushes, size_t(3));
     CHECK_EQ(st.brushes_failed, size_t(1));       // the deliberately unbounded func_detail
     CHECK_EQ(st.faces, size_t(5 + 32));           // 5 cube faces + power-2 displacement (4x4 cells x 2 tris)
-    CHECK_EQ(st.tool_faces_skipped, size_t(6));   // 1 cube nodraw + 5 nodraw on the disp brush
+    CHECK_EQ(st.tool_faces_skipped, size_t(1));   // 1 cube nodraw
+    CHECK_EQ(st.disp_brush_sides_skipped, size_t(5));  // the disp brush's other sides are never drawn
     CHECK_EQ(st.displacement_faces, size_t(1));
     CHECK_EQ(st.displacement_tris, size_t(32));
     CHECK_EQ(st.displacement_failed, size_t(0));
@@ -184,10 +185,9 @@ TEST(mesh_build_on_fixture) {
     with_tools.include_tools = true;
     mesh::BuildStats st2;
     mesh::Mesh me2 = mesh::build(m, with_tools, st2);
-    CHECK_EQ(st2.faces, size_t(5 + 1 + 32 + 5));
-    // The disp brush's nodraw sides add only its 4 bottom corners: their top corners are the
-    // displacement grid corners (zero distance at the edges).
-    CHECK_EQ(me2.verts.size(), size_t(8 + 25 + 4));
+    // With tools: + the cube's nodraw face; the disp brush's sides stay out (vbsp drops them).
+    CHECK_EQ(st2.faces, size_t(5 + 1 + 32));
+    CHECK_EQ(me2.verts.size(), size_t(8 + 25));
 }
 
 TEST(obj_export_roundtrip_counts_and_axes) {

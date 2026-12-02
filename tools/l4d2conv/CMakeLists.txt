@@ -27,6 +27,7 @@ add_library(l4d2conv_core STATIC
   src/disp.cpp
   src/bsp.cpp
   src/mdl.cpp
+  src/phy.cpp
   src/props.cpp
   src/mesh.cpp
   src/preview.cpp

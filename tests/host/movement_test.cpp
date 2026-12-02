@@ -2,6 +2,7 @@
 // real converter path (VMF text -> vmapw::build_vmap -> vmapfmt::parse_vmap -> coll::World),
 // plus walking on the converted c1m1 rooftop and c2m1 terrain when the game is installed.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include "collision.h"
 #include "mesh.h"
 #include "movement.h"
+#include "props.h"
 #include "test.h"
 #include "vmap_reader.h"
 #include "vmap_writer.h"
@@ -54,7 +56,7 @@ struct TestWorld {
     coll::World world;
 };
 
-bool build_world(const std::string& vmf_text, TestWorld& tw) {
+bool build_world(const std::string& vmf_text, TestWorld& tw, const std::vector<props::CollisionHull>* hulls = nullptr) {
     kv::Document doc = kv::parse(vmf_text);
     vmf::Map map = vmf::load(doc);
     mesh::BuildStats bs;
@@ -63,6 +65,7 @@ bool build_world(const std::string& vmf_text, TestWorld& tw) {
     vmapw::Input in;
     in.mesh = &me;
     in.map = &map;
+    in.prop_hulls = hulls;
     std::vector<uint8_t> bytes;
     vmapw::Stats st;
     if (!vmapw::build_vmap(in, {}, bytes, &st, nullptr)) return false;
@@ -219,15 +222,28 @@ TEST(wall_blocks_and_slides) {
 namespace {
 bool have_game() { return std::filesystem::exists(std::string(L4D2_GAME_DIR) + "/left4dead2/maps/c1m1_hotel.bsp"); }
 
-bool build_real(const char* vmf_file, const char* bsp_file, const vmf::Bounds& box_, TestWorld& tw, vmapw::Stats* st_out) {
+bool build_real(const char* vmf_file, const char* bsp_file, const vmf::Bounds& box_, TestWorld& tw, vmapw::Stats* st_out,
+                bool with_props = false, const vmf::Map** map_out = nullptr) {
+    static vmf::Map keep;  // for map_out
     vmf::Map map = vmf::load_file(std::string(VMF_DIR) + "/" + vmf_file);
     bsp::Map bm = bsp::load(std::string(L4D2_GAME_DIR) + "/left4dead2/maps/" + bsp_file);
     mesh::BuildOptions bo;
     bo.bbox = box_;
     mesh::BuildStats bs;
     mesh::Mesh me = mesh::build(map, bo, bs);
+    std::vector<props::CollisionHull> hulls;
+    if (with_props) {
+        gamefs::GameFS fs;
+        std::string err;
+        if (!fs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err)) return false;
+        props::Options po;
+        po.bbox = box_;
+        props::Stats ps;
+        props::add_props(map, fs, po, me, ps, &hulls);
+    }
     mesh::compute_uvs(me, {});
     vmapw::Input in;
+    in.prop_hulls = &hulls;
     in.mesh = &me;
     in.map = &map;
     in.bsp = &bm;
@@ -242,6 +258,10 @@ bool build_real(const char* vmf_file, const char* bsp_file, const vmf::Bounds& b
     const char* err = nullptr;
     if (!vmapfmt::parse_vmap(tw.buf.data(), tw.size, &tw.view, &err)) return false;
     tw.world.init(tw.view);
+    if (map_out) {
+        keep = std::move(map);
+        *map_out = &keep;
+    }
     return true;
 }
 }  // namespace
@@ -340,6 +360,176 @@ TEST(highway_player_clip_blocks_only_with_clip_mask) {
     CHECK(with.end[1] > 7160.f && with.end[1] < 7175.f);
     CHECK(without.fraction > with.fraction);
     CHECK((without.contents & vmapfmt::CONTENTS_PLAYERCLIP) == 0);
+}
+
+// Task 11b: props collide through their .phy hulls. Walk a hull-sized box at every concrete
+// barrier in the highway region from 120 units in front: it must stop at the barrier's face
+// (barrier half-thickness 12 + hull half-width 16), and pass straight through without props.
+TEST(highway_concrete_barriers_block_the_player) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    vmf::Bounds b;
+    b.lo = {8700, 5800, -1500};
+    b.hi = {12700, 9900, 1000};
+    TestWorld with, without;
+    const vmf::Map* map = nullptr;
+    vmapw::Stats st;
+    CHECK(build_real("c2m1_highway_d.vmf", "c2m1_highway.bsp", b, with, &st, true, &map));
+    CHECK(build_real("c2m1_highway_d.vmf", "c2m1_highway.bsp", b, without, nullptr));
+    std::printf("  %zu prop hulls in collision\n", st.coll_prop_hulls);
+    CHECK(st.coll_prop_hulls > 500);
+    move::Params p;
+    int tested = 0, blocked = 0, free_without = 0;
+    for (const vmf::Entity& e : map->entities) {
+        if (e.classname != "prop_static" || e.get("model") != "models/props_fortifications/concrete_barrier001_128_reference.mdl" || !e.origin)
+            continue;
+        const vmf::Vec3 o = *e.origin;
+        if (o.x < b.lo.x || o.x > b.hi.x || o.y < b.lo.y || o.y > b.hi.y) continue;
+        double ang[3] = {0, 0, 0};
+        std::sscanf(std::string(e.get("angles")).c_str(), "%lf %lf %lf", &ang[0], &ang[1], &ang[2]);
+        double m[3][3];
+        props::angle_matrix(ang[0], ang[1], ang[2], m);
+        const double fx = m[0][0], fy = m[1][0];  // barrier's local +X (its thin axis) in world space
+        const float start[3] = {float(o.x + fx * 120), float(o.y + fy * 120), float(o.z + 2)};
+        const float end[3] = {float(o.x), float(o.y), float(o.z + 2)};
+        coll::Trace t1, t2;
+        // The viewer's default mask: player clips off (the map also clips these barriers).
+        const uint32_t mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
+        with.world.trace(start, end, p.hull_mins, p.hull_maxs, mask, &t1);
+        without.world.trace(start, end, p.hull_mins, p.hull_maxs, mask, &t2);
+        if (t1.start_solid || t2.start_solid) continue;  // start point is inside something else
+        ++tested;
+        const double dist = std::hypot(t1.end[0] - o.x, t1.end[1] - o.y);
+        if (t1.fraction < 1.f && dist > 24 && dist < 34) ++blocked;
+        if (t2.fraction > 0.8f) ++free_without;  // gets past the barrier face (sloped terrain may stop it later)
+    }
+    std::printf("  concrete barriers: %d tested, %d block at their face, %d open without props\n", tested, blocked, free_without);
+    CHECK(tested >= 5);
+    CHECK_EQ(blocked, tested);
+    CHECK_EQ(free_without, tested);
+}
+
+namespace {
+
+// Exact box-vs-convex-polytope overlap by the separating axis theorem: candidate axes are the
+// polytope's face normals, the box axes and cross products of polytope edges with box axes.
+// Independent of the trace code: used to check that traces stop at real contact.
+bool box_overlaps(const std::vector<vmf::Vec3>& pts, const std::vector<std::array<int, 3>>& tris, const float pos[3]) {
+    const double lo[3] = {pos[0] - 16.0, pos[1] - 16.0, pos[2] + 0.0}, hi[3] = {pos[0] + 16.0, pos[1] + 16.0, pos[2] + 71.0};
+    std::vector<vmf::Vec3> axes = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (const auto& t : tris) {
+        const vmf::Vec3 &a = pts[size_t(t[0])], &b = pts[size_t(t[1])], &c = pts[size_t(t[2])];
+        axes.push_back(geom::cross(b - a, c - a));
+        for (const vmf::Vec3& e : {b - a, c - b, a - c})
+            for (const vmf::Vec3& ax : {vmf::Vec3{1, 0, 0}, vmf::Vec3{0, 1, 0}, vmf::Vec3{0, 0, 1}}) axes.push_back(geom::cross(e, ax));
+    }
+    for (const vmf::Vec3& n : axes) {
+        if (geom::length(n) < 1e-9) continue;
+        double pmin = 1e30, pmax = -1e30;
+        for (const vmf::Vec3& p : pts) { const double d = geom::dot(n, p); pmin = std::min(pmin, d); pmax = std::max(pmax, d); }
+        double bmin = 0, bmax = 0;
+        for (int k = 0; k < 3; ++k) {
+            const double nk = k == 0 ? n.x : k == 1 ? n.y : n.z;
+            bmin += nk * (nk > 0 ? lo[k] : hi[k]);
+            bmax += nk * (nk > 0 ? hi[k] : lo[k]);
+        }
+        const double tol = 1e-3 * geom::length(n);
+        if (pmax < bmin - tol || bmax < pmin - tol) return false;  // separated
+    }
+    return true;
+}
+
+}  // namespace
+
+// Task 11c: prop hulls get edge bevels, so a swept player box stops at real contact with a
+// slanted prop instead of on phantom planes. Rotated wedge + tetrahedron, sweeps from 64
+// directions at several heights: never overlapping, and stopping at real contact (overlap within 1 unit further).
+TEST(prop_hull_traces_stop_at_real_contact) {
+    struct Shape { std::vector<vmf::Vec3> pts; std::vector<std::array<int, 3>> tris; };
+    std::vector<Shape> shapes;
+    {   // wedge: 120 long, 80 wide, slope up to 60, rotated 30 degrees about Z, at (0, 0)
+        const double c = std::cos(0.5236), sn = std::sin(0.5236);
+        auto R = [&](double x, double y, double z) { return vmf::Vec3{x * c - y * sn, x * sn + y * c, z}; };
+        Shape w;
+        w.pts = {R(-60, -40, 0), R(60, -40, 0), R(60, 40, 0), R(-60, 40, 0), R(60, -40, 60), R(60, 40, 60)};
+        w.tris = {{0, 1, 2}, {0, 2, 3}, {1, 4, 5}, {1, 5, 2}, {0, 3, 5}, {0, 5, 4}, {0, 4, 1}, {3, 2, 5}};
+        shapes.push_back(w);
+    }
+    {   // tetrahedron at (300, 0)
+        Shape t;
+        t.pts = {{260, -40, 0}, {340, -30, 0}, {300, 50, 0}, {305, 0, 90}};
+        t.tris = {{0, 1, 2}, {0, 1, 3}, {1, 2, 3}, {2, 0, 3}};
+        shapes.push_back(t);
+    }
+    std::vector<props::CollisionHull> hulls;
+    for (const Shape& sh : shapes) {
+        props::CollisionHull h;
+        CHECK(phy::hull_planes(sh.pts, sh.tris, h.planes));
+        for (const vmf::Vec3& p : sh.pts) h.bounds.add(p);
+        hulls.push_back(h);
+    }
+    std::printf("  hull planes: wedge %zu, tetrahedron %zu\n", hulls[0].planes.size(), hulls[1].planes.size());
+    std::string vmf = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+    vmf += box(2, -1024, -1024, -400, 1024, 1024, -300);  // floor well below (so it never interferes)
+    vmf += "}\n";
+    TestWorld tw;
+    CHECK(build_world(vmf, tw, &hulls));
+    const uint32_t mask = vmapfmt::MASK_PLAYERSOLID;
+    int sweeps = 0, overlap = 0, phantom = 0;
+    for (size_t si = 0; si < shapes.size(); ++si) {
+        const vmf::Vec3 c = si == 0 ? vmf::Vec3{0, 0, 0} : vmf::Vec3{300, 0, 0};
+        for (int k = 0; k < 64; ++k) {
+            const double a = k * 2 * 3.14159265 / 64;
+            for (double z : {-40.0, 5.0, 30.0, 55.0, 80.0}) {
+                const float start[3] = {float(c.x + std::cos(a) * 200), float(c.y + std::sin(a) * 200), float(z)};
+                const float end[3] = {float(c.x), float(c.y), float(z)};
+                if (box_overlaps(shapes[si].pts, shapes[si].tris, start)) continue;
+                coll::Trace tr;
+                tw.world.trace(start, end, kHullMin, kHullMax, mask, &tr);
+                ++sweeps;
+                if (box_overlaps(shapes[si].pts, shapes[si].tris, tr.end)) ++overlap;
+                if (tr.fraction < 1.f) {
+                    // Real contact: the box overlaps the shape just past the stop. Probe a few
+                    // small steps (a box grazing a slanted corner only overlaps briefly).
+                    const float dx = end[0] - start[0], dy = end[1] - start[1], len = std::sqrt(dx * dx + dy * dy);
+                    bool touches = false;
+                    for (float step : {0.25f, 0.5f, 1.0f}) {
+                        const float f2[3] = {tr.end[0] + dx / len * step, tr.end[1] + dy / len * step, tr.end[2]};
+                        touches = touches || box_overlaps(shapes[si].pts, shapes[si].tris, f2);
+                    }
+                    if (!touches) ++phantom;
+                }
+            }
+        }
+    }
+    std::printf("  %d sweeps: %d end overlapping, %d stopped without real contact\n", sweeps, overlap, phantom);
+    CHECK(sweeps > 300);
+    CHECK_EQ(overlap, 0);
+    CHECK_EQ(phantom, 0);
+}
+
+// Hardware report (task 11c): the saferoom's checkpoint doorway was sealed. The .phy reader
+// had taken IVP's broadphase wrapper ledge (convex hull of the whole door frame) for a
+// collision piece. Through the middle of the doorway must be open; the frame posts block.
+TEST(saferoom_checkpoint_doorway_is_passable) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    vmf::Bounds b;
+    b.lo = {-2400, -5000, 450};
+    b.hi = {-1700, -4300, 800};
+    TestWorld tw;
+    vmapw::Stats st;
+    CHECK(build_real("c1m4_atrium_d.vmf", "c1m4_atrium.bsp", b, tw, &st, true));
+    move::Params p;
+    const uint32_t mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
+    auto through = [&](float x) {
+        const float s[3] = {x, -4700, 540}, e[3] = {x, -4850, 540};
+        coll::Trace t;
+        tw.world.trace(s, e, p.hull_mins, p.hull_maxs, mask, &t);
+        return t.fraction == 1.f;
+    };
+    std::printf("  %zu prop hulls; doorway centre open %d, frame post blocks %d\n", st.coll_prop_hulls, int(through(-2018)),
+                int(!through(-2045)));
+    CHECK(through(-2018));
+    CHECK(!through(-2045));
 }
 
 TEST_MAIN()

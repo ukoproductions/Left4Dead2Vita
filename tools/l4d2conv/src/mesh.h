@@ -64,7 +64,12 @@ private:
 };
 
 struct BuildOptions {
-    std::optional<vmf::Bounds> bbox;  // brush centroid filter
+    // Region. clip_overlapping (task 11c): the region is a hard box. Every brush that overlaps
+    // it is included and clipped to it, the same as collision (a long hallway floor centred
+    // outside the c1m4 saferoom region was missing; collision past the drawn edge of c2m1 was
+    // invisible). Displacement surfaces are kept whole. Without it: the old centroid rule.
+    std::optional<vmf::Bounds> bbox;
+    bool clip_overlapping = true;
     bool include_tools = false;       // tools/* faces (nodraw, clip, ...)
     bool include_entities = true;     // static brush entities (func_detail, ...)
     geom::BuildOptions geom;
@@ -72,6 +77,8 @@ struct BuildOptions {
 
 struct BuildStats {
     size_t brushes = 0;
+    size_t brushes_clipped = 0;  // centroid outside the region, added clipped to it
+    size_t disp_brush_sides_skipped = 0;  // non-displacement sides of displacement brushes (not drawn)
     size_t brushes_failed = 0;
     size_t faces = 0;
     size_t tool_faces_skipped = 0;

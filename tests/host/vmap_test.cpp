@@ -301,20 +301,22 @@ TEST(vtex_from_dxt1_keeps_blocks_and_mip_order) {
     CHECK(parse_vtex(a.data(), out.size(), &v, &err));
     CHECK_EQ(v.header->format, uint32_t(TEX_DXT1));
     CHECK_EQ(v.header->width, uint16_t(8));
-    CHECK_EQ(v.header->mip_count, uint32_t(4));
-    CHECK_EQ(v.header->data_size, uint32_t(16 + 8 + 8 + 8));
+    // 8x4 -> 4x2 -> 2x1 -> 1x1 in the VTF; the chain stops once the larger side is below 4
+    // (task 11c: tiny hand-made foliage mips showed as white specks).
+    CHECK_EQ(v.header->mip_count, uint32_t(2));
+    CHECK_EQ(v.header->data_size, uint32_t(16 + 8));
     CHECK(!(v.header->flags & TEXF_HAS_ALPHA));
-    // Largest first: mip0 blocks are red (0xF800), mip3 white (0xFFFF).
+    // Largest first: mip0 blocks are red (0xF800), mip1 green (0x07E0); mip3 (white) is dropped.
     uint32_t off = 0, sz = 0, w = 0, h = 0;
     CHECK(v.mip(0, &off, &sz, &w, &h));
     CHECK_EQ(off, uint32_t(0)); CHECK_EQ(sz, uint32_t(16)); CHECK_EQ(w, uint32_t(8));
     uint16_t c0; std::memcpy(&c0, v.data + off, 2);
     CHECK_EQ(c0, uint16_t(0xF800));
-    CHECK(v.mip(3, &off, &sz, &w, &h));
+    CHECK(v.mip(1, &off, &sz, &w, &h));
     std::memcpy(&c0, v.data + off, 2);
-    CHECK_EQ(c0, uint16_t(0xFFFF));
-    CHECK_EQ(w, uint32_t(1));
-    CHECK(!v.mip(4, &off, &sz, &w, &h));
+    CHECK_EQ(c0, uint16_t(0x07E0));
+    CHECK_EQ(w, uint32_t(4));
+    CHECK(!v.mip(2, &off, &sz, &w, &h));
     // Bytes are identical to the VTF's own mip data.
     CHECK(std::memcmp(v.data, t.bytes.data() + t.mip_offset(0), 16) == 0);
 
@@ -324,7 +326,7 @@ TEST(vtex_from_dxt1_keeps_blocks_and_mip_order) {
     CHECK(parse_vtex(a.data(), out.size(), &v, &err));
     CHECK_EQ(v.header->width, uint16_t(4));
     CHECK_EQ(v.header->full_width, uint16_t(8));
-    CHECK_EQ(v.header->mip_count, uint32_t(3));
+    CHECK_EQ(v.header->mip_count, uint32_t(1));
     std::memcpy(&c0, v.data, 2);
     CHECK_EQ(c0, uint16_t(0x07E0));  // green = old mip 1
 }

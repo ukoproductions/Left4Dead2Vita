@@ -273,5 +273,82 @@
   - Props also explain the earlier invisible walls (player clips around props).
   - vsync stayed locked at 59.9 FPS, including highway views drawing 212k triangles in 237 draws.
   - Load times: highway 0.7 s to read and validate the 13 MB map, plus 2.1 s for textures.
-- The benchmark ran, but the normal launch afterwards overwrote its log, so there are no
-  vsync-off frame times for this build.
+- Benchmark (0.8.1, vsync off; log pasted by the user). Average frame time, textured /
+  untextured:
+  - Rooftop: 4.4–8.7 / 3.9–7.1 ms (69k–147k triangles).
+  - Saferoom: 3.9 / 3.7 ms (57k).
+  - Highway: 11.0–15.2 / 7.9–12.5 ms (167k–300k).
+  - The worst view, highway at 300k triangles, is 15.2 ms, close to the 16.7 ms budget. The
+    cost is mostly geometry, so lower-detail models (LODs) are the next lever.
+
+### Added (task 11c: prop collision)
+- `phy` reader for `.phy` collision models: VPHY/IVPS compact surfaces, convex pieces packed
+  back to back with one shared point pool, IVP metres converted to Source inches.
+- `phy::hull_planes`: outward face planes, checked convex, plus axial bevels.
+- `props::add_props` places each prop's hulls in world space; the writer adds them as
+  CONTENTS_SOLID brushes.
+  - Skipped: doors (they cannot be opened in the viewer), `solid 0` props and ragdoll
+    (multi-solid) models.
+  - Totals: rooftop 325 hulls, saferoom 146, highway 800. No hull was rejected.
+- Tests:
+  - `phy_hulls_match_the_model_and_are_convex`: hull bounds match the render mesh.
+  - `highway_concrete_barriers_block_the_player`: 18/18 barriers stop the hull at their face
+    (12 + 16 units) and are open without props.
+- Viewer 0.9.0.
+
+### Fixed (task 11c, after the first hardware run)
+- **Getting stuck and snagging on props:**
+  - Prop hulls now get edge bevel planes (hull edge × axis) in addition to their faces and
+    axial bevels, so the box sweep matches the true box-vs-hull shape.
+  - `prop_hull_traces_stop_at_real_contact`: an exact separating-axis check over 640 sweeps.
+    0 sweeps stop without real contact; without the edge bevels, 188 did.
+- **Sealed saferoom doorway and blocky vehicles:**
+  - The `.phy` reader took IVP's broadphase wrapper ledges (`has_children_flag`, a convex hull
+    of the whole object) for collision pieces, so every multi-piece prop collided as one solid
+    convex block. They are skipped now.
+  - Test: `saferoom_checkpoint_doorway_is_passable`.
+- **Missing hallway floor:**
+  - Region cuts now also add brushes that overlap the region but are centred outside it,
+    clipped to the box. Collision already included them, so the player stood on an invisible
+    floor.
+  - `mesh::BuildOptions::clip_overlapping`; test `overlapping_brushes_are_clipped_into_the_region`.
+- **Floating physics props:**
+  - Physics props are dropped (at most 24 units) onto the highest surface below them: world
+    brushes, displacements and static prop hulls. Rooftop: 36 of 37 settled, largest drop
+    10.7 units.
+  - Tests: `physics_props_settle_onto_the_ground`, `vertical_top_of_a_box`.
+- Viewer 0.9.1.
+
+### Fixed (task 11c, second hardware run)
+- **Missing highway road strips (and their collision):** displacements that overlap the region
+  but are centred outside it are now included whole, in the render mesh and in displacement
+  collision. They used the centroid rule before, which left holes in the road at the region
+  edge.
+- **Thin stretched grass strips along terrain edges:** the non-displacement sides of
+  displacement brushes were drawn with the terrain material. vbsp discards them, and so do we
+  now (`BuildStats::disp_brush_sides_skipped`). This is very likely the "grass seam" reported
+  in task 8.
+- Viewer 0.9.2.
+
+### Fixed (task 11c, third hardware run)
+- **Invisible collision past the drawn region edge (c2m1, west side):** the region is now a hard
+  box for brushes. Every overlapping brush is clipped to it when drawn, and compiled collision
+  brushes get the box planes added (`clip_to_region`). Displacements and props stay whole in
+  both.
+- **Stuck on rooftop debris:** physics props under 24 units tall (cans, bags, luggage) get no
+  collision. Players push or step over them in the game; the rooftop has 34 such props.
+- Viewer 0.9.3.
+
+### Fixed (task 11c, fourth hardware run; screenshots `build/hwlog/shots_11c/`)
+- **White specks and streaks in tree branches:**
+  - Valve's `*_mip0` foliage textures carry hand-made tiny mips; in
+    `urban_trees_branches01_mip0` the 2x2 and 1x1 levels are opaque white.
+  - Thin, distant branch triangles sampled them.
+  - `.vtex` mip chains now stop once the larger side drops below 4 (one DXT block).
+- Viewer 0.9.4.
+
+### Verified (task 11c)
+- PS Vita 1000, 0.9.4 (log `build/hwlog/log_task11c5.txt`):
+  - The user confirmed the white branch specks are gone and collision behaves.
+  - 51 of 52 perf samples at 59.9 FPS; the other was during a map load.
+  - Movement update at most 0.12 ms per frame.

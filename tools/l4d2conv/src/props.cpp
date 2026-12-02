@@ -1,5 +1,6 @@
 #include "props.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <memory>
@@ -16,6 +17,21 @@ void angle_matrix(double pitch, double yaw, double roll, double m[3][3]) {
     m[2][0] = -sp;      m[2][1] = sr * cp;                 m[2][2] = cr * cp;
 }
 
+double vertical_top(const std::vector<phy::Plane>& planes, double x, double y) {
+    double lo = -1e300, hi = 1e300;
+    for (const phy::Plane& q : planes) {
+        const double rhs = q.d - q.n.x * x - q.n.y * y;  // n.z * z <= rhs
+        if (std::fabs(q.n.z) < 1e-9) {
+            if (rhs < -1e-6) return -1e300;  // the line misses this half-space
+        } else if (q.n.z > 0) {
+            hi = std::min(hi, rhs / q.n.z);
+        } else {
+            lo = std::max(lo, rhs / q.n.z);
+        }
+    }
+    return lo <= hi ? hi : -1e300;
+}
+
 namespace {
 
 vmf::Vec3 rotate(const double m[3][3], const vmf::Vec3& v) {
@@ -29,14 +45,23 @@ struct Cached {
     mdl::Model model;
     vmf::Bounds bounds;                    // model-space vertex bounds
     std::map<int, std::string> materials;  // texture index -> resolved material ("" = not found)
+    bool phy_loaded = false, phy_ok = false;
+    phy::Collision phy;
 };
 
 }  // namespace
 
-void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt, mesh::Mesh& out, Stats& st) {
+void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt, mesh::Mesh& out, Stats& st,
+               std::vector<CollisionHull>* hulls) {
     std::map<std::string, std::unique_ptr<Cached>> cache;
+    std::vector<CollisionHull> local_hulls;  // for settling when the caller does not collect hulls
+    std::vector<CollisionHull>& placed_hulls = (hulls && opt.collision) ? *hulls : local_hulls;
+    // Pass 0: everything but physics props; pass 1: physics props (settled onto pass-0 props).
+    for (int pass = 0; pass < 2; ++pass)
     for (const vmf::Entity& e : map.entities) {
         if (!opt.classes.count(e.classname) || !e.origin) continue;
+        const bool physics = e.classname.rfind("prop_physics", 0) == 0;
+        if (physics != (pass == 1)) continue;
         if (e.get("StartDisabled") == "1") {
             ++st.disabled;
             continue;
@@ -65,7 +90,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         const std::string_view a = e.get("angles");
         if (!a.empty()) std::sscanf(std::string(a).c_str(), "%lf %lf %lf", &ang[0], &ang[1], &ang[2]);
         angle_matrix(ang[0], ang[1], ang[2], m);
-        const vmf::Vec3 o = *e.origin;
+        vmf::Vec3 o = *e.origin;
 
         // World bounds of the rotated model box, for the region test.
         vmf::Bounds wb;
@@ -79,6 +104,23 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             if (wb.hi.x < b.lo.x || wb.lo.x > b.hi.x || wb.hi.y < b.lo.y || wb.lo.y > b.hi.y || wb.hi.z < b.lo.z || wb.lo.z > b.hi.z) {
                 ++st.outside;
                 continue;
+            }
+        }
+
+        if (physics && opt.settle_physics) {
+            double bottom = 1e300;
+            for (const mdl::Vertex& v : c.model.verts) bottom = std::min(bottom, (o + rotate(m, v.pos)).z);
+            double ground = opt.ground_below ? opt.ground_below(o.x, o.y, bottom + 1.0) : -1e300;
+            for (const CollisionHull& h : placed_hulls) {
+                if (o.x < h.bounds.lo.x || o.x > h.bounds.hi.x || o.y < h.bounds.lo.y || o.y > h.bounds.hi.y) continue;
+                const double top = vertical_top(h.planes, o.x, o.y);
+                if (top <= bottom + 1.0) ground = std::max(ground, top);
+            }
+            const double drop = bottom - ground;
+            if (drop > 0.05 && drop <= opt.max_settle) {
+                o.z -= drop;
+                ++st.settled;
+                st.settled_max = std::max(st.settled_max, drop);
             }
         }
 
@@ -118,6 +160,47 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         }
         ++st.placed;
         ++st.by_class[e.classname];
+
+        if (opt.collision || (opt.settle_physics && !physics)) {
+            const bool door = e.classname.rfind("prop_door", 0) == 0;
+            if (door || e.get("solid") == "0") {
+                ++st.coll_not_solid;
+                continue;
+            }
+            if (!c.phy_loaded) {
+                std::string perr;
+                c.phy_ok = phy::load(fs, model, &c.phy, &perr);
+                c.phy_loaded = true;
+            }
+            if (!c.phy_ok) { ++st.coll_no_phy; continue; }
+            if (c.phy.solid_count > 1) { ++st.coll_not_solid; continue; }  // ragdoll: pieces are in bone space
+            if (physics) {  // small debris does not block (see Options::min_physics_collision_height)
+                double lo = 1e300, hi = -1e300;
+                for (const phy::Hull& h : c.phy.hulls)
+                    for (const vmf::Vec3& p : h.points) {
+                        const double z = (o + rotate(m, p)).z;
+                        lo = std::min(lo, z);
+                        hi = std::max(hi, z);
+                    }
+                if (hi - lo < opt.min_physics_collision_height) {
+                    ++st.coll_debris;
+                    continue;
+                }
+            }
+            size_t added = 0;
+            for (const phy::Hull& h : c.phy.hulls) {
+                std::vector<vmf::Vec3> wp;
+                wp.reserve(h.points.size());
+                for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
+                CollisionHull ch;
+                if (!phy::hull_planes(wp, h.tris, ch.planes)) { ++st.coll_bad_hulls; continue; }
+                for (const vmf::Vec3& p : wp) ch.bounds.add(p);
+                placed_hulls.push_back(std::move(ch));
+                ++added;
+            }
+            st.coll_hulls += added;
+            if (added) ++st.coll_props;
+        }
     }
 }
 

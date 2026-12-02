@@ -31,9 +31,37 @@ namespace {
 
 void add_solid(Mesh& m, const vmf::Solid& s, const std::string& owner, const BuildOptions& opt,
                BuildStats& st) {
-    if (opt.bbox && !opt.bbox->contains(vmf::solid_centroid(s))) return;
-    ++st.brushes;
+    const bool outside_centred = opt.bbox && !opt.bbox->contains(vmf::solid_centroid(s));
+    if (outside_centred && !opt.clip_overlapping) return;
     geom::BrushPolys bp = geom::build_brush(s, opt.geom);
+    if (opt.bbox && opt.clip_overlapping) {
+        if (!bp.ok) return;  // only whole, valid brushes are worth clipping
+        vmf::Bounds bb;
+        for (const geom::Face& f : bp.faces)
+            for (const Vec3& v : f.verts) bb.add(v);
+        const vmf::Bounds& r = *opt.bbox;
+        if (bb.hi.x <= r.lo.x || bb.lo.x >= r.hi.x || bb.hi.y <= r.lo.y || bb.lo.y >= r.hi.y || bb.hi.z <= r.lo.z || bb.lo.z >= r.hi.z)
+            return;
+        // Keep the part of each face inside the region box. Displacement surfaces that reach
+        // into the region are kept whole (task 11c: highway road strips centred just outside
+        // the box were missing); clipping a curved surface to the box is not worth it.
+        const geom::Plane box[6] = {{{1, 0, 0}, r.hi.x}, {{-1, 0, 0}, -r.lo.x}, {{0, 1, 0}, r.hi.y},
+                                    {{0, -1, 0}, -r.lo.y}, {{0, 0, 1}, r.hi.z}, {{0, 0, -1}, -r.lo.z}};
+        std::vector<geom::Face> kept;
+        for (geom::Face f : bp.faces) {
+            if (s.sides[static_cast<size_t>(f.side_index)].disp) {
+                kept.push_back(std::move(f));
+                continue;
+            }
+            for (const geom::Plane& p : box) geom::clip_winding(f.verts, p, 1e-6);
+            geom::clean_winding(f.verts, 1e-4);
+            if (f.verts.size() >= 3) kept.push_back(std::move(f));
+        }
+        if (kept.empty()) return;
+        bp.faces = std::move(kept);
+        if (outside_centred) ++st.brushes_clipped;
+    }
+    ++st.brushes;
     st.redundant_sides += static_cast<size_t>(bp.redundant_sides);
     if (!bp.ok) {
         ++st.brushes_failed;
@@ -43,8 +71,17 @@ void add_solid(Mesh& m, const vmf::Solid& s, const std::string& owner, const Bui
         // (tens of thousands of units), which would wreck the mesh. Reported instead.
         return;
     }
+    // vbsp keeps only the displacement surface of a brush that has one: its other sides are
+    // never drawn. Emitting them put flat, stretched strips of the terrain material along
+    // displacement edges (task 11c, c2m1 grass).
+    bool has_disp = false;
+    for (const vmf::Side& sd : s.sides) has_disp = has_disp || sd.disp.has_value();
     for (const geom::Face& gf : bp.faces) {
         const vmf::Side& side = s.sides[static_cast<size_t>(gf.side_index)];
+        if (has_disp && !side.disp) {
+            ++st.disp_brush_sides_skipped;
+            continue;
+        }
         const bool tool = vmf::is_tool_material(side.material);
         if (tool && !opt.include_tools) {
             ++st.tool_faces_skipped;
