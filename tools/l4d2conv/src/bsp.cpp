@@ -183,6 +183,10 @@ Map load(const std::string& path) {
         for (size_t i = 0; i < m.faces.size(); ++i) m.faces[i].hammer_face = rd<uint16_t>(&fids[i * 2]);
     m.lighting = read_lump(m.lighting_hdr ? LUMP_LIGHTING_HDR : LUMP_LIGHTING, 0, "LIGHTING");
     m.pakfile = read_lump(LUMP_PAKFILE, 0, "PAKFILE");
+    auto dinfo = read_lump(LUMP_DISPINFO, 176, "DISPINFO");
+    m.disp_start.resize(dinfo.size() / 176);
+    for (size_t i = 0; i < m.disp_start.size(); ++i)
+        m.disp_start[i] = {rd<float>(&dinfo[i * 176]), rd<float>(&dinfo[i * 176 + 4]), rd<float>(&dinfo[i * 176 + 8])};
     for (const Face& fc : m.faces) {
         if (fc.first_edge < 0 || fc.num_edges < 3 || static_cast<size_t>(fc.first_edge) + static_cast<size_t>(fc.num_edges) > m.surfedges.size())
             throw std::runtime_error("face edges out of range");

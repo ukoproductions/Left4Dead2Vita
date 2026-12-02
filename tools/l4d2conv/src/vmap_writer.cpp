@@ -204,6 +204,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         if (f.lightmap == mesh::Face::kFullbright) return page_tex[0];
         return page_tex[static_cast<size_t>(place[static_cast<size_t>(f.lightmap)].page)];
     };
+    // Displacement corners use their flat grid position (lightmaps are mapped over the base face).
     auto corner_lm = [&](const mesh::Face& f, const vmf::Vec3& p, uint16_t out_lm[2]) {
         double u = 0, v = 0;
         if (f.lightmap == mesh::Face::kFullbright) {
@@ -274,7 +275,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                     key.p[2] = static_cast<float>(p.z);
                     key.p[3] = f.uv.size() == f.idx.size() ? f.uv[c][0] : 0.f;
                     key.p[4] = f.uv.size() == f.idx.size() ? f.uv[c][1] : 0.f;
-                    corner_lm(f, p, key.lm);
+                    corner_lm(f, f.uv_pos.size() == f.idx.size() ? f.uv_pos[c] : p, key.lm);
                     // Smooth corner normals on displacements, the face normal elsewhere.
                     const vmf::Vec3& nn = f.corner_normals.size() == f.idx.size() ? f.corner_normals[c] : f.normal;
                     key.n[0] = snorm8(nn.x);

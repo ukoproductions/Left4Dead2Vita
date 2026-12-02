@@ -411,3 +411,34 @@
   - saferoom 3.4-4.2 ms
   - highway 11.3-15.5 ms
   - before lightmaps: 4.3-8.7 / 3.9 / 11.0-15.2
+
+### Added (task 12b: terrain lightmaps)
+- Displacement surfaces still come from the VMF, which has the same tessellation and blend
+  factors as the game. Each VMF displacement side is matched to its compiled displacement face
+  by base face centroid (within 2 units) and normal, then gets that face's lightmap.
+  - c2m1: 35/35 matched; c1m1 rooftop: 9/9.
+- `bsp`: dispinfo start positions (`DISPINFO`, 176-byte records).
+- The writer and the preview evaluate displacement lightmap coordinates at the corner's flat grid
+  position (`Face::uv_pos`).
+- `lightmap_test`:
+  - HDR decode and tone curve.
+  - Saferoom faces all lit and in range.
+  - Highway displacements all matched, every corner inside its lightmap, and seam continuity
+    across shared corners.
+  - Atlas coordinates land on packed texels.
+- Viewer 0.11.0.
+
+### Fixed (task 12b)
+- **Displacement lightmap layout** (found by tests, then measured):
+  - It is not the face's planar lightmap projection: 39% of corners fell outside their
+    lightmap.
+  - With c0 the base corner nearest the start position, u along c0->c1 and v along c0->c3:
+    luxel s = v * lm_size[0] and t = u * lm_size[1].
+  - Mean lighting difference at 250 shared corners: 4.4 of 255, against 11.4-24.9 for the other
+    seven grid variants and 12.9-18.9 for planar ones.
+
+### Verified (task 12b)
+- PS Vita 1000 (0.11.0, log `build/hwlog/log_task12c.txt`). Benchmark averages:
+  - rooftop 4.6-8.9 ms
+  - saferoom 3.4-4.2 ms
+  - highway 11.6-15.8 ms (stage 1: 11.3-15.5)

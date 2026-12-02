@@ -8,7 +8,8 @@
 //  - the texinfo texture vectors as the planar UV projection (the same Hammer convention
 //    compute_uvs already applies),
 //  - the lightmap vectors and a tone-mapped copy of the face's HDR lightmap.
-// Displacement faces are skipped (their surfaces still come from the VMF in stage 1).
+// Displacement base faces are not drawn: the mesh's VMF displacement triangles get their
+// lightmaps instead (stage 2, see add_faces).
 #pragma once
 
 #include <cstddef>
@@ -29,6 +30,8 @@ struct Options {
     // saferoom median 0.005), so a fixed scale shows indoor and night areas almost black.
     double exposure = 0;
     double auto_target = 0.6;
+    // Attach compiled displacement lightmaps to the mesh's (VMF) displacement triangles.
+    bool displacements = true;
 };
 
 struct Stats {
@@ -40,6 +43,8 @@ struct Stats {
     size_t outside = 0;         // entirely outside the region
     size_t luxels = 0;          // lightmap samples kept
     size_t brush_models = 0;    // static brush entity models included
+    size_t disp_lit = 0;        // VMF displacement sides given their compiled lightmap
+    size_t disp_unmatched = 0;  // displacement sides with no matching compiled face (stay fake-lit)
     double exposure = 1;        // scale actually used
     double p90 = 0;             // region's 90th-percentile linear luxel value
 };

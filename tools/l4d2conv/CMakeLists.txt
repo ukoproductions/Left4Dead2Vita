@@ -115,6 +115,15 @@ if(L4D2CONV_TESTS)
   add_test(NAME props_test COMMAND props_test)
   set_tests_properties(props_test PROPERTIES TIMEOUT 300)
 
+  add_executable(lightmap_test ${TEST_DIR}/lightmap_test.cpp)
+  target_include_directories(lightmap_test PRIVATE ${TEST_DIR})
+  target_link_libraries(lightmap_test PRIVATE l4d2conv_core)
+  target_compile_options(lightmap_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(lightmap_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
+    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
+  add_test(NAME lightmap_test COMMAND lightmap_test)
+  set_tests_properties(lightmap_test PROPERTIES TIMEOUT 300)
+
   add_executable(bench_script_test ${TEST_DIR}/bench_script_test.cpp ${L4D2VITA_ROOT}/source/app/bench.cpp)
   target_include_directories(bench_script_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)
   target_compile_options(bench_script_test PRIVATE -Wall -Wextra)

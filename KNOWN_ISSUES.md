@@ -127,9 +127,12 @@
   LODs are not used yet.
 - **Animated props are shown in their bind pose** (for example the rescue helicopter on the
   rooftop, hovering where the map places it at the start).
-- **Only walls, floors and ceilings are lightmapped so far:**
-  - Terrain (displacements) and props still use the directional fake light until lightmap
-    stages 2 and 3, so they can look brighter than the lit surfaces next to them. This matters
-    most on c2m1, where 502 of the highway's 510 draws have no lightmap.
+- **Baked shadows without a visible caster:** the user saw hard shadows in a back corner of the
+  c2m1 region with nothing casting them. The lightmaps were baked with the whole map, so the
+  casters are probably props or brushes outside the region box, or entities we skip (for
+  example ones that start disabled). Not investigated yet.
+- **Props are not lit yet:**
+  - They still use the directional fake light (until lightmap stage 3), so they can look
+    brighter than the lit world around them, especially on the c2m1 highway at night.
 - **Exposure is fixed per region,** not adaptive as in the game: rooms much darker or brighter
   than the region's average can look too dark or washed out.

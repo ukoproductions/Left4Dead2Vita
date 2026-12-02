@@ -38,7 +38,7 @@ constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENT
 
 enum Lump : int {
     LUMP_ENTITIES = 0, LUMP_PLANES = 1, LUMP_TEXDATA = 2, LUMP_VERTEXES = 3, LUMP_NODES = 5, LUMP_TEXINFO = 6,
-    LUMP_FACES = 7, LUMP_LIGHTING = 8, LUMP_LEAFS = 10, LUMP_FACEIDS = 11, LUMP_EDGES = 12, LUMP_SURFEDGES = 13,
+    LUMP_FACES = 7, LUMP_LIGHTING = 8, LUMP_LEAFS = 10, LUMP_FACEIDS = 11, LUMP_EDGES = 12, LUMP_SURFEDGES = 13, LUMP_DISPINFO = 26,
     LUMP_MODELS = 14, LUMP_LEAFBRUSHES = 17, LUMP_BRUSHES = 18, LUMP_BRUSHSIDES = 19, LUMP_PAKFILE = 40,
     LUMP_TEXDATA_STRING_DATA = 43, LUMP_TEXDATA_STRING_TABLE = 44, LUMP_LIGHTING_HDR = 53, LUMP_FACES_HDR = 58,
 };
@@ -120,6 +120,7 @@ struct Map {
     std::vector<uint8_t> lighting;  // LIGHTING_HDR (L4D2 ships HDR only) or LIGHTING
     bool lighting_hdr = false;
     std::vector<uint8_t> pakfile;   // embedded zip (cubemap-patched materials, static prop lighting)
+    std::vector<vmf::Vec3> disp_start;  // per dispinfo (176 bytes): startPosition
     std::string entities;                       // raw entity lump text
 
     // Brushes reachable from model 0 (the world, including merged func_detail): unique,

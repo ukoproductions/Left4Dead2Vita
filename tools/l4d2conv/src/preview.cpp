@@ -117,7 +117,7 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
         // is per corner, so both are interpolated barycentrically over the displaced triangle.
         const bool propf = f.kind == mesh::FaceKind::Prop && f.uv.size() == 3 && f.idx.size() == 3;
         const bool dispf = propf || (f.uv_pos.size() == f.idx.size() && f.idx.size() == 3);
-        double cu[3] = {0, 0, 0}, cv[3] = {0, 0, 0}, cb[3] = {0, 0, 0};
+        double cu[3] = {0, 0, 0}, cv[3] = {0, 0, 0}, cb[3] = {0, 0, 0}, cls[3] = {0, 0, 0}, clt[3] = {0, 0, 0};
         Vec3 P0, E1, E2;
         double d00 = 0, d01 = 0, d11 = 0, den = 1;
         if (dispf) {
@@ -126,6 +126,10 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                     cu[k] = f.uv[k][0];
                     cv[k] = f.uv[k][1];
                     continue;
+                }
+                if (f.lightmap >= 0) {  // displacement lightmaps map over the flat grid
+                    cls[k] = dot(f.uv_pos[k], f.lm_s.axis) + f.lm_s.offset;
+                    clt[k] = dot(f.uv_pos[k], f.lm_t.axis) + f.lm_t.offset;
                 }
                 cu[k] = (dot(f.uv_pos[k], f.uaxis.axis) / us + f.uaxis.offset) / tw;
                 cv[k] = (dot(f.uv_pos[k], f.vaxis.axis) / vs + f.vaxis.offset) / th;
@@ -141,7 +145,7 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
 
         sv.clear();
         for (const Vec3& v : poly) {
-            double tu, tv, tb = 0;
+            double tu, tv, tb = 0, lsb = 0, ltb = 0;
             if (dispf) {
                 const Vec3 dp = v - P0;
                 const double d20 = dot(dp, E1), d21 = dot(dp, E2);
@@ -149,13 +153,16 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
                 tu = ba * cu[0] + bb * cu[1] + bc * cu[2];
                 tv = ba * cv[0] + bb * cv[1] + bc * cv[2];
                 tb = ba * cb[0] + bb * cb[1] + bc * cb[2];
+                lsb = ba * cls[0] + bb * cls[1] + bc * cls[2];
+                ltb = ba * clt[0] + bb * clt[1] + bc * clt[2];
             } else {
                 // Planar texture projection evaluated at every (possibly clipped) vertex.
                 tu = (dot(v, f.uaxis.axis) / us + f.uaxis.offset) / tw;
                 tv = (dot(v, f.vaxis.axis) / vs + f.vaxis.offset) / th;
             }
-            const double ls = f.lightmap >= 0 ? dot(v, f.lm_s.axis) + f.lm_s.offset : 0;
-            const double lt = f.lightmap >= 0 ? dot(v, f.lm_t.axis) + f.lm_t.offset : 0;
+            double ls = f.lightmap >= 0 ? dot(v, f.lm_s.axis) + f.lm_s.offset : 0;
+            double lt = f.lightmap >= 0 ? dot(v, f.lm_t.axis) + f.lm_t.offset : 0;
+            if (dispf && !propf && f.lightmap >= 0) { ls = lsb; lt = ltb; }
             if (persp) {
                 const Vec3 p = v - cam.eye;
                 const double cz = dot(p, B.fwd);

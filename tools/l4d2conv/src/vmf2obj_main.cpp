@@ -154,7 +154,8 @@ int main(int argc, char** argv) {
         bspmesh::add_faces(lbsp, lo, m, ls);
         std::printf("compiled faces  %zu (%zu lit, %zu fullbright; %zu luxels), skipped %zu flags, %zu tools, %zu displacement, %zu outside\n",
                     ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.skipped_flags, ls.skipped_tool, ls.skipped_disp, ls.outside);
-        std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
+        std::printf("lighting        p90 %.3f linear, exposure %.1fx; %zu displacements lit, %zu unmatched\n", ls.p90, ls.exposure,
+                    ls.disp_lit, ls.disp_unmatched);
     }
     const auto t2 = clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

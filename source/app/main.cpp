@@ -49,7 +49,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.10.1 (task 12 lightmaps, split programs)";
+constexpr const char* kVersion = "0.11.0 (task 12b terrain lightmaps)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {

@@ -206,7 +206,8 @@ int main(int argc, char** argv) {
         bspmesh::add_faces(bmap, lo, m, ls);
         std::printf("compiled faces  %zu (%zu lit, %zu fullbright; %zu luxels; %zu brush entity models), skipped %zu flags, %zu tools, %zu outside\n",
                     ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.brush_models, ls.skipped_flags, ls.skipped_tool, ls.outside);
-        std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
+        std::printf("lighting        p90 %.3f linear, exposure %.1fx; %zu displacements lit, %zu unmatched\n", ls.p90, ls.exposure,
+                    ls.disp_lit, ls.disp_unmatched);
     } else if (lightmaps) {
         std::printf("lighting        none (needs the compiled map and game textures)\n");
     }

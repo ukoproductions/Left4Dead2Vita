@@ -347,5 +347,11 @@ Findings:
 - **Pakfile:** stored zip (method 0) with about 1,700 entries per map:
   - cubemap-patched VMTs (`patch` + `include`) and their cubemap VTFs;
   - `sp_hdr_N.vhv` static prop vertex lighting, for stage 3.
+- **Displacement lightmaps** are laid out over the displacement grid, not by the face's lightmap
+  vectors:
+  - c0 is the base corner nearest the dispinfo start position; u runs along c0->c1 and v along
+    c0->c3.
+  - luxel s = v * lm_size[0], t = u * lm_size[1].
+  - Verified by lighting continuity between neighbouring displacements (see CHANGELOG 12b).
 - **Vita cost:** see CHANGELOG 12a. Never make unlit draws pay for the lightmap (attribute,
   varying, sample); keep separate programs.
