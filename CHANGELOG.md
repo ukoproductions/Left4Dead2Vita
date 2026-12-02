@@ -231,3 +231,27 @@
 - PS Vita 1000, two benchmark runs (logs `build/hwlog/log_task10_bench{1,2}.txt`); results in
   TECHNICAL_NOTES.
 - Vita3K: benchmark runs to completion, rendering and overlay text look unchanged.
+
+### Added (task 11a: 2D skybox)
+- `.vmap` **v4**: `sky_texture` names six consecutive textures (rt lf bk ft up dn); v3 files are
+  rejected.
+- vmfconv reads worldspawn `skyname` and converts `materials/skybox/<name>{rt,lf,bk,ft,up,dn}`
+  (`--no-sky` to skip).
+  - L4D2's skies only have `$hdrcompressedtexture` (BGRA8888 with a brightness factor in alpha).
+    It is expanded as rgb × (a/255) × 16, clamped, and stored as RGBA8.
+  - About 4.2 MB of VRAM per map.
+- Vita `SkyRenderer`: a cube around the eye, drawn first with depth test and writes off, in
+  textured mode.
+  - Side faces cover the upper half of each side (the materials' `scale 1 2` transform).
+  - Face orientation follows Source/Quake 2. Confirmed on the host: across both skies this
+    assignment has the smallest colour jumps at face edges of all 24 side assignments.
+- Texture cache: power-of-two RGBA8 textures upload through one allocation in linear layout
+  (0.2–1.1 ms per sky face in Vita3K, against 0.4–0.55 s on the per-level path).
+- Verified on PS Vita 1000 (log `build/hwlog/log_task11a.txt`):
+  - The user checked the sky on all three maps.
+  - Sky faces upload in 2.3–7.4 ms each.
+  - 59.9 FPS with vsync on.
+  - Free VRAM after loading the rooftop: 75 MB.
+- `tools/convert_test_maps.sh` reconverts the three prototype regions.
+- Tests: `sky_faces_are_appended_in_order`, `hdr_compressed_expands_by_alpha_and_clamps`.
+- Viewer 0.7.0.

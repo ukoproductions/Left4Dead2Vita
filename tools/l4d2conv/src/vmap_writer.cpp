@@ -403,6 +403,17 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     h.spawn_origin[2] = static_cast<float>(spawn.origin.z);
     h.spawn_yaw_deg = static_cast<float>(spawn.yaw_deg);
     h.source_name = in.source_name.empty() ? kNone : strings.add(in.source_name);
+    h.sky_texture = kNone;
+    if (in.sky.size() == kSkyFaces) {
+        h.sky_texture = static_cast<uint32_t>(textures.size());
+        for (const Input::SkyFace& f : in.sky) {
+            TextureRef r;
+            r.name = strings.add(f.texture);
+            r.full_width = static_cast<uint16_t>(f.full_w);
+            r.full_height = static_cast<uint16_t>(f.full_h);
+            textures.push_back(r);
+        }
+    }
     if (strings.data.empty()) strings.data.push_back(0);
 
     Out o;
@@ -435,10 +446,24 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     return true;
 }
 
-bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err) {
+void hdr_expand(std::vector<uint8_t>& rgba, float scale) {
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        const float k = rgba[i + 3] / 255.f * scale;
+        for (int c = 0; c < 3; ++c) {
+            const float v = rgba[i + c] * k;
+            rgba[i + c] = static_cast<uint8_t>(v >= 255.f ? 255 : v + 0.5f);
+        }
+        rgba[i + 3] = 255;
+    }
+}
+
+bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err, float hdr_compressed_scale) {
     uint32_t fmt = 0;
     bool raw = true;
-    switch (t.format) {
+    if (hdr_compressed_scale > 0) {  // decode to RGBA8 below, then expand
+        fmt = TEX_RGBA8;
+        raw = false;
+    } else switch (t.format) {
         case vtf::DXT1: case vtf::DXT1_ONEBITALPHA: fmt = TEX_DXT1; break;
         case vtf::DXT3: fmt = TEX_DXT3; break;
         case vtf::DXT5: fmt = TEX_DXT5; break;
@@ -455,7 +480,7 @@ bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, s
     h.full_height = static_cast<uint16_t>(t.height);
     h.mip_count = static_cast<uint32_t>(t.mip_count - first);
     const uint32_t onebit = 0x1000, eightbit = 0x2000;  // VTF flags
-    if (fmt != TEX_DXT1 || t.format == vtf::DXT1_ONEBITALPHA || (t.flags & (onebit | eightbit)))
+    if (hdr_compressed_scale <= 0 && (fmt != TEX_DXT1 || t.format == vtf::DXT1_ONEBITALPHA || (t.flags & (onebit | eightbit))))
         h.flags |= TEXF_HAS_ALPHA;
     h.data_offset = static_cast<uint32_t>(sizeof(VtexHeader));
 
@@ -471,6 +496,7 @@ bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, s
         } else {
             std::vector<uint8_t> rgba;
             if (!vtf::decode_mip(t, l, rgba, err)) return false;
+            if (hdr_compressed_scale > 0) hdr_expand(rgba, hdr_compressed_scale);
             data.insert(data.end(), rgba.begin(), rgba.end());
         }
     }

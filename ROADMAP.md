@@ -13,4 +13,6 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [x] 8. Displacements and WorldVertexTransition blend (verified in Vita3K and on PS Vita 1000)
 - [x] 9. Collision: AABB against brushes, gravity, slide, step-up (verified in Vita3K and on PS Vita 1000)
 - [x] 10. Performance pass on hardware (on-device benchmark; worst view 11.1 -> 4.0 ms on PS Vita 1000)
-- [ ] 11. Later: skybox, static props, BSP lightmaps, overlays, larger regions
+- [ ] 11. Visual completeness, one step at a time:
+  - [x] 11a. 2D skybox (verified in Vita3K and on PS Vita 1000)
+  - [ ] 11b+. Static props, BSP lightmaps, overlays/decals, larger regions (order to be agreed)

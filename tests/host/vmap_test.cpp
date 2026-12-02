@@ -84,7 +84,7 @@ struct Built {
     vmapw::Stats stats;
 };
 
-Built build_fixture(double chunk = 512) {
+Built build_fixture(double chunk = 512, bool with_sky = false) {
     Built b;
     b.map = vmf::load_file(std::string(TEST_DATA_DIR) + "/cube.vmf");
     mesh::BuildStats bs;
@@ -94,6 +94,8 @@ Built build_fixture(double chunk = 512) {
     in.mesh = &b.mesh;
     in.map = &b.map;
     in.source_name = "cube";
+    if (with_sky)
+        for (const char* f : {"rt", "lf", "bk", "ft", "up", "dn"}) in.sky.push_back({std::string("skybox/test") + f, 512, 256});
     vmapw::Options o;
     o.chunk_size = chunk;
     std::string err;
@@ -122,6 +124,7 @@ TEST(fixture_roundtrip_geometry) {
     CHECK_EQ(h.file_size % kSectionAlign, uint32_t(0));
     CHECK_EQ(h.materials.count, uint32_t(2));
     CHECK_EQ(h.textures.count, uint32_t(0));  // no library
+    CHECK_EQ(h.sky_texture, kNone);
     CHECK_EQ(std::string(v.str(h.source_name)), std::string("cube"));
     CHECK_EQ(h.indices.count, uint32_t((5 * 2 + 32) * 3));  // 5 cube quads + 32 displacement triangles
     CHECK(mesh_tris(b.mesh) == file_tris(v));       // exact positions + UVs, winding preserved
@@ -344,6 +347,33 @@ TEST(vtex_uncompressed_becomes_rgba8) {
     CHECK_EQ(v.header->format, uint32_t(TEX_RGBA8));
     CHECK(v.header->flags & TEXF_HAS_ALPHA);
     CHECK_EQ(int(v.data[0]), 3); CHECK_EQ(int(v.data[3]), 4); CHECK_EQ(int(v.data[6]), 10);
+}
+
+TEST(sky_faces_are_appended_in_order) {
+    Built b = build_fixture(512, true);
+    std::vector<uint32_t> a = aligned(b.bytes);
+    VmapView v;
+    CHECK(parse_vmap(a.data(), b.bytes.size(), &v, nullptr));
+    const VmapHeader& h = *v.header;
+    CHECK_EQ(h.textures.count, uint32_t(6));
+    CHECK_EQ(h.sky_texture, uint32_t(0));
+    CHECK_EQ(std::string(v.str(v.textures[0].name)), std::string("skybox/testrt"));
+    CHECK_EQ(std::string(v.str(v.textures[5].name)), std::string("skybox/testdn"));
+    CHECK_EQ(int(v.textures[2].full_width), 512);
+    // A sky index that leaves fewer than six textures is rejected.
+    VmapHeader* hp = reinterpret_cast<VmapHeader*>(a.data());
+    hp->sky_texture = 1;
+    const char* err = nullptr;
+    CHECK(!parse_vmap(a.data(), b.bytes.size(), &v, &err));
+}
+
+TEST(hdr_compressed_expands_by_alpha_and_clamps) {
+    // rgb * (a / 255) * 16: a = 16 gives ~1.0x, a = 8 halves, bright texels clamp at 255.
+    std::vector<uint8_t> px = {200, 100, 50, 16, 200, 100, 50, 8, 200, 100, 50, 255};
+    vmapw::hdr_expand(px, 16.f);
+    CHECK_EQ(int(px[0]), 201); CHECK_EQ(int(px[1]), 100); CHECK_EQ(int(px[3]), 255);
+    CHECK_EQ(int(px[4]), 100); CHECK_EQ(int(px[6]), 25);
+    CHECK_EQ(int(px[8]), 255); CHECK_EQ(int(px[10]), 255);
 }
 
 TEST(vtex_reader_rejects_bad_chain) {

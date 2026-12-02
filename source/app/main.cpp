@@ -36,6 +36,7 @@
 #include "../render/camera.h"
 #include "../render/debug_draw.h"
 #include "../render/mat4.h"
+#include "../render/sky_renderer.h"
 #include "../render/texture_cache.h"
 #include "../render/world_renderer.h"
 #include "vmap_reader.h"
@@ -48,7 +49,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.6.0 (task 10 perf pass)";
+constexpr const char* kVersion = "0.7.0 (task 11a skybox)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -163,6 +164,8 @@ int main() {
     textures.init();
     const uint64_t t_sh = plat::now_us();
     const bool shaders_ok = world.init();
+    render::SkyRenderer sky;
+    if (!sky.init()) LOGI("sky renderer unavailable (clear colour only)");
     LOGI("world shader compile %s in %.0f ms", shaders_ok ? "OK" : "FAILED", (plat::now_us() - t_sh) / 1000.0);
 
     MapList maps;
@@ -190,7 +193,10 @@ int main() {
     };
     auto enter_map = [&](const char* name) {
         collision.clear();  // points into the old map buffer
+        sky.clear();
         if (!load_map(map, name, world, textures)) return;
+        sky.set(textures, map.view.header->sky_texture);
+        LOGI("sky: %s", sky.has_sky() ? "2D skybox" : "none");
         const uint64_t t0 = plat::now_us();
         collision.init(map.view);
         LOGI("collision: %u brushes, grid built in %.2f ms", collision.brush_count(), (plat::now_us() - t0) / 1000.0);
@@ -369,6 +375,11 @@ int main() {
         glClearColor(0.42f, 0.47f, 0.55f, 1.f);  // overcast sky stand-in
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         const rmath::Mat4 vp = rmath::mul(proj, rcam::view_matrix(cam));
+        if (shade == render::ShadeMode::Textured && sky.has_sky()) {
+            rcam::Camera at_origin = cam;
+            at_origin.pos = {0, 0, 0};
+            sky.draw(rmath::mul(proj, rcam::view_matrix(at_origin)));
+        }
         const float eye[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
         const uint64_t tw = plat::now_us();
         world.draw(vp, eye, shade, textures, &ds);

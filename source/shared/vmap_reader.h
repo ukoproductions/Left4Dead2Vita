@@ -104,6 +104,10 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
     v->strings_size = h->strings.count;
 
     if (h->source_name != kNone && !str_ok(h->source_name, v->strings_size, strings)) { *err = "bad source name"; return false; }
+    if (h->sky_texture != kNone && (h->sky_texture > h->textures.count || h->textures.count - h->sky_texture < kSkyFaces)) {
+        *err = "sky textures out of range";
+        return false;
+    }
     for (uint32_t i = 0; i < h->textures.count; ++i)
         if (!str_ok(v->textures[i].name, v->strings_size, strings)) { *err = "bad texture name"; return false; }
     for (uint32_t i = 0; i < h->materials.count; ++i) {

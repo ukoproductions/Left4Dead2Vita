@@ -2,7 +2,7 @@
 //
 //   vmfconv <in.vmf> [--bbox x0,y0,z0,x1,y1,z1] [--name NAME] [-o OUTDIR]
 //           [--game-dir DIR] [--mod left4dead2] [--tex-max N] [--chunk N]
-//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision] [--bsp PATH | --no-bsp]
+//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision] [--bsp PATH | --no-bsp] [--no-sky]
 //
 // Collision comes from the compiled map (<search path>/maps/<vmf base name>.bsp, found through
 // gameinfo.txt) when available: exact contents flags and vbsp bevel planes. Otherwise it falls
@@ -27,6 +27,8 @@
 #include "vmap_reader.h"
 #include "vmap_writer.h"
 #include "vmf.h"
+#include "vmt.h"
+#include "vtf.h"
 
 #ifndef L4D2CONV_DEFAULT_GAME_DIR
 #define L4D2CONV_DEFAULT_GAME_DIR ""
@@ -53,7 +55,8 @@ void usage() {
                  "  --no-textures             skip game assets (flat colours, 512x512 UV space)\n"
                  "  --no-collision            omit collision brushes\n"
                  "  --bsp PATH                compiled map for collision (default: found via the game dir)\n"
-                 "  --no-bsp                  use VMF brushes for collision (contents guessed)\n");
+                 "  --no-bsp                  use VMF brushes for collision (contents guessed)\n"
+                 "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n");
 }
 
 bool parse_list(const std::string& s, std::vector<double>& v) {
@@ -84,6 +87,7 @@ int main(int argc, char** argv) {
     vmapw::Input vin;
     int tex_max = 512;
     bool textures = true;
+    bool sky = true;
     bool use_bsp = true;
     std::string bsp_path;
 
@@ -110,6 +114,7 @@ int main(int argc, char** argv) {
             if (!parse_list(next(), v) || v.size() != 4) { std::fprintf(stderr, "bad --spawn\n"); return 1; }
             vin.spawn = vmapw::Spawn{{v[0], v[1], v[2]}, v[3]};
         } else if (a == "--no-textures") textures = false;
+        else if (a == "--no-sky") sky = false;
         else if (a == "--no-collision") vopt.collision = false;
         else if (a == "--bsp") bsp_path = next();
         else if (a == "--no-bsp") use_bsp = false;
@@ -198,6 +203,48 @@ int main(int argc, char** argv) {
     }
     mesh::compute_uvs(m, lib.uv_sizes());
 
+    // 2D skybox from worldspawn "skyname": materials/skybox/<name>{rt,lf,bk,ft,up,dn}.vmt.
+    // L4D2's skies only have $hdrcompressedtexture (no LDR $basetexture), which is decoded as
+    // rgb * alpha * 16 (Source's compressed-HDR scale) and clamped to 8 bits.
+    struct SkyTex { vtf::Texture vtf; float hdr_scale = 0; std::string name; };
+    std::vector<SkyTex> sky_tex;
+    if (textures && sky) {
+        const std::string skyname = vmt::normalize_texture(map.world_get("skyname"));
+        if (skyname.empty()) {
+            std::printf("sky             none (no worldspawn skyname)\n");
+        } else {
+            static const char* kSuffix[6] = {"rt", "lf", "bk", "ft", "up", "dn"};
+            vmt::Loader loader;
+            loader.fs = &gfs;
+            std::string why;
+            for (const char* suf : kSuffix) {
+                const vmt::Material mt = loader.load("skybox/" + skyname + suf);
+                if (!mt.found) { why = "missing material skybox/" + skyname + suf; break; }
+                SkyTex st;
+                auto it = mt.params.find("$hdrcompressedtexture");
+                if (it != mt.params.end()) st.hdr_scale = 16.f;
+                else it = mt.params.find("$basetexture");
+                if (it == mt.params.end()) { why = mt.name + ": no $hdrcompressedtexture or $basetexture"; break; }
+                st.name = vmt::normalize_texture(it->second);
+                std::vector<uint8_t> bytes;
+                std::string e;
+                if (!gfs.read("materials/" + st.name + ".vtf", bytes) || !vtf::parse(std::move(bytes), st.vtf, &e)) {
+                    why = "cannot read " + st.name + ".vtf " + e;
+                    break;
+                }
+                sky_tex.push_back(std::move(st));
+            }
+            if (sky_tex.size() == 6) {
+                for (const SkyTex& st : sky_tex) vin.sky.push_back({st.name, st.vtf.width, st.vtf.height});
+                std::printf("sky             %s (%dx%d sides, %s)\n", skyname.c_str(), sky_tex[0].vtf.width, sky_tex[0].vtf.height,
+                            sky_tex[0].hdr_scale > 0 ? "compressed HDR -> RGBA8" : "LDR");
+            } else {
+                std::printf("sky             %s skipped: %s\n", skyname.c_str(), why.c_str());
+                sky_tex.clear();
+            }
+        }
+    }
+
     vin.mesh = &m;
     vin.map = &map;
     if (have_bsp) vin.bsp = &bmap;
@@ -230,6 +277,18 @@ int main(int argc, char** argv) {
             return 3;
         }
         if (!write_file(fs::path(out_dir) / "textures" / (t.name + ".vtex"), vt, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+        ++tex_written;
+        tex_bytes += vt.size();
+    }
+    for (const SkyTex& st : sky_tex) {
+        std::vector<uint8_t> vt;
+        if (!vmapw::build_vtex(st.vtf, tex_max, vt, &err, st.hdr_scale)) { std::fprintf(stderr, "vtex %s: %s\n", st.name.c_str(), err.c_str()); return 3; }
+        vmapfmt::VtexView tv;
+        if (!vmapfmt::parse_vtex(vt.data(), vt.size(), &tv, &perr)) {
+            std::fprintf(stderr, "internal error: %s.vtex fails validation: %s\n", st.name.c_str(), perr);
+            return 3;
+        }
+        if (!write_file(fs::path(out_dir) / "textures" / (st.name + ".vtex"), vt, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
         ++tex_written;
         tex_bytes += vt.size();
     }

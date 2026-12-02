@@ -111,3 +111,12 @@
   bounds, and props still have no collision.
 - **Maps without a matching BSP** fall back to the VMF contents heuristic and have no bevel
   planes. Box corners can then snag slightly on brush edges.
+- **Only the 2D skybox is drawn.** The 3D skybox (the `sky_camera` area with distant city and
+  hills) is not rendered. Where a region is cut from a larger map, gaps show the sky's
+  lower-half colour.
+- **Dead Center may look brighter than in the game.** Both the VMF and the shipped BSP name
+  `sky_l4d_c1_1_hdr`, so the sky texture itself is right. The darker in-game look probably
+  comes from fog, smoke and the game's tone mapping, which we don't reproduce. Not
+  investigated further.
+- **Sky brightness is an approximation:** compressed-HDR texels are expanded with scale 16 and
+  clamped, with no tone mapping or exposure, so bright clouds near the sun may clip.

@@ -23,8 +23,9 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // vertices have smooth normals.
 // v3 (milestone 9): CollisionBrush::contents holds Source CONTENTS_* bits (exact, from the
 // compiled BSP when available) and brushes include vbsp's bevel planes.
+// v4: sky_texture names the map's 2D skybox (six consecutive TextureRefs).
 // Older files are rejected (reconvert with vmfconv).
-constexpr uint32_t kVmapVersion  = 3;
+constexpr uint32_t kVmapVersion  = 4;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 
@@ -52,8 +53,15 @@ struct VmapHeader {
     Section  coll_planes;     // Plane[]
     Section  strings;         // char[] (count = bytes), NUL-terminated names
     uint32_t source_name;     // string offset of the source map name (e.g. "c1m1_hotel")
-    uint32_t reserved[3];
+    // First of six consecutive TextureRefs for the 2D skybox, in the order rt lf bk ft up dn
+    // (Source/Quake 2: rt faces +X, lf -X, bk +Y, ft -Y), or kNone. Side faces cover the upper
+    // half of the cube side ($basetexturetransform scale 1 2); the lower half repeats their
+    // bottom row.
+    uint32_t sky_texture;
+    uint32_t reserved[2];
 };
+
+constexpr uint32_t kSkyFaces = 6;
 
 struct Vertex {
     float  pos[3];

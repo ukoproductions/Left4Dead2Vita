@@ -29,6 +29,13 @@ struct Input {
     std::optional<vmf::Bounds> bbox;       // same brush filter used for the mesh
     std::string source_name;
     std::optional<Spawn> spawn;            // overrides the automatic choice
+    // 2D skybox: six texture names in the order rt lf bk ft up dn (with their full sizes), or
+    // empty. They are appended to the texture table; the .vtex files are written separately.
+    struct SkyFace {
+        std::string texture;
+        int full_w = 0, full_h = 0;
+    };
+    std::vector<SkyFace> sky;
 };
 
 struct Options {
@@ -52,7 +59,12 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out, 
 
 // Converts a parsed VTF to .vtex, keeping mips <= max_dim (0 = all). DXT1/3/5 blocks are
 // copied unchanged; other formats are decoded to RGBA8.
-bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err);
+// hdr_compressed_scale > 0: the VTF is Source "compressed HDR" (BGRA8888 with a brightness
+// factor in alpha, as used by $hdrcompressedtexture skies). Each texel becomes
+// rgb * (a / 255) * scale, clamped, opaque RGBA8.
+bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err, float hdr_compressed_scale = 0);
+// The per-texel expansion used above (exposed for tests).
+void hdr_expand(std::vector<uint8_t>& rgba, float scale);
 
 // Collision contents (Source CONTENTS_* bits) guessed from a VMF brush's side materials;
 // 0 = non-solid (skip). Only used when no compiled BSP is available.

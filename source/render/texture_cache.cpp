@@ -91,7 +91,53 @@ unsigned upload_vtex_swizzled(const vmapfmt::VtexView& v, const char* name, TexF
     return t;
 }
 
-// General path (non-power-of-two BC textures, RGBA8): per-level GL uploads.
+// Fast path for power-of-two RGBA8 textures (task 11: the skybox): one allocation for the
+// whole mip chain in GXM linear layout, rows padded to at least 8 texels per level (the same
+// layout vitaGL's own mipmap generation uses, gpu_utils.c gpu_alloc_mipmaps), then
+// vglSetupTexture. Same reasons as above: no per-level realloc or transfer waits.
+unsigned upload_vtex_linear_rgba8(const vmapfmt::VtexView& v, const char* name, TexFilter filter) {
+    const vmapfmt::VtexHeader& h = *v.header;
+    uint32_t total = 0;
+    for (uint32_t l = 0; l < h.mip_count; ++l) {
+        uint32_t off, sz, w, hh;
+        if (!v.mip(l, &off, &sz, &w, &hh)) return 0;
+        total += (w < 8 ? 8 : w) * hh * 4;
+    }
+    uint8_t* mem = static_cast<uint8_t*>(vglAlloc(total, VGL_MEM_VRAM));
+    if (!mem) mem = static_cast<uint8_t*>(vglAlloc(total, VGL_MEM_RAM));
+    if (!mem) {
+        LOGI("texture %s: out of GPU memory (%u bytes)", name, total);
+        return 0;
+    }
+    uint32_t dst = 0;
+    for (uint32_t l = 0; l < h.mip_count; ++l) {
+        uint32_t off, sz, w, hh;
+        v.mip(l, &off, &sz, &w, &hh);
+        const uint32_t stride = (w < 8 ? 8 : w) * 4;
+        for (uint32_t y = 0; y < hh; ++y) {
+            memcpy(mem + dst + y * stride, v.data + off + y * w * 4, w * 4);
+            if (stride > w * 4) memset(mem + dst + y * stride + w * 4, 0, stride - w * 4);
+        }
+        dst += stride * hh;
+    }
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    apply_filter(t, filter);
+    vglSetupTexture(GL_TEXTURE_2D, mem, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TEXTURE_LINEAR, h.width, h.height,
+                    static_cast<GLsizei>(h.mip_count));
+    const GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        LOGI("texture %s: vglSetupTexture GL error 0x%04X", name, err);
+        glDeleteTextures(1, &t);
+        return 0;
+    }
+    return t;
+}
+
+// General path (non-power-of-two BC or RGBA8 textures): per-level GL uploads.
 // Returns a GL texture or 0. `name` is only for logging.
 unsigned upload_vtex(const vmapfmt::VtexView& v, const char* name, TexFilter filter) {
     const vmapfmt::VtexHeader& h = *v.header;
@@ -187,10 +233,11 @@ void TextureCache::load(const vmapfmt::VmapView& v, const char* data_dir, Textur
         LOGI("texture %u/%u: %s (%u bytes)", i + 1, count_, name, static_cast<unsigned>(f.size));
         const uint64_t tu0 = plat::now_us();
         const bool bc = tv.header->format != vmapfmt::TEX_RGBA8;
-        const bool fast = bc && is_po2(tv.header->width) && is_po2(tv.header->height);
-        tex_[i] = fast ? upload_vtex_swizzled(tv, name, filter_) : upload_vtex(tv, name, filter_);
+        const bool fast = is_po2(tv.header->width) && is_po2(tv.header->height);
+        tex_[i] = !fast ? upload_vtex(tv, name, filter_)
+                        : bc ? upload_vtex_swizzled(tv, name, filter_) : upload_vtex_linear_rgba8(tv, name, filter_);
         LOGI("texture %s: %ux%u, %u mips, %s path, %.1f ms", name, tv.header->width, tv.header->height, tv.header->mip_count,
-             fast ? "swizzled" : "per-level", (plat::now_us() - tu0) / 1000.0);
+             !fast ? "per-level" : bc ? "swizzled" : "linear", (plat::now_us() - tu0) / 1000.0);
         if (tex_[i]) {
             ++st.loaded;
             st.bytes += tv.header->data_size;
