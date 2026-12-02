@@ -38,7 +38,7 @@ if [[ -d "$ASSETS" ]]; then
   n=0
   while IFS= read -r -d '' f; do
     rel="${f#"$ASSETS"/}"
-    curl -sS --fail --ftp-create-dirs -T "$f" "$FTP/ux0:/data/l4d2vita/$rel"
+    curl -sS --fail --ftp-create-dirs -T "$f" "$FTP/ux0:/data/l4d2vita/${rel// /%20}"  # spaces occur in Valve paths
     n=$((n + 1))
   done < <(find "$ASSETS" -type f -print0)
   echo "uploaded $n asset files -> ux0:data/l4d2vita/"

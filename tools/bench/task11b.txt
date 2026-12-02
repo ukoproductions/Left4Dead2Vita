@@ -1,0 +1,18 @@
+# Benchmark (task 10, reused for 11b): copy to ux0:data/l4d2vita/bench.txt, then launch the viewer.
+# legacy = pre-task-10 shaders (discard in every program). Run 1 (5 configs incl. f2b) is in TECHNICAL_NOTES.
+frames 45 180
+# Task 11b: props baked into the maps.
+config props   overlay=none
+config notex   shade=material overlay=none
+# c1m1_rooftop: spawn, the blended roof looking down (worst seen: 11.4 ms), roof edge
+view c1m1_rooftop 516 5552 2912 172.5 0
+view c1m1_rooftop 975 5825 3280 203 55
+view c1m1_rooftop 852 5618 3058 165 30
+view c1m1_rooftop 748 6207 2978 4 26
+# c1m4_saferoom: spawn, across the room
+view c1m4_saferoom -2143 -4633 615 225 0
+view c1m4_saferoom -2077 -4555 664 20 10
+# c2m1_highway_start: spawn, high over the terrain (8.5 ms), low across it
+view c2m1_highway_start 10756 7848 -479 160.5 0
+view c2m1_highway_start 10314 7651 81 4 35
+view c2m1_highway_start 9018 7901 -178 0 16

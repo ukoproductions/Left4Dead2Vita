@@ -114,9 +114,12 @@
 - **Only the 2D skybox is drawn.** The 3D skybox (the `sky_camera` area with distant city and
   hills) is not rendered. Where a region is cut from a larger map, gaps show the sky's
   lower-half colour.
-- **Dead Center may look brighter than in the game.** Both the VMF and the shipped BSP name
-  `sky_l4d_c1_1_hdr`, so the sky texture itself is right. The darker in-game look probably
-  comes from fog, smoke and the game's tone mapping, which we don't reproduce. Not
-  investigated further.
+- **The log is overwritten on every launch,** so a benchmark run is lost if the app is
+  started again before the log is fetched.
 - **Sky brightness is an approximation:** compressed-HDR texels are expanded with scale 16 and
   clamped, with no tone mapping or exposure, so bright clouds near the sun may clip.
+- **Props have no collision yet;** you walk through them.
+- **Props use their highest-detail model (LOD0).** The highway region is 376k triangles; lower
+  LODs are not used yet.
+- **Animated props are shown in their bind pose** (for example the rescue helicopter on the
+  rooftop, hovering where the map places it at the start).

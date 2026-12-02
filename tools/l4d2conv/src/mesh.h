@@ -17,8 +17,9 @@ namespace mesh {
 using vmf::Vec3;
 
 // Displacement = one triangle of a tessellated displacement surface (the flat base face of a
-// displacement brush is not emitted).
-enum class FaceKind : uint8_t { Brush, Displacement, Tool };
+// displacement brush is not emitted). Prop = one triangle of a placed studio model (props.h):
+// its UVs come from the model (Face::uv is filled at build time, compute_uvs leaves it).
+enum class FaceKind : uint8_t { Brush, Displacement, Tool, Prop };
 
 struct Face {
     uint32_t material = 0;          // index into Mesh::materials

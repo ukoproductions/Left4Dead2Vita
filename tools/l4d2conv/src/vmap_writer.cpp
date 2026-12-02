@@ -186,7 +186,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             uint32_t cur_mat = kNone;
             for (; k < faces.size(); ++k) {
                 const mesh::Face& f = m.faces[faces[k]];
-                if (vmap.size() + f.idx.size() > 65536) break;
+                if (vmap.size() + f.idx.size() > std::min<size_t>(opt.max_chunk_vertices, 65536)) break;
                 if (f.material != cur_mat) {
                     draws.push_back({f.material, static_cast<uint32_t>(indices.size()), 0});
                     cur_mat = f.material;

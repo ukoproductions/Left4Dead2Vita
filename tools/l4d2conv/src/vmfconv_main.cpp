@@ -2,7 +2,7 @@
 //
 //   vmfconv <in.vmf> [--bbox x0,y0,z0,x1,y1,z1] [--name NAME] [-o OUTDIR]
 //           [--game-dir DIR] [--mod left4dead2] [--tex-max N] [--chunk N]
-//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision] [--bsp PATH | --no-bsp] [--no-sky]
+//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision] [--bsp PATH | --no-bsp] [--no-sky] [--no-props]
 //
 // Collision comes from the compiled map (<search path>/maps/<vmf base name>.bsp, found through
 // gameinfo.txt) when available: exact contents flags and vbsp bevel planes. Otherwise it falls
@@ -24,6 +24,7 @@
 #include "bsp.h"
 #include "gamefs.h"
 #include "mesh.h"
+#include "props.h"
 #include "vmap_reader.h"
 #include "vmap_writer.h"
 #include "vmf.h"
@@ -56,7 +57,9 @@ void usage() {
                  "  --no-collision            omit collision brushes\n"
                  "  --bsp PATH                compiled map for collision (default: found via the game dir)\n"
                  "  --no-bsp                  use VMF brushes for collision (contents guessed)\n"
-                 "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n");
+                 "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n"
+                 "  --no-props                omit studio-model props (prop_static, prop_dynamic, ...)\n"
+                 "  --chunk-verts N           max vertices per render chunk (default 65536)\n");
 }
 
 bool parse_list(const std::string& s, std::vector<double>& v) {
@@ -88,6 +91,7 @@ int main(int argc, char** argv) {
     int tex_max = 512;
     bool textures = true;
     bool sky = true;
+    bool with_props = true;
     bool use_bsp = true;
     std::string bsp_path;
 
@@ -115,6 +119,8 @@ int main(int argc, char** argv) {
             vin.spawn = vmapw::Spawn{{v[0], v[1], v[2]}, v[3]};
         } else if (a == "--no-textures") textures = false;
         else if (a == "--no-sky") sky = false;
+        else if (a == "--no-props") with_props = false;
+        else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--no-collision") vopt.collision = false;
         else if (a == "--bsp") bsp_path = next();
         else if (a == "--no-bsp") use_bsp = false;
@@ -157,6 +163,22 @@ int main(int argc, char** argv) {
     bool gfs_ok = false;
     std::string gfs_err;
     if (!game_dir.empty()) gfs_ok = gfs.mount_gameinfo(game_dir, mod, &gfs_err);
+    if (with_props && textures && gfs_ok) {
+        props::Options po;
+        po.bbox = bopt.bbox;
+        props::Stats pst;
+        const size_t faces_before = m.faces.size();
+        props::add_props(map, gfs, po, m, pst);
+        std::printf("props           %zu placed (%zu triangles), %zu outside region, %zu start disabled, %zu failed, %zu meshes untextured\n",
+                    pst.placed, pst.triangles, pst.outside, pst.disabled, pst.failed, pst.unresolved_materials);
+        std::vector<std::pair<size_t, std::string>> heavy;
+        for (const auto& [mdl_name, n] : pst.tris_by_model) heavy.push_back({n, mdl_name});
+        std::sort(heavy.rbegin(), heavy.rend());
+        for (size_t i = 0; i < heavy.size() && i < 6; ++i) std::printf("                %7zu tris  %s\n", heavy[i].first, heavy[i].second.c_str());
+        for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
+        for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
+        (void)faces_before;
+    }
     bsp::Map bmap;
     bool have_bsp = false;
     if (use_bsp && vopt.collision) {

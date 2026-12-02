@@ -26,6 +26,8 @@ add_library(l4d2conv_core STATIC
   src/geom.cpp
   src/disp.cpp
   src/bsp.cpp
+  src/mdl.cpp
+  src/props.cpp
   src/mesh.cpp
   src/preview.cpp
   src/vpk.cpp
@@ -101,6 +103,15 @@ if(L4D2CONV_TESTS)
     VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
   add_test(NAME movement_test COMMAND movement_test)
   set_tests_properties(movement_test PROPERTIES TIMEOUT 300)
+
+  add_executable(props_test ${TEST_DIR}/props_test.cpp)
+  target_include_directories(props_test PRIVATE ${TEST_DIR})
+  target_link_libraries(props_test PRIVATE l4d2conv_core)
+  target_compile_options(props_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(props_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
+    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
+  add_test(NAME props_test COMMAND props_test)
+  set_tests_properties(props_test PROPERTIES TIMEOUT 300)
 
   add_executable(bench_script_test ${TEST_DIR}/bench_script_test.cpp ${L4D2VITA_ROOT}/source/app/bench.cpp)
   target_include_directories(bench_script_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)

@@ -308,3 +308,23 @@ Findings:
     props and larger regions.
 - **Isolated hitches:** single frames up to 9–17 ms appear occasionally (max column), with
   averages unaffected. Cause not investigated.
+
+## Props and the vitaGL 16-bit attribute offset (task 11b)
+
+- **Props** come from VMF `prop_*` entities (static, dynamic, physics, doors).
+  - They are read from `.mdl` v49, `.vvd` v4 and `.dx90.vtx` v7 (LOD0, body part sub-model 0)
+    and baked into the map at their placed origin and angles.
+  - Props with `StartDisabled 1` are skipped.
+  - VTX strip and strip-group sizes (25/27 or 33/35 bytes) are detected per file by validating
+    every offset.
+  - Across all 553 prop models of c1m1, c1m4 and c2m1: 0 load failures, and 97.7% of
+    triangles agree with their vertex normals after flipping Source's clockwise winding.
+- **vitaGL limit: one VBO shared by all chunks broke rendering.** For an indexed draw whose
+  attributes come from one VBO in one interleaved block, vitaGL writes the attribute's full
+  byte offset into `SceGxmVertexAttribute::offset`, which is 16 bits
+  (`custom_shaders.c`, `handle_packed_vbo_attrib`).
+  - Chunks starting past 64 KB in the shared VBO read the wrong vertices: "exploding"
+    triangles in Vita3K and on hardware.
+  - It never showed before props because the largest world VBO was 72 KB.
+  - Fix: one VBO per chunk, so attribute offsets are 0/12/20.
+  - Rule: never rely on vertex attribute offsets of 64 KB or more with vitaGL.

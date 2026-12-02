@@ -1,0 +1,338 @@
+#include "mdl.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "vmt.h"
+
+namespace mdl {
+
+namespace {
+
+// Bounds-checked little-endian reader over one file.
+struct Buf {
+    const std::vector<uint8_t>& b;
+    bool ok = true;
+    template <class T>
+    T get(size_t off) {
+        T v{};
+        if (off > b.size() || b.size() - off < sizeof(T)) {
+            ok = false;
+            return v;
+        }
+        std::memcpy(&v, b.data() + off, sizeof(T));
+        return v;
+    }
+    int32_t i32(size_t off) { return get<int32_t>(off); }
+    uint16_t u16(size_t off) { return get<uint16_t>(off); }
+    float f32(size_t off) { return get<float>(off); }
+    Vec3 vec(size_t off) { return {f32(off), f32(off + 4), f32(off + 8)}; }
+    std::string str(size_t off) {
+        if (off >= b.size()) {
+            ok = false;
+            return {};
+        }
+        const char* s = reinterpret_cast<const char*>(b.data() + off);
+        const size_t n = strnlen(s, b.size() - off);
+        if (n == b.size() - off) {
+            ok = false;
+            return {};
+        }
+        return std::string(s, n);
+    }
+};
+
+// Offsets are signed and relative to a structure; reject anything outside the file.
+bool rel(size_t base, int32_t off, size_t size, size_t* out) {
+    const long long p = static_cast<long long>(base) + off;
+    if (p < 0 || static_cast<unsigned long long>(p) > size) return false;
+    *out = static_cast<size_t>(p);
+    return true;
+}
+
+// studiohdr_t field offsets (studio.h).
+constexpr size_t kHdrVersion = 4, kHdrName = 12, kHdrHullMin = 104, kHdrHullMax = 116, kHdrViewMin = 128,
+                 kHdrViewMax = 140, kHdrFlags = 152, kHdrNumTextures = 204, kHdrTextureIndex = 208,
+                 kHdrNumCd = 212, kHdrCdIndex = 216, kHdrNumSkinRef = 220, kHdrNumSkinFam = 224, kHdrSkinIndex = 228,
+                 kHdrNumBodyParts = 232, kHdrBodyPartIndex = 236;
+constexpr size_t kTextureSize = 64, kBodyPartSize = 16, kModelSize = 148, kMeshSize = 116;
+constexpr size_t kVvdVertexSize = 48;  // mstudiovertex_t
+
+// VTX (optimize.h, packed). Strip groups and strips grew two ints (topology) in later
+// versions of the format; the size is detected per file.
+constexpr size_t kVtxBodyPart = 8, kVtxModel = 8, kVtxLod = 12, kVtxMesh = 9, kVtxVertex = 9;
+
+struct VtxLayout {
+    size_t strip_group = 25, strip = 27;
+};
+
+// Checks every strip group of the file under one layout guess.
+bool vtx_layout_fits(Buf& x, size_t body_off, int nbody, const VtxLayout& L) {
+    const size_t size = x.b.size();
+    for (int bp = 0; bp < nbody; ++bp) {
+        const size_t b = body_off + static_cast<size_t>(bp) * kVtxBodyPart;
+        const int nmodels = x.i32(b);
+        size_t moff = 0;
+        if (!x.ok || nmodels < 0 || nmodels > 256 || !rel(b, x.i32(b + 4), size, &moff)) return false;
+        for (int mi = 0; mi < nmodels; ++mi) {
+            const size_t mo = moff + static_cast<size_t>(mi) * kVtxModel;
+            const int nlods = x.i32(mo);
+            size_t loff = 0;
+            if (!x.ok || nlods < 0 || nlods > 8 || !rel(mo, x.i32(mo + 4), size, &loff)) return false;
+            if (nlods == 0) continue;
+            const int nmeshes = x.i32(loff);  // LOD 0 only
+            size_t meoff = 0;
+            if (!x.ok || nmeshes < 0 || nmeshes > 4096 || !rel(loff, x.i32(loff + 4), size, &meoff)) return false;
+            for (int me = 0; me < nmeshes; ++me) {
+                const size_t mh = meoff + static_cast<size_t>(me) * kVtxMesh;
+                const int ngroups = x.i32(mh);
+                size_t goff = 0;
+                if (!x.ok || ngroups < 0 || ngroups > 64 || !rel(mh, x.i32(mh + 4), size, &goff)) return false;
+                for (int g = 0; g < ngroups; ++g) {
+                    const size_t gh = goff + static_cast<size_t>(g) * L.strip_group;
+                    const int nverts = x.i32(gh), nidx = x.i32(gh + 8), nstrips = x.i32(gh + 16);
+                    size_t vo = 0, io = 0, so = 0;
+                    if (!x.ok || nverts < 0 || nidx < 0 || nstrips < 0 || nstrips > 4096) return false;
+                    if (!rel(gh, x.i32(gh + 4), size, &vo) || !rel(gh, x.i32(gh + 12), size, &io) ||
+                        !rel(gh, x.i32(gh + 20), size, &so))
+                        return false;
+                    if (vo + static_cast<size_t>(nverts) * kVtxVertex > size || io + static_cast<size_t>(nidx) * 2 > size ||
+                        so + static_cast<size_t>(nstrips) * L.strip > size)
+                        return false;
+                    for (int s = 0; s < nstrips; ++s) {
+                        const size_t sh = so + static_cast<size_t>(s) * L.strip;
+                        const int sn = x.i32(sh), si = x.i32(sh + 4);
+                        if (!x.ok || sn < 0 || si < 0 || static_cast<long long>(si) + sn > nidx) return false;
+                    }
+                }
+            }
+        }
+    }
+    return x.ok;
+}
+
+}  // namespace
+
+size_t Model::triangle_count() const {
+    size_t n = 0;
+    for (const Mesh& m : meshes) n += m.tris.size() / 3;
+    return n;
+}
+
+int Model::texture_for(int skin, int ref) const {
+    if (skins.empty()) return ref;
+    const std::vector<int16_t>& fam = skins[skin >= 0 && static_cast<size_t>(skin) < skins.size() ? skin : 0];
+    return ref >= 0 && static_cast<size_t>(ref) < fam.size() ? fam[static_cast<size_t>(ref)] : 0;
+}
+
+bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vvd_bytes, const std::vector<uint8_t>& vtx_bytes,
+           Model* out, std::string* err) {
+    auto fail = [&](const char* why) {
+        if (err) *err = why;
+        return false;
+    };
+    *out = Model();
+    Buf h{mdl_bytes};
+    if (mdl_bytes.size() < 408 || std::memcmp(mdl_bytes.data(), "IDST", 4) != 0) return fail("not an IDST model");
+    out->version = h.i32(kHdrVersion);
+    if (out->version < 44 || out->version > 49) return fail("unsupported MDL version");
+    {
+        char name[65] = {};
+        std::memcpy(name, mdl_bytes.data() + kHdrName, 64);
+        out->name = name;
+    }
+    out->hull_min = h.vec(kHdrHullMin);
+    out->hull_max = h.vec(kHdrHullMax);
+    out->view_min = h.vec(kHdrViewMin);
+    out->view_max = h.vec(kHdrViewMax);
+    out->flags = static_cast<uint32_t>(h.i32(kHdrFlags));
+
+    // Textures and search directories.
+    const int ntex = h.i32(kHdrNumTextures), ncd = h.i32(kHdrNumCd);
+    if (ntex < 0 || ntex > 1024 || ncd < 0 || ncd > 256) return fail("bad texture counts");
+    for (int i = 0; i < ntex; ++i) {
+        const size_t t = static_cast<size_t>(h.i32(kHdrTextureIndex)) + static_cast<size_t>(i) * kTextureSize;
+        size_t s;
+        if (!rel(t, h.i32(t), mdl_bytes.size(), &s)) return fail("texture name out of range");
+        out->textures.push_back(h.str(s));
+    }
+    for (int i = 0; i < ncd; ++i) {
+        const int off = h.i32(static_cast<size_t>(h.i32(kHdrCdIndex)) + static_cast<size_t>(i) * 4);
+        if (off < 0) return fail("cdtexture out of range");
+        out->cdtextures.push_back(h.str(static_cast<size_t>(off)));
+    }
+    const int nref = h.i32(kHdrNumSkinRef), nfam = h.i32(kHdrNumSkinFam);
+    if (nref < 0 || nref > 1024 || nfam < 0 || nfam > 256) return fail("bad skin table");
+    for (int f = 0; f < nfam; ++f) {
+        std::vector<int16_t> fam;
+        for (int r = 0; r < nref; ++r)
+            fam.push_back(static_cast<int16_t>(h.u16(static_cast<size_t>(h.i32(kHdrSkinIndex)) + (static_cast<size_t>(f) * nref + r) * 2)));
+        out->skins.push_back(std::move(fam));
+    }
+    if (!h.ok) return fail("MDL header data out of range");
+
+    // VVD: LOD0 vertex list (fixups applied).
+    Buf d{vvd_bytes};
+    if (vvd_bytes.size() < 64 || std::memcmp(vvd_bytes.data(), "IDSV", 4) != 0) return fail("not an IDSV vertex file");
+    if (d.i32(4) != 4) return fail("unsupported VVD version");
+    const int lod0_verts = d.i32(16), nfix = d.i32(48), fix_start = d.i32(52), vdata = d.i32(56);
+    if (lod0_verts < 0 || nfix < 0 || nfix > 65536 || vdata < 0) return fail("bad VVD header");
+    // (each vertex read below is bounds-checked individually)
+    std::vector<int> lod0;  // LOD0 vertex -> raw vertex index
+    if (nfix == 0) {
+        for (int i = 0; i < lod0_verts; ++i) lod0.push_back(i);
+    } else {
+        for (int i = 0; i < nfix; ++i) {
+            const size_t fx = static_cast<size_t>(fix_start) + static_cast<size_t>(i) * 12;
+            const int lod = d.i32(fx), src = d.i32(fx + 4), n = d.i32(fx + 8);
+            if (!d.ok || src < 0 || n < 0) return fail("bad VVD fixup");
+            if (lod >= 0)  // fixups with lod >= 0 belong to LOD0
+                for (int k = 0; k < n; ++k) lod0.push_back(src + k);
+        }
+    }
+    auto vvd_vertex = [&](int raw, Vertex* v) {
+        const size_t o = static_cast<size_t>(vdata) + static_cast<size_t>(raw) * kVvdVertexSize;
+        v->pos = d.vec(o + 16);
+        v->normal = d.vec(o + 28);
+        v->u = d.f32(o + 40);
+        v->v = d.f32(o + 44);
+        return d.ok;
+    };
+
+    // VTX: detect the strip layout, then walk LOD0 of each body part's first sub-model.
+    Buf x{vtx_bytes};
+    if (vtx_bytes.size() < 36 || x.i32(0) != 7) return fail("unsupported VTX version");
+    const int nbody_vtx = x.i32(28);
+    size_t vtx_body;
+    if (nbody_vtx < 0 || !rel(0, x.i32(32), vtx_bytes.size(), &vtx_body)) return fail("bad VTX body parts");
+    VtxLayout layout;
+    bool fits = false;
+    for (const VtxLayout& L : {VtxLayout{25, 27}, VtxLayout{33, 35}}) {
+        Buf probe{vtx_bytes};
+        if (vtx_layout_fits(probe, vtx_body, nbody_vtx, L)) {
+            layout = L;
+            fits = true;
+            break;
+        }
+    }
+    if (!fits) return fail("VTX strip layout not recognised");
+
+    const int nbody = h.i32(kHdrNumBodyParts);
+    const size_t body_index = static_cast<size_t>(h.i32(kHdrBodyPartIndex));
+    if (nbody < 0 || nbody != nbody_vtx) return fail("MDL/VTX body part count mismatch");
+    std::vector<int> remap(lod0.size(), -1);  // LOD0 vertex -> out->verts index
+    for (int bp = 0; bp < nbody; ++bp) {
+        const size_t b = body_index + static_cast<size_t>(bp) * kBodyPartSize;
+        const int nmodels = h.i32(b + 4);
+        size_t models;
+        if (!h.ok || nmodels <= 0 || !rel(b, h.i32(b + 12), mdl_bytes.size(), &models)) continue;
+        const size_t m = models;  // sub-model 0 = the default body
+        const int nmeshes = h.i32(m + 72), model_vert_bytes = h.i32(m + 84);
+        size_t meshes;
+        if (!h.ok || nmeshes < 0 || model_vert_bytes < 0 || !rel(m, h.i32(m + 76), mdl_bytes.size(), &meshes))
+            return fail("bad MDL sub-model");
+        const int model_first = model_vert_bytes / static_cast<int>(kVvdVertexSize);
+
+        // Matching VTX nodes.
+        const size_t vb = vtx_body + static_cast<size_t>(bp) * kVtxBodyPart;
+        size_t vmods = 0, vlods = 0, vmeshes = 0;
+        rel(vb, x.i32(vb + 4), vtx_bytes.size(), &vmods);
+        if (x.i32(vmods) <= 0) continue;  // no LODs for this sub-model
+        rel(vmods, x.i32(vmods + 4), vtx_bytes.size(), &vlods);
+        const int vtx_nmeshes = x.i32(vlods);
+        rel(vlods, x.i32(vlods + 4), vtx_bytes.size(), &vmeshes);
+        if (vtx_nmeshes != nmeshes) return fail("MDL/VTX mesh count mismatch");
+
+        for (int me = 0; me < nmeshes; ++me) {
+            const size_t mm = meshes + static_cast<size_t>(me) * kMeshSize;
+            Mesh mesh;
+            mesh.material = h.i32(mm);
+            const int mesh_vert_off = h.i32(mm + 12);
+            const size_t mh = vmeshes + static_cast<size_t>(me) * kVtxMesh;
+            const int ngroups = x.i32(mh);
+            size_t goff = 0;
+            rel(mh, x.i32(mh + 4), vtx_bytes.size(), &goff);
+            for (int g = 0; g < ngroups; ++g) {
+                const size_t gh = goff + static_cast<size_t>(g) * layout.strip_group;
+                const int nidx = x.i32(gh + 8), nstrips = x.i32(gh + 16);
+                size_t vo = 0, io = 0, so = 0;
+                rel(gh, x.i32(gh + 4), vtx_bytes.size(), &vo);
+                rel(gh, x.i32(gh + 12), vtx_bytes.size(), &io);
+                rel(gh, x.i32(gh + 20), vtx_bytes.size(), &so);
+                auto out_vertex = [&](int group_index, uint32_t* oi) {
+                    const uint16_t vtx_vert = x.u16(io + static_cast<size_t>(group_index) * 2);
+                    const uint16_t orig = x.u16(vo + static_cast<size_t>(vtx_vert) * kVtxVertex + 4);
+                    const long long l0 = static_cast<long long>(model_first) + mesh_vert_off + orig;
+                    if (!x.ok || l0 < 0 || static_cast<size_t>(l0) >= lod0.size()) return false;
+                    int& r = remap[static_cast<size_t>(l0)];
+                    if (r < 0) {
+                        Vertex v;
+                        if (!vvd_vertex(lod0[static_cast<size_t>(l0)], &v)) return false;
+                        r = static_cast<int>(out->verts.size());
+                        out->verts.push_back(v);
+                    }
+                    *oi = static_cast<uint32_t>(r);
+                    return true;
+                };
+                for (int s = 0; s < nstrips; ++s) {
+                    const size_t sh = so + static_cast<size_t>(s) * layout.strip;
+                    const int sn = x.i32(sh), si = x.i32(sh + 4);
+                    const uint8_t flags = x.get<uint8_t>(sh + 18);
+                    if (sn < 0 || si < 0 || si + sn > nidx) return fail("bad VTX strip");
+                    if (flags & 2) {  // triangle strip
+                        for (int k = 0; k + 2 < sn; ++k) {
+                            uint32_t a, bb, c;
+                            if (!out_vertex(si + k, &a) || !out_vertex(si + k + 1, &bb) || !out_vertex(si + k + 2, &c))
+                                return fail("VTX index out of range");
+                            if (a == bb || bb == c || a == c) continue;
+                            // Strips alternate winding; Source front faces are clockwise.
+                            if (k & 1) { mesh.tris.insert(mesh.tris.end(), {a, bb, c}); }
+                            else { mesh.tris.insert(mesh.tris.end(), {a, c, bb}); }
+                        }
+                    } else {  // triangle list
+                        for (int k = 0; k + 2 < sn; k += 3) {
+                            uint32_t a, bb, c;
+                            if (!out_vertex(si + k, &a) || !out_vertex(si + k + 1, &bb) || !out_vertex(si + k + 2, &c))
+                                return fail("VTX index out of range");
+                            mesh.tris.insert(mesh.tris.end(), {a, c, bb});  // clockwise -> CCW
+                        }
+                    }
+                }
+            }
+            if (!mesh.tris.empty()) out->meshes.push_back(std::move(mesh));
+        }
+    }
+    if (!h.ok || !x.ok || !d.ok) return fail("model data out of range");
+    return true;
+}
+
+bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err) {
+    std::string p = mdl_path;
+    std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return static_cast<char>(c == '\\' ? '/' : std::tolower(c)); });
+    if (p.size() < 4 || p.compare(p.size() - 4, 4, ".mdl") != 0) {
+        if (err) *err = "not a .mdl path";
+        return false;
+    }
+    const std::string base = p.substr(0, p.size() - 4);
+    std::vector<uint8_t> a, b, c;
+    if (!fs.read(p, a)) { if (err) *err = "missing " + p; return false; }
+    if (!fs.read(base + ".vvd", b)) { if (err) *err = "missing " + base + ".vvd"; return false; }
+    if (!fs.read(base + ".dx90.vtx", c)) { if (err) *err = "missing " + base + ".dx90.vtx"; return false; }
+    return parse(a, b, c, out, err);
+}
+
+std::string resolve_material(const gamefs::GameFS& fs, const Model& m, int tex) {
+    if (tex < 0 || static_cast<size_t>(tex) >= m.textures.size()) return {};
+    const std::string& name = m.textures[static_cast<size_t>(tex)];
+    std::vector<std::string> dirs = m.cdtextures;
+    if (dirs.empty()) dirs.push_back("");
+    for (const std::string& dir : dirs) {
+        std::string d = dir;
+        if (!d.empty() && d.back() != '/' && d.back() != '\\') d += '/';
+        const std::string cand = vmt::normalize_material(d + name);
+        if (fs.exists("materials/" + cand + ".vmt")) return cand;
+    }
+    return {};
+}
+
+}  // namespace mdl

@@ -1,0 +1,59 @@
+// Reader for Source studio models as shipped with L4D2: .mdl (v48/v49 header, textures,
+// skins, body parts), .vvd (v4 vertices with LOD fixups) and .dx90.vtx (v7 index data).
+// Only what a static viewer needs: the bind-pose LOD0 triangles of each body part's default
+// sub-model, their materials, and the skin table. No bones, animation or flexes.
+//
+// Layouts follow the public Source SDK headers (studio.h, optimize.h); every offset is
+// bounds-checked, and malformed files produce an error instead of a crash.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "gamefs.h"
+#include "vmf.h"
+
+namespace mdl {
+
+using vmf::Vec3;
+
+struct Vertex {
+    Vec3 pos;     // model space, inches
+    Vec3 normal;
+    float u = 0, v = 0;  // texture repeats, (0,0) top-left
+};
+
+struct Mesh {
+    int material = 0;             // skin reference (index into the skin table's columns)
+    std::vector<uint32_t> tris;   // indices into Model::verts, 3 per triangle, CCW front faces
+};
+
+struct Model {
+    std::string name;  // as stored in the .mdl
+    int version = 0;
+    uint32_t flags = 0;
+    Vec3 hull_min, hull_max;          // collision hull bounds
+    Vec3 view_min, view_max;          // view bounds (may be zero)
+    std::vector<std::string> textures;    // material names (without directory)
+    std::vector<std::string> cdtextures;  // search directories, e.g. "models/props/cs_office/"
+    std::vector<std::vector<int16_t>> skins;  // [family][reference] -> texture index
+    std::vector<Vertex> verts;  // LOD0 vertices actually referenced
+    std::vector<Mesh> meshes;
+    size_t triangle_count() const;
+    // Texture index for skin family `skin` and mesh skin reference `ref` (out of range -> 0).
+    int texture_for(int skin, int ref) const;
+};
+
+// Parses the three files. Throws nothing; returns false with *err on malformed data.
+bool parse(const std::vector<uint8_t>& mdl, const std::vector<uint8_t>& vvd, const std::vector<uint8_t>& vtx, Model* out,
+           std::string* err);
+
+// Loads "models/....mdl" and its .vvd / .dx90.vtx through the game filesystem.
+bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err);
+
+// Material path for texture index `tex`: the first "<cdtexture><name>" whose .vmt exists in
+// the game filesystem (lower-case, '/'-separated, no extension), or "" if none does.
+std::string resolve_material(const gamefs::GameFS& fs, const Model& m, int tex);
+
+}  // namespace mdl

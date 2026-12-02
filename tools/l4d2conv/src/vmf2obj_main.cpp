@@ -19,6 +19,7 @@
 #include "assets.h"
 #include "gamefs.h"
 #include "mesh.h"
+#include "props.h"
 #include "preview.h"
 #include "vmf.h"
 
@@ -45,6 +46,7 @@ void usage() {
                  "  --tex-max N              largest texture side to decode/export (default 256)\n"
                  "  --preview FILE.png       render a software preview\n"
                  "  --view iso|top|camera    preview projection (default iso)\n"
+                 "  --props                  add studio-model props (needs --textures for the game files)\n"
                  "  --camera x,y,z,yaw,pitch[,fov]  perspective camera (implies --view camera)\n"
                  "  --cut-z Z                preview: drop geometry above Z (see inside rooms)\n"
                  "  --size WxH               preview size (default 1280x720)\n");
@@ -65,6 +67,7 @@ int main(int argc, char** argv) {
     preview::Camera cam;
     int pw = 1280, ph = 720;
     bool textures = false;
+    bool with_props = false;
     std::string game_dir, mod = "left4dead2";
     assets::Options aopt;
     if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
@@ -91,6 +94,7 @@ int main(int argc, char** argv) {
         else if (a == "--recenter") oopt.recenter = true;
         else if (a == "--preview") out_png = next();
         else if (a == "--textures") textures = true;
+        else if (a == "--props") with_props = true;
         else if (a == "--game-dir") game_dir = next();
         else if (a == "--mod") mod = next();
         else if (a == "--tex-max") aopt.max_dim = std::atoi(next().c_str());
@@ -154,6 +158,14 @@ int main(int argc, char** argv) {
         std::string err;
         const auto t3 = clock::now();
         if (!gfs.mount_gameinfo(game_dir, mod, &err)) { std::fprintf(stderr, "game filesystem: %s\n", err.c_str()); return 2; }
+        if (with_props) {
+            props::Options po;
+            po.bbox = bopt.bbox;
+            props::Stats ps;
+            props::add_props(map, gfs, po, m, ps);
+            std::printf("props           %zu placed (%zu triangles), %zu outside region, %zu failed\n", ps.placed, ps.triangles, ps.outside,
+                        ps.failed);
+        }
         lib = assets::resolve(gfs, m.materials, aopt);
         const auto t4 = clock::now();
         mesh::compute_uvs(m, lib.uv_sizes());

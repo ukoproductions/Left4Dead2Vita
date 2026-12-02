@@ -114,12 +114,18 @@ Image render(const mesh::Mesh& m, const Camera& cam, int w, int h, RenderStats* 
 
         // Displacement triangles: UVs come from the undisplaced grid (uv_pos) and the blend factor
         // is per corner, so both are interpolated barycentrically over the displaced triangle.
-        const bool dispf = f.uv_pos.size() == f.idx.size() && f.idx.size() == 3;
+        const bool propf = f.kind == mesh::FaceKind::Prop && f.uv.size() == 3 && f.idx.size() == 3;
+        const bool dispf = propf || (f.uv_pos.size() == f.idx.size() && f.idx.size() == 3);
         double cu[3] = {0, 0, 0}, cv[3] = {0, 0, 0}, cb[3] = {0, 0, 0};
         Vec3 P0, E1, E2;
         double d00 = 0, d01 = 0, d11 = 0, den = 1;
         if (dispf) {
             for (int k = 0; k < 3; ++k) {
+                if (propf) {  // model UVs, already in texture repeats
+                    cu[k] = f.uv[k][0];
+                    cv[k] = f.uv[k][1];
+                    continue;
+                }
                 cu[k] = (dot(f.uv_pos[k], f.uaxis.axis) / us + f.uaxis.offset) / tw;
                 cv[k] = (dot(f.uv_pos[k], f.vaxis.axis) / vs + f.vaxis.offset) / th;
                 cb[k] = f.blend.size() == 3 ? f.blend[k] : 0.0;

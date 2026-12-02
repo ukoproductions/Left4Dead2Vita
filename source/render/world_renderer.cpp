@@ -237,9 +237,12 @@ bool WorldRenderer::init() {
 bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     unload();
     const vmapfmt::VmapHeader& h = *v.header;
-    glGenBuffers(1, &vbo_);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-    glBufferData(GL_ARRAY_BUFFER, h.vertices.count * sizeof(vmapfmt::Vertex), v.vertices, GL_STATIC_DRAW);
+    // One vertex buffer per chunk. With a single shared VBO, each chunk's attribute pointers
+    // carried a byte offset of first_vertex * 24; vitaGL stores the offset of packed VBO
+    // attributes in SceGxmVertexAttribute::offset, which is 16 bits, so every chunk starting
+    // past 64 KB read the wrong vertices (task 11b: props pushed the buffer to megabytes and
+    // the maps rendered as exploded triangles in Vita3K and on PS Vita 1000).
+    vbo_ = 1;  // marks "loaded"; the buffers live in chunks_[i].vbo
     glGenBuffers(1, &ibo_);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, h.indices.count * sizeof(uint16_t), v.indices, GL_STATIC_DRAW);
@@ -258,7 +261,11 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
         chunks_[i].first_vertex = c.first_vertex;
         chunks_[i].first_draw = c.first_draw;
         chunks_[i].draw_count = c.draw_count;
+        glGenBuffers(1, &chunks_[i].vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, chunks_[i].vbo);
+        glBufferData(GL_ARRAY_BUFFER, c.vertex_count * sizeof(vmapfmt::Vertex), v.vertices + c.first_vertex, GL_STATIC_DRAW);
     }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     draw_count_ = h.draws.count;
     draws_ = static_cast<DrawInfo*>(malloc(sizeof(DrawInfo) * (draw_count_ ? draw_count_ : 1)));
     for (uint32_t i = 0; i < draw_count_; ++i) draws_[i] = {v.draws[i].material, v.draws[i].first_index, v.draws[i].index_count};
@@ -284,7 +291,8 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
 }
 
 void WorldRenderer::unload() {
-    if (vbo_) glDeleteBuffers(1, &vbo_);
+    for (uint32_t i = 0; i < chunk_count_; ++i)
+        if (chunks_[i].vbo) glDeleteBuffers(1, &chunks_[i].vbo);
     if (ibo_) glDeleteBuffers(1, &ibo_);
     vbo_ = ibo_ = 0;
     free(chunks_); chunks_ = nullptr; chunk_count_ = 0;
@@ -320,8 +328,9 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                 case Pass::Translucent: if (!is_trans) continue; break;
             }
             if (!pointers_set) {
-                // Chunk-relative 16-bit indices: point the attributes at the chunk's first vertex.
-                const uintptr_t base = ch.first_vertex * sizeof(vmapfmt::Vertex);
+                // Chunk-relative 16-bit indices into the chunk's own VBO.
+                glBindBuffer(GL_ARRAY_BUFFER, ch.vbo);
+                const uintptr_t base = 0;
                 glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::Vertex),
                                       reinterpret_cast<void*>(base + offsetof(vmapfmt::Vertex, pos)));
                 glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::Vertex),
@@ -430,7 +439,6 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         if (p->tex2 != -1) glUniform1i(p->tex2, 1);
     }
     glActiveTexture(GL_TEXTURE0);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);

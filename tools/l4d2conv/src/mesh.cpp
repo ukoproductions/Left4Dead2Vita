@@ -122,6 +122,7 @@ Mesh build(const vmf::Map& map, const BuildOptions& opt, BuildStats& st) {
 
 void compute_uvs(Mesh& m, const std::vector<TexSize>& sizes) {
     for (Face& f : m.faces) {
+        if (f.kind == FaceKind::Prop) continue;  // UVs come from the model
         TexSize ts = f.material < sizes.size() ? sizes[f.material] : TexSize{};
         const double w = ts.w > 0 ? ts.w : 512, h = ts.h > 0 ? ts.h : 512;
         const double us = f.uaxis.scale != 0 ? f.uaxis.scale : 0.25, vs = f.vaxis.scale != 0 ? f.vaxis.scale : 0.25;
@@ -193,7 +194,7 @@ bool write_obj(const Mesh& m, const std::string& path, const ObjOptions& opt, st
     }
     // y_up maps (x,y,z) -> (x,z,-y), a proper rotation, so winding order is preserved.
     const struct { FaceKind kind; const char* group; } groups[] = {
-        {FaceKind::Brush, "brushes"}, {FaceKind::Displacement, "displacements"}, {FaceKind::Tool, "tools"}};
+        {FaceKind::Brush, "brushes"}, {FaceKind::Displacement, "displacements"}, {FaceKind::Tool, "tools"}, {FaceKind::Prop, "props"}};
     for (const auto& g : groups) {
         bool header = false;
         uint32_t cur_mat = UINT32_MAX;

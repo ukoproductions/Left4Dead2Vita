@@ -1,4 +1,4 @@
-// Draws a loaded .vmap: one static VBO (all vertices) + one static IBO (all indices),
+// Draws a loaded .vmap: one static VBO per chunk + one static IBO (all indices),
 // chunk-level frustum culling, one glDrawElements per material draw.
 // Passes: opaque, then alpha-tested (separate discard programs), then translucent materials
 // (alpha blend, depth write off), drawn after all opaque geometry.
@@ -52,6 +52,7 @@ private:
     struct ChunkInfo {
         float mn[3], mx[3];
         uint32_t first_vertex, first_draw, draw_count;
+        unsigned vbo;  // this chunk's vertices (see load() for why not one shared VBO)
     };
     struct DrawInfo {
         uint32_t material, first_index, index_count;

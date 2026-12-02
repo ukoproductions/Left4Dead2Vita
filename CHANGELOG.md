@@ -255,3 +255,23 @@
 - `tools/convert_test_maps.sh` reconverts the three prototype regions.
 - Tests: `sky_faces_are_appended_in_order`, `hdr_compressed_expands_by_alpha_and_clamps`.
 - Viewer 0.7.0.
+
+### Added (task 11b: props)
+- `mdl` reader (`.mdl`/`.vvd`/`.dx90.vtx`) and `props` placement: props are baked into `.vmap`
+  geometry as `FaceKind::Prop` triangles with model UVs and normals.
+- vmfconv `--no-props` and `--chunk-verts N`; vmf2obj `--props`.
+- The per-model triangle report shows the heaviest models.
+
+### Fixed (task 11b)
+- **Garbled rendering once maps exceeded 64 KB of vertices** (vitaGL's 16-bit attribute
+  offset; see TECHNICAL_NOTES). Each chunk now has its own VBO.
+- `deploy_vita.sh`: URL-encode spaces in asset paths (`checkpoint door.vtex`).
+
+### Verified (task 11b)
+- PS Vita 1000, 0.8.1 (log `build/hwlog/log_task11b2.txt`):
+  - The user walked all three maps and confirmed the props render correctly.
+  - Props also explain the earlier invisible walls (player clips around props).
+  - vsync stayed locked at 59.9 FPS, including highway views drawing 212k triangles in 237 draws.
+  - Load times: highway 0.7 s to read and validate the 13 MB map, plus 2.1 s for textures.
+- The benchmark ran, but the normal launch afterwards overwrote its log, so there are no
+  vsync-off frame times for this build.

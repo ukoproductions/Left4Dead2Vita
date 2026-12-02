@@ -40,6 +40,7 @@ struct Input {
 
 struct Options {
     double chunk_size = 512;  // grid cell edge (Source units) for render chunks
+    uint32_t max_chunk_vertices = 65536;  // start a new chunk past this many vertices (<= 65536)
     bool collision = true;
     bool include_entities = true;  // static brush entities in collision (matches mesh build)
     bool disp_collision = true;    // displacement triangles as thin collision prisms

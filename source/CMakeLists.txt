@@ -18,7 +18,7 @@ endif()
 
 set(VITA_APP_NAME "L4D2 Vita Viewer")
 set(VITA_TITLEID  "LFDV00010")
-set(VITA_VERSION  "00.70")
+set(VITA_VERSION  "00.80")
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(VITA_PREFIX "${REPO_ROOT}/third_party/vita-prefix")
