@@ -24,5 +24,5 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
   - [x] 12c. Props lit by baked static prop lighting (sp_hdr_*.vhv) or the ambient cube (verified on PS Vita 1000)
 - [ ] 13. Atmosphere
   - [x] 13a. Distance fog and far clip from env_fog_controller (verified on PS Vita 1000)
-  - [ ] 13b. Brightness of shaded areas (compare with the PC reference)
+  - [-] 13b. Brightness of shaded areas: measured, no change needed (ours is as bright or brighter than the PC reference; see CHANGELOG)
 - [ ] Later: overlays/decals, larger regions

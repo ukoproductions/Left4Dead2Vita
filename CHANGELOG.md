@@ -533,3 +533,12 @@
   - saferoom 3.6-4.5 / 3.2-4.0 ms
   - highway 11.8-14.8 / 11.2-14.2 ms; the heaviest view is faster than 0.12 (15.5 ms) because
     the far clip drops 28 of 107 chunks.
+
+### Investigated (task 13b: brightness of shaded areas, closed without changes)
+- The c1m1 rooftop preview from the PC reference screenshot's viewpoint (eye 830 5600 2912,
+  yaw 175), compared region by region (luminance p10 / p50 / p90 of 255):
+  - building wall: PC 33 / 68 / 73, ours 67 / 81 / 88
+  - floor: PC 17 / 49 / 84, ours 47 / 73 / 96
+  - low wall: PC 42 / 51 / 66, ours 48 / 62 / 74
+- Shaded areas are already as bright or brighter than in the game, with less contrast. The PC
+  shot looks brighter because of its bright hazy sky and sun glare, not its walls.
