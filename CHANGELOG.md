@@ -542,3 +542,45 @@
   - low wall: PC 42 / 51 / 66, ours 48 / 62 / 74
 - Shaded areas are already as bright or brighter than in the game, with less contrast. The PC
   shot looks brighter because of its bright hazy sky and sun glare, not its walls.
+
+### Added (task 14a: infected character conversion, host)
+- `docs/AUDIT_002_infected_characters.md`: inventory of the installed infected models, formats,
+  materials and behaviour data, and the four-step plan.
+- `mdl`: skeleton (`mstudiobone_t`), per-vertex bone weights, a chosen sub-model per body part,
+  and `parse_bones` for animation-only models.
+- `studio`: sequences, activities, blend grids, pose parameters, events, auto-layers, bone
+  weight lists, movement, attachments, `$includemodel`s, and animation decoding:
+  - RLE value streams with Quaternion48/64 and Vector48 (the classic encoding)
+  - `STUDIO_FRAMEANIM` frame records, which every L4D2 infected animation uses
+  - Quaternion48S ("smallest three"), used by the hulk and witch; its bit layout was confirmed
+    against the data (loops close, frames continuous, bind-pose sections match)
+  - sections, `.ani` animation blocks, and the separately stored last frame
+  - forward kinematics and skinning matrices
+- `infected_material`: bake of the L4D2 `Infected` shader (luminance in alpha, skin mask in
+  blue, `ci_gradient_palette` skin and clothing ramps) into colour variants, with mip chains.
+- `chr_writer` and `source/shared/vchr_format.h`, `vchr_reader.h`, `vanm_sample.h`:
+  - `.vchr`: skinned mesh, skeleton, materials, attachments and animation library names
+  - `.vanm`: animation library with Quaternion48S rotations; constant channels are stored once
+  - a DXT1 encoder for baked textures
+- `chrconv` CLI: converts models, their animation libraries and textures to
+  `assets/converted/characters` and `assets/converted/textures`.
+- Tests:
+  - `studio_test` (9 cases): codecs, bind pose x poseToBone = identity, `anim_common` counts,
+    the body skeleton covers every animated bone, looping animations close, and bone lengths
+    stay constant within each animation
+  - `chr_test` (5 cases): bake, DXT1, the Quaternion48S encoder, and `.vanm`/`.vchr` round trips
+    for every frame of `anim_common` and `anim_hulk`
+  - the shared-header Vita compile check now covers the character formats
+
+### Verified (task 14a, host only)
+- All 250 distinct infected `.mdl` files in the install decode: 7,121 animations and 323,396
+  frames, with no failures and no non-finite values.
+- `anim_common`: 648 animations, 407 sequences and 1,182 events in a 6.6 MB `.vanm`. Only 45% of
+  rotation channels and 2% of translation channels are animated.
+- CPU-skinned previews (software renderer) of `common_male_tshirt_cargos` playing
+  `Walk_Neutral_01` with 5 baked colour variants, and the hulk `@Idle`.
+- Not yet run on the Vita.
+- Data notes:
+  - ragdoll-baked death animations and the spitter's `neck_expand` bones change bone length in the
+    shipped data
+  - `anim_witch` `a_WalkZero` closes its loop to 2.7 degrees, not exactly

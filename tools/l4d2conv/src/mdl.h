@@ -1,7 +1,9 @@
 // Reader for Source studio models as shipped with L4D2: .mdl (v48/v49 header, textures,
 // skins, body parts), .vvd (v4 vertices with LOD fixups) and .dx90.vtx (v7 index data).
 // Only what a static viewer needs: the bind-pose LOD0 triangles of each body part's default
-// sub-model, their materials, and the skin table. No bones, animation or flexes.
+// sub-model (or a chosen sub-model per body part), their materials, the skin table, and for
+// skinned characters (task 14) the skeleton and per-vertex bone weights. Animation lives in
+// studio.h; no flexes.
 //
 // Layouts follow the public Source SDK headers (studio.h, optimize.h); every offset is
 // bounds-checked, and malformed files produce an error instead of a crash.
@@ -28,6 +30,23 @@ struct Vertex {
     int mesh_ordinal = -1, mesh_vertex = -1;
     int lod0_index = -1;  // index in the LOD0 (fixed-up) vertex list
     int raw_index = -1;   // index in the .vvd vertex data (before fixups)
+    // Skinning (.vvd mstudioboneweight_t): up to 3 bones, weights sum to 1 over `bones` entries.
+    float weight[3] = {1, 0, 0};
+    uint8_t bone[3] = {0, 0, 0};
+    uint8_t bones = 1;
+};
+
+// mstudiobone_t: bind pose relative to the parent, and the inverse bind (model -> bone space).
+struct Bone {
+    std::string name;
+    int parent = -1;
+    Vec3 pos;                       // bind translation (parent space)
+    float quat[4] = {0, 0, 0, 1};   // bind rotation x y z w (parent space)
+    Vec3 rot;                       // bind rotation as RadianEuler (what animations add to)
+    Vec3 pos_scale, rot_scale;      // animation value scales
+    float pose_to_bone[3][4] = {};  // model space -> bone space at bind
+    uint32_t flags = 0;
+    int proc_type = 0;              // procedural bone type (0 = none)
 };
 
 struct Mesh {
@@ -55,6 +74,13 @@ struct Model {
     std::vector<Vertex> verts;  // vertices of this LOD actually referenced
     std::vector<Mesh> meshes;
     std::vector<int> mesh_vertex_counts;  // per mesh ordinal: mstudiomesh numvertices
+    std::vector<Bone> bones;
+    // Body parts: name and sub-model count (the sub-model drawn is `body[part]`, default 0).
+    struct BodyPart {
+        std::string name;
+        std::vector<std::string> submodels;
+    };
+    std::vector<BodyPart> body_parts;
     size_t triangle_count() const;
     // Texture index for skin family `skin` and mesh skin reference `ref` (out of range -> 0).
     int texture_for(int skin, int ref) const;
@@ -62,11 +88,16 @@ struct Model {
 
 // Parses the three files. Throws nothing; returns false with *err on malformed data.
 // `lod` selects the level of detail (clamped to the levels the file has).
+// `body` (optional): sub-model index per body part (missing entries = 0).
 bool parse(const std::vector<uint8_t>& mdl, const std::vector<uint8_t>& vvd, const std::vector<uint8_t>& vtx, Model* out,
-           std::string* err, int lod = 0);
+           std::string* err, int lod = 0, const std::vector<int>* body = nullptr);
+
+// Skeleton only (mstudiobone_t), from a .mdl's bytes; used for animation-only models.
+bool parse_bones(const std::vector<uint8_t>& mdl, std::vector<Bone>* out, std::string* err);
 
 // Loads "models/....mdl" and its .vvd / .dx90.vtx through the game filesystem.
-bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err, int lod = 0);
+bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err, int lod = 0,
+          const std::vector<int>* body = nullptr);
 
 // Material path for texture index `tex`: the first "<cdtexture><name>" whose .vmt exists in
 // the game filesystem (lower-case, '/'-separated, no extension), or "" if none does.

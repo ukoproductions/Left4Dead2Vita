@@ -20,3 +20,24 @@ extern "C" int vtex_ok(const void* p, unsigned n) {
     const char* e;
     return vmapfmt::parse_vtex(p, n, &v, &e);
 }
+
+// Character formats (task 14).
+#include "vanm_sample.h"
+
+static_assert(offsetof(vchrfmt::VchrHeader, strings) == 48, "offset");
+static_assert(offsetof(vchrfmt::VchrVertex, bone) == 32, "offset");
+static_assert(offsetof(vchrfmt::VanmHeader, strings) == 24, "offset");
+static_assert(offsetof(vchrfmt::VanmSequence, grid) == 56, "offset");
+
+extern "C" int vchr_bone_count(const void* p, unsigned n) {
+    vchrfmt::VchrView v;
+    const char* e;
+    return vchrfmt::parse_vchr(p, n, &v, &e) ? static_cast<int>(v.header->bones.count) : -1;
+}
+extern "C" int vanm_first_frame(const void* p, unsigned n, float* rot, float* pos) {
+    vchrfmt::VanmView v;
+    const char* e;
+    if (!vchrfmt::parse_vanm(p, n, &v, &e) || v.header->anims.count == 0) return -1;
+    vchrfmt::sample_frame(v, v.anims[0], 0, rot, pos);
+    return 0;
+}

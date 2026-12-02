@@ -54,7 +54,8 @@ bool rel(size_t base, int32_t off, size_t size, size_t* out) {
 constexpr size_t kHdrVersion = 4, kHdrName = 12, kHdrHullMin = 104, kHdrHullMax = 116, kHdrViewMin = 128,
                  kHdrViewMax = 140, kHdrFlags = 152, kHdrNumTextures = 204, kHdrTextureIndex = 208,
                  kHdrNumCd = 212, kHdrCdIndex = 216, kHdrNumSkinRef = 220, kHdrNumSkinFam = 224, kHdrSkinIndex = 228,
-                 kHdrNumBodyParts = 232, kHdrBodyPartIndex = 236;
+                 kHdrNumBodyParts = 232, kHdrBodyPartIndex = 236, kHdrNumBones = 156, kHdrBoneIndex = 160;
+constexpr size_t kBoneSize = 216;
 constexpr size_t kTextureSize = 64, kBodyPartSize = 16, kModelSize = 148, kMeshSize = 116;
 constexpr size_t kVvdVertexSize = 48;  // mstudiovertex_t
 
@@ -127,8 +128,42 @@ int Model::texture_for(int skin, int ref) const {
     return ref >= 0 && static_cast<size_t>(ref) < fam.size() ? fam[static_cast<size_t>(ref)] : 0;
 }
 
+bool parse_bones(const std::vector<uint8_t>& mdl_bytes, std::vector<Bone>* out, std::string* err) {
+    auto fail = [&](const char* why) {
+        if (err) *err = why;
+        return false;
+    };
+    out->clear();
+    Buf h{mdl_bytes};
+    if (mdl_bytes.size() < 408 || std::memcmp(mdl_bytes.data(), "IDST", 4) != 0) return fail("not an IDST model");
+    // Skeleton (mstudiobone_t, 216 bytes).
+    const int nbones = h.i32(kHdrNumBones);
+    if (nbones < 0 || nbones > 256) return fail("bad bone count");
+    for (int i = 0; i < nbones; ++i) {
+        const size_t o = static_cast<size_t>(h.i32(kHdrBoneIndex)) + static_cast<size_t>(i) * kBoneSize;
+        Bone bn;
+        size_t s;
+        if (!rel(o, h.i32(o), mdl_bytes.size(), &s)) return fail("bone name out of range");
+        bn.name = h.str(s);
+        bn.parent = h.i32(o + 4);
+        if (bn.parent < -1 || bn.parent >= i) return fail("bad bone parent");
+        bn.pos = h.vec(o + 32);
+        for (int k = 0; k < 4; ++k) bn.quat[k] = h.f32(o + 44 + static_cast<size_t>(k) * 4);
+        bn.rot = h.vec(o + 60);
+        bn.pos_scale = h.vec(o + 72);
+        bn.rot_scale = h.vec(o + 84);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c) bn.pose_to_bone[r][c] = h.f32(o + 96 + static_cast<size_t>(r * 4 + c) * 4);
+        bn.flags = static_cast<uint32_t>(h.i32(o + 160));
+        bn.proc_type = h.i32(o + 164);
+        out->push_back(std::move(bn));
+    }
+    if (!h.ok) return fail("bone data out of range");
+    return true;
+}
+
 bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vvd_bytes, const std::vector<uint8_t>& vtx_bytes,
-           Model* out, std::string* err, int want_lod) {
+           Model* out, std::string* err, int want_lod, const std::vector<int>* body) {
     auto fail = [&](const char* why) {
         if (err) *err = why;
         return false;
@@ -173,6 +208,8 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
     }
     if (!h.ok) return fail("MDL header data out of range");
 
+    if (!parse_bones(mdl_bytes, &out->bones, err)) return false;
+
     // VVD: LOD0 vertex list (fixups applied). Every level of detail draws from this list: the
     // VTX index data of LOD n refers to the same mesh vertices (fixups only matter when an
     // engine trims vertex memory for a higher root LOD).
@@ -200,6 +237,12 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
         v->normal = d.vec(o + 28);
         v->u = d.f32(o + 40);
         v->v = d.f32(o + 44);
+        for (int k = 0; k < 3; ++k) {
+            v->weight[k] = d.f32(o + static_cast<size_t>(k) * 4);
+            v->bone[k] = d.get<uint8_t>(o + 12 + static_cast<size_t>(k));
+        }
+        v->bones = d.get<uint8_t>(o + 15);
+        if (v->bones < 1 || v->bones > 3) v->bones = 1;
         return d.ok;
     };
 
@@ -230,8 +273,25 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
         const size_t b = body_index + static_cast<size_t>(bp) * kBodyPartSize;
         const int nmodels = h.i32(b + 4);
         size_t models;
-        if (!h.ok || nmodels <= 0 || !rel(b, h.i32(b + 12), mdl_bytes.size(), &models)) continue;
-        const size_t m = models;  // sub-model 0 = the default body
+        Model::BodyPart part;
+        {
+            size_t s;
+            if (rel(b, h.i32(b), mdl_bytes.size(), &s)) part.name = h.str(s);
+        }
+        if (!h.ok || nmodels <= 0 || !rel(b, h.i32(b + 12), mdl_bytes.size(), &models)) {
+            out->body_parts.push_back(part);
+            continue;
+        }
+        for (int k = 0; k < nmodels && k < 64; ++k) {
+            char nm[65] = {};
+            const size_t mo = models + static_cast<size_t>(k) * kModelSize;
+            if (mo + 64 <= mdl_bytes.size()) std::memcpy(nm, mdl_bytes.data() + mo, 64);
+            part.submodels.push_back(nm);
+        }
+        out->body_parts.push_back(part);
+        int sub = body && static_cast<size_t>(bp) < body->size() ? (*body)[static_cast<size_t>(bp)] : 0;
+        if (sub < 0 || sub >= nmodels) sub = 0;
+        const size_t m = models + static_cast<size_t>(sub) * kModelSize;  // the chosen sub-model
         const int nmeshes = h.i32(m + 72), model_vert_bytes = h.i32(m + 84);
         size_t meshes;
         if (!h.ok || nmeshes < 0 || model_vert_bytes < 0 || !rel(m, h.i32(m + 76), mdl_bytes.size(), &meshes))
@@ -242,6 +302,8 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
         const size_t vb = vtx_body + static_cast<size_t>(bp) * kVtxBodyPart;
         size_t vmods = 0, vlods = 0, vmeshes = 0;
         rel(vb, x.i32(vb + 4), vtx_bytes.size(), &vmods);
+        if (sub >= x.i32(vb)) return fail("MDL/VTX sub-model count mismatch");
+        vmods += static_cast<size_t>(sub) * kVtxModel;
         if (x.i32(vmods) <= 0) continue;  // no LODs for this sub-model
         const int nlods = x.i32(vmods);
         rel(vmods, x.i32(vmods + 4), vtx_bytes.size(), &vlods);
@@ -334,7 +396,7 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
     return true;
 }
 
-bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err, int lod) {
+bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err, int lod, const std::vector<int>* body) {
     std::string p = mdl_path;
     std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return static_cast<char>(c == '\\' ? '/' : std::tolower(c)); });
     if (p.size() < 4 || p.compare(p.size() - 4, 4, ".mdl") != 0) {
@@ -346,7 +408,7 @@ bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std
     if (!fs.read(p, a)) { if (err) *err = "missing " + p; return false; }
     if (!fs.read(base + ".vvd", b)) { if (err) *err = "missing " + base + ".vvd"; return false; }
     if (!fs.read(base + ".dx90.vtx", c)) { if (err) *err = "missing " + base + ".dx90.vtx"; return false; }
-    return parse(a, b, c, out, err, lod);
+    return parse(a, b, c, out, err, lod, body);
 }
 
 std::string resolve_material(const gamefs::GameFS& fs, const Model& m, int tex) {

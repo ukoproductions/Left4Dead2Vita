@@ -1,0 +1,47 @@
+// Builds .vchr / .vanm character files (source/shared/vchr_format.h) and DXT1 .vtex textures
+// for baked character materials (task 14).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "infected_material.h"
+#include "mdl.h"
+#include "studio.h"
+
+namespace chrw {
+
+struct CharacterInput {
+    std::string name;            // source model path
+    const mdl::Model* model = nullptr;
+    struct Material {
+        std::string name;        // source material
+        std::string texture;     // output texture base name
+        uint32_t flags = 0;      // vchrfmt::VchrMaterialFlags
+    };
+    std::vector<Material> materials;
+    std::vector<int> mesh_material;  // per model mesh: index into materials
+    std::vector<studio::Attachment> attachments;
+    std::vector<std::string> anim_libs;  // library names, e.g. "anim_common"
+    uint32_t variant_count = 1;
+};
+
+struct VchrStats {
+    size_t bones = 0, vertices = 0, triangles = 0, meshes = 0, file_size = 0;
+};
+bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string* err, VchrStats* stats = nullptr);
+
+struct VanmStats {
+    size_t anims = 0, frames = 0, sequences = 0, events = 0;
+    size_t animated_rot = 0, animated_pos = 0, channels = 0;  // over all animations
+    size_t blob_bytes = 0, file_size = 0;
+};
+bool build_vanm(const studio::Library& lib, std::vector<uint8_t>& out, std::string* err, VanmStats* stats = nullptr);
+
+// DXT1 (BC1, opaque) encoding of a 4x4 RGBA block (row-major, 64 bytes) -> 8 bytes.
+void encode_dxt1_block(const uint8_t rgba[64], uint8_t out[8]);
+// .vtex from an RGBA mip chain (as infmat::mip_chain), DXT1, mips down to 4x4.
+bool build_vtex_dxt1(const std::vector<infmat::Image>& mips, std::vector<uint8_t>& out, std::string* err);
+
+}  // namespace chrw

@@ -1,0 +1,231 @@
+// Character runtime formats (task 14), shared by the host converter (tools/l4d2conv) and the
+// Vita runtime. Same conventions as vmap_format.h: little-endian POD structs, absolute section
+// offsets aligned to 16 bytes, loaded with one read and used in place. Source units, Z-up.
+//
+// .vchr : one skinned character model (a chosen sub-model per body part, LOD0): skeleton,
+//         GPU-skinning vertices (up to 3 bone weights), triangle lists per material, the
+//         material's baked texture variants, attachments, and the animation libraries
+//         ($includemodel) it plays.
+// .vanm : one animation library (an .mdl's sequences and animations, e.g. anim_common):
+//         its own skeleton, every animation at its stored frame rate (rotations as
+//         Quaternion48S, translations as floats, constant channels stored once), sequences with
+//         activities, blend grids, pose parameters, events, fades, auto-layers and movement.
+//         Bodies bind to a library by bone name at load time (as the engine's virtual model).
+//
+// Strings are offsets into the file's string table (NUL-terminated).
+// No STL, no exceptions: this header must compile with arm-vita-eabi-g++ as well.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "vmap_format.h"  // Section, kSectionAlign, kNone
+
+namespace vchrfmt {
+
+using vmapfmt::Section;
+constexpr uint32_t kNone = vmapfmt::kNone;
+
+// ---------------------------------------------------------------------------------------
+// .vchr
+// ---------------------------------------------------------------------------------------
+constexpr char     kVchrMagic[4] = {'V', 'C', 'H', 'R'};
+constexpr uint32_t kVchrVersion  = 1;
+constexpr uint32_t kMaxWeights   = 3;  // .vvd stores up to 3 bone weights per vertex
+
+struct VchrHeader {
+    char     magic[4];        // "VCHR"
+    uint32_t version;         // kVchrVersion
+    uint32_t file_size;
+    uint32_t flags;           // reserved, 0
+    uint32_t name;            // string: source model path, e.g. "models/infected/common_male_tshirt_cargos.mdl"
+    uint32_t variant_count;   // texture variants per material (>= 1)
+    float    bounds_min[3];   // bind-pose mesh bounds
+    float    bounds_max[3];
+    Section  strings;         // bytes
+    Section  bones;           // VchrBone, parents first
+    Section  vertices;        // VchrVertex
+    Section  indices;         // uint16_t, 3 per triangle, CCW front faces
+    Section  meshes;          // VchrMesh
+    Section  materials;       // VchrMaterial
+    Section  attachments;     // VchrAttachment
+    Section  anim_libs;       // uint32_t string offsets: library names ("anim_common"), file order
+    uint32_t reserved[4];
+};
+
+struct VchrBone {
+    uint32_t name;
+    int32_t  parent;           // -1 for roots
+    float    pos[3];           // bind translation (parent space)
+    float    quat[4];          // bind rotation x y z w (parent space)
+    float    pose_to_bone[12]; // 3x4 row-major: model space -> bone space at bind
+};
+
+struct VchrVertex {
+    float   pos[3];            // bind pose, model space
+    float   normal[3];
+    float   uv[2];             // (0,0) top-left
+    uint8_t bone[4];           // skeleton indices; [3] unused
+    uint8_t weight[4];         // /255, sums to 255 over the used entries; [3] = 0
+};
+
+struct VchrMesh {
+    uint32_t index_start;      // into indices
+    uint32_t index_count;
+    uint32_t material;         // into materials
+    uint32_t reserved;
+};
+
+// Material textures are "textures/<texture>_v<k>.vtex" for variant k in [0, variant_count)
+// when VCHRM_VARIANTS is set, otherwise "textures/<texture>.vtex" for every variant.
+enum VchrMaterialFlags : uint32_t {
+    VCHRM_VARIANTS    = 1u << 0,  // baked Infected-shader colour variants
+    VCHRM_ALPHATEST   = 1u << 1,
+    VCHRM_TRANSLUCENT = 1u << 2,
+};
+
+struct VchrMaterial {
+    uint32_t name;             // string: source material, e.g. "models/infected/common/l4d2/cim_tshirt_cargos"
+    uint32_t texture;          // string: texture base name (see above)
+    uint32_t flags;            // VchrMaterialFlags
+    uint32_t reserved;
+};
+
+struct VchrAttachment {
+    uint32_t name;
+    int32_t  bone;
+    float    local[12];        // 3x4 row-major, bone space
+};
+
+// ---------------------------------------------------------------------------------------
+// .vanm
+// ---------------------------------------------------------------------------------------
+constexpr char     kVanmMagic[4] = {'V', 'A', 'N', 'M'};
+constexpr uint32_t kVanmVersion  = 1;
+
+struct VanmHeader {
+    char     magic[4];        // "VANM"
+    uint32_t version;         // kVanmVersion
+    uint32_t file_size;
+    uint32_t flags;           // reserved, 0
+    uint32_t name;            // string: source path, e.g. "models/infected/anim_common.mdl"
+    uint32_t reserved0;
+    Section  strings;         // bytes
+    Section  bones;           // VanmBone (this library's skeleton)
+    Section  anims;           // VanmAnim
+    Section  sequences;       // VanmSequence
+    Section  pose_params;     // VanmPoseParam
+    Section  events;          // VanmEvent (pool; sequences reference ranges)
+    Section  movements;       // VanmMovement (pool; animations reference ranges)
+    Section  layers;          // VanmLayer (pool; sequences reference ranges)
+    Section  blob;            // bytes: animation channel data, blend grids, bone weight lists
+    uint32_t reserved[4];
+};
+
+struct VanmBone {
+    uint32_t name;
+    int32_t  parent;
+    float    pos[3];           // bind (used for channels an animation does not store)
+    float    quat[4];
+};
+
+// Per-bone channel flags of an animation (one byte per bone at channel_flags).
+enum VanmChannel : uint8_t {
+    VANM_ROT_ANIMATED = 1u << 0,  // rotation in every frame record; else one constant
+    VANM_POS_ANIMATED = 1u << 1,  // translation in every frame record; else one constant
+};
+
+// Animation data in the blob:
+//   channel_flags: bone_count bytes (padded to 4).
+//   constants:     for each bone without VANM_POS_ANIMATED a float[3] translation (bone
+//                  order), then for each bone without VANM_ROT_ANIMATED a Quaternion48S
+//                  (6 bytes, bone order); padded to 4.
+//   frames:        `frames` records of frame_stride bytes: float[3] per pos-animated bone
+//                  (bone order), then Quaternion48S per rot-animated bone (bone order).
+// Quaternion48S: see studio::quat48s (three 15-bit components + offset/sign bits).
+// Delta animations (VANM_DELTA) store differences to apply on top of another pose.
+enum VanmAnimFlags : uint32_t {
+    VANM_LOOPING = 0x1,   // STUDIO_LOOPING as stored on the animation
+    VANM_DELTA   = 0x4,   // STUDIO_DELTA
+};
+
+struct VanmAnim {
+    uint32_t name;
+    float    fps;
+    uint32_t flags;           // VanmAnimFlags (raw studio flags, other bits kept)
+    uint32_t frames;
+    uint32_t channel_flags;   // blob offset
+    uint32_t constants;       // blob offset
+    uint32_t frame_data;      // blob offset
+    uint32_t frame_stride;    // bytes per frame record (multiple of 2)
+    uint32_t movement_first;  // into movements
+    uint32_t movement_count;
+};
+
+enum VanmSequenceFlags : uint32_t {
+    VANMS_LOOPING  = 0x1,     // STUDIO_LOOPING
+    VANMS_DELTA    = 0x4,     // STUDIO_DELTA (a layer, applied additively)
+    VANMS_AUTOPLAY = 0x8,
+    VANMS_POST     = 0x10,
+};
+
+struct VanmSequence {
+    uint32_t label;
+    uint32_t activity;        // string ("" when none), e.g. "ACT_TERROR_WALK_NEUTRAL"
+    int32_t  activity_weight;
+    uint32_t flags;           // raw studio sequence flags
+    float    fade_in, fade_out;
+    uint32_t group[2];        // blend grid size (x, y)
+    int32_t  param[2];        // pose parameter per axis (-1 = none)
+    float    param_start[2], param_end[2];
+    uint32_t grid;            // blob offset: group[0]*group[1] uint16 animation indices, x fastest
+    uint32_t event_first, event_count;
+    uint32_t layer_first, layer_count;
+    uint32_t bone_weights;    // blob offset of bone_count floats, or kNone (all 1)
+    uint32_t reserved[2];
+};
+
+struct VanmPoseParam {
+    uint32_t name;
+    float    start, end, loop;
+};
+
+struct VanmEvent {
+    float    cycle;           // 0..1 within the sequence
+    int32_t  id;              // numeric event (old style), 0 when named
+    uint32_t name;            // string, e.g. "AE_FOOTSTEP_LEFT"
+    uint32_t options;         // string
+};
+
+struct VanmMovement {
+    int32_t  end_frame;
+    uint32_t flags;           // STUDIO_X / STUDIO_LX ... motion flags
+    float    v0, v1, angle;
+    float    vector[3];
+    float    position[3];
+};
+
+struct VanmLayer {
+    int32_t  sequence;
+    int32_t  pose;
+    uint32_t flags;
+    float    start, peak, tail, end;
+    uint32_t reserved;
+};
+
+static_assert(sizeof(VchrHeader) == 128, "layout");
+static_assert(sizeof(VchrBone) == 84, "layout");
+static_assert(sizeof(VchrVertex) == 40, "layout");
+static_assert(sizeof(VchrMesh) == 16, "layout");
+static_assert(sizeof(VchrMaterial) == 16, "layout");
+static_assert(sizeof(VchrAttachment) == 56, "layout");
+static_assert(sizeof(VanmHeader) == 112, "layout");
+static_assert(sizeof(VanmBone) == 36, "layout");
+static_assert(sizeof(VanmAnim) == 40, "layout");
+static_assert(sizeof(VanmSequence) == 88, "layout");
+static_assert(sizeof(VanmPoseParam) == 16, "layout");
+static_assert(sizeof(VanmEvent) == 16, "layout");
+static_assert(sizeof(VanmMovement) == 44, "layout");
+static_assert(sizeof(VanmLayer) == 32, "layout");
+
+}  // namespace vchrfmt

@@ -25,4 +25,9 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [ ] 13. Atmosphere
   - [x] 13a. Distance fog and far clip from env_fog_controller (verified on PS Vita 1000)
   - [-] 13b. Brightness of shaded areas: measured, no change needed (ours is as bright or brighter than the PC reference; see CHANGELOG)
-- [ ] Later: overlays/decals, larger regions
+- [ ] 14. Infected characters from the local install (brief 2026-12-02; audit in `docs/AUDIT_002_infected_characters.md`)
+  - [x] 14a. Host conversion: skeleton, weights, animation decoding, materials, `.vchr`/`.vanm` (host tests and previews; not yet on the Vita)
+  - [ ] 14b. Vita GPU-skinned rendering of one character in a map
+  - [ ] 14c. Animation runtime: playback, blend grids, cross-fades, activities, root motion, events, spawn/despawn
+  - [ ] 14d. Spawner benchmark on PS Vita 1000 at 333 MHz, with report
+- [ ] Later: overlays/decals (requested 2026-12-02, deferred behind task 14), larger regions

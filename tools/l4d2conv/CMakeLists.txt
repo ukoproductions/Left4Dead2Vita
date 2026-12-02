@@ -28,6 +28,9 @@ add_library(l4d2conv_core STATIC
   src/bsp.cpp
   src/bspmesh.cpp
   src/mdl.cpp
+  src/studio.cpp
+  src/infected_material.cpp
+  src/chr_writer.cpp
   src/phy.cpp
   src/props.cpp
   src/proplight.cpp
@@ -51,6 +54,12 @@ target_compile_options(vmfinfo PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(vmf2obj src/vmf2obj_main.cpp)
 target_link_libraries(vmf2obj PRIVATE l4d2conv_core)
 target_compile_definitions(vmf2obj PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}")
+
+add_executable(chrconv src/chrconv_main.cpp)
+target_link_libraries(chrconv PRIVATE l4d2conv_core)
+target_compile_options(chrconv PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(chrconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
 
 add_executable(vmfconv src/vmfconv_main.cpp)
 target_link_libraries(vmfconv PRIVATE l4d2conv_core)
@@ -125,6 +134,22 @@ if(L4D2CONV_TESTS)
     VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
   add_test(NAME lightmap_test COMMAND lightmap_test)
   set_tests_properties(lightmap_test PROPERTIES TIMEOUT 300)
+
+  add_executable(studio_test ${TEST_DIR}/studio_test.cpp)
+  target_include_directories(studio_test PRIVATE ${TEST_DIR})
+  target_link_libraries(studio_test PRIVATE l4d2conv_core)
+  target_compile_options(studio_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(studio_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME studio_test COMMAND studio_test)
+  set_tests_properties(studio_test PROPERTIES TIMEOUT 300)
+
+  add_executable(chr_test ${TEST_DIR}/chr_test.cpp)
+  target_include_directories(chr_test PRIVATE ${TEST_DIR})
+  target_link_libraries(chr_test PRIVATE l4d2conv_core)
+  target_compile_options(chr_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(chr_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME chr_test COMMAND chr_test)
+  set_tests_properties(chr_test PROPERTIES TIMEOUT 300)
 
   add_executable(bench_script_test ${TEST_DIR}/bench_script_test.cpp ${L4D2VITA_ROOT}/source/app/bench.cpp)
   target_include_directories(bench_script_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)
