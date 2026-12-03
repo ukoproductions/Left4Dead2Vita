@@ -629,3 +629,135 @@
 - 0.14.2: the hunter's lunge/pounce idles were confirmed on hardware.
 - 0.14.3: sitting, lying and leaning commons breathe and sway on hardware. Of the looping
   sequences, only `Crouch_Idle_Upper_KNIFE` stays still, as in the data.
+
+### Added (task 14c: infected animation runtime and spawner)
+- `source/anim/animator`: playback for one instance, platform-independent.
+  - From the model data, interpreted as the engine does:
+    - activity -> sequence by weighted random choice, weight |activity_weight|
+      (SelectWeightedSequence)
+    - playback rate from the blended grid (Studio_CPS); looping sequences wrap, one-shots
+      clamp and report finished
+    - ground speed from the movement data, blended over the grid (Studio_SeqVelocity)
+    - animation events fired once when playback crosses their cycle
+    - cross-fades: the new sequence fades in over its `fade_in` on top of the previous one
+  - Our choices:
+    - one previous sequence is kept during a fade (a third change mid-fade drops the oldest)
+    - the fade weight ramps linearly
+- `source/game/infected`: the viewer's behaviour set. This is our own logic: the game's AI is
+  code in `server.dll`, not data. It only chooses which activity to play.
+  - Stand: idle for 3–8 s.
+  - Wander: walk along a random heading for 4–10 s at the animation's ground speed. It stops at
+    walls and drops, using collision with Source's NPC mask, which includes monster clips.
+  - Alert: when the player comes within 300 units, plays an alert idle and turns to face them;
+    calms down beyond 450.
+  - Ambient: a quarter of spawns sit or lie, if the model has those activities.
+  - One-shot clips (most common idles and walks) are re-picked when they finish.
+  - Activity names are tried per state: the commons' `ACT_TERROR_*` first, then the generic `ACT_*`
+    that the hunter uses.
+  - Spawn spots: in line of sight at knee height, on a floor no steeper than 45°, with room for the
+    hull.
+- `source/app/infected_crowd`: loads every converted model and its libraries once. Up to 32
+  agents share them; agents more than 3000 units away are despawned.
+- Controls (walk mode): SQUARE spawns 4 infected ahead, cycling models with random colour variants;
+  R removes them all. Respawn and map change also clear them. This replaces the 14b
+  one-character demo.
+- The overlay and perf log show the counts per state, AI / pose / draw ms, and events and footsteps
+  fired.
+- Tests: `infected_test` (8 cases):
+  - weighted choice matches the weights
+  - ground speeds: common walk 16.4, run 274.8, hunter walk 85.1 units/s
+  - one-shot sequences finish on time
+  - cross-fades start without a pop and end exactly on the new sequence
+  - events fire once per pass
+  - spawn spots
+  - behaviour stays inside walls and on floors, and alerts and calms down
+  - ambient agents stay put
+
+### Verified (task 14c)
+- Host: all 17 test suites pass.
+- PS Vita 1000 (0.15.0):
+  - 32 infected spawned and drawn at 59.9 fps
+  - posing costs 9.1 ms per frame for 32 agents; behaviour 0.08 ms; drawing 0.85 ms
+  - Problem: none walked. The alert radius (300) was larger than the spawn distance, so 29 of
+    32 stayed in an alert idle. Replaced in 14e.
+
+### Added (task 14e: clean-room infected AI on the game's navigation meshes)
+- `docs/SPEC_infected_behaviour.md`: the behaviour specification, written without the game's
+  code. Every rule is tagged with its source: the install's data, the public Source SDK 2013,
+  observed gameplay, or our own choice.
+- `nav` (converter): reads Valve `.nav` files, version 16 / 15. The L4D2 additions were measured
+  on the install: a header name and 6 bytes per area. All 90 files in `maps/` and `update/maps/`
+  parse (383,412 areas).
+- `vmfconv` writes `<region>.vnav`: the map's own navigation mesh cropped to the region.
+  - c1m1_rooftop: 46 areas
+  - c1m4_saferoom: 30 areas
+  - c2m1_highway_start: 419 areas
+  - `--no-nav` skips it.
+- `source/shared/vnav_format.h`, `vnav_reader.h`: the `.vnav` format and its validating reader.
+- `source/game/navmesh`: finds the area under a point (via a grid), surface height, A* over area
+  connections (no step up of more than 18 units), and waypoints on the shared edges.
+- `source/game/infected`: the spec's state machine:
+  - calm states: Idle, Wander along the nav mesh, Shamble, Sit, Lie
+  - noticing the player:
+    - always within 140 units
+    - within 600 units if in view (70°) and in line of sight; half that when sitting or lying
+  - React with the model's get-up / alert clip
+  - Chase on the nav mesh, re-planned every 0.5 s
+  - Attack with the real attack animations; no damage
+  - Lost, when there is no path for 3 s
+  - Falling with gravity, with a hard-landing clip
+  - Agents push apart, so crowds do not stack.
+  - The hunter chases with `ACT_RUN` and attacks with `ACT_TERROR_ATTACK`.
+- The Vita loads `maps/<name>.vnav` with the map. The overlay shows calm / wander / chase /
+  attack / lost counts and the nav area count. Spawned infected face random directions.
+- `deploy_vita.sh --chars` also uploads `maps/*.vnav`.
+- Tests: `infected_test` grows to 12 cases:
+  - every installed `.nav` parses
+  - the c1m1 crop finds areas and paths
+  - a path goes through a gap in a wall
+  - a common and the hunter notice, react, chase round a wall and attack
+  - calm infected wander on the mesh
+  - sitting infected get up when the player comes close
+
+### Verified (task 14e, first build)
+- Host: all 17 test suites pass.
+- PS Vita 1000, c1m1_rooftop (`build/hwlog/log_task14e_1.txt`): 46 nav areas loaded. 32 infected
+  spawned. By the end, 31 of the 32 were attacking the player.
+  - behaviour 1.5–3.5 ms per frame, posing 8–13 ms, drawing 0.9 ms
+- User report: commons looked at the player and attacked, but hunters did not face the player
+  when attacking.
+
+### Changed (task 14e, second build: game tuning from server.dll, gesture slot)
+- With the user's permission, tuning facts were read from the install's `server.dll`. They are
+  recorded in the spec with the tag [Bin]: default values, and what each behaviour compares
+  them against. No code was copied, and the working notes stay out of the repository.
+- `anim::Animator`:
+  - a gesture slot: a sequence composed over the main one, with its own cycle;
+  - a playback-rate multiplier.
+- Hunter attack fix: its `ACT_TERROR_ATTACK` sequences are gesture wrappers (all-zero bone
+  weights; the claw and an aim-matrix lean are in layers). Played full-body they turned it about
+  90° from its facing. It now claws with the gesture over `ACT_IDLE`, facing the player.
+- Behaviour, from the game's defaults:
+  - seeing: within 500 units; always within 100;
+  - hearing a moving player: within 500, or within 750 when coming straight at the infected;
+  - sitting ×0.35 and lying ×0.15 attention;
+  - alert time grows with distance: 0.5 s near, up to 5 s at 2500, ±25%;
+  - punching starts within 10 units of the player's hull if the player is nearly still, and stops
+    beyond 20;
+  - commons swipe on the run (`ACT_TERROR_ATTACK` gestures) within 35, once per second;
+  - commons run at 250 × a random 0.9–1.1, with the run cycle matched to that speed;
+  - turning at 250°/s; gravity 1000; a landing clip above 200 units/s; agents push apart under 30.
+- Tests: `infected_test` grows to 14 cases:
+  - hearing and the alert time follow the game's values (0.65 s at 300 units, 1.48 s at 740);
+  - the hunter claws with its gesture: the root twists up to 32° during the swing and returns
+    to 0.
+
+### Verified (task 14e, second build)
+- Host: all 17 test suites pass.
+- PS Vita 1000, c1m1_rooftop (`build/hwlog/log_task14e_2.txt`), version 0.16.1. User: "it looks a
+  LOT more accurate to the game now".
+  - 4 to 32 infected chased the player; 59.9 fps up to 20 of them.
+  - With 32 on screen: 37–41 fps in the worst frames, posing 17.8–19.7 ms. That is for task 14d.
+  - Known gap: when the player climbs onto something the nav mesh cannot reach without
+    climbing, every infected goes to Lost and stays there (31–32 of 32 in the log). Infected
+    climbing is not implemented yet.

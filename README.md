@@ -116,8 +116,8 @@ Controls (task 7 viewer):
 | D-pad up | Vsync on/off |
 | D-pad down | Texture filtering (trilinear / bilinear / nearest) |
 | Triangle | Full / compact overlay |
-| Square (walk mode) | Next character sequence (task 14b) |
-| R (walk mode) | Next character colour variant / model |
+| Square (walk mode) | Spawn 4 infected ahead (task 14c) |
+| R (walk mode) | Remove all infected |
 | START + SELECT | Exit |
 
 Vita3K keyboard defaults on this PC: Enter = START, Right Shift = SELECT, X/C/V = Cross/Circle/

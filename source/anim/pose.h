@@ -53,6 +53,10 @@ bool set_param(const vchrfmt::VanmView& lib, float* values, const char* name, fl
 // fps / (frames - 1), weighted as the grid blend weights them; single-frame cells add 0).
 float cycle_rate(const vchrfmt::VanmView& lib, int seq, const float* params);
 
+// The (up to) four blend-grid cells around the pose parameters and their weights
+// (Studio_SeqAnims); unused cells have weight 0.
+void grid_cells(const vchrfmt::VanmView& lib, int seq, const float* params, uint16_t anim[4], float weight[4]);
+
 // Blends sequence `seq` at `cycle` with `weight` (0..1) into `pose`, including its layers.
 // Start each frame from bind_pose(). Bones the library does not animate are left alone.
 void accumulate(const vchrfmt::VanmView& lib, int seq, float cycle, float weight, const float* params, const int16_t* map,

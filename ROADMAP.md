@@ -28,6 +28,7 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 - [ ] 14. Infected characters from the local install (brief 2026-12-02; audit in `docs/AUDIT_002_infected_characters.md`)
   - [x] 14a. Host conversion: skeleton, weights, animation decoding, materials, `.vchr`/`.vanm` (host tests and previews; not yet on the Vita)
   - [x] 14b. Vita GPU-skinned rendering of one character in a map, full sequence composition (verified on PS Vita 1000)
-  - [ ] 14c. Animation runtime: playback, cross-fades, activities, root motion, events, spawn/despawn
-  - [ ] 14d. Spawner benchmark on PS Vita 1000 at 333 MHz, with report
+  - [x] 14c. Animation runtime: playback, cross-fades, activities, root motion, events, spawn/despawn
+  - [ ] 14e. Clean-room infected AI (docs/SPEC_infected_behaviour.md): wander, notice, chase on the game's .nav meshes, attack animations, no damage
+  - [ ] 14d. Spawner benchmark on PS Vita 1000 at 333 MHz, with report (after 14e)
 - [ ] Later: overlays/decals (requested 2026-12-02, deferred behind task 14), larger regions

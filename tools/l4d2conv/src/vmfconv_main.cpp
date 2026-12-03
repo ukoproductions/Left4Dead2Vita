@@ -31,6 +31,7 @@
 #include <memory>
 #include "vmap_reader.h"
 #include "fog.h"
+#include "nav.h"
 #include "vmap_writer.h"
 #include "vmf.h"
 #include "vmt.h"
@@ -62,6 +63,7 @@ void usage() {
                  "  --no-collision            omit collision brushes\n"
                  "  --bsp PATH                compiled map for collision (default: found via the game dir)\n"
                  "  --no-bsp                  use VMF brushes for collision (contents guessed)\n"
+                 "  --no-nav                  skip the navigation mesh (<name>.vnav)\n"
                  "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n"
                  "  --no-fog                  omit distance fog and far clip (env_fog_controller)\n"
                  "  --no-lightmaps            brush surfaces from the VMF, unlit (default: compiled faces + lightmaps)\n"
@@ -102,6 +104,7 @@ int main(int argc, char** argv) {
     bool with_props = true;
     bool lightmaps = true;
     bool use_bsp = true;
+    bool use_nav = true;
     std::string bsp_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -135,6 +138,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-collision") vopt.collision = false;
         else if (a == "--bsp") bsp_path = next();
         else if (a == "--no-bsp") use_bsp = false;
+        else if (a == "--no-nav") use_nav = false;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 1; }
         else if (in.empty()) in = a;
@@ -391,6 +395,29 @@ int main(int argc, char** argv) {
     }
     const fs::path vmap_path = fs::path(out_dir) / "maps" / (name + ".vmap");
     if (!write_file(vmap_path, bytes, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+
+    // Task 14e: the map's navigation mesh, cropped to the region, as <name>.vnav.
+    if (use_nav && gfs_ok) {
+        std::string nav_path;
+        for (const auto& mi : gfs.mounts()) {
+            const fs::path p = fs::path(mi.dir) / "maps" / (base + ".nav");
+            std::error_code ec;
+            if (fs::is_regular_file(p, ec)) { nav_path = p.string(); break; }
+        }
+        nav::Mesh nm;
+        std::vector<uint8_t> vn;
+        nav::VnavStats ns;
+        std::string nerr;
+        if (nav_path.empty()) {
+            std::printf("navigation      none (no maps/%s.nav)\n", base.c_str());
+        } else if (!nav::load(nav_path, &nm, &nerr) || !nav::build_vnav(nm, bopt.bbox, 64.f, vn, &ns, &nerr)) {
+            std::printf("navigation      %s: %s (skipped)\n", nav_path.c_str(), nerr.c_str());
+        } else {
+            if (!write_file(fs::path(out_dir) / "maps" / (name + ".vnav"), vn, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+            std::printf("navigation      %s: %zu of %zu areas, %zu connections (%zu leave the region), %zu bytes\n", nav_path.c_str(),
+                        ns.areas_kept, ns.areas_in, ns.connections_kept, ns.connections_dropped, vn.size());
+        }
+    }
 
     size_t tex_written = 0, tex_bytes = 0;
     for (const auto& t : lib.textures) {

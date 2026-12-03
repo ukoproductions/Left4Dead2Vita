@@ -15,7 +15,7 @@
 //   D-pad DOWN      shading mode (textured / material / normals / chunks)
 //   START (tap)     texture filtering    SELECT (tap)    full / compact overlay
 //   START + SELECT  exit
-// Task 14b (walk mode): SQUARE next character sequence, R next colour variant / model.
+// Task 14c (walk mode): SQUARE spawns 4 infected ahead, R removes them all.
 #include <psp2/ctrl.h>
 #include <psp2/io/dirent.h>
 #include <psp2/kernel/processmgr.h>
@@ -28,7 +28,7 @@
 #include <psp2/io/stat.h>
 
 #include "bench.h"
-#include "character_demo.h"
+#include "infected_crowd.h"
 #include "../render/fog_math.h"
 #include "../platform/file.h"
 #include "../platform/input.h"
@@ -43,6 +43,8 @@
 #include "../render/texture_cache.h"
 #include "../render/world_renderer.h"
 #include "vmap_reader.h"
+#include "vnav_reader.h"
+#include "../game/navmesh.h"
 
 // Note: no _newlib_heap_size_user override. Reserving a 128 MB newlib heap made vglInit()
 // fail in Vita3K (vitaGL builds its RAM pool from the remaining user memory). Textures live
@@ -52,7 +54,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.14.3 (task 14b layers after base pose)";
+constexpr const char* kVersion = "0.16.1 (task 14e game tuning, gesture slot)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -99,11 +101,16 @@ struct LoadedMap {
     char status[96] = "no map";
     rcam::Camera spawn;
     render::TextureLoadStats tex;
+    // Task 14e: the region's navigation mesh (maps/<name>.vnav), if converted.
+    plat::FileData nav_file;
+    navm::NavMesh nav;
 };
 
 bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr, render::TextureCache& tc) {
     wr.unload();
     tc.unload();
+    m.nav.clear();
+    m.nav_file.release();
     m.file.release();
     m.ok = false;
     snprintf(m.name, sizeof m.name, "%s", name);
@@ -136,6 +143,22 @@ bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr, render:
     m.spawn.yaw_deg = h.spawn_yaw_deg;
     m.spawn.pitch_deg = 0;
     m.ok = true;
+    {
+        char np[160];
+        snprintf(np, sizeof np, "%s/maps/%s.vnav", kDataDir, name);
+        int ncode = 0;
+        vnavfmt::VnavView nv;
+        const char* nerr = nullptr;
+        if (!plat::read_file(np, &m.nav_file, &ncode)) {
+            LOGI("navigation: no %s (0x%08X); infected walk straight lines", np, static_cast<unsigned>(ncode));
+        } else if (!vnavfmt::parse_vnav(m.nav_file.data, m.nav_file.size, &nv, &nerr)) {
+            LOGI("navigation: %s invalid: %s", np, nerr);
+            m.nav_file.release();
+        } else {
+            m.nav.init(nv);
+            LOGI("navigation: %u areas, %u connections", nv.area_count(), nv.header->connections.count);
+        }
+    }
     snprintf(m.status, sizeof m.status, "%s: %u TRIS %u CHUNKS %u/%u TEX", name, h.indices.count / 3, h.chunks.count, m.tex.loaded,
              m.tex.requested);
     LOGI("map %s: %u bytes, read+validate %.2f ms, GPU upload %.2f ms, spawn (%.0f %.0f %.0f) yaw %.1f", name,
@@ -171,7 +194,7 @@ int main() {
     if (!sky.init()) LOGI("sky renderer unavailable (clear colour only)");
     LOGI("world shader compile %s in %.0f ms", shaders_ok ? "OK" : "FAILED", (plat::now_us() - t_sh) / 1000.0);
 
-    static demo::CharacterDemo chars;
+    static demo::InfectedCrowd chars;
     if (shaders_ok) {
         const uint64_t tc = plat::now_us();
         const size_t vram0 = vglMemFree(VGL_MEM_VRAM);
@@ -179,7 +202,7 @@ int main() {
         LOGI("characters %s in %.0f ms, VRAM %ld KB consumed", chars.active() ? "ready" : "unavailable", (plat::now_us() - tc) / 1000.0,
              static_cast<long>((static_cast<long long>(vram0) - static_cast<long long>(vglMemFree(VGL_MEM_VRAM))) / 1024));
     }
-    float pose_ms = 0, chars_ms = 0;
+    float chars_ms = 0;
     render::CharacterDrawStats cs;
 
     MapList maps;
@@ -202,7 +225,7 @@ int main() {
         cam = map.spawn;
         const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - mp.eye_height};
         move::spawn(player, feet, collision, mp);
-        if (chars.active()) chars.place(collision, player.pos, map.spawn.yaw_deg);
+        chars.clear();
         LOGI("spawn at (%.0f %.0f %.0f), on ground %d, stuck %d", player.pos[0], player.pos[1], player.pos[2], player.on_ground,
              player.stuck);
     };
@@ -291,9 +314,12 @@ int main() {
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
             LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks, %u draws, %u tris, "
-                 "%u binds, %u prog | chars %u tris pose %.2f draw %.2f | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
+                 "%u binds, %u prog | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f draw %.2f, "
+                 "events %u footsteps %u | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
-                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, cs.triangles, pose_ms, chars_ms, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
+                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, chars.stats().agents, chars.calm(), chars.stats().by_state[1],
+                 chars.chasing(), chars.stats().by_state[7], chars.stats().by_state[8], cs.triangles, chars.stats().behaviour_ms,
+                 chars.stats().pose_ms, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
                  cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
                  world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
         }
@@ -344,8 +370,14 @@ int main() {
             LOGI("shade -> %s%s", render::shade_mode_name(shade), shade == render::ShadeMode::Textured && !fog ? " (no fog)" : "");
         }
         if (in.pressed & SCE_CTRL_CIRCLE) respawn();
-        if (walk && (in.pressed & SCE_CTRL_SQUARE)) chars.next_sequence();
-        if (walk && (in.pressed & SCE_CTRL_RTRIGGER)) chars.next_variant_or_model();
+        if (walk && map.ok && (in.pressed & SCE_CTRL_SQUARE)) {
+            const int made = chars.spawn_group(collision, player.pos, cam.yaw_deg, 4);
+            LOGI("infected: spawned %d, %d total", made, chars.count());
+        }
+        if (walk && (in.pressed & SCE_CTRL_RTRIGGER)) {
+            chars.clear();
+            LOGI("infected: cleared");
+        }
         if (in.pressed & SCE_CTRL_TRIANGLE) {
             walk = !walk;
             if (walk) {  // drop in where the camera is
@@ -412,10 +444,10 @@ int main() {
         world.draw(vp, eye, shade, textures, &ds);
         world_ms = (plat::now_us() - tw) / 1000.f;
 
-        // Task 14b: the skinned character (posed on the CPU, skinned on the GPU).
+        // Task 14c: infected (behaviour and posing on the CPU, skinning on the GPU).
         cs = render::CharacterDrawStats();
         if (chars.active() && map.ok) {
-            pose_ms = chars.update(dt);
+            chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, mp.eye_height);
             const uint64_t tch = plat::now_us();
             const vmapfmt::Fog& wf = world.fog();
             float fogp[3];
@@ -439,9 +471,11 @@ int main() {
                                 walk ? (player.on_ground ? " GROUND" : " AIR") : "", walk && clips ? " CLIPS" : "", walk ? hs : 0.f);
             y += lh;
             {
-                char cdesc[160];
-                chars.describe(cdesc, sizeof cdesc);
-                render::debug_textf(8, y, s, rgba(255, 200, 160), "%s  POSE %.2f MS DRAW %.2f MS %u TRIS", cdesc, pose_ms, chars_ms, cs.triangles);
+                const demo::CrowdStats& st = chars.stats();
+                render::debug_textf(8, y, s, rgba(255, 200, 160),
+                                    "INFECTED %d (CALM %d WANDER %d CHASE %d ATTACK %d LOST %d)  AI %.2f POSE %.2f DRAW %.2f MS  NAV %u",
+                                    st.agents, chars.calm(), st.by_state[1], chars.chasing(), st.by_state[7], st.by_state[8], st.behaviour_ms,
+                                    st.pose_ms, chars_ms, map.nav.area_count());
                 y += lh;
             }
             if (full_overlay) {
@@ -458,7 +492,7 @@ int main() {
                 y += lh;
                 render::debug_text(8, kScreenH - 3 * lh - 4, s, rgba(255, 220, 120),
                                    "LSTICK MOVE  RSTICK LOOK  X JUMP  L CLIPS  TRIANGLE WALK/FLY  O SPAWN  R/L UP/DOWN  SQUARE FAST\n"
-                                   "WALK: SQUARE NEXT SEQUENCE  R NEXT VARIANT/MODEL\n"
+                                   "WALK: SQUARE SPAWN 4 INFECTED  R REMOVE ALL\n"
                                    "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
             }
             render::debug_end();

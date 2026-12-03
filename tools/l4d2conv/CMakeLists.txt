@@ -43,6 +43,7 @@ add_library(l4d2conv_core STATIC
   src/assets.cpp
   src/vmap_writer.cpp
   src/fog.cpp
+  src/nav.cpp
 )
 target_include_directories(l4d2conv_core PUBLIC src ${L4D2VITA_ROOT}/source/shared)
 target_compile_options(l4d2conv_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -150,6 +151,16 @@ if(L4D2CONV_TESTS)
   target_compile_definitions(chr_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME chr_test COMMAND chr_test)
   set_tests_properties(chr_test PROPERTIES TIMEOUT 300)
+
+  add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp
+    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
+    ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
+  target_include_directories(infected_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(infected_test PRIVATE l4d2conv_core)
+  target_compile_options(infected_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(infected_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME infected_test COMMAND infected_test)
+  set_tests_properties(infected_test PROPERTIES TIMEOUT 300)
 
   add_executable(bench_script_test ${TEST_DIR}/bench_script_test.cpp ${L4D2VITA_ROOT}/source/app/bench.cpp)
   target_include_directories(bench_script_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)

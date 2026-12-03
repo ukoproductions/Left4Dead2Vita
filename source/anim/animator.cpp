@@ -1,0 +1,202 @@
+#include "animator.h"
+
+#include <math.h>
+#include <string.h>
+
+namespace anim {
+
+bool Rig::init(const vchrfmt::VchrView& b, const vchrfmt::VanmView* const* libs, int count) {
+    body = &b;
+    lib_count = 0;
+    if (!b.header || b.header->bones.count > kMaxBones) return false;
+    for (int i = 0; i < count && lib_count < kMaxRigLibs; ++i) {
+        const vchrfmt::VanmView* l = libs[i];
+        if (!l || !l->header || l->bone_count() > kMaxBones || l->header->pose_params.count > kMaxPoseParams) continue;
+        if (bind(b, *l, map[lib_count]) == 0) continue;
+        lib[lib_count++] = l;
+    }
+    return lib_count > 0;
+}
+
+uint32_t next_random(uint32_t* s) {
+    uint32_t x = *s ? *s : 0x9e3779b9u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return *s = x;
+}
+
+int count_activity(const Rig& rig, const char* activity) {
+    int n = 0;
+    for (int l = 0; l < rig.lib_count; ++l) {
+        const vchrfmt::VanmView& v = *rig.lib[l];
+        for (uint32_t s = 0; s < v.header->sequences.count; ++s)
+            if (strcmp(v.str(v.sequences[s].activity), activity) == 0) ++n;
+    }
+    return n;
+}
+
+SeqRef select_weighted(const Rig& rig, const char* activity, uint32_t* rng) {
+    // Single pass reservoir choice, as SelectWeightedSequence: each candidate replaces the
+    // pick with probability |weight| / (running total).
+    SeqRef pick;
+    uint32_t total = 0;
+    for (int l = 0; l < rig.lib_count; ++l) {
+        const vchrfmt::VanmView& v = *rig.lib[l];
+        for (uint32_t s = 0; s < v.header->sequences.count; ++s) {
+            const vchrfmt::VanmSequence& q = v.sequences[s];
+            if (strcmp(v.str(q.activity), activity) != 0) continue;
+            const uint32_t w = static_cast<uint32_t>(q.activity_weight < 0 ? -q.activity_weight : q.activity_weight);
+            if (w == 0) continue;
+            total += w;
+            if (next_random(rng) % total < w) {
+                pick.lib = static_cast<int8_t>(l);
+                pick.seq = static_cast<int16_t>(s);
+            }
+        }
+    }
+    return pick;
+}
+
+SeqRef find_sequence(const Rig& rig, const char* label) {
+    for (int l = 0; l < rig.lib_count; ++l) {
+        const vchrfmt::VanmView& v = *rig.lib[l];
+        for (uint32_t s = 0; s < v.header->sequences.count; ++s)
+            if (strcmp(v.str(v.sequences[s].label), label) == 0) {
+                SeqRef r;
+                r.lib = static_cast<int8_t>(l);
+                r.seq = static_cast<int16_t>(s);
+                return r;
+            }
+    }
+    return SeqRef();
+}
+
+float ground_speed(const Rig& rig, SeqRef s, const float* params) {
+    if (!s.valid()) return 0;
+    const vchrfmt::VanmView& v = *rig.lib[s.lib];
+    uint16_t an[4];
+    float w[4];
+    grid_cells(v, s.seq, params, an, w);
+    // Each animation's movement pieces store the cumulative position at their end frame; the
+    // last one is the whole animation's displacement (Studio_SeqMovement over cycle 0..1).
+    float d[2] = {0, 0};
+    for (int i = 0; i < 4; ++i) {
+        if (w[i] <= 0) continue;
+        const vchrfmt::VanmAnim& a = v.anims[an[i]];
+        if (a.movement_count == 0) continue;
+        const vchrfmt::VanmMovement& m = v.movements[a.movement_first + a.movement_count - 1];
+        d[0] += w[i] * m.position[0];
+        d[1] += w[i] * m.position[1];
+    }
+    return sqrtf(d[0] * d[0] + d[1] * d[1]) * cycle_rate(v, s.seq, params);
+}
+
+void Animator::reset(const Rig* rig) {
+    rig_ = rig;
+    cur_ = prev_ = gest_ = Slot();
+    fade_t_ = fade_len_ = 0;
+    rate_ = 1.f;
+    for (int l = 0; l < kMaxRigLibs; ++l) {
+        for (uint32_t p = 0; p < kMaxPoseParams; ++p) params_[l][p] = 0;
+        if (rig && l < rig->lib_count) default_params(*rig->lib[l], params_[l]);
+    }
+}
+
+void Animator::set_param(const char* name, float value) {
+    if (!rig_) return;
+    for (int l = 0; l < rig_->lib_count; ++l) anim::set_param(*rig_->lib[l], params_[l], name, value);
+}
+
+void Animator::play(SeqRef s) {
+    if (!rig_ || !s.valid()) return;
+    const float fade_in = rig_->lib[s.lib]->sequences[s.seq].fade_in;
+    if (cur_.ref.valid() && fade_in > 0) {
+        prev_ = cur_;  // a change during a fade drops the older sequence
+        fade_t_ = 0;
+        fade_len_ = fade_in;
+    } else {
+        prev_ = Slot();
+        fade_t_ = fade_len_ = 0;
+    }
+    cur_.ref = s;
+    cur_.cycle = 0;
+}
+
+bool Animator::slot_looping(const Slot& s) const {
+    return s.ref.valid() && (rig_->lib[s.ref.lib]->sequences[s.ref.seq].flags & vchrfmt::VANMS_LOOPING);
+}
+
+bool Animator::looping() const { return slot_looping(cur_); }
+
+bool Animator::finished() const { return cur_.ref.valid() && !looping() && cur_.cycle >= 1.f; }
+
+void Animator::play_gesture(SeqRef s) {
+    if (!rig_ || !s.valid()) return;
+    gest_.ref = s;
+    gest_.cycle = 0;
+}
+
+void Animator::step(Slot& s, float dt) const {
+    if (!s.ref.valid()) return;
+    const vchrfmt::VanmView& v = *rig_->lib[s.ref.lib];
+    s.cycle += dt * cycle_rate(v, s.ref.seq, params_[s.ref.lib]);
+    if (v.sequences[s.ref.seq].flags & vchrfmt::VANMS_LOOPING) s.cycle -= floorf(s.cycle);
+    else if (s.cycle > 1.f) s.cycle = 1.f;
+}
+
+// Fires the slot's events crossed in (old, now].
+void Animator::fire(const Slot& s, float old, EventSink* sink) const {
+    if (!sink || !s.ref.valid()) return;
+    const vchrfmt::VanmView& v = *rig_->lib[s.ref.lib];
+    const vchrfmt::VanmSequence& q = v.sequences[s.ref.seq];
+    const bool loop = slot_looping(s);
+    const float now = s.cycle;
+    for (uint32_t i = 0; i < q.event_count; ++i) {
+        const vchrfmt::VanmEvent& e = v.events[q.event_first + i];
+        bool f;
+        if (loop && now < old) f = e.cycle >= old || e.cycle < now;   // wrapped
+        else if (!loop && now >= 1.f) f = e.cycle >= old && e.cycle <= 1.f && old < 1.f;  // reached the end
+        else f = e.cycle >= old && e.cycle < now;
+        if (f) sink->on_event(v.str(e.name), e.id, v.str(e.options));
+    }
+}
+
+void Animator::advance(float dt, EventSink* sink) {
+    if (!rig_ || !cur_.ref.valid()) return;
+    if (prev_.ref.valid()) {
+        step(prev_, dt * rate_);
+        fade_t_ += dt;
+        if (fade_t_ >= fade_len_) {
+            prev_ = Slot();
+            fade_t_ = fade_len_ = 0;
+        }
+    }
+    float old = cur_.cycle;
+    step(cur_, dt * rate_);
+    fire(cur_, old, sink);
+    if (gest_.ref.valid()) {
+        old = gest_.cycle;
+        step(gest_, dt);
+        fire(gest_, old, sink);
+        if (!slot_looping(gest_) && gest_.cycle >= 1.f) gest_ = Slot();
+    }
+}
+
+void Animator::pose(Pose* out) const {
+    if (!rig_) return;
+    const vchrfmt::VchrView& body = *rig_->body;
+    const uint32_t nb = body.header->bones.count;
+    bind_pose(body, out);
+    if (prev_.ref.valid())
+        accumulate(*rig_->lib[prev_.ref.lib], prev_.ref.seq, prev_.cycle, 1.f, params_[prev_.ref.lib], rig_->map[prev_.ref.lib], nb, out);
+    if (cur_.ref.valid())
+        accumulate(*rig_->lib[cur_.ref.lib], cur_.ref.seq, cur_.cycle, prev_.ref.valid() ? fade() : 1.f, params_[cur_.ref.lib],
+                   rig_->map[cur_.ref.lib], nb, out);
+    if (gest_.ref.valid())
+        accumulate(*rig_->lib[gest_.ref.lib], gest_.ref.seq, gest_.cycle, 1.f, params_[gest_.ref.lib], rig_->map[gest_.ref.lib], nb, out);
+}
+
+float Animator::ground_speed() const { return rig_ && cur_.ref.valid() ? anim::ground_speed(*rig_, cur_.ref, params_[cur_.ref.lib]) : 0.f; }
+
+}  // namespace anim

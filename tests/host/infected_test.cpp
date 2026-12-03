@@ -1,0 +1,702 @@
+// Task 14c: animation runtime (anim::Animator) on real infected data, and the viewer's
+// infected behaviour (game/infected) on synthetic collision worlds. Real-data cases are
+// skipped without the install.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "animator.h"
+#include "chr_writer.h"
+#include "collision.h"
+#include "infected.h"
+#include "mdl.h"
+#include "mesh.h"
+#include "nav.h"
+#include "navmesh.h"
+#include "studio.h"
+#include "test.h"
+#include "vchr_reader.h"
+#include "vmap_reader.h"
+#include "vmap_writer.h"
+#include "vmf.h"
+
+namespace {
+
+bool have_game() { return std::filesystem::exists(std::string(L4D2_GAME_DIR) + "/left4dead2/pak01_dir.vpk"); }
+
+gamefs::GameFS& gfs() {
+    static gamefs::GameFS f;
+    static bool mounted = [] {
+        std::string err;
+        return f.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err);
+    }();
+    (void)mounted;
+    return f;
+}
+
+// A model and its animation library through the runtime formats.
+struct Character {
+    std::vector<uint8_t> vb, ab;
+    vchrfmt::VchrView body;
+    vchrfmt::VanmView lib;
+    anim::Rig rig;
+    bool ok = false;
+};
+
+Character& load_character(const char* model, const char* library) {
+    static std::map<std::string, Character> cache;
+    Character& c = cache[model];
+    if (c.ok || !c.vb.empty()) return c;
+    mdl::Model m;
+    studio::Library L;
+    std::string err;
+    if (!mdl::load(gfs(), model, &m, &err) || !studio::load(gfs(), library, &L, &err)) return c;
+    chrw::CharacterInput in;
+    in.name = "body";
+    in.model = &m;
+    in.materials = {{"a", "ta", 0}};
+    in.mesh_material.assign(m.meshes.size(), 0);
+    if (!chrw::build_vchr(in, c.vb, &err) || !chrw::build_vanm(L, c.ab, &err)) return c;
+    const char* perr = nullptr;
+    if (!vchrfmt::parse_vchr(c.vb.data(), c.vb.size(), &c.body, &perr) || !vchrfmt::parse_vanm(c.ab.data(), c.ab.size(), &c.lib, &perr))
+        return c;
+    const vchrfmt::VanmView* libs[1] = {&c.lib};
+    c.ok = c.rig.init(c.body, libs, 1);
+    return c;
+}
+
+Character& commons() { return load_character("models/infected/common_male_tshirt_cargos.mdl", "models/infected/anim_common.mdl"); }
+Character& hunter() { return load_character("models/infected/hunter.mdl", "models/infected/anim_hunter.mdl"); }
+
+float pose_diff(const anim::Pose& a, const anim::Pose& b, uint32_t nb) {  // largest bone rotation difference, degrees
+    float most = 0;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float* p = a.rot + i * 4;
+        const float* q = b.rot + i * 4;
+        const float d = std::fabs(p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3]);
+        most = std::max(most, 2.f * std::acos(std::min(1.f, d)) * 57.29578f);
+    }
+    return most;
+}
+
+float pose_delta(const anim::Pose& a, const anim::Pose& b, uint32_t nb) {  // largest component difference
+    float most = 0;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float* p = a.rot + i * 4;
+        const float* q = b.rot + i * 4;
+        const float sg = p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3] < 0 ? -1.f : 1.f;
+        for (int k = 0; k < 4; ++k) most = std::max(most, std::fabs(p[k] - sg * q[k]));
+        for (int k = 0; k < 3; ++k) most = std::max(most, std::fabs(a.pos[i * 3 + k] - b.pos[i * 3 + k]));
+    }
+    return most;
+}
+
+struct Counter : anim::EventSink {
+    std::map<std::string, int> n;
+    int total = 0;
+    void on_event(const char* name, int32_t id, const char*) override {
+        ++total;
+        ++n[*name ? std::string(name) : std::to_string(id)];
+    }
+};
+
+// ---- synthetic worlds (same path as movement_test: VMF text -> .vmap -> coll::World) ----
+
+std::string box(int id, double x0, double y0, double z0, double x1, double y1, double z1) {
+    std::ostringstream o;
+    auto side = [&](int sid, double ax, double ay, double az, double bx, double by, double bz, double cx, double cy, double cz) {
+        o << "side { \"id\" \"" << sid << "\" \"plane\" \"(" << ax << " " << ay << " " << az << ") (" << bx << " " << by << " " << bz
+          << ") (" << cx << " " << cy << " " << cz << ")\" \"material\" \"dev/dev_measuregeneric01\""
+          << " \"uaxis\" \"[1 0 0 0] 0.25\" \"vaxis\" \"[0 -1 0 0] 0.25\" }\n";
+    };
+    o << "solid { \"id\" \"" << id << "\"\n";
+    side(id * 10 + 1, x0, y1, z1, x1, y1, z1, x1, y0, z1);
+    side(id * 10 + 2, x0, y0, z0, x1, y0, z0, x1, y1, z0);
+    side(id * 10 + 3, x0, y1, z1, x0, y0, z1, x0, y0, z0);
+    side(id * 10 + 4, x1, y1, z0, x1, y0, z0, x1, y0, z1);
+    side(id * 10 + 5, x1, y1, z1, x0, y1, z1, x0, y1, z0);
+    side(id * 10 + 6, x1, y0, z0, x0, y0, z0, x0, y0, z1);
+    o << "}\n";
+    return o.str();
+}
+
+struct TestWorld {
+    std::vector<uint32_t> buf;
+    vmapfmt::VmapView view;
+    coll::World world;
+};
+
+bool build_world(const std::string& vmf_text, TestWorld& tw) {
+    kv::Document doc = kv::parse(vmf_text);
+    vmf::Map map = vmf::load(doc);
+    mesh::BuildStats bs;
+    mesh::Mesh me = mesh::build(map, {}, bs);
+    mesh::compute_uvs(me, {});
+    vmapw::Input in;
+    in.mesh = &me;
+    in.map = &map;
+    std::vector<uint8_t> bytes;
+    vmapw::Stats st;
+    if (!vmapw::build_vmap(in, {}, bytes, &st, nullptr)) return false;
+    tw.buf.assign((bytes.size() + 3) / 4, 0);
+    std::memcpy(tw.buf.data(), bytes.data(), bytes.size());
+    const char* err = nullptr;
+    if (!vmapfmt::parse_vmap(tw.buf.data(), bytes.size(), &tw.view, &err)) return false;
+    tw.world.init(tw.view);
+    return true;
+}
+
+// A 1024x1024 floor (top z = 0) inside four 256-tall walls, a raised 64-unit block (a drop
+// from its top) at x 200..400, y -400..-200.
+TestWorld& pen() {
+    static TestWorld tw;
+    static bool built = [] {
+        std::string s = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+        s += box(2, -512, -512, -64, 512, 512, 0);
+        s += box(3, -544, -512, 0, -512, 512, 256);
+        s += box(4, 512, -512, 0, 544, 512, 256);
+        s += box(5, -512, -544, 0, 512, -512, 256);
+        s += box(6, -512, 512, 0, 512, 544, 256);
+        s += box(7, 200, -400, 0, 400, -200, 64);
+        s += "}\n";
+        return build_world(s, tw);
+    }();
+    (void)built;
+    return tw;
+}
+
+}  // namespace
+
+TEST(weighted_selection_follows_activity_weights) {
+    if (!have_game()) return;
+    Character& c = commons();
+    CHECK(c.ok);
+    if (!c.ok) return;
+    CHECK_EQ(anim::count_activity(c.rig, "ACT_TERROR_IDLE_NEUTRAL"), 16);
+    CHECK_EQ(anim::count_activity(c.rig, "ACT_NOT_THERE"), 0);
+    uint32_t rng = 12345;
+    CHECK(!anim::select_weighted(c.rig, "ACT_NOT_THERE", &rng).valid());
+    // Every idle gets picked; nothing outside the activity.
+    std::map<int, int> seen;
+    for (int i = 0; i < 4000; ++i) {
+        const anim::SeqRef s = anim::select_weighted(c.rig, "ACT_TERROR_IDLE_NEUTRAL", &rng);
+        CHECK(s.valid() && std::strcmp(c.lib.str(c.lib.sequences[s.seq].activity), "ACT_TERROR_IDLE_NEUTRAL") == 0);
+        ++seen[s.seq];
+    }
+    CHECK_EQ(int(seen.size()), 16);
+    // IDLE_ALERT: seven sequences of weight 1 and violent_alert01_Common_a of weight 2 -> 2/9.
+    int violent = 0;
+    const int n = 9000;
+    for (int i = 0; i < n; ++i) {
+        const anim::SeqRef s = anim::select_weighted(c.rig, "ACT_TERROR_IDLE_ALERT", &rng);
+        if (std::strcmp(c.lib.str(c.lib.sequences[s.seq].label), "violent_alert01_Common_a") == 0) ++violent;
+    }
+    const double share = double(violent) / n;
+    std::printf("    violent_alert01_Common_a picked %.3f of the time (expected 0.222)\n", share);
+    CHECK(std::fabs(share - 2.0 / 9.0) < 0.02);
+}
+
+TEST(ground_speed_comes_from_the_movement_data) {
+    if (!have_game()) return;
+    Character& c = commons();
+    Character& h = hunter();
+    CHECK(c.ok && h.ok);
+    if (!c.ok || !h.ok) return;
+    float params[anim::kMaxPoseParams];
+    anim::default_params(c.lib, params);
+    anim::set_param(c.lib, params, "move_x", 1.f);
+    const float walk = anim::ground_speed(c.rig, anim::find_sequence(c.rig, "Walk_Neutral_01"), params);
+    const float idle = anim::ground_speed(c.rig, anim::find_sequence(c.rig, "Idle_Neutral_01"), params);
+    const float run = anim::ground_speed(c.rig, anim::find_sequence(c.rig, "Run_01"), params);
+    float hp[anim::kMaxPoseParams];
+    anim::default_params(h.lib, hp);
+    anim::set_param(h.lib, hp, "move_x", 1.f);
+    const float hwalk = anim::ground_speed(h.rig, anim::find_sequence(h.rig, "Walk_Upper_Knife"), hp);
+    std::printf("    ground speed: common walk %.1f, idle %.1f, run %.1f; hunter walk %.1f units/s\n", walk, idle, run, hwalk);
+    CHECK(walk > 5.f && walk < 40.f);  // the shuffle
+    CHECK(idle < 1.f);
+    CHECK(run > 150.f && run < 300.f);
+    CHECK(hwalk > 40.f && hwalk < 150.f);
+}
+
+TEST(non_looping_sequences_finish_after_their_duration) {
+    if (!have_game()) return;
+    Character& c = commons();
+    if (!c.ok) return;
+    anim::Animator a;
+    a.reset(&c.rig);
+    const anim::SeqRef s = anim::find_sequence(c.rig, "Idle_Neutral_01");
+    CHECK(s.valid());
+    a.play(s);
+    CHECK(!a.looping());
+    const vchrfmt::VanmAnim& an = c.lib.anims[c.lib.grid(c.lib.sequences[s.seq])[0]];
+    const float duration = float(an.frames - 1) / an.fps;
+    const float dt = 1.f / 60.f;
+    float t = 0;
+    while (!a.finished() && t < 60.f) {
+        a.advance(dt, nullptr);
+        t += dt;
+    }
+    std::printf("    Idle_Neutral_01: %u frames at %.0f fps = %.3f s; finished after %.3f s\n", an.frames, an.fps, duration, t);
+    CHECK(std::fabs(t - duration) <= dt + 1e-4f);
+}
+
+TEST(cross_fade_starts_from_the_old_pose_and_ends_on_the_new) {
+    if (!have_game()) return;
+    Character& c = commons();
+    if (!c.ok) return;
+    const uint32_t nb = c.body.header->bones.count;
+    const anim::SeqRef from = anim::find_sequence(c.rig, "Idle_Alert_01a"), to = anim::find_sequence(c.rig, "Sitting01");
+    CHECK(from.valid() && to.valid());
+    anim::Animator a, ref;
+    a.reset(&c.rig);
+    ref.reset(&c.rig);
+    a.play(from);
+    a.advance(0.5f, nullptr);
+    static anim::Pose before, after, pure;
+    a.pose(&before);
+    a.play(to);
+    a.pose(&after);
+    const float jump = pose_delta(before, after, nb);
+    std::printf("    pose change at the switch: %.2g (no pop)\n", jump);
+    CHECK(jump < 1e-5f);
+    // Midway the pose is between the two; after the fade it is exactly the new sequence.
+    const float fade = c.lib.sequences[to.seq].fade_in;
+    CHECK(fade > 0.f);
+    ref.play(to);
+    a.advance(fade * 0.5f, nullptr);
+    ref.advance(fade * 0.5f, nullptr);
+    a.pose(&after);
+    ref.pose(&pure);
+    CHECK(pose_diff(after, pure, nb) > 1.f);
+    a.advance(fade * 0.5f + 0.01f, nullptr);
+    ref.advance(fade * 0.5f + 0.01f, nullptr);
+    a.pose(&after);
+    ref.pose(&pure);
+    CHECK(a.fade() >= 1.f);
+    CHECK(pose_delta(after, pure, nb) < 1e-5f);
+}
+
+TEST(events_fire_once_per_pass) {
+    if (!have_game()) return;
+    Character& c = commons();
+    if (!c.ok) return;
+    // A looping sequence with events: every event fires once per loop.
+    anim::SeqRef loop;
+    uint32_t loop_events = 0;
+    for (uint32_t s = 0; s < c.lib.header->sequences.count && !loop.valid(); ++s) {
+        const vchrfmt::VanmSequence& q = c.lib.sequences[s];
+        if ((q.flags & vchrfmt::VANMS_LOOPING) && q.event_count >= 2 && c.lib.anims[c.lib.grid(q)[0]].frames > 10) {
+            loop.lib = 0;
+            loop.seq = int16_t(s);
+            loop_events = q.event_count;
+        }
+    }
+    CHECK(loop.valid());
+    if (!loop.valid()) return;
+    anim::Animator a;
+    a.reset(&c.rig);
+    a.set_param("move_x", 1.f);
+    a.play(loop);
+    Counter n;
+    const float rate = anim::cycle_rate(c.lib, loop.seq, a.params(0));
+    const int loops = 7;
+    const float dt = 1.f / 60.f;
+    const int steps = int(std::ceil(loops / rate / dt));
+    for (int i = 0; i < steps; ++i) a.advance(dt, &n);
+    const float passes = steps * dt * rate;  // >= loops, less than loops + one frame
+    std::printf("    %s: %u events per loop, %d fired in %.3f loops\n", c.lib.str(c.lib.sequences[loop.seq].label), loop_events, n.total, passes);
+    CHECK(n.total >= int(loop_events) * loops && n.total <= int(loop_events) * (loops + 1));
+    // A one-shot fires each of its events exactly once, even when held at the end.
+    anim::SeqRef once;
+    for (uint32_t s = 0; s < c.lib.header->sequences.count && !once.valid(); ++s) {
+        const vchrfmt::VanmSequence& q = c.lib.sequences[s];
+        if (!(q.flags & vchrfmt::VANMS_LOOPING) && q.event_count >= 1 && std::strncmp(c.lib.str(q.activity), "ACT_TERROR_WALK_NEUTRAL", 23) == 0) {
+            once.lib = 0;
+            once.seq = int16_t(s);
+        }
+    }
+    CHECK(once.valid());
+    if (!once.valid()) return;
+    Counter m;
+    a.play(once);
+    for (int i = 0; i < 60 * 30; ++i) a.advance(dt, &m);
+    CHECK(a.finished());
+    CHECK_EQ(uint32_t(m.total), c.lib.sequences[once.seq].event_count);
+    std::printf("    %s: %d events, %s\n", c.lib.str(c.lib.sequences[once.seq].label), m.total, m.n.begin()->first.c_str());
+}
+
+TEST(spawn_spots_are_on_the_floor_with_room) {
+    TestWorld& w = pen();
+    infected::Tuning t;
+    const float feet[3] = {0, 0, 0};
+    float p[3];
+    CHECK(infected::find_spot(w.world, feet, 90.f, 300.f, t, p));
+    CHECK(std::fabs(p[0]) < 0.5f && std::fabs(p[1] - 300.f) < 0.5f && std::fabs(p[2]) < 0.1f);
+    // Toward the wall 512 away, asked for 900: stops short of it, still inside.
+    CHECK(infected::find_spot(w.world, feet, 0.f, 900.f, t, p));
+    CHECK(p[0] < 512.f - t.hull_radius && p[0] > 400.f);
+    // Toward the raised block (64 tall, above knee height): stops on the floor in front of it.
+    const float before_block[3] = {300, 0, 0};
+    CHECK(infected::find_spot(w.world, before_block, -90.f, 300.f, t, p));
+    CHECK(std::fabs(p[2]) < 0.1f && p[1] > -200.f + t.hull_radius && p[1] < -100.f);
+    // Too close to fit: no spot.
+    const float at_block[3] = {300, -150, 0};
+    CHECK(!infected::find_spot(w.world, at_block, -90.f, 300.f, t, p));
+}
+
+// A pen split by a wall at x -16..16 with a gap at y 300..512, and its navigation mesh: west
+// half, the gap, east half (built through nav::build_vnav, as the converter does).
+struct SplitPen {
+    TestWorld tw;
+    std::vector<uint8_t> vnav;  // 4-byte aligned copy below
+    std::vector<uint32_t> buf;
+    vnavfmt::VnavView view;
+    navm::NavMesh nav;
+    bool ok = false;
+};
+
+SplitPen& split_pen() {
+    static SplitPen p;
+    static bool built = [] {
+        std::string s = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+        s += box(2, -512, -512, -64, 512, 512, 0);
+        s += box(3, -544, -512, 0, -512, 512, 256);
+        s += box(4, 512, -512, 0, 544, 512, 256);
+        s += box(5, -512, -544, 0, 512, -512, 256);
+        s += box(6, -512, 512, 0, 512, 544, 256);
+        s += box(7, -16, -512, 0, 16, 300, 256);  // the wall
+        s += "}\n";
+        if (!build_world(s, p.tw)) return false;
+        nav::Mesh m;
+        m.version = 16;
+        m.sub_version = 14;
+        auto area = [&](uint32_t id, float x0, float y0, float x1, float y1) {
+            nav::Area a;
+            a.id = id;
+            a.x0 = x0, a.y0 = y0, a.x1 = x1, a.y1 = y1;
+            m.areas.push_back(a);
+        };
+        area(10, -512, -512, -16, 512);  // west
+        area(11, -16, 300, 16, 512);     // gap
+        area(12, 16, -512, 512, 512);    // east
+        m.areas[0].conn[vnavfmt::NAV_EAST] = {11};
+        m.areas[1].conn[vnavfmt::NAV_WEST] = {10};
+        m.areas[1].conn[vnavfmt::NAV_EAST] = {12};
+        m.areas[2].conn[vnavfmt::NAV_WEST] = {11};
+        std::string err;
+        if (!nav::build_vnav(m, std::nullopt, 0, p.vnav, nullptr, &err)) return false;
+        p.buf.assign((p.vnav.size() + 3) / 4, 0);
+        std::memcpy(p.buf.data(), p.vnav.data(), p.vnav.size());
+        const char* perr = nullptr;
+        if (!vnavfmt::parse_vnav(p.buf.data(), p.vnav.size(), &p.view, &perr)) return false;
+        p.nav.init(p.view);
+        return true;
+    }();
+    p.ok = built;
+    return p;
+}
+
+TEST(every_installed_nav_parses) {
+    if (!have_game()) return;
+    int files = 0, areas = 0;
+    for (const char* sub : {"/left4dead2/maps", "/update/maps"}) {
+        const std::string dir = std::string(L4D2_GAME_DIR) + sub;
+        if (!std::filesystem::is_directory(dir)) continue;
+        for (const auto& e : std::filesystem::directory_iterator(dir)) {
+            if (e.path().extension() != ".nav") continue;
+            nav::Mesh m;
+            std::string err;
+            const bool ok = nav::load(e.path().string(), &m, &err);
+            if (!ok) std::printf("    %s: %s\n", e.path().string().c_str(), err.c_str());
+            CHECK(ok);
+            ++files;
+            areas += int(m.areas.size());
+        }
+    }
+    std::printf("    %d .nav files, %d areas\n", files, areas);
+    CHECK(files >= 33);
+}
+
+TEST(region_nav_crops_and_finds_paths) {
+    if (!have_game()) return;
+    // c1m1_hotel cropped to the c1m1_rooftop region of tools/convert_test_maps.sh.
+    std::string path;
+    for (const char* sub : {"/update/maps/c1m1_hotel.nav", "/left4dead2/maps/c1m1_hotel.nav"})
+        if (path.empty() && std::filesystem::exists(std::string(L4D2_GAME_DIR) + sub)) path = std::string(L4D2_GAME_DIR) + sub;
+    nav::Mesh m;
+    std::string err;
+    CHECK(nav::load(path, &m, &err));
+    vmf::Bounds box;
+    box.lo = {0, 5000, 2780};
+    box.hi = {1300, 6400, 3050};
+    std::vector<uint8_t> bytes;
+    nav::VnavStats st;
+    CHECK(nav::build_vnav(m, box, 64.f, bytes, &st, &err));
+    std::vector<uint32_t> buf((bytes.size() + 3) / 4);
+    std::memcpy(buf.data(), bytes.data(), bytes.size());
+    vnavfmt::VnavView v;
+    const char* perr = nullptr;
+    CHECK(vnavfmt::parse_vnav(buf.data(), bytes.size(), &v, &perr));
+    if (!v.header) return;
+    navm::NavMesh nm;
+    nm.init(v);
+    // Each area's centre finds that area (or one overlapping it at the same height).
+    for (uint32_t i = 0; i < v.area_count(); ++i) {
+        const vnavfmt::VnavArea& a = v.areas[i];
+        const float c[3] = {0.5f * (a.x0 + a.x1), 0.5f * (a.y0 + a.y1), nm.height(int(i), 0.5f * (a.x0 + a.x1), 0.5f * (a.y0 + a.y1))};
+        const int f = nm.find_area(c);
+        CHECK(f >= 0);
+        if (f >= 0) CHECK(std::fabs(nm.height(f, c[0], c[1]) - c[2]) < 32.f);
+    }
+    // Paths between all pairs of areas reachable from area 0 end at the goal, every waypoint on
+    // a kept area.
+    int found = 0, pairs = 0;
+    for (uint32_t i = 0; i < v.area_count(); i += 3)
+        for (uint32_t j = 1; j < v.area_count(); j += 5) {
+            const vnavfmt::VnavArea& a = v.areas[i];
+            const vnavfmt::VnavArea& b = v.areas[j];
+            const float from[3] = {0.5f * (a.x0 + a.x1), 0.5f * (a.y0 + a.y1), nm.height(int(i), 0.5f * (a.x0 + a.x1), 0.5f * (a.y0 + a.y1))};
+            const float to[3] = {0.5f * (b.x0 + b.x1), 0.5f * (b.y0 + b.y1), nm.height(int(j), 0.5f * (b.x0 + b.x1), 0.5f * (b.y0 + b.y1))};
+            navm::Path p;
+            ++pairs;
+            if (!nm.find_path(from, to, 18.f, 13.f, &p)) continue;
+            ++found;
+            CHECK(p.count >= 1);
+            CHECK(p.pts[p.count - 1][0] == to[0] && p.pts[p.count - 1][1] == to[1]);
+            for (int k = 0; k < p.count; ++k) CHECK(nm.find_area(p.pts[k], 32.f) >= 0);
+        }
+    std::printf("    c1m1_rooftop: %zu of %zu areas, %zu connections; %d of %d sampled pairs connected\n", st.areas_kept, st.areas_in,
+                st.connections_kept, found, pairs);
+    CHECK(st.areas_kept > 20 && found > pairs / 2);
+}
+
+TEST(path_goes_through_the_gap) {
+    SplitPen& p = split_pen();
+    CHECK(p.ok);
+    if (!p.ok) return;
+    const float from[3] = {-300, -300, 0}, to[3] = {300, -300, 0};
+    navm::Path path;
+    CHECK(p.nav.find_path(from, to, 18.f, 13.f, &path));
+    CHECK_EQ(path.count, 3);  // two portals and the goal
+    // The portals are on the gap's edges (x = -16 and x = 16), inside y 300..512 less the hull.
+    CHECK(std::fabs(path.pts[0][0] + 16.f) < 1e-3f && path.pts[0][1] >= 313.f && path.pts[0][1] <= 499.f);
+    CHECK(std::fabs(path.pts[1][0] - 16.f) < 1e-3f && path.pts[1][1] >= 313.f && path.pts[1][1] <= 499.f);
+}
+
+TEST(infected_notice_react_chase_around_the_wall_and_attack) {
+    if (!have_game()) return;
+    SplitPen& p = split_pen();
+    if (!p.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    for (Character* c : {&commons(), &hunter()}) {
+        if (!c->ok) continue;
+        infected::Agent a;
+        const float start[3] = {-300, -300, 0};
+        CHECK(infected::spawn(&a, &c->rig, start, 0.f, 5, t));
+        CHECK(a.state == infected::State::Idle);
+        // Player across the wall, 120 units away in a straight line: noticed by proximity.
+        const float player[3] = {-180, -300, 0};
+        infected::Context ctx;
+        ctx.world = &p.tw.world;
+        ctx.nav = &p.nav;
+        ctx.player = player;
+        const float dt = 1.f / 30.f;
+        bool reacted = false, chased = false, attacked = false;
+        float t_attack = -1;
+        // Then the player moves to the far side of the wall.
+        const float far_side[3] = {300, -300, 0};
+        for (int i = 0; i < 30 * 30 && !attacked; ++i) {
+            if (i == 15) ctx.player = far_side;
+            infected::update(&a, dt, ctx, t);
+            reacted = reacted || a.state == infected::State::React;
+            chased = chased || a.state == infected::State::Chase;
+            if (a.state == infected::State::Attack && i > 15) {  // at the player's far-side position
+                attacked = true;
+                t_attack = i * dt;
+            }
+            CHECK(a.pos[2] > -0.1f && a.pos[2] < 0.1f);
+            // Never inside the wall.
+            CHECK(!(a.pos[0] > -16.f - t.hull_radius + 0.5f && a.pos[0] < 16.f + t.hull_radius - 0.5f && a.pos[1] < 300.f));
+        }
+        std::printf("    %s: reacted %d (%s), chased %d, attack after %.1f s at (%.0f %.0f), facing %.0f\n",
+                    c == &hunter() ? "hunter" : "common", reacted, c == &hunter() ? "no reaction clips" : "NEUTRAL_TO_ALERT", chased,
+                    t_attack, a.pos[0], a.pos[1], a.yaw_deg);
+        CHECK(c == &hunter() || reacted);
+        CHECK(chased && attacked);
+        CHECK(a.pos[0] > 16.f);  // went round to the east side
+        // Attacking keeps facing the player.
+        for (int i = 0; i < 30; ++i) infected::update(&a, dt, ctx, t);
+        CHECK(a.state == infected::State::Attack);
+        CHECK(std::fabs(std::remainder(std::atan2(far_side[1] - a.pos[1], far_side[0] - a.pos[0]) * 57.29578f - a.yaw_deg, 360.f)) < 10.f);
+    }
+}
+
+TEST(calm_infected_wander_on_the_mesh_when_alone) {
+    if (!have_game()) return;
+    SplitPen& p = split_pen();
+    if (!p.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Agent a;
+    const float start[3] = {-300, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::Context ctx;
+    ctx.world = &p.tw.world;
+    ctx.nav = &p.nav;
+    float walked = 0;
+    int wanders = 0;
+    infected::State last = a.state;
+    for (int i = 0; i < 30 * 180; ++i) {
+        const float x = a.pos[0], y = a.pos[1];
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        walked += std::hypot(a.pos[0] - x, a.pos[1] - y);
+        if (a.state == infected::State::Wander && last != infected::State::Wander) ++wanders;
+        last = a.state;
+        CHECK(std::fabs(a.pos[0]) < 512.f && std::fabs(a.pos[1]) < 512.f);
+    }
+    std::printf("    3 minutes alone: %d wanders, %.0f units walked, %u footsteps\n", wanders, walked, a.footsteps);
+    CHECK(wanders >= 4 && walked > 200.f && a.footsteps > 10);
+}
+
+TEST(sitting_infected_get_up_when_the_player_comes_close) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 1;
+    infected::Agent a;
+    const float start[3] = {0, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 7, t));
+    CHECK(a.state == infected::State::Sit || a.state == infected::State::Lie);
+    const infected::State was = a.state;
+    infected::Context ctx;
+    ctx.world = &w.world;
+    const float far_away[3] = {-450, 0, 0};  // behind and beyond reach: stays down
+    ctx.player = far_away;
+    for (int i = 0; i < 30 * 5; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    CHECK(a.state == was);
+    const float near[3] = {60, 60, 0};
+    ctx.player = near;
+    bool reacted = false;
+    for (int i = 0; i < 30 * 10; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        if (a.state == infected::State::React) {
+            reacted = true;
+            CHECK(std::strcmp(a.activity, was == infected::State::Sit ? "ACT_TERROR_SIT_TO_STAND_ALERT" : "ACT_TERROR_LIE_TO_STAND_ALERT") == 0);
+        }
+    }
+    CHECK(reacted);
+    CHECK(a.state == infected::State::Attack || a.state == infected::State::Chase);
+}
+
+// Runs a calm common facing +X at `start` with the player at `player` moving at `vel`, until it
+// reacts; returns the seconds spent in React before chasing (-1 if never noticed in `secs`).
+float alert_time(const float start[3], float yaw, const float player[3], const float vel[3], float secs, uint32_t seed) {
+    TestWorld& w = pen();
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    CHECK(infected::spawn(&a, &commons().rig, start, yaw, seed, t));
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    ctx.player_vel = vel;
+    const float dt = 1.f / 60.f;
+    float in_react = 0;
+    bool reacted = false;
+    for (int i = 0; i < int(secs / dt); ++i) {
+        infected::update(&a, dt, ctx, t);
+        if (a.state == infected::State::React) {
+            reacted = true;
+            in_react += dt;
+        } else if (reacted) {
+            CHECK(a.state == infected::State::Chase);
+            return in_react;
+        }
+    }
+    return reacted ? in_react : -1.f;
+}
+
+TEST(hearing_and_alert_time_follow_the_game_tuning) {
+    if (!have_game() || !commons().ok) return;
+    const float start[3] = {-450, 0, 0}, still[3] = {0, 0, 0};
+    // Behind the agent (it faces -X), standing still at 300: not seen, not heard.
+    const float behind[3] = {-150, 0, 0};
+    CHECK(alert_time(start, 180.f, behind, still, 5.f, 3) < 0);
+    // Moving sideways at 300: heard (z_hear_runner_near_range 500).
+    const float side[3] = {0, 220, 0};
+    const float near_t = alert_time(start, 180.f, behind, side, 5.f, 3);
+    // Moving sideways at 740: not heard; straight at the agent: heard (z_hear_runner_far_range).
+    const float far[3] = {290, 0, 0}, toward[3] = {-220, 0, 0};
+    CHECK(alert_time(start, 180.f, far, side, 5.f, 3) < 0);
+    const float far_t = alert_time(start, 180.f, far, toward, 8.f, 3);
+    std::printf("    alert time: %.2f s at 300 units, %.2f s at 740 units\n", near_t, far_t);
+    // z_acquire_*: 0.5 s within 200 rising to 5 s at 2500, +-25%: 300 -> 0.70 s, 740 -> 1.56 s.
+    CHECK(near_t > 0.70f * 0.75f - 0.05f && near_t < 0.70f * 1.25f + 0.05f);
+    CHECK(far_t > 1.56f * 0.75f - 0.05f && far_t < 1.56f * 1.25f + 0.05f);
+}
+
+TEST(hunter_claws_with_its_gesture_over_the_idle) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = hunter();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-200, 0, 0}, player[3] = {-170, 0, 0};  // 14 units from the player's hull
+    CHECK(infected::spawn(&a, &c.rig, start, 90.f, 9, t));
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    int gestures = 0;
+    for (int i = 0; i < 30 * 6; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        if (a.state == infected::State::Attack && a.anim.gesture_active()) ++gestures;
+    }
+    CHECK(a.state == infected::State::Attack);
+    CHECK(gestures > 30);
+    CHECK(std::fabs(std::remainder(a.yaw_deg, 360.f)) < 5.f);  // facing the player (+X)
+    // Over one whole claw, the root's twist about the vertical (its change of facing) against the
+    // same pose without the gesture: the swing turns the hips a little and back; it never holds
+    // the body sideways (the bug: the wrapper played full-body over the bind pose, about 90
+    // degrees off). Quaternions are x, y, z, w.
+    auto twist_deg = [](const float* q1, const float* q2) {
+        const float cx = -q2[0], cy = -q2[1], cz = -q2[2], cw = q2[3];
+        const float dz = q1[3] * cz + q1[2] * cw + q1[0] * cy - q1[1] * cx;
+        const float dw = q1[3] * cw - q1[0] * cx - q1[1] * cy - q1[2] * cz;
+        return std::fabs(std::remainder(2.f * std::atan2(dz, dw) * 57.29578f, 360.f));
+    };
+    anim::Animator an = a.anim;
+    an.play_gesture(an.gesture());
+    float most = 0, first = -1, last = 0, bones = 0;
+    for (int i = 0; an.gesture_active() && i < 300; ++i) {
+        anim::Pose with, without;
+        an.pose(&with);
+        anim::Animator bare = an;
+        bare.stop_gesture();
+        bare.pose(&without);
+        last = twist_deg(with.rot, without.rot);
+        if (first < 0) first = last;
+        most = std::fmax(most, last);
+        bones = std::fmax(bones, pose_diff(with, without, c.body.header->bones.count));
+        an.advance(1.f / 60.f, nullptr);
+    }
+    std::printf("    hunter claw: root twist %.1f at the start, %.1f at most, %.1f at the end; largest bone change %.0f degrees\n",
+                first, most, last, bones);
+    CHECK(first < 3.f && last < 3.f && most < 35.f);
+    CHECK(bones > 30.f);
+}
+
+TEST_MAIN()

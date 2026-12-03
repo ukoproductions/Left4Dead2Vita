@@ -365,6 +365,11 @@ bool set_param(const vchrfmt::VanmView& lib, float* values, const char* name, fl
     return false;
 }
 
+void grid_cells(const vchrfmt::VanmView& lib, int seq, const float* params, uint16_t anim[4], float weight[4]) {
+    float s0, s1;
+    cells(lib, lib.sequences[seq], params, anim, weight, &s0, &s1);
+}
+
 float cycle_rate(const vchrfmt::VanmView& lib, int seq, const float* params) {
     const vchrfmt::VanmSequence& s = lib.sequences[seq];
     uint16_t an[4];

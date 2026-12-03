@@ -5,7 +5,7 @@
 #   VITA_IP=192.168.x.y tools/deploy_vita.sh            # assets + VPK to ux0:data/l4d2vita, ux0:downloads
 #   VITA_IP=192.168.x.y tools/deploy_vita.sh --eboot    # assets + replace the installed eboot.bin
 #   VITA_IP=192.168.x.y tools/deploy_vita.sh --log      # fetch ux0:data/l4d2vita/log.txt
-#   VITA_IP=192.168.x.y tools/deploy_vita.sh --chars    # only characters/ + textures/models/infected/ (chrconv output) + eboot.bin
+#   VITA_IP=192.168.x.y tools/deploy_vita.sh --chars    # only characters/ + textures/models/infected/ (chrconv output) + maps/*.vnav + eboot.bin
 #
 # First install: copy the VPK (default mode), then install it in VitaShell from
 # ux0:downloads/l4d2vita.vpk. Later iterations can use --eboot, which overwrites
@@ -42,8 +42,8 @@ if [[ $MODE == chars ]]; then
     rel="${f#"$ASSETS"/}"
     curl -sS --fail --ftp-create-dirs -T "$f" "$FTP/ux0:/data/l4d2vita/${rel// /%20}"
     n=$((n + 1))
-  done < <(find "$ASSETS/characters" "$ASSETS/textures/models/infected" -type f -print0)
-  echo "uploaded $n character files -> ux0:data/l4d2vita/"
+  done < <(find "$ASSETS/characters" "$ASSETS/textures/models/infected" -type f -print0; find "$ASSETS/maps" -name '*.vnav' -print0)
+  echo "uploaded $n character and navigation files -> ux0:data/l4d2vita/"
   curl -sS --fail -T "$ROOT/build/vita/eboot.bin" "$FTP/ux0:/app/$TITLE/eboot.bin"
   echo "replaced ux0:app/$TITLE/eboot.bin"
   exit 0

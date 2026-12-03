@@ -1,0 +1,110 @@
+// Task 14c: sequence playback for one character instance. Platform-independent (no GL, no
+// file I/O, no allocation), host-tested in chr_test.
+//
+// What comes from the model data, interpreted as the engine does:
+//   - activity -> sequence: weighted random choice among the sequences tagged with the
+//     activity, weight |activity_weight| (SelectWeightedSequence)
+//   - playback rate: the blended grid's fps / (frames - 1) (Studio_CPS), looping or clamped
+//   - ground speed: the sequences' movement data, blended over the grid (Studio_SeqVelocity)
+//   - animation events at their cycle, fired once when playback crosses them
+//   - cross-fades: a new sequence fades in over its fade_in time over the previous pose
+// What is ours: which activity to play when (see source/game/infected.h), and that a
+// cross-fade keeps one previous sequence (a third change mid-fade drops the oldest).
+#pragma once
+
+#include <stdint.h>
+
+#include "pose.h"
+
+namespace anim {
+
+constexpr int kMaxRigLibs = 4;
+
+// A body bound to its animation libraries. Shared by every instance of a model.
+struct Rig {
+    const vchrfmt::VchrView* body = nullptr;
+    const vchrfmt::VanmView* lib[kMaxRigLibs] = {};
+    int16_t map[kMaxRigLibs][kMaxBones] = {};
+    int lib_count = 0;
+    // Binds `body` to `libs` by bone name; returns false if no library binds or a skeleton is
+    // larger than kMaxBones / a library has more than kMaxPoseParams pose parameters.
+    bool init(const vchrfmt::VchrView& body, const vchrfmt::VanmView* const* libs, int count);
+};
+
+struct SeqRef {
+    int8_t lib = -1;
+    int16_t seq = -1;
+    bool valid() const { return lib >= 0 && seq >= 0; }
+    bool operator==(const SeqRef& o) const { return lib == o.lib && seq == o.seq; }
+};
+
+// xorshift32; state must be non-zero.
+uint32_t next_random(uint32_t* state);
+
+// Number of sequences tagged with `activity` (exact name) across the rig's libraries.
+int count_activity(const Rig& rig, const char* activity);
+// Weighted random pick among them (invalid SeqRef if none).
+SeqRef select_weighted(const Rig& rig, const char* activity, uint32_t* rng);
+// Sequence by label (first library that has it).
+SeqRef find_sequence(const Rig& rig, const char* label);
+
+// Ground speed (units/s) of a sequence at the given pose parameters: the grid cells' total
+// planar movement over their duration, blended with the grid weights. 0 for in-place sequences.
+float ground_speed(const Rig& rig, SeqRef s, const float* params);
+
+// Receives events as they fire. `name` is the event name ("" for old numeric events, see id).
+struct EventSink {
+    virtual void on_event(const char* name, int32_t id, const char* options) = 0;
+    virtual ~EventSink() {}
+};
+
+class Animator {
+public:
+    void reset(const Rig* rig);
+    // Pose parameter by name on every library that has it (actual units).
+    void set_param(const char* name, float value);
+    const float* params(int lib) const { return params_[lib]; }
+
+    // Starts `s` at cycle 0, cross-fading from what is playing (no fade if nothing was).
+    void play(SeqRef s);
+    // Advances time; fires the current sequence's events crossed in (old, new] cycle.
+    void advance(float dt, EventSink* sink);
+    // Current sequence is not looping and has reached its end.
+    bool finished() const;
+    bool looping() const;
+    // The composed local pose (bind pose, previous sequence, current faded in on top).
+    void pose(Pose* out) const;
+
+    // Gesture slot (the engine's gesture layers): a sequence composed on top of the main one at
+    // full weight, with its own cycle, dropped when a non-looping one ends. Used for wrapper
+    // sequences whose own bone weights are all zero and whose motion is in their layers (e.g.
+    // ACT_TERROR_ATTACK: commons' Melee_Moving*, the hunter's Melee_0*).
+    void play_gesture(SeqRef s);
+    void stop_gesture() { gest_ = Slot(); }
+    // Playback-rate multiplier for the main sequence (the engine's m_flPlaybackRate), e.g. to
+    // match a run cycle to a movement speed. 1 by default; reset() restores it.
+    void set_rate(float r) { rate_ = r; }
+    float rate() const { return rate_; }
+    bool gesture_active() const { return gest_.ref.valid(); }
+    SeqRef gesture() const { return gest_.ref; }
+
+    SeqRef current() const { return cur_.ref; }
+    float cycle() const { return cur_.cycle; }
+    float fade() const { return fade_len_ > 0 ? fade_t_ / fade_len_ : 1.f; }  // 0..1 (1 = done)
+    float ground_speed() const;  // of the current sequence
+
+private:
+    struct Slot {
+        SeqRef ref;
+        float cycle = 0;
+    };
+    void step(Slot& s, float dt) const;
+    void fire(const Slot& s, float old, EventSink* sink) const;
+    bool slot_looping(const Slot& s) const;
+    const Rig* rig_ = nullptr;
+    Slot cur_, prev_, gest_;
+    float fade_t_ = 0, fade_len_ = 0, rate_ = 1.f;
+    float params_[kMaxRigLibs][kMaxPoseParams] = {};
+};
+
+}  // namespace anim

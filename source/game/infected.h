@@ -1,0 +1,120 @@
+// Task 14e: infected behaviour, implemented from the clean-room specification in
+// docs/SPEC_infected_behaviour.md: the game's data, the public SDK, and tuning facts read from
+// its server binary (no code copied). Platform-independent; host-tested.
+//
+// It decides which ACTIVITY to play and where to go; the sequences, their timing, ground
+// speed and events come from the model data (anim::Animator, task 14c), and paths from the
+// map's own navigation mesh (navm::NavMesh). Scope: wander, notice, chase, attack animations;
+// no damage.
+#pragma once
+
+#include <stdint.h>
+
+#include "animator.h"
+#include "collision.h"
+#include "navmesh.h"
+#include "vmap_format.h"
+
+namespace infected {
+
+enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, kCount };
+const char* state_name(State s);
+
+// Tuning. Values tagged [Bin] are the game's own defaults, read from its server binary as data
+// (docs/SPEC_infected_behaviour.md section 0); the rest are [Ours] (chosen to look right).
+struct Tuning {
+    // Perception while calm.
+    float vision_range = 500.f;        // [Bin] z_vision_range
+    float notice_near_range = 100.f;   // [Bin] z_notice_near_range: noticed regardless of facing
+    float sight_half_angle_deg = 70.f; // [Ours]
+    float hear_runner_near = 500.f;    // [Bin] z_hear_runner_near_range: a moving survivor is heard
+    float hear_runner_far = 750.f;     // [Bin] z_hear_runner_far_range: ...if coming straight at us
+    float hear_toward_dot = -0.9396f;  // [Bin] "straight at us": cos of about 20 degrees
+    float hear_min_speed = 2.f;        // [Bin] survivor speed that counts as moving
+    float attention_sitting = 0.35f;   // [Bin] z_attention_range_sitting_modifier
+    float attention_lying = 0.15f;     // [Bin] z_attention_range_lying_modifier
+    float perception_period = 0.25f;   // [Ours] seconds between checks (staggered per agent)
+    // Alert (time from noticing to attacking), by distance.
+    float acquire_near_range = 200.f, acquire_far_range = 2500.f;  // [Bin] z_acquire_*_range
+    float acquire_near_time = 0.5f, acquire_far_time = 5.f;        // [Bin] z_acquire_*_time
+    float acquire_variance = 0.25f;                                // [Bin] z_acquire_time_variance_factor
+    // Attack. Ranges are from the agent to the nearest point of the survivor's hull.
+    float attack_min_range = 10.f;      // [Bin] z_attack_min_range: start punching (survivor still)
+    float attack_max_range = 20.f;      // [Bin] z_attack_max_range: stop punching
+    float attack_on_the_run_range = 35.f;  // [Bin] z_attack_on_the_run_range: swipe while chasing
+    float attack_interval = 1.f;        // [Bin] z_attack_interval
+    float victim_still_speed = 50.f;    // [Bin] survivor slower than this can be punched
+    float player_hull_radius = 16.f, player_hull_height = 72.f;  // [SDK] player hull
+    // Movement.
+    float run_speed = 250.f;            // [Bin] z_speed, times a per-agent random 0.9..1.1
+    float yaw_rate = 250.f;             // [Bin] nb_yaw_rate, degrees/s
+    float gravity = 1000.f;             // [Bin] nb_gravity
+    float land_speed = 200.f;           // [Bin] z_falling_land_hard_speed: landing clip above
+    float step_height = 18.f;           // [SDK] StepHeight
+    float hull_radius = 13.f, hull_height = 64.f, eye_height = 62.f;  // [Ours]
+    float ambient_chance = 0.25f;       // [Ours] spawns that sit or lie, if the model can
+    float wander_radius = 600.f;        // [Ours]
+    float repath_period = 0.5f, give_up_after = 3.f, lost_for = 10.f;  // [Ours]
+    float waypoint_reached = 24.f;      // [Ours]
+    float separation = 30.f;            // [Bin] z_avoid_min_range: agents push apart closer than this
+};
+
+// What blocks infected: Source MASK_NPCSOLID without the runtime-only MONSTER bit.
+constexpr uint32_t kMaskNpcSolid = vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE | vmapfmt::CONTENTS_MONSTERCLIP |
+                                   vmapfmt::CONTENTS_WINDOW | vmapfmt::CONTENTS_GRATE;
+// What blocks sight.
+constexpr uint32_t kMaskSight = vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE;
+
+// The world as behaviour sees it. `nav` and `player` may be null (no navigation mesh: straight
+// lines; no player: nothing to notice).
+struct Context {
+    const coll::World* world = nullptr;
+    const navm::NavMesh* nav = nullptr;
+    const float* player = nullptr;  // feet
+    const float* player_vel = nullptr;  // units/s (null: standing still)
+    float player_eye_height = 64.f;
+};
+
+struct Agent : anim::EventSink {
+    const anim::Rig* rig = nullptr;
+    anim::Animator anim;
+    uint32_t rng = 1;
+    float pos[3] = {0, 0, 0};  // feet
+    float yaw_deg = 0;         // facing (model +X)
+    float vz = 0;              // vertical speed while falling
+    bool on_ground = true;
+    float fall_from = 0;       // height the current fall started at
+    State state = State::Idle;
+    State after_land = State::Idle;
+    State reacted_from = State::Idle;
+    float timer = 0;           // state timer (meaning per state)
+    float perceive_in = 0;     // seconds to the next perception check
+    float repath_in = 0;
+    float no_path_for = 0;
+    float attack_in = 0;       // seconds to the next swipe allowed
+    float speed_scale = 1.f;   // this agent's run-speed factor (0.9..1.1)
+    navm::Path path;
+    int path_next = 0;
+    const char* activity = "";
+    uint32_t events = 0, footsteps = 0;
+    int model = 0;             // owner's bookkeeping
+    uint32_t variant = 0;
+
+    void on_event(const char* name, int32_t id, const char* options) override;
+    void model_matrix(float m[12]) const;
+};
+
+// Starts an agent at `feet` facing `yaw_deg` (Idle, or Sit/Lie by ambient_chance).
+bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, uint32_t seed, const Tuning& t);
+
+// One behaviour, movement and animation step.
+void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
+
+// Pushes overlapping agents apart (no agent-agent collision otherwise), respecting walls.
+void separate(Agent* agents, int count, const coll::World& world, const Tuning& t);
+
+// A free spot on the ground about `distance` from `from` along `yaw_deg`, in line of sight at
+// knee height and with room for the hull. False if none.
+bool find_spot(const coll::World& world, const float from[3], float yaw_deg, float distance, const Tuning& t, float out[3]);
+
+}  // namespace infected
