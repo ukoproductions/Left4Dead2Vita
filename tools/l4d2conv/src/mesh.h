@@ -49,6 +49,9 @@ struct Face {
     // Visibility (task 16b-2): index into Mesh::cluster_sets, the BSP clusters this face is in;
     // -1 = unknown (always drawn).
     int32_t cluster_set = -1;
+    // Task 24: the BSP model of a separate brush entity this face belongs to (0 = the static
+    // world, including merged brush entities). Separate models become .vmap BrushModels.
+    int32_t brush_model = 0;
 };
 
 // One face's lightmap from the compiled map: (w x h) samples, tone-mapped to 8-bit RGBA and

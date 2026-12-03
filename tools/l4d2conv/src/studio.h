@@ -39,6 +39,14 @@ struct Attachment {
     float local[3][4] = {};     // bone space
 };
 
+// [SDK] mstudiobbox_t of hitbox set 0: a box in its bone's space, with the hit group the
+// damage rules read (1 head, 2 chest, 3 stomach, 4/5 left/right arm, 6/7 left/right leg).
+struct Hitbox {
+    int bone = -1;
+    int group = 0;
+    float mins[3] = {0, 0, 0}, maxs[3] = {0, 0, 0};
+};
+
 struct Movement {
     int end_frame = 0;
     uint32_t flags = 0;
@@ -93,6 +101,7 @@ struct Library {
     std::vector<Sequence> sequences;
     std::vector<PoseParam> pose_params;
     std::vector<Attachment> attachments;
+    std::vector<Hitbox> hitboxes;  // set 0
     std::vector<std::string> includes;  // $includemodel paths, in file order
     size_t ani_bytes = 0;               // .ani file size (0 if none)
 };

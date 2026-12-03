@@ -34,6 +34,7 @@ struct State {
     float vel[3] = {0, 0, 0};
     bool on_ground = false;
     float ground_normal[3] = {0, 0, 1};
+    int ground_model = -1;     // brush model stood on (task 24), -1 = static world or none
     bool stuck = false;        // could not leave a solid this frame
 };
 

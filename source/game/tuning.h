@@ -20,6 +20,25 @@ inline const char* difficulty_name(Difficulty d) {
     return "?";
 }
 
+// [Bin] the damage of a common infected's claw hit: 1 times the difficulty's factor (Easy 1,
+// Normal 2, Advanced 5, Expert 20), at least 1; on an incapacitated survivor
+// z_attack_incapacitated_damage (10) instead. The victim's own factors (from behind,
+// incapacitated) are applied by player::take_damage.
+inline float common_claw_damage(Difficulty d, bool victim_incapacitated) {
+    if (victim_incapacitated) return 10.f;
+    static const float k[4] = {1.f, 2.f, 5.f, 20.f};
+    return k[static_cast<int>(d)];
+}
+
+// [Bin] Damage a survivor's weapon does to a common infected away from the head: times
+// z_non_head_damage_factor_<difficulty> (easy 2, normal 1, hard 0.75, expert 0.5) times
+// z_non_head_damage_factor_multiplier (1). A head hit (hit group 1) sets the headshot flag,
+// which kills a common outright, and skips this factor.
+inline float non_head_damage_factor(Difficulty d) {
+    static const float k[4] = {2.f, 1.f, 0.75f, 0.5f};
+    return k[static_cast<int>(d)] * 1.f;
+}
+
 struct Survivor {
     float max_health = 100.f;              // [SDK] player default; [Pending] where L4D2 sets it
     int max_incapacitated_count = 2;       // [Bin] survivor_max_incapacitated_count

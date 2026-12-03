@@ -30,6 +30,13 @@ const char* const kSwipe = "ACT_TERROR_ATTACK";
 const char* const kLostStart[] = {"ACT_TERROR_UNABLE_TO_REACH_TARGET", nullptr};
 const char* const kLost[] = {"ACT_TERROR_IDLE_ALERT", "ACT_IDLE", nullptr};
 const char* const kLandHard[] = {"ACT_TERROR_JUMP_LANDING_HARD", "ACT_TERROR_JUMP_LANDING", nullptr};
+// Task 19 [Data]: anim_common's death and shove clips (the game mostly ragdolls; we play these).
+const char* const kDieStand[] = {"ACT_TERROR_DIE_FROM_STAND", "ACT_DIESIMPLE", nullptr};
+const char* const kDieRunning[] = {"ACT_TERROR_DIE_WHILE_RUNNING", "ACT_TERROR_DIE_FROM_STAND", "ACT_DIESIMPLE", nullptr};
+const char* const kShovedBack[] = {"ACT_TERROR_SHOVED_BACKWARD", nullptr};
+const char* const kShovedFwd[] = {"ACT_TERROR_SHOVED_FORWARD", "ACT_TERROR_SHOVED_BACKWARD", nullptr};
+const char* const kShovedLeft[] = {"ACT_TERROR_SHOVED_LEFTWARD", "ACT_TERROR_SHOVED_BACKWARD", nullptr};
+const char* const kShovedRight[] = {"ACT_TERROR_SHOVED_RIGHTWARD", "ACT_TERROR_SHOVED_BACKWARD", nullptr};
 
 // A full-body punch clip (commons), as opposed to the hunter's claw gesture over an idle.
 bool punching(const Agent* a) { return strcmp(a->activity, kAttack[0]) == 0 || strcmp(a->activity, kAttackLow[0]) == 0; }
@@ -139,7 +146,9 @@ void enter(Agent* a, State s, const Tuning& t) {
             if (!play_first(a, kLandHard)) return;  // no clip: just carry on
             break;
         case State::Climb:
-            return;  // only through start_climb
+        case State::Shoved:
+        case State::Dead:
+            return;  // only through start_climb / shove / damage
         case State::kCount:
             return;
     }
@@ -500,14 +509,118 @@ const char* state_name(State s) {
         case State::Lost: return "lost";
         case State::Land: return "land";
         case State::Climb: return "climb";
+        case State::Shoved: return "shoved";
+        case State::Dead: return "dead";
         case State::kCount: break;
     }
     return "?";
 }
 
+namespace {
+
+
+// The ray a + t*d (t in [0, tmax]) against the box [mn, mx]: entry t, or -1.
+float slab(const float a[3], const float d[3], const float mn[3], const float mx[3], float tmax) {
+    float t0 = 0, t1 = tmax;
+    for (int k = 0; k < 3; ++k) {
+        if (fabsf(d[k]) < 1e-9f) {
+            if (a[k] < mn[k] || a[k] > mx[k]) return -1;
+            continue;
+        }
+        float ta = (mn[k] - a[k]) / d[k], tb = (mx[k] - a[k]) / d[k];
+        if (ta > tb) {
+            const float x = ta;
+            ta = tb;
+            tb = x;
+        }
+        if (ta > t0) t0 = ta;
+        if (tb < t1) t1 = tb;
+        if (t0 > t1) return -1;
+    }
+    return t0;
+}
+
+// p into the space of a bone whose skinning matrix is S = W * P (W the bone's world transform,
+// P its pose_to_bone; both rigid): W^-1 p = P * S^-1 p, with S^-1 = [R^T | -R^T t].
+void to_bone(const float* S, const float* P, const float p[3], bool dir, float out[3]) {
+    float q[3] = {p[0], p[1], p[2]};
+    if (!dir)
+        for (int k = 0; k < 3; ++k) q[k] -= S[k * 4 + 3];
+    float r[3];
+    for (int c = 0; c < 3; ++c) r[c] = S[c] * q[0] + S[4 + c] * q[1] + S[8 + c] * q[2];
+    for (int k = 0; k < 3; ++k) out[k] = P[k * 4] * r[0] + P[k * 4 + 1] * r[1] + P[k * 4 + 2] * r[2] + (dir ? 0.f : P[k * 4 + 3]);
+}
+
+}  // namespace
+
+float ray_hitboxes(const vchrfmt::VchrView& v, const float* skin, const float a[3], const float d[3], float tmax, int* group) {
+    float best = -1;
+    for (uint32_t h = 0; h < v.header->hitboxes.count; ++h) {
+        const vchrfmt::VchrHitbox& hb = v.hitboxes[h];
+        const float* S = skin + hb.bone * 12;
+        const float* P = v.bones[hb.bone].pose_to_bone;
+        float la[3], ld[3];
+        to_bone(S, P, a, false, la);
+        to_bone(S, P, d, true, ld);
+        const float th = slab(la, ld, hb.mins, hb.maxs, best >= 0 ? best : tmax);
+        if (th >= 0 && (best < 0 || th < best)) {
+            best = th;
+            if (group) *group = hb.group;
+        }
+    }
+    return best;
+}
+
+bool alive(const Agent* a) { return a->state != State::Dead; }
+
+bool expired(const Agent* a, const Tuning& t) { return a->state == State::Dead && a->dead_for > t.corpse_time; }
+
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t) {
+    if (a->state == State::Dead) return false;
+    a->health -= amount;
+    if (!headshot && a->health > 0.f) {
+        // [Ours] a hurt calm agent turns on the shooter.
+        if (calm(a->state)) enter(a, State::Chase, t);
+        return false;
+    }
+    const bool running = a->state == State::Chase && a->anim.ground_speed() > 50.f;
+    a->anim.stop_gesture();
+    if (!play_first(a, running ? kDieRunning : kDieStand)) {
+        // No clip (e.g. the hunter): lie still in the current pose.
+    }
+    (void)from;
+    a->state = State::Dead;
+    a->dead_for = 0;
+    a->pending_hits = a->hits_on_player = 0;
+    clear_path(a);
+    return true;
+}
+
+void shove(Agent* a, const float from[3], const Tuning& t) {
+    (void)t;
+    if (a->state == State::Dead || a->state == State::Climb) return;
+    float dx = a->pos[0] - from[0], dy = a->pos[1] - from[1];
+    const float len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-3f) { dx = cosf(a->yaw_deg * kPi / 180.f); dy = sinf(a->yaw_deg * kPi / 180.f); }
+    else { dx /= len; dy /= len; }
+    a->shove_dir[0] = dx;
+    a->shove_dir[1] = dy;
+    // Push direction in the agent's frame: along its facing = shoved forward.
+    const float yr = a->yaw_deg * kPi / 180.f, fx = cosf(yr), fy = sinf(yr);
+    const float along = dx * fx + dy * fy, side = dx * -fy + dy * fx;  // side > 0: pushed to its left
+    const char* const* names = fabsf(along) >= fabsf(side) ? (along < 0 ? kShovedBack : kShovedFwd) : (side > 0 ? kShovedLeft : kShovedRight);
+    a->anim.stop_gesture();
+    if (!play_first(a, names)) return;  // no shove clips (the hunter): unaffected
+    a->state = State::Shoved;
+    a->timer = 0;
+    a->pending_hits = a->hits_on_player = 0;  // a swing in progress is cut off
+    clear_path(a);
+}
+
 void Agent::on_event(const char* name, int32_t, const char*) {
     ++events;
     if (strstr(name, "FOOTSTEP")) ++footsteps;
+    else if (strcmp(name, "AE_ATTACK_HIT") == 0 && pending_hits < 255) ++pending_hits;
 }
 
 void Agent::model_matrix(float m[12]) const {
@@ -526,6 +639,7 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
     a->vz = 0;
     a->on_ground = true;
     a->events = a->footsteps = 0;
+    a->pending_hits = a->hits_on_player = 0;
     a->speed_scale = 0.9f + 0.2f * frand(&a->rng);  // [Bin] z_speed * RandomFloat(0.9, 1.1)
     a->perceive_in = t.perception_period * frand(&a->rng);  // staggered
     clear_path(a);
@@ -543,6 +657,21 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
 
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     if (!a->rig || !ctx.world) return;
+    if (a->state == State::Dead || a->state == State::Shoved) {
+        // The clip plays out; a shove carries the body along the push at the clip's ground
+        // speed [Ours: the direction from the push, the speed from the clip].
+        const float gs = a->anim.ground_speed();
+        if (a->state == State::Shoved && gs > 0.f) move_flat(a, a->shove_dir[0] * gs * dt, a->shove_dir[1] * gs * dt, *ctx.world, t);
+        settle(a, dt, *ctx.world, t);
+        a->anim.advance(dt, nullptr);
+        a->pending_hits = 0;
+        if (a->state == State::Dead) {
+            if (a->anim.finished()) a->dead_for += dt;
+        } else if (a->anim.finished() || (a->timer += dt) >= t.shove_stun) {
+            enter(a, ctx.player ? State::Chase : State::Idle, t);  // [Ours] back after the player
+        }
+        return;
+    }
     a->victim_down = ctx.player && ctx.player_down;
     // Perception (calm agents only; once alerted they keep after the player).
     if (ctx.player && calm(a->state) && (a->perceive_in -= dt) <= 0) {
@@ -716,11 +845,22 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             break;
         case State::Land:
         case State::Climb:
+        case State::Shoved:
+        case State::Dead:
         case State::kCount:
             break;
     }
     if (a->state != State::Climb) settle(a, dt, *ctx.world, t);
     a->anim.advance(dt, a);
+    // [Bin] the attack animations' AE_ATTACK_HIT events are the claw hits (about one a second:
+    // Melee_01 has 21 over 20.9 s); each reaches a survivor within z_attack_max_range.
+    if (a->pending_hits) {
+        if (ctx.player && hull_range(a, ctx, t) <= t.attack_max_range) {
+            const int n = a->hits_on_player + a->pending_hits;
+            a->hits_on_player = static_cast<uint8_t>(n > 255 ? 255 : n);
+        }
+        a->pending_hits = 0;
+    }
     if (a->state == State::Climb) {
         if (climb_step(a, dt)) {
             memcpy(a->pos, a->climb_to, 12);
@@ -749,6 +889,8 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             case State::Sit: play_first(a, kSit); break;
             case State::Lie: play_first(a, kLie); break;
             case State::Climb:
+            case State::Shoved:
+            case State::Dead:
             case State::kCount: break;
         }
     }
@@ -760,6 +902,7 @@ void separate(Agent* agents, int n, const coll::World& w, const Tuning& t) {
             Agent& a = agents[i];
             Agent& b = agents[j];
             if (fabsf(a.pos[2] - b.pos[2]) > 48.f) continue;
+            if (a.state == State::Dead || b.state == State::Dead) continue;  // corpses do not block
             float dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1];
             float d = sqrtf(dx * dx + dy * dy);
             if (d >= t.separation) continue;

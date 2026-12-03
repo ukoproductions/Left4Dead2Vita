@@ -299,7 +299,8 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         infected::Agent& a = agents_[i];
         const float dx = a.pos[0] - player_feet[0], dy = a.pos[1] - player_feet[1];
         if (dx * dx + dy * dy > 3000.f * 3000.f ||                  // far behind: despawn
-            (!a.on_ground && a.fall_from - a.pos[2] > 2048.f)) {     // fell out of the world
+            (!a.on_ground && a.fall_from - a.pos[2] > 2048.f) ||     // fell out of the world
+            infected::expired(&a, tuning_)) {                        // corpse lain long enough [Ours]
             remove(i);
             continue;
         }
@@ -335,6 +336,93 @@ void InfectedCrowd::draw(const rmath::Mat4& vp, const float fog[3], const float 
     for (int i = 0; i < agent_count_; ++i)
         if (visible_[i]) renderer_.draw(models_[agents_[i].model], skin_[i], agents_[i].variant, stats);
     renderer_.end();
+}
+
+int InfectedCrowd::take_hits(float (*from)[3], int max) {
+    int n = 0;
+    for (int i = 0; i < agent_count_; ++i) {
+        infected::Agent& a = agents_[i];
+        for (; a.hits_on_player > 0; --a.hits_on_player)
+            if (n < max) {
+                memcpy(from[n], a.pos, 12);
+                ++n;
+            }
+    }
+    return n;
+}
+
+// [Ours] Survivors and common infected block each other (both are solid hulls in the game);
+// the engine sweeps the player's box against theirs. Here the player is pushed out of each
+// infected's upright cylinder after moving, which keeps them apart without sweeping.
+bool InfectedCrowd::push_out(float feet[3], float r, float height) const {
+    bool moved = false;
+    for (int i = 0; i < agent_count_; ++i) {
+        const infected::Agent& a = agents_[i];
+        if (!infected::alive(&a)) continue;  // corpses do not block
+        if (a.pos[2] > feet[2] + height || a.pos[2] + tuning_.hull_height < feet[2]) continue;
+        const float dx = feet[0] - a.pos[0], dy = feet[1] - a.pos[1], min = r + tuning_.hull_radius;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 >= min * min) continue;
+        const float d = sqrtf(d2);
+        const float nx = d > 1e-3f ? dx / d : 1.f, ny = d > 1e-3f ? dy / d : 0.f;
+        feet[0] = a.pos[0] + nx * min;
+        feet[1] = a.pos[1] + ny * min;
+        moved = true;
+    }
+    return moved;
+}
+
+int InfectedCrowd::trace(const float a[3], const float b[3], float* frac, int* group) const {
+    const float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    const float len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if (len2 <= 0) return -1;
+    int best = -1;
+    float best_t = 1.f;
+    for (int i = 0; i < agent_count_; ++i) {
+        const infected::Agent& ag = agents_[i];
+        if (!visible_[i] || !infected::alive(&ag)) continue;
+        // Broad phase: the same 60-unit sphere the posing uses.
+        const float c[3] = {ag.pos[0] - a[0], ag.pos[1] - a[1], ag.pos[2] + 36.f - a[2]};
+        float t = (c[0] * d[0] + c[1] * d[1] + c[2] * d[2]) / len2;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const float e[3] = {c[0] - d[0] * t, c[1] - d[1] * t, c[2] - d[2] * t};
+        if (e[0] * e[0] + e[1] * e[1] + e[2] * e[2] > 60.f * 60.f) continue;
+        int g = 0;
+        const float th = infected::ray_hitboxes(models_[ag.model].view, skin_[i], a, d, best_t, &g);
+        if (th >= 0 && th < best_t) {
+            best_t = th;
+            best = i;
+            if (group) *group = g;
+        }
+    }
+    if (frac) *frac = best_t;
+    return best;
+}
+
+bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[3]) {
+    if (i < 0 || i >= agent_count_) return false;
+    const bool died = infected::damage(&agents_[i], amount, headshot, from, tuning_);
+    if (died) ++kills_;
+    return died;
+}
+
+int InfectedCrowd::shove(const float eye[3], const float fwd[3], float range, float cone_cos) {
+    int n = 0;
+    for (int i = 0; i < agent_count_; ++i) {
+        infected::Agent& ag = agents_[i];
+        if (!infected::alive(&ag)) continue;
+        // [Ours] to the nearest point of the infected's body axis (feet to head).
+        float z = eye[2];
+        if (z < ag.pos[2]) z = ag.pos[2];
+        if (z > ag.pos[2] + tuning_.hull_height) z = ag.pos[2] + tuning_.hull_height;
+        const float v[3] = {ag.pos[0] - eye[0], ag.pos[1] - eye[1], z - eye[2]};
+        const float dist = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (dist > range + tuning_.hull_radius) continue;
+        if (dist > tuning_.hull_radius && (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]) / dist < cone_cos) continue;
+        infected::shove(&ag, eye, tuning_);
+        ++n;
+    }
+    return n;
 }
 
 }  // namespace demo

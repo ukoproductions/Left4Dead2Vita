@@ -37,7 +37,25 @@ public:
                 bool player_down = false, const rmath::Mat4* vp = nullptr);
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats);
     const CrowdStats& stats() const { return stats_; }
+    // Claw hits on the player since the last call: up to `max` attacker positions (feet).
+    int take_hits(float (*from)[3], int max);
+    // Pushes `feet` (a survivor hull of radius `r`) out of the infected's hulls, sideways.
+    // Returns true if it moved.
+    bool push_out(float feet[3], float r, float height) const;
     int count() const { return agent_count_; }
+
+    // Task 18/19: weapons. The first living infected whose hitboxes ([SDK] studiohdr hitbox
+    // set 0, posed with this frame's bones) the segment a->b crosses: its index, `frac` along
+    // the segment and the hit group ([SDK] 1 = head); -1 if none. Only infected posed this
+    // frame (in view) can be hit; the shots go forward from the eye, so those are the ones.
+    int trace(const float a[3], const float b[3], float* frac, int* group) const;
+    // Damages infected `i` (see infected::damage); true if it died.
+    bool damage(int i, float amount, bool headshot, const float from[3]);
+    // Shoves every living infected within `range` of `eye` and inside the cone of `fwd`
+    // (cosine `cone_cos`); returns how many.
+    int shove(const float eye[3], const float fwd[3], float range, float cone_cos);
+    const infected::Agent& agent(int i) const { return agents_[i]; }
+    int kills() const { return kills_; }
     // Idle, shamble, sit, lie / react, chase, landing, climbing.
     int calm() const { return stats_.by_state[0] + stats_.by_state[2] + stats_.by_state[3] + stats_.by_state[4]; }
     int chasing() const { return stats_.by_state[5] + stats_.by_state[6] + stats_.by_state[9] + stats_.by_state[10]; }
@@ -69,6 +87,7 @@ private:
     bool have_last_player_ = false;
     float player_vel_[3] = {0, 0, 0};
     CrowdStats stats_;
+    int kills_ = 0;
 };
 
 }  // namespace demo

@@ -59,6 +59,26 @@
 - Vita3K ignores `SCE_O_TRUNC`, so a shorter new `log.txt` leaves the tail of the previous one.
   Hardware truncates correctly.
 
+### Weapons and combat (0.29.0)
+- **Fire is not implemented.** c1m1's fires are particle systems (`.pcf`); there is no particle
+  system yet.
+- **Bullets stop at the first infected.** `weapon_pistol.txt` gives PenetrationNumLayers 2 and
+  PenetrationPower 30; how the game applies them to bodies is not yet read from the binaries.
+- **Only infected posed this frame can be shot** (those in view). Shots go forward from the eye,
+  so this matters only for an infected right at the edge of the view.
+- **Infected hitboxes need the reconverted `.vchr` files** (0.29.0 adds the hitbox section).
+  Older files load but have no hitboxes, so shots pass through.
+- **Spread shape, the 45-degree shove cone, the red bar under 25 health, temporary health in
+  white, and the health number in white** are [Ours]; the game's client code was not read for
+  them.
+- **The prop's `dmg.bullets` factor is not applied** (Glass.CSWindow2: 0.5). With health 1 it
+  makes no difference for the windows.
+- **No gun sounds, muzzle flash, shell casings, impact decals or blood**, and broken glass
+  vanishes without shards.
+- **No ammunition reserve or ammo display**: the pistol has unlimited reloads (as in the game),
+  but the HUD shows only health.
+- The `usetitlesafe` inset of the HUD panels is taken as zero on the Vita [Ours].
+
 ## Converter
 - Region selection uses the average of each brush's plane points, not its true geometric centre.
   Brushes that straddle the box edge can be included or excluded somewhat arbitrarily.
@@ -143,3 +163,24 @@
   skybox's own fog (`sky_camera`) is not drawn (no 3D skybox).
 - **Exposure is fixed per region,** not adaptive as in the game: rooms much darker or brighter
   than the region's average can look too dark or washed out.
+- **Map scripting is partial (task 24, 0.25.0):**
+  - `func_rotating` and `func_tracktrain` stay where they spawn (doors turn since 0.26.0).
+  - Movers, doors included, do not push or crush the player, and are not stopped by them.
+  - Sounds, particles, shakes, fades, lights, the director, game events and the orator
+    are accepted but not acted on; the log lists them with counts.
+  - There is no director yet: `logic_director_query` answers the low end of its range.
+- **Glows and the instructor (0.26.0):**
+  - The glow colour (0.7 0.7 1.0) is [Ours]. The game's `cl_glow_item_r/g/b` defaults can be
+    read in its console with `cvarlist cl_glow_item`.
+  - Instructor [Ours] choices: 0.5 s updates unless a lesson gives `update_interval`;
+    `entity_visible` is "within 1,000 units, 60° of view, not hidden by the world"; lesson
+    counts last the session only; weapon tests fail until there are weapons.
+  - Hint layout [Ours, after Alien Swarm's locator]: icons 0.04 of the screen width, 5 pixels
+    apart; fade 0.3 s (`locator_fade_time`'s default is not in the binary's strings). The font
+    is rasterised at 20 pixels (clientscheme's 18 scaled by 544/480) without hinting.
+  - The use key shows as "O" on the key cap: the game's console button glyphs (the
+    `InstructorButtons` / `GameUIButtons` fonts) are not in the PC install's scheme. No pulse
+    (`flags`) and no lerp of the player's own hints yet.
+  - Engine-lit props are matched to nearby baked props (see 0.27.0 in the changelog): the
+    engine-style light alone is about 2.3x darker than baked props indoors in c1m1, for a
+    reason not established.

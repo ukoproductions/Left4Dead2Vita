@@ -23,6 +23,7 @@ struct CharacterInput {
     std::vector<Material> materials;
     std::vector<int> mesh_material;  // per model mesh: index into materials
     std::vector<studio::Attachment> attachments;
+    std::vector<studio::Hitbox> hitboxes;
     std::vector<std::string> anim_libs;  // library names, e.g. "anim_common"
     uint32_t variant_count = 1;
 };

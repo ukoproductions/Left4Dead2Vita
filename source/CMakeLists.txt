@@ -38,6 +38,7 @@ add_executable(l4d2vita
   platform/input_common.cpp
   platform/file.cpp
   render/debug_draw.cpp
+  render/hud_draw.cpp
   render/world_renderer.cpp
   render/texture_cache.cpp
   render/sky_renderer.cpp
@@ -48,9 +49,14 @@ add_executable(l4d2vita
   game/navmesh.cpp
   app/bench.cpp
   app/infected_crowd.cpp
+  app/viewmodel.cpp
+  app/health_panel.cpp
   game/collision.cpp
   game/movement.cpp
   game/player.cpp
+  game/entities.cpp
+  game/weapon.cpp
+  game/instructor.cpp
 )
 target_include_directories(l4d2vita PRIVATE ${VITA_PREFIX}/include ${CMAKE_CURRENT_SOURCE_DIR}/shared ${CMAKE_CURRENT_SOURCE_DIR}/anim ${CMAKE_CURRENT_SOURCE_DIR}/game)
 target_link_directories(l4d2vita PRIVATE ${VITA_PREFIX}/lib)
@@ -60,6 +66,33 @@ target_link_libraries(l4d2vita
   vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
   SceSysmodule_stub SceIofilemgr_stub ScePower_stub stdc++ m c)
+
+# vita-elf-create appends about 3.3 KB of module data after the code segment and fails with
+# "segment 1 overlaps" when the data segment starts closer than that. The SDK's default linker
+# script starts data at the next 64 KB boundary after the code, so the gap depends on where the
+# code happens to end (0.25.0 left 2,208 bytes). Link with the SDK's own default script, taken
+# from the linker at configure time, plus an 8 KB gap before that alignment. [Ours]
+execute_process(COMMAND ${CMAKE_C_COMPILER} -Wl,-q -Wl,--verbose -x c /dev/null -nostdlib -o /dev/null
+                OUTPUT_VARIABLE _ld_verbose ERROR_QUIET)
+set(_sep "==================================================")
+string(FIND "${_ld_verbose}" "${_sep}" _a)
+string(FIND "${_ld_verbose}" "${_sep}" _b REVERSE)
+set(_align ". = DATA_SEGMENT_ALIGN (0x10000, 0x10000);")
+if(_a GREATER -1 AND _b GREATER _a)
+  string(LENGTH "${_sep}" _n)
+  math(EXPR _start "${_a} + ${_n}")
+  math(EXPR _len "${_b} - ${_start}")
+  string(SUBSTRING "${_ld_verbose}" ${_start} ${_len} _script)
+  string(FIND "${_script}" "${_align}" _has)
+endif()
+if(DEFINED _has AND _has GREATER -1)
+  string(REPLACE "${_align}" ". = . + 0x2000;\n  ${_align}" _script "${_script}")
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/l4d2vita.ld "${_script}")
+  target_link_options(l4d2vita PRIVATE -T${CMAKE_CURRENT_BINARY_DIR}/l4d2vita.ld)
+  set_property(TARGET l4d2vita APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/l4d2vita.ld)
+else()
+  message(WARNING "default linker script not found: linking without the data-segment gap")
+endif()
 
 vita_create_self(eboot.bin l4d2vita)
 vita_create_vpk(l4d2vita.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME})

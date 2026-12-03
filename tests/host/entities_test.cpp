@@ -1,0 +1,534 @@
+// Map scripting (task 24, source/game/entities.*): entity I/O on hand-written entity lumps,
+// and c1m1_hotel's real elevator sequence (button, relays, director query, case, template,
+// elevator, bottom doors) on the converted map when the game is installed.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "bsp.h"
+#include "bspmesh.h"
+#include "collision.h"
+#include "gamefs.h"
+#include "entities.h"
+#include "instructor.h"
+#include "mesh.h"
+#include "movement.h"
+#include "test.h"
+#include "vmap_reader.h"
+#include "vmap_writer.h"
+
+#ifndef L4D2_GAME_DIR
+#error "L4D2_GAME_DIR must be defined"
+#endif
+
+namespace {
+
+// A view holding only an entity lump (no brush models, no props).
+struct LumpOnly {
+    vmapfmt::VmapHeader h{};
+    vmapfmt::VmapView v;
+    std::string text;
+    explicit LumpOnly(const std::string& t) : text(t) {
+        v.header = &h;
+        v.entities = text.c_str();
+        v.entities_size = static_cast<uint32_t>(text.size() + 1);
+    }
+};
+
+constexpr char E = 0x1b;  // compiled lumps separate output fields with ESC
+
+std::string out(const char* name, const char* target, const char* input, const char* param, float delay, int times = -1) {
+    char b[256];
+    snprintf(b, sizeof b, "\"%s\" \"%s%c%s%c%s%c%g%c%d\"\n", name, target, E, input, E, param, E, delay, E, times);
+    return b;
+}
+
+void tick(ent::System& s, float seconds, float dt = 1.f / 60.f) {
+    ent::PlayerView pv;
+    ent::Effects fx;
+    for (float t = 0; t < seconds; t += dt) s.update(dt, pv, &fx);
+}
+
+}  // namespace
+
+TEST(logic_auto_relay_delays_and_counter_case) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"logic_auto\"\n\"spawnflags\" \"1\"\n" + out("OnMapSpawn", "relay_a", "Trigger", "", 0) + "}\n";
+    t += "{\n\"classname\" \"logic_relay\"\n\"targetname\" \"relay_a\"\n" + out("OnTrigger", "count", "Add", "2", 1.0f) +
+         out("OnTrigger", "count", "Add", "1", 0.5f) + "}\n";
+    t += "{\n\"classname\" \"math_counter\"\n\"targetname\" \"count\"\n\"min\" \"0\"\n\"max\" \"3\"\n" +
+         out("OnHitMax", "flag_*", "Kill", "", 0) + out("OutValue", "case_a", "InValue", "", 0) + "}\n";
+    t += "{\n\"classname\" \"logic_case\"\n\"targetname\" \"case_a\"\n\"Case01\" \"1\"\n" + out("OnCase01", "flag_one", "Kill", "", 0) + "}\n";
+    t += "{\n\"classname\" \"info_target\"\n\"targetname\" \"flag_one\"\n}\n";
+    t += "{\n\"classname\" \"info_target\"\n\"targetname\" \"flag_max\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    const int one = s.find("flag_one"), max = s.find("flag_max");
+    CHECK(one >= 0 && max >= 0);
+    tick(s, 0.5f);  // logic_auto fires at 0.2 s; Add 1 arrives at 0.7 s
+    CHECK(s.alive(one));
+    tick(s, 0.3f);  // 0.8 s: counter = 1 -> OutValue "1" -> case 1 -> flag_one killed
+    CHECK(!s.alive(one));
+    CHECK(s.alive(max));
+    tick(s, 0.5f);  // 1.3 s: Add 2 -> 3 = max -> OnHitMax kills flag_* (wildcard)
+    CHECK(!s.alive(max));
+    CHECK_EQ(s.stats().inputs_ignored, 0u);
+}
+
+TEST(templates_spawn_on_force_spawn_and_relay_refire_waits) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"point_template\"\n\"targetname\" \"tpl\"\n\"Template01\" \"spawned_later\"\n\"spawnflags\" \"2\"\n}\n";
+    t += "{\n\"classname\" \"info_target\"\n\"targetname\" \"spawned_later\"\n}\n";
+    t += "{\n\"classname\" \"logic_relay\"\n\"targetname\" \"r\"\n" + out("OnTrigger", "c", "Add", "1", 0) + out("OnTrigger", "c", "Add", "0", 2.0f) + "}\n";
+    t += "{\n\"classname\" \"math_counter\"\n\"targetname\" \"c\"\n" + out("OutValue", "k", "InValue", "", 0) + "}\n";
+    t += "{\n\"classname\" \"logic_case\"\n\"targetname\" \"k\"\n\"Case01\" \"1\"\n\"Case02\" \"2\"\n" + out("OnCase02", "two", "Kill", "", 0) + "}\n";
+    t += "{\n\"classname\" \"info_target\"\n\"targetname\" \"two\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    CHECK_EQ(s.find("spawned_later"), -1);  // waits for the template
+    s.post("tpl", "ForceSpawn", "", 0);
+    tick(s, 0.1f);
+    CHECK(s.find("spawned_later") >= 0);
+    // Without "allow fast retrigger" a relay ignores Trigger until its last output (2 s) is due.
+    s.post("r", "Trigger", "", 0);
+    s.post("r", "Trigger", "", 0.5f);
+    tick(s, 1.0f);
+    const int two = s.find("two");
+    CHECK(two >= 0 && s.alive(two));  // counter is 1, not 2
+    s.post("r", "Trigger", "", 1.5f);  // at 2.6 s: allowed again
+    tick(s, 2.0f);
+    CHECK(!s.alive(two));
+}
+
+TEST(add_output_fire_user_and_classname_targets) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"logic_relay\"\n\"targetname\" \"r\"\n}\n";
+    t += "{\n\"classname\" \"info_target\"\n\"targetname\" \"victim\"\n}\n";
+    t += "{\n\"classname\" \"info_landmark\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    s.post("r", "AddOutput", "OnUser1 victim:Kill::0.25:-1", 0);
+    s.post("r", "FireUser1", "", 0.1f);
+    tick(s, 0.2f);
+    CHECK(s.find("victim") >= 0);
+    tick(s, 0.3f);
+    CHECK_EQ(s.find("victim"), -1);
+    // A target that names no entity is tried as a classname (the landmark has no name).
+    const uint32_t before = s.stats().no_target;
+    s.post("info_landmark", "Kill", "", 0);
+    tick(s, 0.1f);
+    CHECK_EQ(s.stats().no_target, before);
+}
+
+// ---- c1m1_hotel's elevator, on the converted map ----------------------------------------
+namespace {
+bool have_game() { return std::filesystem::exists(std::string(L4D2_GAME_DIR) + "/left4dead2/maps/c1m1_hotel.bsp"); }
+
+struct Built {
+    std::vector<uint32_t> buf;
+    vmapfmt::VmapView view;
+    coll::World world;
+    vmapw::Stats st;
+};
+
+bool build_c1m1(const vmf::Bounds& box, Built& b) {
+    // As mapconv: through the game's file system, with the map's lump files applied ([SDK]
+    // maps/<name>_l_<n>.lmp; c1m1's carries the elevator's bottom-button outputs).
+    gamefs::GameFS fs;
+    std::string err;
+    if (!fs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err)) return false;
+    std::vector<uint8_t> raw;
+    if (!fs.read("maps/c1m1_hotel.bsp", raw)) return false;
+    std::vector<bsp::LumpFile> patches;
+    for (int n = 0; n < 128; ++n) {
+        std::vector<uint8_t> lb;
+        if (!fs.read("maps/c1m1_hotel_l_" + std::to_string(n) + ".lmp", lb)) continue;
+        bsp::LumpFile lf;
+        if (bsp::parse_lump_file(lb, &lf, &err)) patches.push_back(std::move(lf));
+    }
+    bsp::Map bm = bsp::load_memory(raw, "c1m1_hotel", &patches);
+    vmf::Map map = bsp::entity_map(bm);
+    mesh::Mesh me;
+    bspmesh::Options bo;
+    bo.bbox = box;
+    bspmesh::Stats bs;
+    bspmesh::add_faces(bm, bo, me, bs);
+    mesh::compute_uvs(me, {});
+    vmapw::Input in;
+    in.mesh = &me;
+    in.map = &map;
+    in.bsp = &bm;
+    in.bbox = box;
+    std::vector<uint8_t> bytes;
+    if (!vmapw::build_vmap(in, {}, bytes, &b.st, nullptr)) return false;
+    b.buf.assign((bytes.size() + 3) / 4, 0);
+    std::memcpy(b.buf.data(), bytes.data(), bytes.size());
+    const char* perr = nullptr;
+    if (!vmapfmt::parse_vmap(b.buf.data(), bytes.size(), &b.view, &perr)) {
+        std::printf("  parse: %s\n", perr);
+        return false;
+    }
+    b.world.init(b.view);
+    return true;
+}
+
+// The game's lessons and captions as copied by tools/convert_test_maps.sh (gamefile).
+bool load_instructor(instr::Instructor& ins) {
+    auto slurp = [](const std::string& p, std::vector<uint8_t>& out) {
+        FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) return false;
+        std::fseek(f, 0, SEEK_END);
+        out.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        const bool ok = std::fread(out.data(), 1, out.size(), f) == out.size();
+        std::fclose(f);
+        return ok;
+    };
+    std::vector<uint8_t> les, cap;
+    const std::string root = std::string(L4D2VITA_ROOT) + "/assets/converted/";
+    if (!slurp(root + "scripts/instructor_lessons.txt", les) || !slurp(root + "resource/left4dead2_english.txt", cap)) return false;
+    return ins.load(reinterpret_cast<const char*>(les.data()), les.size(), cap.data(), cap.size());
+}
+
+bool has_hint(const instr::Instructor& ins, const char* text) {
+    for (const instr::Hint& h : ins.hints())
+        if (h.caption.find(text) != std::string::npos) return true;
+    return false;
+}
+
+int model_of(const ent::System& s, const vmapfmt::VmapView& v, const char* name) {
+    const int e = s.find(name);
+    for (uint32_t m = 0; m < v.header->brush_models.count; ++m)
+        if (static_cast<int>(v.brush_models[m].entity) == e) return static_cast<int>(m);
+    return -1;
+}
+}  // namespace
+
+TEST(c1m1_elevator_runs_its_script_and_carries_the_player_down) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    vmf::Bounds box;
+    box.lo = {1800, 5400, 1000};
+    box.hi = {2600, 6200, 3100};
+    Built b;
+    CHECK(build_c1m1(box, b));
+    std::printf("  %zu brush models (%zu chunks, %zu brushes, %zu triggers), lump %zu bytes\n", b.st.brush_models, b.st.model_chunks,
+                b.st.model_brushes, b.st.triggers, b.st.entity_bytes);
+    ent::System s;
+    s.log = [](const char* line) { std::printf("  %s\n", line); };
+    CHECK(s.init(b.view, &b.world));
+    s.trace_io = std::getenv("ENT_TRACE") != nullptr;
+    instr::Instructor ins;
+    const bool have_ins = load_instructor(ins);
+    if (have_ins) ins.start(s);
+    else std::printf("  (no converted instructor files: hints not checked)\n");
+    bool saw_pry = false, saw_fight = false;
+    const int car = s.find("elevator_1"), button = s.find("elevator_button");
+    CHECK(car >= 0 && button >= 0);
+    CHECK_EQ(s.find("elevator_door_button1"), -1);  // in a template until the top button is pressed
+    CHECK(s.locked(button));
+    const int car_m = model_of(s, b.view, "elevator_1"), button_m = model_of(s, b.view, "elevator_button");
+    CHECK(car_m >= 0 && button_m >= 0);
+    float cmn[3], cmx[3], bmn[3], bmx[3];
+    b.world.model_bounds(static_cast<uint32_t>(car_m), cmn, cmx);
+    b.world.model_bounds(static_cast<uint32_t>(button_m), bmn, bmx);
+    std::printf("  car (%.0f %.0f %.0f)-(%.0f %.0f %.0f), button (%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n", cmn[0], cmn[1], cmn[2], cmx[0], cmx[1],
+                cmx[2], bmn[0], bmn[1], bmn[2], bmx[0], bmx[1], bmx[2]);
+
+    // The player stands in the car.
+    move::Params mp;
+    mp.mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
+    move::State ms;
+    const float feet[3] = {(cmn[0] + cmx[0]) * 0.5f, (cmn[1] + cmx[1]) * 0.5f, cmx[2] + 2.f};
+    move::spawn(ms, feet, b.world, mp);
+    std::printf("  spawned at (%.0f %.0f %.0f), on ground %d (model %d), stuck %d\n", ms.pos[0], ms.pos[1], ms.pos[2], ms.on_ground,
+                ms.ground_model, ms.stuck);
+    CHECK(ms.on_ground);
+    CHECK_EQ(ms.ground_model, car_m);
+
+    float t = 0;
+    const float dt = 1.f / 60.f;
+    bool pressed = false;
+    float z_min = ms.pos[2];
+    auto step = [&](bool use) {
+        ent::PlayerView pv;
+        pv.present = true;
+        std::memcpy(pv.feet, ms.pos, sizeof pv.feet);
+        std::memcpy(pv.mins, mp.hull_mins, sizeof pv.mins);
+        std::memcpy(pv.maxs, mp.hull_maxs, sizeof pv.maxs);
+        pv.eye[0] = ms.pos[0];
+        pv.eye[1] = ms.pos[1];
+        pv.eye[2] = ms.pos[2] + mp.eye_height;
+        // Look at the button's centre.
+        float d[3], len = 0;
+        for (int a = 0; a < 3; ++a) {
+            float mn[3], mx[3];
+            b.world.model_bounds(static_cast<uint32_t>(button_m), mn, mx);
+            d[a] = (mn[a] + mx[a]) * 0.5f - pv.eye[a];
+        }
+        len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        for (int a = 0; a < 3; ++a) pv.fwd[a] = d[a] / len;
+        pv.use = use;
+        pv.ground_model = ms.on_ground ? ms.ground_model : -1;
+        ent::Effects fx;
+        s.update(dt, pv, &fx);
+        if (have_ins) {
+            for (const ent::GameEvent& ev : s.events()) ins.event(ev, s);
+            instr::View iv;
+            iv.present = true;
+            std::memcpy(iv.eye, pv.eye, sizeof iv.eye);
+            std::memcpy(iv.fwd, pv.fwd, sizeof iv.fwd);
+            std::memcpy(iv.feet, pv.feet, sizeof iv.feet);
+            iv.use_target = fx.use_target;
+            ins.update(dt, iv, s);
+            saw_pry = saw_pry || has_hint(ins, "Pry open the doors");
+            saw_fight = saw_fight || has_hint(ins, "Be ready to fight");
+        }
+        s.events().clear();
+        for (int a = 0; a < 3; ++a) ms.pos[a] += fx.carry[a];
+        move::Input mi;
+        move::update(ms, mi, dt, b.world, mp);
+        t += dt;
+        if (ms.pos[2] < z_min) z_min = ms.pos[2];
+        return fx.used;
+    };
+    for (int i = 0; i < 60 * 6; ++i) step(false);  // the top doors open at 5 s
+    CHECK(!s.locked(button));                      // the "entire team" is in the car
+    const int panel = s.find("elevator_panel");
+    CHECK(panel >= 0 && s.glowing(panel));         // its trigger's OnStartTouch: StartGlowing
+    const int door = s.find("elevator_1_door1");
+    std::printf("  t %.1f: top door offset %.1f %.1f %.1f\n", t, s.offset(door)[0], s.offset(door)[1], s.offset(door)[2]);
+    // Step up to the panel (inside the car, about 50 units from the button) and use it.
+    const float near[3] = {bmn[0] - 25.f, bmx[1] + 35.f, ms.pos[2]};
+    move::spawn(ms, near, b.world, mp);
+    const int used = step(true);
+    pressed = used == button;
+    std::printf("  use -> entity %d (button %d)\n", used, button);
+    CHECK(pressed);
+    CHECK(!s.alive(button));  // the button kills itself
+    CHECK(!s.glowing(panel));
+    for (int i = 0; i < 60 * 3; ++i) step(false);
+    CHECK(s.find("elevator_door_button1") >= 0);  // spawned by the template
+    const float car_z0 = s.offset(car)[2];
+    for (int i = 0; i < 60 * 40; ++i) step(false);
+    const float car_z = s.offset(car)[2];
+    std::printf("  t %.1f: car offset z %.1f (was %.1f), player feet z %.1f (lowest %.1f), on ground %d model %d\n", t, car_z, car_z0, ms.pos[2],
+                z_min, ms.on_ground, ms.ground_model);
+    // stop1's marker is at z 1184 and the car floor started at 2464: down 1280.
+    CHECK(std::fabs(car_z - (1184.f - 2464.f)) < 1.f);
+    CHECK(std::fabs(ms.pos[2] - 1184.f) < 4.f);
+    CHECK(ms.on_ground);
+    // OnReachedBottom -> relay: unlocks the bottom button after 4 s and presses it after 60 s,
+    // which opens the bottom doors to 0.9 and disables elevator_clip. At 4 s the doors glow and
+    // the instructor explains them ("Pry open the doors...", alternating with "Be ready to
+    // fight the horde").
+    for (int i = 0; i < 60 * 10; ++i) step(false);
+    const int shadow = s.find("elevator_1_doors_shadow");
+    CHECK(shadow >= 0 && s.glowing(shadow));
+    if (have_ins) {
+        std::printf("  instructor: %zu lessons, %zu captions; pry hint %d, fight hint %d\n", ins.lesson_count(), ins.caption_count(),
+                    int(saw_pry), int(saw_fight));
+        CHECK(saw_pry);
+        CHECK(saw_fight);
+    }
+    for (int i = 0; i < 60 * 60; ++i) step(false);
+    CHECK(!s.glowing(shadow));
+    if (have_ins) CHECK(!has_hint(ins, "Pry open the doors"));  // its target was killed
+    CHECK_EQ(s.find("elevator_door_button1"), -1);  // pressed: it kills itself
+    // The bottom doors (*37, *38, not parented) open to 0.9 of 54 units.
+    float bottom_open = 0;
+    for (uint32_t m = 0; m < b.view.header->brush_models.count; ++m)
+        if (b.view.brush_models[m].bsp_model == 37) bottom_open = std::fabs(s.model_states()[m].xf.m[3]);
+    std::printf("  t %.1f: bottom door moved %.1f; %u inputs delivered, %u not acted on, %u without target\n", t, bottom_open,
+                s.stats().events_fired, s.stats().inputs_ignored, s.stats().no_target);
+    CHECK(std::fabs(bottom_open - 0.9f * 54.f) < 0.5f);
+    // And the player walks out of the doorway (the car's -y side) into the lobby.
+    const float centre[3] = {(cmn[0] + cmx[0]) * 0.5f, (cmn[1] + cmx[1]) * 0.5f, ms.pos[2] + 1.f};
+    move::spawn(ms, centre, b.world, mp);
+    for (int i = 0; i < 60; ++i) {  // one second (the test region ends at y 5400)
+        move::Input mi;
+        mi.forward = 1;
+        mi.yaw_deg = -90;
+        move::update(ms, mi, 1.f / 60.f, b.world, mp);
+    }
+    std::printf("  walked out to (%.0f %.0f %.0f)\n", ms.pos[0], ms.pos[1], ms.pos[2]);
+    CHECK(ms.pos[1] < cmn[1] - 40.f);
+    CHECK(std::fabs(ms.pos[2] - 1184.f) < 20.f);  // on the lobby floor
+    s.log_ignored();
+}
+
+// Task 24b: a real c1m1 prop_door_rotating, from the converted whole map (skipped without it).
+// Looking at it shows the game's "Open/close door" hint; use turns it away from the player
+// and its collision hull turns with it; use again closes it ([SDK] spawnflags 8192).
+TEST(c1m1_door_turns_on_use_with_its_hull_and_hint) {
+    const std::string path = std::string(L4D2VITA_ROOT) + "/assets/converted/maps/c1m1_hotel.vmap";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::printf("  SKIP: no converted c1m1_hotel.vmap\n"); return; }
+    std::fseek(f, 0, SEEK_END);
+    const size_t n = static_cast<size_t>(std::ftell(f));
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint32_t> buf((n + 3) / 4);
+    CHECK(std::fread(buf.data(), 1, n, f) == n);
+    std::fclose(f);
+    vmapfmt::VmapView v;
+    const char* perr = nullptr;
+    CHECK(vmapfmt::parse_vmap(buf.data(), n, &v, &perr));
+    coll::World world;
+    world.init(v);
+    ent::System s;
+    s.log = [](const char* line) { std::printf("  %s\n", line); };
+    CHECK(s.init(v, &world));
+    instr::Instructor ins;
+    const bool have_ins = load_instructor(ins);
+    if (have_ins) ins.start(s);
+    ins.log = [](const char* line) { std::printf("  %s\n", line); };
+    ins.verbose = std::getenv("INSTR_VERBOSE") != nullptr;
+    // A closed, unlocked door with a hull, standing on a floor.
+    int door = -1, door_m = -1, doors = 0, with_hull = 0;
+    for (uint32_t m = 0; m < v.header->brush_models.count; ++m) {
+        const int e = static_cast<int>(v.brush_models[m].entity);
+        if (!s.is_class(e, "prop_door_rotating")) continue;
+        ++with_hull;
+        if (door < 0 && !s.locked(e) && s.door_angle(e) == 0) { door = e; door_m = static_cast<int>(m); }
+    }
+    for (uint32_t e = 0; e < s.count(); ++e) doors += s.is_class(static_cast<int>(e), "prop_door_rotating");
+    std::printf("  %d prop_door_rotating, %d with a hull model; testing entity %d (model %d)\n", doors, with_hull, door, door_m);
+    CHECK(door >= 0);
+    if (door < 0) return;
+    float mn[3], mx[3];
+    world.model_bounds(static_cast<uint32_t>(door_m), mn, mx);
+    const float c[3] = {(mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, (mn[2] + mx[2]) * 0.5f};
+    const int thin = (mx[0] - mn[0]) < (mx[1] - mn[1]) ? 0 : 1;  // the door's normal axis
+    std::printf("  door bounds (%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n", mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]);
+    // Stand 50 units in front of it, eyes level with its middle, looking at it.
+    ent::PlayerView pv;
+    pv.present = true;
+    for (int a = 0; a < 3; ++a) pv.eye[a] = c[a];
+    pv.eye[thin] += 50.f;
+    for (int a = 0; a < 3; ++a) pv.feet[a] = pv.eye[a];
+    pv.feet[2] = mn[2];
+    pv.fwd[0] = pv.fwd[1] = pv.fwd[2] = 0;
+    pv.fwd[thin] = -1.f;
+    // A trace through the doorway at waist height, before and after.
+    auto blocked = [&]() {
+        const float zero[3] = {0, 0, 0};
+        float a[3] = {c[0], c[1], mn[2] + 40.f}, b[3] = {c[0], c[1], mn[2] + 40.f};
+        a[thin] += 30.f;
+        b[thin] -= 30.f;
+        coll::Trace t;
+        world.trace(a, b, zero, zero, vmapfmt::MASK_PLAYERSOLID, &t);
+        return t.fraction < 1.f && t.model == door_m;
+    };
+    CHECK(blocked());
+    const float dt = 1.f / 60.f;
+    auto tick = [&](bool use) {
+        pv.use = use;
+        ent::Effects fx;
+        s.update(dt, pv, &fx);
+        if (have_ins) {
+            for (const ent::GameEvent& ev : s.events()) ins.event(ev, s);
+            instr::View iv;
+            iv.present = true;
+            std::memcpy(iv.eye, pv.eye, sizeof iv.eye);
+            std::memcpy(iv.fwd, pv.fwd, sizeof iv.fwd);
+            iv.use_target = fx.use_target;
+            ins.update(dt, iv, s);
+        }
+        s.events().clear();
+        return fx;
+    };
+    ent::Effects fx;
+    for (int i = 0; i < 60; ++i) fx = tick(false);
+    CHECK_EQ(fx.use_target, door);
+    if (have_ins) {
+        std::printf("  hints while looking: %zu%s%s\n", ins.hints().size(), ins.hints().empty() ? "" : ", first: ",
+                    ins.hints().empty() ? "" : ins.hints()[0].caption.c_str());
+        CHECK(has_hint(ins, "Open/close door"));
+    }
+    fx = tick(true);
+    CHECK_EQ(fx.used, door);
+    for (int i = 0; i < 60 * 2; ++i) tick(false);
+    const float ang = s.door_angle(door);
+    float mn2[3], mx2[3];
+    world.model_bounds(static_cast<uint32_t>(door_m), mn2, mx2);
+    std::printf("  opened to %.0f degrees; bounds now (%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n", ang, mn2[0], mn2[1], mn2[2], mx2[0], mx2[1], mx2[2]);
+    CHECK(std::fabs(std::fabs(ang) - 90.f) < 0.5f);
+    CHECK(!blocked());
+    // It swung away from the player: its middle is now on the far side of the doorway.
+    const float mid = (mn2[thin] + mx2[thin]) * 0.5f;
+    CHECK(mid < c[thin] - 10.f);
+    if (have_ins) CHECK(!has_hint(ins, "Open/close door"));  // closed by player_use
+    // Use closes it again (spawnflags 8192); look at where its hull is now.
+    float mid3[3];
+    for (int a = 0; a < 3; ++a) mid3[a] = (mn2[a] + mx2[a]) * 0.5f - pv.eye[a];
+    const float l = std::sqrt(mid3[0] * mid3[0] + mid3[1] * mid3[1] + mid3[2] * mid3[2]);
+    for (int a = 0; a < 3; ++a) pv.fwd[a] = mid3[a] / l;
+    fx = tick(true);
+    CHECK_EQ(fx.used, door);
+    for (int i = 0; i < 60 * 2; ++i) tick(false);
+    std::printf("  used again: angle %.0f\n", s.door_angle(door));
+    CHECK(s.door_angle(door) == 0.f);
+    CHECK(blocked());
+}
+
+TEST_MAIN()
+
+// Task 19: c1m1's hotel windows (prop_physics hotel_window_glass, [Data] prop_data base
+// Glass.CSWindow2: health 1) break when shot, and the bullet's path is then clear.
+TEST(c1m1_window_glass_breaks_when_shot) {
+    const std::string path = std::string(L4D2VITA_ROOT) + "/assets/converted/maps/c1m1_hotel.vmap";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::printf("  SKIP: no converted c1m1_hotel.vmap\n"); return; }
+    std::fseek(f, 0, SEEK_END);
+    const size_t n = static_cast<size_t>(std::ftell(f));
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint32_t> buf((n + 3) / 4);
+    CHECK(std::fread(buf.data(), 1, n, f) == n);
+    std::fclose(f);
+    vmapfmt::VmapView v;
+    const char* perr = nullptr;
+    CHECK(vmapfmt::parse_vmap(buf.data(), n, &v, &perr));
+    coll::World world;
+    world.init(v);
+    ent::System s;
+    s.log = [](const char* line) { std::printf("  %s\n", line); };
+    CHECK(s.init(v, &world));
+    int with_health = 0, pick = -1;
+    for (uint32_t i = 0; i < v.header->prop_instances.count; ++i) {
+        const vmapfmt::PropInstance& pi = v.prop_instances[i];
+        if (!vmapfmt::prop_health(pi.flags) || pi.entity == vmapfmt::kNone) continue;
+        ++with_health;
+        if (pick < 0 && vmapfmt::prop_health(pi.flags) == 1) pick = static_cast<int>(i);
+    }
+    std::printf("  %d entity props with health; testing instance %d\n", with_health, pick);
+    CHECK(with_health >= 60);  // 71 hotel window panes, among others
+    CHECK(pick >= 0);
+    if (pick < 0) return;
+    const vmapfmt::PropInstance& pi = v.prop_instances[pick];
+    float c[3], ext[3];
+    int thin = 0;
+    for (int a = 0; a < 3; ++a) {
+        c[a] = (pi.bounds_min[a] + pi.bounds_max[a]) * 0.5f;
+        ext[a] = pi.bounds_max[a] - pi.bounds_min[a];
+        if (ext[a] < ext[thin]) thin = a;
+    }
+    float a0[3] = {c[0], c[1], c[2]}, b0[3] = {c[0], c[1], c[2]};
+    a0[thin] -= 40.f;
+    b0[thin] += 40.f;
+    float frac = 2.f;
+    const int e = s.trace_breakable(a0, b0, &frac);
+    std::printf("  pane %.0fx%.0fx%.0f: trace hits entity %d at %.2f\n", ext[0], ext[1], ext[2], e, frac);
+    CHECK(e == static_cast<int>(pi.entity));
+    CHECK(frac > 0.3f && frac < 0.7f);
+    CHECK(s.alive(e));
+    CHECK(s.damage(e, 36.f));  // one pistol bullet
+    CHECK(!s.alive(e));
+    CHECK(!s.damage(e, 36.f));  // already broken
+    CHECK(s.trace_breakable(a0, b0, &frac) != e);
+}

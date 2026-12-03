@@ -4,8 +4,11 @@
 // (alpha blend, depth write off), drawn after all opaque geometry.
 #pragma once
 
+#include <math.h>
+
 #include <stdint.h>
 
+#include "entities.h"
 #include "mat4.h"
 #include "texture_cache.h"
 #include "vmap_reader.h"
@@ -65,6 +68,14 @@ public:
     void draw(const rmath::Mat4& view_proj, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* stats);
 
     RenderTweaks& tweaks() { return tweaks_; }
+    // Task 24: the entities' brush model and prop states (offset from spawn, shown or not),
+    // read every draw; null = everything at its spawn position. They must stay valid.
+    void set_entity_states(const ent::ModelState* models, uint32_t model_count, const ent::PropState* props, uint32_t prop_count) {
+        mstate_ = models;
+        mstate_n_ = model_count;
+        pstate_ = props;
+        pstate_n_ = prop_count;
+    }
     // Far clip distance in use (the map's farz when far_clip is on), or `fallback`.
     float far_z(float fallback) const { return tweaks_.far_clip && fog_.far_z > 0 ? fog_.far_z : fallback; }
     const vmapfmt::Fog& fog() const { return fog_; }
@@ -74,6 +85,7 @@ private:
         float mn[3], mx[3];
         uint32_t first_vertex, first_draw, draw_count;
         vmapfmt::Chunk vis;  // first_cluster / cluster_count used (visibility)
+        int32_t model;       // brush model (task 24), -1 = static world
         unsigned vbo;  // this chunk's vertices (see load() for why not one shared VBO)
     };
     struct DrawInfo {
@@ -98,13 +110,52 @@ private:
            kProgramCount };
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
-    void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s);
+    void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s);
+    // The placement of chunk c's brush model, or null when it is at its spawn position.
+    const ent::Xf* chunk_xf(uint32_t c) const {
+        const int32_t m = chunks_[c].model;
+        if (m < 0 || !mstate_ || static_cast<uint32_t>(m) >= mstate_n_) return nullptr;
+        const ent::Xf& x = mstate_[m].xf;
+        return x.identity() ? nullptr : &x;
+    }
+    // Column-major 4x4 of a placement, and the world box of a moved box.
+    static rmath::Mat4 xf_matrix(const ent::Xf& x) {
+        rmath::Mat4 t = rmath::identity();
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) t.m[c * 4 + r] = x.m[r * 4 + c];
+            t.m[12 + r] = x.m[r * 4 + 3];
+        }
+        return t;
+    }
+    static void xf_box(const ent::Xf* x, const float mn[3], const float mx[3], float omn[3], float omx[3]) {
+        if (!x) {
+            for (int a = 0; a < 3; ++a) { omn[a] = mn[a]; omx[a] = mx[a]; }
+            return;
+        }
+        float c[3], h[3], wc[3];
+        for (int a = 0; a < 3; ++a) { c[a] = (mn[a] + mx[a]) * 0.5f; h[a] = (mx[a] - mn[a]) * 0.5f; }
+        x->apply(c, wc);
+        for (int r = 0; r < 3; ++r) {
+            const float e = fabsf(x->m[r * 4]) * h[0] + fabsf(x->m[r * 4 + 1]) * h[1] + fabsf(x->m[r * 4 + 2]) * h[2];
+            omn[r] = wc[r] - e;
+            omx[r] = wc[r] + e;
+        }
+    }
+    // Outline glow (StartGlowing) round entity props, seen through walls. [Data] c1m1 lights
+    // the elevator panel and the bottom doors this way.
+    void draw_glows(const rmath::Mat4& vp, DrawStats& s);
     void draw_props(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s);
 
+    Program glow_;                    // flat colour, position only
     Program prog_[2][kProgramCount];  // [0] without fog, [1] with fog (task 13a)
     int set_ = 0;                     // program set used this frame
     bool have_fog_ = false;
     RenderTweaks tweaks_;
+    const ent::ModelState* mstate_ = nullptr;
+    uint32_t mstate_n_ = 0;
+    const ent::PropState* pstate_ = nullptr;
+    uint32_t pstate_n_ = 0;
+    int mvp_state_[kProgramCount] = {};  // per program: which uMVP it holds (-1 = view-projection, else chunk)
     uint32_t* visible_ = nullptr;  // visible chunk indices this frame (sorted if front_to_back)
     float* visible_dist_ = nullptr;
     uint32_t visible_count_ = 0;

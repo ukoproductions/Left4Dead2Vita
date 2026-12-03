@@ -415,6 +415,27 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& an
             for (int c = 0; c < 4; ++c) a.local[r][c] = h.f32(o + 12 + static_cast<size_t>(r * 4 + c) * 4);
         out->attachments.push_back(a);
     }
+    // Hitboxes (set 0) [SDK]: studiohdr numhitboxsets 172, hitboxsetindex 176; a set is
+    // {name, count, index} (12 bytes, index relative to the set); a box is 68 bytes.
+    {
+        const int nsets = h.i32(172);
+        if (nsets > 0 && nsets < 64) {
+            const size_t so = static_cast<size_t>(h.i32(176));
+            const int nbox = h.i32(so + 4);
+            if (nbox > 0 && nbox < 1024)
+                for (int i = 0; i < nbox; ++i) {
+                    const size_t o = so + static_cast<size_t>(h.i32(so + 8)) + static_cast<size_t>(i) * 68;
+                    Hitbox b;
+                    b.bone = h.i32(o);
+                    b.group = h.i32(o + 4);
+                    for (int k = 0; k < 3; ++k) {
+                        b.mins[k] = h.f32(o + 8 + static_cast<size_t>(k) * 4);
+                        b.maxs[k] = h.f32(o + 20 + static_cast<size_t>(k) * 4);
+                    }
+                    out->hitboxes.push_back(b);
+                }
+        }
+    }
     if (!h.ok) return fail("header tables out of range");
 
     // Animation blocks (offsets into the .ani).

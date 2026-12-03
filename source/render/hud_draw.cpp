@@ -1,0 +1,239 @@
+#include "hud_draw.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <vitaGL.h>
+
+#include "kv_text.h"
+#include "texture_cache.h"
+#include "../platform/file.h"
+#include "../platform/log.h"
+
+namespace render {
+
+namespace {
+
+struct V {
+    float x, y;
+    float u, v;
+    uint8_t c[4];
+};
+struct Batch {
+    unsigned tex;
+    int first, count;
+};
+constexpr int kMaxVerts = 6 * 2000;
+V g_v[kMaxVerts];
+int g_n = 0;
+Batch g_b[256];
+int g_nb = 0;
+
+uint32_t next_cp(const char*& p) {
+    const unsigned char c = static_cast<unsigned char>(*p++);
+    if (c < 0x80) return c;
+    int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+    uint32_t cp = c & (0x3F >> extra);
+    for (; extra > 0 && (*p & 0xC0) == 0x80; --extra) cp = (cp << 6) | (static_cast<unsigned char>(*p++) & 0x3F);
+    return cp;
+}
+
+}  // namespace
+
+const vfnt::Glyph* HudFont::find(uint32_t cp) const {
+    for (const vfnt::Glyph& g : glyphs)
+        if (g.codepoint == cp) return &g;
+    return nullptr;
+}
+
+float HudFont::width(const char* s) const {
+    float w = 0;
+    while (*s) {
+        const vfnt::Glyph* g = find(next_cp(s));
+        if (g) w += g->advance;
+    }
+    return w;
+}
+
+bool hud_load_font(const char* data_dir, const char* name, HudFont* out) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/fonts/%s.vfnt", data_dir, name);
+    plat::FileData f;
+    if (!plat::read_file(path, &f)) {
+        LOGI("hud: no %s (run hudconv)", path);
+        return false;
+    }
+    bool ok = f.size >= sizeof(vfnt::Header);
+    if (ok) memcpy(&out->h, f.data, sizeof out->h);
+    ok = ok && out->h.magic == vfnt::kMagic && out->h.version == vfnt::kVersion &&
+         f.size >= sizeof(vfnt::Header) + out->h.glyph_count * sizeof(vfnt::Glyph);
+    if (ok) {
+        out->glyphs.resize(out->h.glyph_count);
+        memcpy(out->glyphs.data(), f.data + sizeof(vfnt::Header), out->h.glyph_count * sizeof(vfnt::Glyph));
+        out->h.texture[sizeof out->h.texture - 1] = 0;
+        out->tex = load_vtex_file(data_dir, out->h.texture, TexFilter::Bilinear);
+        ok = out->tex != 0;
+    }
+    f.release();
+    LOGI("hud: font %s %s (%u glyphs, %.0f px)", name, ok ? "ready" : "INVALID", out->h.glyph_count, out->h.cell);
+    return ok;
+}
+
+bool HudIcons::load(const char* data_dir) {
+    dir_ = data_dir;
+    entries_.clear();
+    char path[256];
+    snprintf(path, sizeof path, "%s/scripts/mod_textures.txt", data_dir);
+    plat::FileData f;
+    if (!plat::read_file(path, &f)) {
+        LOGI("hud: no %s (run hudconv)", path);
+        return false;
+    }
+    std::vector<kvt::Node> root;
+    kvt::KvLexer lx(reinterpret_cast<const char*>(f.data), reinterpret_cast<const char*>(f.data) + f.size);
+    kvt::parse_block(lx, root, 0);
+    f.release();
+    for (const kvt::Node& top : root)
+        for (const kvt::Node& grp : top.kids)       // "TextureData"
+            for (const kvt::Node& e : grp.kids) {   // icon entries
+                if (!e.block) continue;
+                Entry en{e.key, "", 0, 0, 0, 0};
+                for (const kvt::Node& k : e.kids) {
+                    if (strcasecmp(k.key.c_str(), "file") == 0) en.file = k.value;
+                    else if (strcasecmp(k.key.c_str(), "x") == 0) en.x = static_cast<float>(atof(k.value.c_str()));
+                    else if (strcasecmp(k.key.c_str(), "y") == 0) en.y = static_cast<float>(atof(k.value.c_str()));
+                    else if (strcasecmp(k.key.c_str(), "width") == 0) en.w = static_cast<float>(atof(k.value.c_str()));
+                    else if (strcasecmp(k.key.c_str(), "height") == 0) en.h = static_cast<float>(atof(k.value.c_str()));
+                }
+                if (!en.file.empty()) entries_.push_back(en);
+            }
+    LOGI("hud: %u icons in mod_textures.txt", static_cast<unsigned>(entries_.size()));
+    return !entries_.empty();
+}
+
+bool HudIcons::find(const char* name, HudIcon* out) {
+    for (const Entry& e : entries_) {
+        if (strcasecmp(e.name.c_str(), name) != 0) continue;
+        const Sheet* sh = nullptr;
+        for (const Sheet& s : sheets_)
+            if (s.file == e.file) sh = &s;
+        if (!sh) {
+            Sheet s{e.file, 0, 0, 0};
+            std::string f = e.file;
+            for (char& c : f) c = c == '\\' ? '/' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            uint32_t w = 0, h = 0;
+            s.tex = load_vtex_file(dir_.c_str(), f.c_str(), TexFilter::Bilinear, nullptr, nullptr, &w, &h);
+            s.w = static_cast<float>(w ? w : 1);
+            s.h = static_cast<float>(h ? h : 1);
+            LOGI("hud: sheet %s %s (%.0fx%.0f)", f.c_str(), s.tex ? "loaded" : "MISSING", s.w, s.h);
+            sheets_.push_back(s);
+            sh = &sheets_.back();
+        }
+        if (!sh->tex) return false;
+        out->tex = sh->tex;
+        out->u0 = e.x / sh->w;
+        out->v0 = e.y / sh->h;
+        out->u1 = (e.x + e.w) / sh->w;
+        out->v1 = (e.y + e.h) / sh->h;
+        out->w = e.w;
+        out->h = e.h;
+        return true;
+    }
+    return false;
+}
+
+void hud_begin(int screen_w, int screen_h) {
+    g_n = 0;
+    g_nb = 0;
+    glUseProgram(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, screen_w, screen_h, 0, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+}
+
+void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
+    if (!tex || g_n + 6 > kMaxVerts) return;
+    if (g_nb == 0 || g_b[g_nb - 1].tex != tex) {
+        if (g_nb == static_cast<int>(sizeof g_b / sizeof g_b[0])) return;
+        g_b[g_nb++] = {tex, g_n, 0};
+    }
+    const float cx = x + w * 0.5f, cy = y + h * 0.5f, cs = cosf(angle), sn = sinf(angle);
+    const float lx[4] = {-w * 0.5f, w * 0.5f, w * 0.5f, -w * 0.5f}, ly[4] = {-h * 0.5f, -h * 0.5f, h * 0.5f, h * 0.5f};
+    const float us[4] = {u0, u1, u1, u0}, vs[4] = {v0, v0, v1, v1};
+    const int order[6] = {0, 1, 2, 0, 2, 3};
+    for (int k = 0; k < 6; ++k) {
+        const int i = order[k];
+        V& v = g_v[g_n++];
+        v.x = cx + lx[i] * cs - ly[i] * sn;
+        v.y = cy + lx[i] * sn + ly[i] * cs;
+        v.u = us[i];
+        v.v = vs[i];
+        v.c[0] = static_cast<uint8_t>(c >> 24);
+        v.c[1] = static_cast<uint8_t>(c >> 16);
+        v.c[2] = static_cast<uint8_t>(c >> 8);
+        v.c[3] = static_cast<uint8_t>(c);
+    }
+    g_b[g_nb - 1].count += 6;
+}
+
+void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t c, float angle) {
+    hud_image(ic.tex, x, y, w, h, ic.u0, ic.v0, ic.u1, ic.v1, c, angle);
+}
+
+float hud_text(const HudFont& f, float x, float y, uint32_t c, const char* s, bool shadow) {
+    if (!f.ok()) return x;
+    const float iw = 1.f / static_cast<float>(f.h.atlas_w), ih = 1.f / static_cast<float>(f.h.atlas_h);
+    const float base = y + f.h.ascent;
+    float end = x;
+    for (int pass = shadow ? 0 : 1; pass < 2; ++pass) {
+        const float off = pass == 0 ? 1.f : 0.f;
+        const uint32_t col = pass == 0 ? (c & 0xFFu) : c;  // shadow: black, same alpha
+        float pen = x;
+        for (const char* p = s; *p;) {
+            const vfnt::Glyph* g = f.find(next_cp(p));
+            if (!g) continue;
+            if (g->w && g->h) {
+                const float gx = floorf(pen + g->left + 0.5f) + off, gy = floorf(base - g->top + 0.5f) + off;
+                hud_image(f.tex, gx, gy, g->w, g->h, g->x * iw, g->y * ih, (g->x + g->w) * iw, (g->y + g->h) * ih, col);
+            }
+            pen += g->advance;
+        }
+        end = pen;
+    }
+    return end;
+}
+
+void hud_end() {
+    if (g_n > 0) {
+        glEnable(GL_TEXTURE_2D);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(2, GL_FLOAT, sizeof(V), &g_v[0].x);
+        glTexCoordPointer(2, GL_FLOAT, sizeof(V), &g_v[0].u);
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(V), &g_v[0].c[0]);
+        for (int b = 0; b < g_nb; ++b) {
+            glBindTexture(GL_TEXTURE_2D, g_b[b].tex);
+            glDrawArrays(GL_TRIANGLES, g_b[b].first, g_b[b].count);
+        }
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
+    }
+    glDisable(GL_BLEND);
+}
+
+}  // namespace render

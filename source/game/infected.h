@@ -17,7 +17,7 @@
 
 namespace infected {
 
-enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, Climb, kCount };
+enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, Climb, Shoved, Dead, kCount };
 const char* state_name(State s);
 
 // Tuning. Values tagged [Bin] are the game's own defaults, read from its server binary as data
@@ -40,7 +40,8 @@ struct Tuning {
     float acquire_variance = 0.25f;                                // [Bin] z_acquire_time_variance_factor
     // Attack. Ranges are from the agent to the nearest point of the survivor's hull.
     float attack_min_range = 10.f;      // [Bin] z_attack_min_range: start punching (survivor still)
-    float attack_max_range = 20.f;      // [Bin] z_attack_max_range: stop punching
+    float attack_max_range = 20.f;      // [Bin] z_attack_max_range: stop punching; also a claw
+                                        // hit's reach (the AE_ATTACK_HIT handler reads it)
     float attack_on_the_run_range = 35.f;  // [Bin] z_attack_on_the_run_range: swipe while chasing
     float attack_interval = 1.f;        // [Bin] z_attack_interval
     float victim_still_speed = 50.f;    // [Bin] survivor slower than this can be punched
@@ -61,6 +62,13 @@ struct Tuning {
     float repath_period = 0.5f, give_up_after = 3.f, lost_for = 10.f;  // [Ours]
     float waypoint_reached = 24.f;      // [Ours]
     float separation = 30.f;            // [Bin] z_avoid_min_range: agents push apart closer than this
+    // Combat (task 19).
+    float health = 50.f;                // [Bin] z_health
+    // [Bin] z_gun_stun_duration: how long a shoved common stays staggered. The game's stagger
+    // clips run 2.6-5 s; the agent returns to the chase when this time is up (the clip
+    // cross-fades out) or the clip ends, whichever comes first [Ours].
+    float shove_stun = 1.25f;
+    float corpse_time = 20.f;           // [Ours] seconds a body stays after its death clip
 };
 
 // What blocks infected: Source MASK_NPCSOLID without the runtime-only MONSTER bit.
@@ -116,6 +124,13 @@ struct Agent : anim::EventSink {
     int path_next = 0;
     const char* activity = "";
     uint32_t events = 0, footsteps = 0;
+    // Claw hits (task 19): AE_ATTACK_HIT events fired by the animation this tick, and those
+    // that reached the player (within attack_max_range of the hull [Bin]); the app takes
+    // `hits_on_player` and applies the damage.
+    uint8_t pending_hits = 0, hits_on_player = 0;
+    float health = 50.f;       // set from Tuning::health at spawn
+    float shove_dir[2] = {0, 0};  // Shoved: unit push direction (world), moved along by the clip
+    float dead_for = 0;        // Dead: seconds since the death clip ended
     int model = 0;             // owner's bookkeeping
     uint32_t variant = 0;
 
@@ -128,6 +143,22 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
 
 // One behaviour, movement and animation step.
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
+
+// Task 19. Damage from a survivor's weapon at `from` (the shooter's position). [Bin] a headshot
+// is fatal for a common; otherwise health goes down by `amount` (the caller applies the
+// non-head factor). Returns true if this killed the agent.
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t);
+// A shove from `from`: the stagger clip for the push direction relative to the agent's facing
+// (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead.
+void shove(Agent* a, const float from[3], const Tuning& t);
+bool alive(const Agent* a);
+// [SDK] hitboxes: the ray a + t*d (t in [0, tmax]) against the body's hitbox set (oriented
+// boxes on their bones), with `skin` the body's skinning matrices (3x4 per bone: world x
+// pose_to_bone, as anim::skin_matrices makes them). Returns the nearest entry t and its hit
+// group (1 = head), or -1.
+float ray_hitboxes(const vchrfmt::VchrView& body, const float* skin, const float a[3], const float d[3], float tmax, int* group);
+// Dead and lying long enough to be removed.
+bool expired(const Agent* a, const Tuning& t);
 
 // Pushes overlapping agents apart (no agent-agent collision otherwise), respecting walls.
 void separate(Agent* agents, int count, const coll::World& world, const Tuning& t);

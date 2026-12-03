@@ -9,6 +9,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "bspmesh.h"
 #include "disp.h"
 #include "geom.h"
 #include "vertex_cache.h"
@@ -224,7 +225,9 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     };
 
     // ---- chunks: bucket faces by grid cell of their centroid ------------------------
-    using Cell = std::tuple<int, int, int>;
+    // Task 24: keyed by brush model first (0 = static world), so each separate brush entity's
+    // chunks are contiguous and never mix with the world's.
+    using Cell = std::tuple<int, int, int, int>;
     std::map<Cell, std::vector<size_t>> cells;
     vmf::Bounds all;
     for (size_t fi = 0; fi < m.faces.size(); ++fi) {
@@ -233,7 +236,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         for (uint32_t i : f.idx) { c = c + m.verts[i]; all.add(m.verts[i]); }
         c = c * (1.0 / static_cast<double>(f.idx.size()));
         const double s = opt.chunk_size > 0 ? opt.chunk_size : 512;
-        cells[{static_cast<int>(std::floor(c.x / s)), static_cast<int>(std::floor(c.y / s)), static_cast<int>(std::floor(c.z / s))}].push_back(fi);
+        cells[{f.brush_model, static_cast<int>(std::floor(c.x / s)), static_cast<int>(std::floor(c.y / s)), static_cast<int>(std::floor(c.z / s))}].push_back(fi);
     }
 
     std::vector<Vertex> verts;
@@ -241,6 +244,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     std::vector<Draw> draws;
     std::vector<Chunk> chunks;
     std::vector<uint16_t> chunk_clusters;
+    std::vector<int> chunk_model;  // brush model of each chunk (0 = world)
     for (auto& [cell, faces] : cells) {
         // Sort faces by (draw class, material) so each material is one contiguous draw.
         std::stable_sort(faces.begin(), faces.end(), [&](size_t a, size_t b) {
@@ -331,7 +335,10 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                 ch.cluster_count = static_cast<uint32_t>(ch_clusters.size());
                 chunk_clusters.insert(chunk_clusters.end(), ch_clusters.begin(), ch_clusters.end());
             }
-            if (ch.vertex_count) chunks.push_back(ch);
+            if (ch.vertex_count) {
+                chunks.push_back(ch);
+                chunk_model.push_back(std::get<0>(cell));
+            }
         }
     }
 
@@ -510,12 +517,121 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     // Prop collision: convex .phy pieces placed in world space by props::add_props.
     if (opt.collision && in.prop_hulls)
         for (const props::CollisionHull& h : *in.prop_hulls) {
+            if (h.entity >= 0) continue;  // entity props: brush models below
             std::vector<Plane> planes;
             for (const phy::Plane& q : h.planes)
                 planes.push_back({{static_cast<float>(q.n.x), static_cast<float>(q.n.y), static_cast<float>(q.n.z)}, static_cast<float>(q.d)});
             push_brush(h.bounds, CONTENTS_SOLID, planes);
             ++st.coll_prop_hulls;
         }
+
+    // ---- brush models (v10, task 24) -------------------------------------------------
+    // Each separate brush entity: its chunks (bucketed apart above) and every brush of its BSP
+    // model, with the brush's own contents, moved to world space at the entity's spawn origin
+    // (a model's brushes are relative to its origin [SDK]). They come after all static
+    // collision, so the runtime can keep them out of its static grid.
+    std::vector<BrushModel> bmodels;
+    if (in.bsp) {
+        const bsp::Map& bm = *in.bsp;
+        for (const bspmesh::BrushEntity& be : bspmesh::brush_entities(bm)) {
+            if (!be.separate) continue;
+            BrushModel r{};
+            r.entity = static_cast<uint32_t>(be.entity);
+            r.bsp_model = static_cast<uint32_t>(be.model);
+            r.origin[0] = static_cast<float>(be.origin.x); r.origin[1] = static_cast<float>(be.origin.y); r.origin[2] = static_cast<float>(be.origin.z);
+            r.flags = (be.trigger ? BM_TRIGGER : 0u) | (be.mover ? BM_MOVER : 0u);
+            vmf::Bounds mb;
+            r.first_chunk = static_cast<uint32_t>(chunks.size());
+            for (size_t c = 0; c < chunks.size(); ++c) {
+                if (chunk_model[c] != be.model) continue;
+                if (r.chunk_count == 0) r.first_chunk = static_cast<uint32_t>(c);
+                ++r.chunk_count;
+                mb.add({chunks[c].bounds_min[0], chunks[c].bounds_min[1], chunks[c].bounds_min[2]});
+                mb.add({chunks[c].bounds_max[0], chunks[c].bounds_max[1], chunks[c].bounds_max[2]});
+            }
+            r.first_brush = static_cast<uint32_t>(cbrushes.size());
+            if (opt.collision) {
+                bool in_region = !in.bbox;
+                const size_t first = cbrushes.size(), first_plane = cplanes.size();
+                for (int bi : bm.model_brushes(be.model)) {
+                    const bsp::Brush& br = bm.brushes[static_cast<size_t>(bi)];
+                    vmf::Bounds bb;
+                    bb.lo = {-1e30, -1e30, -1e30};
+                    bb.hi = {1e30, 1e30, 1e30};
+                    int axial = 0;
+                    std::vector<Plane> planes;
+                    for (int k = 0; k < br.num_sides; ++k) {
+                        const bsp::BrushSide& sd = bm.sides[static_cast<size_t>(br.first_side + k)];
+                        const bsp::Plane& p = bm.planes[sd.plane];
+                        const double d = p.d + geom::dot(p.n, be.origin);  // n.(x + o) = d + n.o
+                        planes.push_back({{static_cast<float>(p.n.x), static_cast<float>(p.n.y), static_cast<float>(p.n.z)}, static_cast<float>(d)});
+                        if (p.n.x == 1) { bb.hi.x = d; ++axial; } else if (p.n.x == -1) { bb.lo.x = -d; ++axial; }
+                        if (p.n.y == 1) { bb.hi.y = d; ++axial; } else if (p.n.y == -1) { bb.lo.y = -d; ++axial; }
+                        if (p.n.z == 1) { bb.hi.z = d; ++axial; } else if (p.n.z == -1) { bb.lo.z = -d; ++axial; }
+                    }
+                    if (axial < 6 || bb.lo.x > bb.hi.x || bb.lo.y > bb.hi.y || bb.lo.z > bb.hi.z) { ++st.coll_skipped; continue; }
+                    if (in.bbox) {
+                        const vmf::Bounds& q = *in.bbox;
+                        in_region = in_region || !(bb.hi.x < q.lo.x || bb.lo.x > q.hi.x || bb.hi.y < q.lo.y || bb.lo.y > q.hi.y ||
+                                                   bb.hi.z < q.lo.z || bb.lo.z > q.hi.z);
+                    }
+                    push_brush(bb, br.contents, planes);
+                    mb.add(bb.lo);
+                    mb.add(bb.hi);
+                }
+                if (!in_region && r.chunk_count == 0) {  // wholly outside the region: dropped
+                    cbrushes.resize(first);
+                    cplanes.resize(first_plane);
+                    continue;
+                }
+            }
+            r.brush_count = static_cast<uint32_t>(cbrushes.size()) - r.first_brush;
+            if (r.chunk_count == 0 && r.brush_count == 0) continue;
+            if (mb.valid()) {
+                r.bounds_min[0] = static_cast<float>(mb.lo.x); r.bounds_min[1] = static_cast<float>(mb.lo.y); r.bounds_min[2] = static_cast<float>(mb.lo.z);
+                r.bounds_max[0] = static_cast<float>(mb.hi.x); r.bounds_max[1] = static_cast<float>(mb.hi.y); r.bounds_max[2] = static_cast<float>(mb.hi.z);
+            }
+            st.model_brushes += r.brush_count;
+            st.model_chunks += r.chunk_count;
+            st.triggers += (r.flags & BM_TRIGGER) != 0;
+            bmodels.push_back(r);
+        }
+    }
+    // Entity props' hulls (task 24b): one collision-only model per entity, so they turn, move
+    // and vanish with it (doors, parented props, killed props).
+    if (opt.collision && in.prop_hulls) {
+        std::map<int, std::vector<const props::CollisionHull*>> by_entity;
+        for (const props::CollisionHull& h : *in.prop_hulls)
+            if (h.entity >= 0) by_entity[h.entity].push_back(&h);
+        for (const auto& [ent, hulls] : by_entity) {
+            BrushModel r{};
+            r.entity = static_cast<uint32_t>(ent);
+            r.bsp_model = kNone;
+            r.origin[0] = static_cast<float>(hulls[0]->origin.x);
+            r.origin[1] = static_cast<float>(hulls[0]->origin.y);
+            r.origin[2] = static_cast<float>(hulls[0]->origin.z);
+            r.flags = BM_PROP | BM_MOVER;
+            r.first_chunk = static_cast<uint32_t>(chunks.size());
+            r.first_brush = static_cast<uint32_t>(cbrushes.size());
+            vmf::Bounds mb;
+            for (const props::CollisionHull* h : hulls) {
+                std::vector<Plane> planes;
+                for (const phy::Plane& q : h->planes)
+                    planes.push_back({{static_cast<float>(q.n.x), static_cast<float>(q.n.y), static_cast<float>(q.n.z)}, static_cast<float>(q.d)});
+                push_brush(h->bounds, CONTENTS_SOLID, planes);
+                mb.add(h->bounds.lo);
+                mb.add(h->bounds.hi);
+                ++st.coll_prop_hulls;
+            }
+            r.brush_count = static_cast<uint32_t>(cbrushes.size()) - r.first_brush;
+            r.bounds_min[0] = static_cast<float>(mb.lo.x); r.bounds_min[1] = static_cast<float>(mb.lo.y); r.bounds_min[2] = static_cast<float>(mb.lo.z);
+            r.bounds_max[0] = static_cast<float>(mb.hi.x); r.bounds_max[1] = static_cast<float>(mb.hi.y); r.bounds_max[2] = static_cast<float>(mb.hi.z);
+            st.model_brushes += r.brush_count;
+            ++st.prop_models_coll;
+            bmodels.push_back(r);
+        }
+    }
+    st.brush_models = bmodels.size();
 
     // ---- spawn --------------------------------------------------------------------
     Spawn spawn;
@@ -676,7 +792,10 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             o.fade_min = pi.fade_min;
             o.fade_max = pi.fade_max;
             o.fade_scale = pi.fade_scale;
-            o.flags = model_flags[pi.model];
+            o.flags = model_flags[pi.model] | (pi.start_disabled ? PROP_START_DISABLED : 0u) |
+                      (static_cast<uint32_t>(pi.health < 0 ? 0 : pi.health > 65535 ? 65535 : pi.health) << PROP_HEALTH_SHIFT);
+            o.entity = pi.entity >= 0 ? static_cast<uint32_t>(pi.entity) : kNone;
+            st.prop_entities += pi.entity >= 0;
             for (uint32_t d = 0; d < pm.draw_count; ++d) st.prop_triangles += pdraws[pm.first_draw + d].index_count / 3;
             pinst.push_back(o);
             all.add(pi.bounds.lo);
@@ -720,6 +839,15 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     h.prop_models = o.put(pmodels);
     h.prop_instances = o.put(pinst);
     h.prop_colors = o.put(pcolors);
+    // The entity lump text, NUL-terminated, byte for byte.
+    std::vector<char> ents;
+    if (in.bsp) {
+        ents.assign(in.bsp->entities.begin(), in.bsp->entities.end());
+        ents.push_back(0);
+    }
+    st.entity_bytes = ents.size();
+    h.entities = o.put(ents);
+    h.brush_models = o.put(bmodels);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());
     std::memcpy(o.b.data(), &h, sizeof h);

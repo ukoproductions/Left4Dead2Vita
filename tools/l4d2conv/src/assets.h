@@ -25,6 +25,10 @@ struct TextureImage {
     int w = 0, h = 0;     // decoded size
     std::vector<uint8_t> rgba;
     vtf::Texture vtf;     // full parsed VTF, kept only with Options::keep_vtf
+    // Infected-shader materials (props such as models/deadbodies): the base texture coloured
+    // with the material's own palette rows, full size, RGBA. When set, it replaces `vtf`.
+    std::vector<uint8_t> baked;
+    int baked_w = 0, baked_h = 0;
 };
 
 struct MaterialEntry {

@@ -50,7 +50,8 @@ struct VchrHeader {
     Section  materials;       // VchrMaterial
     Section  attachments;     // VchrAttachment
     Section  anim_libs;       // uint32_t string offsets: library names ("anim_common"), file order
-    uint32_t reserved[4];
+    Section  hitboxes;        // VchrHitbox (task 18; empty in older files, where this was reserved)
+    uint32_t reserved[2];
 };
 
 struct VchrBone {
@@ -98,6 +99,15 @@ struct VchrAttachment {
     uint32_t name;
     int32_t  bone;
     float    local[12];        // 3x4 row-major, bone space
+};
+
+// [SDK] hitbox set 0: a box in bone space with its hit group (1 head, 2 chest, 3 stomach,
+// 4/5 arms, 6/7 legs).
+struct VchrHitbox {
+    int32_t bone;
+    int32_t group;
+    float   mins[3];
+    float   maxs[3];
 };
 
 // ---------------------------------------------------------------------------------------

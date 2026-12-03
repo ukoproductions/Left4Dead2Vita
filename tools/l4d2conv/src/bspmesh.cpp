@@ -25,53 +25,55 @@ namespace {
 struct BrushModelRef {
     int model = -1;
     vmf::Vec3 origin;
+    bool separate = false;  // task 24: faces tagged with their model (Face::brush_model)
 };
 
-std::vector<BrushModelRef> static_brush_models(const bsp::Map& bm) {
-    std::vector<BrushModelRef> out;
-    const std::string& t = bm.entities;
-    size_t pos = 0;
-    while ((pos = t.find('{', pos)) != std::string::npos) {
-        const size_t end = t.find('}', pos);
-        if (end == std::string::npos) break;
-        const std::string block = t.substr(pos + 1, end - pos - 1);
-        pos = end + 1;
-        std::string cls, model, origin;
-        size_t q = 0;
-        std::vector<std::string> tok;
-        while ((q = block.find('"', q)) != std::string::npos) {
-            const size_t q2 = block.find('"', q + 1);
-            if (q2 == std::string::npos) break;
-            tok.push_back(block.substr(q + 1, q2 - q - 1));
-            q = q2 + 1;
-        }
-        for (size_t i = 0; i + 1 < tok.size(); i += 2) {
-            if (tok[i] == "classname") cls = tok[i + 1];
-            else if (tok[i] == "model") model = tok[i + 1];
-            else if (tok[i] == "origin") origin = tok[i + 1];
-        }
-        if (model.size() < 2 || model[0] != '*' || !vmf::is_static_brush_class(cls)) continue;
-        BrushModelRef r;
-        r.model = std::atoi(model.c_str() + 1);
-        std::istringstream os(origin);
-        os >> r.origin.x >> r.origin.y >> r.origin.z;
-        out.push_back(r);
+}  // namespace
+
+std::vector<BrushEntity> brush_entities(const bsp::Map& bm) {
+    static const char* const kMovers[] = {"func_button", "func_movelinear", "func_door", "func_door_rotating", "func_elevator",
+                                          "func_rotating", "func_tracktrain", "func_breakable", "func_breakable_surf",
+                                          "func_physbox", "func_wall_toggle"};
+    std::vector<BrushEntity> out;
+    const std::vector<vmf::Entity> ents = bsp::parse_entities(bm.entities);
+    for (size_t i = 0; i < ents.size(); ++i) {
+        const vmf::Entity& e = ents[i];
+        const std::string_view model = e.get("model");
+        if (model.size() < 2 || model[0] != '*') continue;
+        BrushEntity b;
+        b.entity = static_cast<int>(i);
+        b.model = std::atoi(std::string(model.substr(1)).c_str());
+        if (b.model <= 0 || static_cast<size_t>(b.model) >= bm.models.size()) continue;
+        b.classname = e.classname;
+        b.targetname = std::string(e.get("targetname"));
+        b.origin = e.origin.value_or(vmf::Vec3{});
+        for (const char* k : kMovers) b.mover = b.mover || e.classname == k;
+        b.trigger = e.classname.rfind("trigger_", 0) == 0;
+        const bool named = !b.targetname.empty() || !e.get("parentname").empty();
+        const bool static_class = vmf::is_static_brush_class(e.classname);
+        b.separate = b.mover || b.trigger || (static_class && named);
+        b.merged = static_class && !b.separate;
+        out.push_back(std::move(b));
     }
     return out;
 }
-
-}  // namespace
 
 void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& st) {
     // Linear samples are collected first (exposure needs the whole region), tone-mapped at the end.
     std::vector<std::vector<float>> linear;  // per new lightmap: (w*h*3) linear RGB
     const size_t first_lightmap = out.lightmaps.size();
     std::vector<BrushModelRef> models = {{0, {0, 0, 0}}};
-    for (const BrushModelRef& r : static_brush_models(bm))
-        if (r.model > 0 && static_cast<size_t>(r.model) < bm.models.size()) {
-            models.push_back(r);
-            ++st.brush_models;
-        }
+    // Merged static brush entities and (task 24) separate ones, which keep their model number.
+    for (const BrushEntity& be : brush_entities(bm)) {
+        if (!be.merged && !(be.separate && !be.trigger)) continue;
+        BrushModelRef r;
+        r.model = be.model;
+        r.origin = be.origin;
+        r.separate = be.separate;
+        models.push_back(r);
+        ++st.brush_models;
+        if (be.separate) ++st.separate_models;
+    }
     // Task 16b-2: the clusters of the leaves holding each face ([SDK] LUMP_LEAFFACES).
     const std::vector<std::vector<uint16_t>> face_cl = bsp::face_clusters(bm);
     constexpr int32_t kSkipFlags = bsp::SURF_NODRAW | bsp::SURF_SKY | bsp::SURF_SKY2D | bsp::SURF_HINT | bsp::SURF_SKIP | bsp::SURF_TRIGGER;
@@ -127,6 +129,10 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             mf.solid_id = -fi - 1;  // compiled face (negative: not a VMF solid id)
             if (static_cast<size_t>(fi) < face_cl.size()) mf.cluster_set = out.cluster_set_index(face_cl[static_cast<size_t>(fi)]);
             if (mf.cluster_set < 0) mf.cluster_set = model_set;
+            if (mr.separate) {
+                mf.brush_model = mr.model;
+                mf.cluster_set = -1;  // it can move: always drawn (frustum-culled)
+            }
             mf.side_id = f.hammer_face;
             mf.normal = geom::normalize(n);
             // Texture projection: u = (dot(P, tex[0].xyz) + tex[0].w) / width (texels), as Hammer.

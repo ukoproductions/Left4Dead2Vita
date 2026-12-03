@@ -169,6 +169,14 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
     }
     std::vector<uint32_t> libs;
     for (const std::string& l : in.anim_libs) libs.push_back(str.add(l));
+    std::vector<VchrHitbox> hbs;
+    for (const studio::Hitbox& b : in.hitboxes) {
+        VchrHitbox o{};
+        o.bone = b.bone;
+        o.group = b.group;
+        for (int k = 0; k < 3; ++k) { o.mins[k] = b.mins[k]; o.maxs[k] = b.maxs[k]; }
+        hbs.push_back(o);
+    }
 
     Out o;
     o.b.resize(sizeof(VchrHeader));
@@ -179,6 +187,7 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
     h.materials = o.put(mats);
     h.attachments = o.put(atts);
     h.anim_libs = o.put(libs);
+    h.hitboxes = o.put(hbs);
     h.strings = o.put(str.data);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());

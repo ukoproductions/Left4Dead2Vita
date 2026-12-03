@@ -29,7 +29,8 @@ struct TextureLoadStats {
 // Loads "<data_dir>/textures/<name>.vtex" as a GL texture (0 on failure, logged).
 // *bytes (optional): GPU payload size.
 // *read_ms (optional): time spent reading the file.
-unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes = nullptr, float* read_ms = nullptr);
+unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes = nullptr, float* read_ms = nullptr,
+                        uint32_t* width = nullptr, uint32_t* height = nullptr);
 void set_texture_filter(unsigned tex, TexFilter f);
 
 class TextureCache {

@@ -25,8 +25,8 @@ struct CharacterModel {
     unsigned* tex = nullptr;  // materials * variants (0 = missing, drawn white)
     uint32_t tex_bytes = 0, tex_loaded = 0, tex_failed = 0;
     bool ok = false;
-    // Loads "<data_dir>/characters/<name>.vchr" and its textures.
-    bool load(const char* data_dir, const char* name, TexFilter filter);
+    // Loads "<data_dir>/<dir>/<name>.vchr" and its textures.
+    bool load(const char* data_dir, const char* name, TexFilter filter, const char* dir = "characters");
     void unload();
 };
 
@@ -35,8 +35,8 @@ struct AnimLibrary {
     plat::FileData file;
     vchrfmt::VanmView view;
     bool ok = false;
-    // Loads "<data_dir>/characters/<name>.vanm".
-    bool load(const char* data_dir, const char* name);
+    // Loads "<data_dir>/<dir>/<name>.vanm".
+    bool load(const char* data_dir, const char* name, const char* dir = "characters");
     void unload();
     // Sequence index by label (-1 if absent).
     int find_sequence(const char* label) const;

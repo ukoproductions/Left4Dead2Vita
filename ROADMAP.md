@@ -56,9 +56,12 @@ Every rule names the game's own mechanism ([Data] / [SDK] / [Bin]); [Ours] rules
 Conversion grows with the slice: each step converts the files it needs through the converter.
 Health and damage replace the earlier "abilities affect the player, no health" decision.
 - [x] 17. Player entity and health: health rules from [Bin] (incap 300, decay 3/s, limp under 40, third time down kills, from-behind and incap factors), damage interface, view punch, damage flash, incapacitated view (docs/SPEC_player.md)
-- [ ] 18. First-person weapon framework: pistol, shooting, traces, ammunition, reload, weapon rendering
-- [ ] 19. Common infected combat: damage, reactions, attacks, death, player interaction
-- [ ] 20. HUD: health, ammo, weapon, damage feedback, game state
+- [x] 18. First-person weapon framework: pistol, shooting, traces, ammunition, reload, weapon rendering (0.29.0: the pistol and shove; no sounds or effects yet)
+- [x] 19. Common infected combat: damage, reactions, attacks, death, player interaction (0.28.0 claws and blocking, 0.29.0 hitboxes, headshots, death, shove, breakable glass)
+- [ ] 20. HUD: health, ammo, weapon, damage feedback, game state (0.29.0: the health panel)
 - [ ] 21. Survivor third-person rendering: model, animation, camera transitions
 - [ ] 22. Special infected: Smoker, Hunter, Jockey, Charger, then the rest
 - [ ] 23. Vertical slice integration: one complete encounter on one map, profiled at 333 MHz (needs 16b-2 whole maps)
+- [x] 24. Map scripting: the map's entity lump on the Vita, with Source's input/output queue; logic, mover (button, movelinear, door, elevator), toggle and trigger classes; use key; parenting (docs/DESIGN_entity_io.md). Requested 2026-12-03 for c1m1's elevator; then, in the user's order: infected hurt the player and collide, 18 (pistol), 19 with breakable glass, 20, fire
+- [ ] 25. Particle systems (the game's `.pcf`): fire first (c1m1: inferno_grow, inferno_wall, env_fire_medium, fire_window_hotel); proposed, awaiting approval
+- [x] 24b. Rotating doors with turning collision, prop glows, and the game instructor from the game's own lessons (0.26.0; requested 2026-12-03)

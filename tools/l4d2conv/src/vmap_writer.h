@@ -67,6 +67,10 @@ struct Stats {
     // Instanced props (v9).
     size_t prop_models = 0, prop_instances = 0, prop_vertices = 0, prop_triangles = 0, prop_colors = 0;
     size_t prop_instances_always = 0;  // instances with no clusters (always drawn)
+    // Map scripting (v10): separate brush entities, their chunks and collision brushes, trigger
+    // volumes among them, prop instances that are entities, entity lump bytes.
+    size_t brush_models = 0, model_chunks = 0, model_brushes = 0, triggers = 0, prop_entities = 0, entity_bytes = 0;
+    size_t prop_models_coll = 0;  // of brush_models: entity props' hull sets (BM_PROP)
     // Lightmap atlas pages (RGBA8, page_size x page_size), already in the texture table as
     // "lightmaps/<source_name>_<i>"; the caller writes them as .vtex files.
     struct LightmapPage {

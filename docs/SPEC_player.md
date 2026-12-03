@@ -39,7 +39,7 @@ Tags as in `docs/PLAN_faithful_port.md`. [Bin] values are the defaults in the in
 | Difficulty | `z_difficulty` Easy / Normal / Hard / Impossible |
 | Temporary health drains per second | `pain_pills_decay_rate` 0.27 (found in both DLLs after the proposal) |
 | Health kits, pills (later tasks) | `first_aid_heal_percent` 0.8, `first_aid_kit_max_heal` 100, `pain_pills_health_value` 50 |
-| [Pending] | Common infected claw damage per difficulty (not a convar), the fall-damage curve, the standing and crouching eye heights, how long a hit slows you |
+| [Pending] | the fall-damage curve, the standing and crouching eye heights, how long a hit slows you |
 
 ### Movement values to replace our guesses
 
@@ -102,8 +102,8 @@ source/app/player_view.*  camera from Player: eye, view punch (claw kick), damag
   full line in the debug overlay). The damage flash is drawn as a full-screen tint.
 - Infected attacking a downed survivor use the low punch (`ACT_TERROR_ATTACK_LOW_CONTINUOUSLY`,
   [Data] `AttackIncap_*`). Their damage, `z_attack_incapacitated_damage` 10 [Bin], is task 19.
-- Controls (walk mode): L is the test hit and SELECT+L toggles player clips (previously L).
-  O respawns with full health.
+- Controls (walk mode): L was the test hit until 0.29.0, when the infected's claws took its
+  place and L became shove; SELECT+L toggles player clips. O respawns with full health.
 
 ## 3. Tests
 

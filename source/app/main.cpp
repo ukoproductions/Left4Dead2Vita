@@ -9,14 +9,16 @@
 //   Left stick      walk / move          Right stick     look
 //   CROSS           jump (walk mode)     TRIANGLE        walk <-> fly
 //   R / L           up / down (fly)      SQUARE (hold)   3x speed (fly)
-//   L (walk)        player clips on/off (off by default: they block areas whose props we do not draw)
-//   CIRCLE          respawn at the map's spawn point
+// Task 18 (walk mode): R fire, L shove, SQUARE reload (the pistol and the survivor's arms).
+//   SELECT + L      player clips on/off (off by default: they block areas whose props we do not draw)
+//   CIRCLE          use (walk mode, task 24: buttons, doors); respawn when dead or flying
+//   SELECT + CIRCLE respawn at the map's spawn point (restarts the map's scripts)
 //   D-pad L/R       previous / next map  D-pad UP        vsync on/off
 //   D-pad DOWN      shading mode (textured / material / normals / chunks)
 //   SELECT + DOWN   PVS culling on / off (task 16b-2)
 //   START (tap)     texture filtering    SELECT (tap)    full / compact overlay
 //   START + SELECT  exit
-// Task 14c (walk mode): SQUARE spawns 4 infected ahead, R removes them all.
+// Task 14c (walk mode): SELECT + SQUARE spawns 4 infected ahead, SELECT + CROSS removes them all.
 // Task 14d: SELECT + R measures where the GPU time goes (about 2 s of flicker; see gpu_breakdown).
 // The CPU/bus/GPU clocks are read (not set): the user raises them with their own tool, and the
 // log and overlay show the speeds in use.
@@ -34,16 +36,22 @@
 
 #include "bench.h"
 #include "infected_crowd.h"
+#include "viewmodel.h"
+#include "health_panel.h"
+#include "../game/weapon.h"
 #include "../render/fog_math.h"
 #include "../platform/file.h"
 #include "../platform/input.h"
 #include "../platform/log.h"
 #include "../platform/timer.h"
 #include "../game/collision.h"
+#include "../game/entities.h"
+#include "../game/instructor.h"
 #include "../game/movement.h"
 #include "../game/player.h"
 #include "../render/camera.h"
 #include "../render/debug_draw.h"
+#include "../render/hud_draw.h"
 #include "../render/mat4.h"
 #include "../render/sky_renderer.h"
 #include "../render/texture_cache.h"
@@ -60,7 +68,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.24.0 (task 16b-2 phase B: instanced props)";
+constexpr const char* kVersion = "0.29.0 (task 18: pistol and shove, infected die, glass breaks)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -278,6 +286,30 @@ int main() {
     float chars_ms = 0;
     render::CharacterDrawStats cs;
 
+    // Task 18: the pistol (rules from the game's weapon script, drawn with the Gambler's arms:
+    // the c1 survivors' Nick; [Data] survivor script CharacterViewmodelAddon).
+    static demo::ViewModel vm;
+    weapon::Script wscript;
+    {
+        char wp[160];
+        snprintf(wp, sizeof wp, "%s/scripts/weapon_pistol.txt", kDataDir);
+        plat::FileData wf;
+        const bool have = plat::read_file(wp, &wf) && weapon::parse_script(reinterpret_cast<const char*>(wf.data), wf.size, &wscript);
+        wf.release();
+        LOGI("weapon: %s (damage %.0f, cycle %.3f s, clip %d, range modifier %.2f)", have ? "scripts/weapon_pistol.txt" : "built-in pistol values",
+             wscript.damage, wscript.cycle_time, wscript.clip_size, wscript.range_modifier);
+    }
+    if (shaders_ok) vm.init(kDataDir, "v_pistolA", "v_arms_gambler_new", render::TexFilter::Bilinear);
+    weapon::State wstate;
+    const weapon::ShoveTuning shove_tune;
+    if (vm.active()) {  // [SDK] reloads last as long as the viewmodel's reload sequences
+        if (vm.duration("ACT_VM_RELOAD") > 0) wstate.reload_time = vm.duration("ACT_VM_RELOAD");
+        if (vm.duration("ACT_VM_RELOAD_EMPTY") > 0) wstate.reload_empty_time = vm.duration("ACT_VM_RELOAD_EMPTY");
+    }
+    weapon::Events wev;
+    uint32_t shot_rng = 0x9e3779b9u;
+    unsigned shots_fired = 0, shots_hit = 0, headshots = 0, shoved = 0, broken = 0;
+
     MapList maps;
     scan_maps(maps);
     int map_idx = 0;
@@ -286,9 +318,66 @@ int main() {
     LoadedMap map;
     rcam::Camera cam;
     coll::World collision;
+    // Task 24: the map's entities (scripting: buttons, doors, the elevator, triggers).
+    static ent::System ents;
+    ents.log = [](const char* line) { LOGI("%s", line); };
+    // Task 24b: the game instructor, from the game's own lessons and English captions.
+    static instr::Instructor instructor;
+    instructor.log = [](const char* line) { LOGI("%s", line); };
+    {
+        char lp[160], cp[160];
+        snprintf(lp, sizeof lp, "%s/scripts/instructor_lessons.txt", kDataDir);
+        snprintf(cp, sizeof cp, "%s/resource/left4dead2_english.txt", kDataDir);
+        plat::FileData lf, cf;
+        const uint64_t ti = plat::now_us();
+        if (plat::read_file(lp, &lf)) {
+            plat::read_file(cp, &cf);  // captions are optional (the tokens are shown without)
+            instructor.load(reinterpret_cast<const char*>(lf.data), lf.size, cf.data, cf.size);
+            LOGI("instructor loaded in %.0f ms", (plat::now_us() - ti) / 1000.0);
+        } else {
+            LOGI("instructor: no %s (run tools/convert_test_maps.sh and deploy)", lp);
+        }
+        lf.release();
+        cf.release();
+    }
+    // The instructor's look (task 24b): the game's icon sheet and its InstructorTitle font.
+    static render::HudIcons hud_icons;
+    static render::HudFont hint_font;
+    hud_icons.load(kDataDir);
+    render::hud_load_font(kDataDir, "instructortitle", &hint_font);
+    static demo::HealthPanel health_panel;
+    health_panel.load(kDataDir);
+    // Hints fading in and out, by lesson caption and target [Ours: the game fades over
+    // locator_fade_time; its default is not in the binary's strings, 0.3 s here].
+    struct ShownHint {
+        instr::Hint h;
+        float alpha = 0;
+        bool live = false;
+    };
+    static std::vector<ShownHint> shown_hints;
+    // Passes the entities' game events to the instructor and runs it for this tick.
+    auto run_instructor = [&](float dt, const instr::View& iv) {
+        for (const ent::GameEvent& ev : ents.events()) instructor.event(ev, ents);
+        ents.events().clear();
+        instructor.update(dt, iv, ents);
+    };
+    auto start_entities = [&]() {
+        world.set_entity_states(nullptr, 0, nullptr, 0);
+        const uint64_t te = plat::now_us();
+        if (!map.ok || !ents.init(map.view, &collision)) {
+            ents.clear();
+            LOGI("entities: none in this map (converted before v10?)");
+            return;
+        }
+        world.set_entity_states(ents.model_states(), ents.model_count(), ents.prop_states(), ents.prop_count());
+        instructor.start(ents);
+        LOGI("entities started in %.2f ms", (plat::now_us() - te) / 1000.0);
+    };
     // Task 17: the survivor (movement, health rules, view effects).
     player::Player pl;
     const move::State& player = pl.mv;
+    unsigned claw_hits = 0;  // since the last perf line
+    float claw_taken = 0;
     bool walk = true;  // walking with collision; TRIANGLE switches to free flight
     // Player-clip brushes are invisible walls the game uses for map bounds and to back props.
     // We draw no props, so by default the viewer ignores them (L toggles them in walk mode).
@@ -296,15 +385,23 @@ int main() {
     pl.mp.mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
     // Puts the player on the map's spawn (eye position stored in the .vmap).
     auto respawn = [&]() {
+        if (ents.stats().entities) ents.log_ignored();
+        start_entities();  // the map's scripts start over
         cam = map.spawn;
         const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - pl.mp.eye_height};
         player::spawn(pl, feet, cam.yaw_deg, collision);
         pl.pitch = cam.pitch_deg;
         chars.clear();
+        weapon::Events e;
+        weapon::deploy(&wstate, wscript, &e);
+        if (vm.active()) vm.play("ACT_VM_DEPLOY");
         LOGI("spawn at (%.0f %.0f %.0f), on ground %d, stuck %d", player.pos[0], player.pos[1], player.pos[2], player.on_ground,
              player.stuck);
     };
     auto enter_map = [&](const char* name) {
+        if (ents.stats().entities) ents.log_ignored();
+        ents.clear();  // points into the old map buffer
+        world.set_entity_states(nullptr, 0, nullptr, 0);
         collision.clear();  // points into the old map buffer
         sky.clear();
         if (!load_map(map, name, world, textures)) return;
@@ -312,7 +409,8 @@ int main() {
         LOGI("sky: %s", sky.has_sky() ? "2D skybox" : "none");
         const uint64_t t0 = plat::now_us();
         collision.init(map.view);
-        LOGI("collision: %u brushes, grid built in %.2f ms", collision.brush_count(), (plat::now_us() - t0) / 1000.0);
+        LOGI("collision: %u brushes (%u brush models), grid built in %.2f ms", collision.brush_count(), collision.model_count(),
+             (plat::now_us() - t0) / 1000.0);
         LOGI("map %s loaded: free VRAM %u KB, RAM %u KB", name, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
              static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
         respawn();
@@ -413,6 +511,15 @@ int main() {
                  chars.stats().pose_ms, chars.stats().posed, chars.stats().pose_threads, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
                  cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
                  world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
+            if (claw_hits)
+                LOGI("claws: %u hits, %.0f taken (%s); health %.0f+%.0f, %s", claw_hits, claw_taken, tune::difficulty_name(pl.difficulty), pl.health,
+                     pl.temp_health, player::life_name(pl.life));
+            claw_hits = 0;
+            claw_taken = 0;
+            if (shots_fired || shoved || broken)
+                LOGI("weapon: %u shots, %u hit infected (%u headshots), %d killed in all, %u shoved, %u broken; clip %d%s", shots_fired, shots_hit,
+                     headshots, chars.kills(), shoved, broken, wstate.clip, weapon::reloading(wstate) ? " (reloading)" : "");
+            shots_fired = shots_hit = headshots = shoved = broken = 0;
             // The background log writer's slowest calls since the last perf line.
             const plat::LogStats ls = plat::log_stats();
             plat::log_reset_max();
@@ -476,8 +583,17 @@ int main() {
             }
             LOGI("shade -> %s%s", render::shade_mode_name(shade), shade == render::ShadeMode::Textured && !fog ? " (no fog)" : "");
         }
-        if (in.pressed & SCE_CTRL_CIRCLE) respawn();
-        if (walk && map.ok && (in.pressed & SCE_CTRL_SQUARE)) {
+        // CIRCLE: use while walking and alive; respawn when dead or flying. SELECT+CIRCLE: respawn.
+        bool use_pressed = false;
+        if ((in.pressed & SCE_CTRL_CIRCLE) && (in.held & SCE_CTRL_SELECT)) {
+            select_chord = true;
+            respawn();
+        } else if (in.pressed & SCE_CTRL_CIRCLE) {
+            if (walk && pl.life != player::Life::Dead) use_pressed = true;
+            else respawn();
+        }
+        if (walk && map.ok && (in.pressed & SCE_CTRL_SQUARE) && (in.held & SCE_CTRL_SELECT)) {
+            select_chord = true;
             const int made = chars.spawn_group(collision, player.pos, cam.yaw_deg, 4);
             LOGI("infected: spawned %d, %d total", made, chars.count());
         }
@@ -485,7 +601,9 @@ int main() {
             select_chord = true;
             gb.start();
             LOGI("gpu breakdown: started (%d frames)", GpuBreakdown::kConfigs * GpuBreakdown::kRounds);
-        } else if (walk && (in.pressed & SCE_CTRL_RTRIGGER) && !(in.held & SCE_CTRL_SELECT)) {
+        }
+        if (walk && (in.pressed & SCE_CTRL_CROSS) && (in.held & SCE_CTRL_SELECT)) {
+            select_chord = true;
             chars.clear();
             LOGI("infected: cleared");
         }
@@ -499,26 +617,7 @@ int main() {
             }
             LOGI("mode -> %s", walk ? "walk" : "fly");
         }
-        // L: a test hit from an infected in front (until infected deal damage, task 19);
         // SELECT+L toggles player clips.
-        if (walk && (in.pressed & SCE_CTRL_LTRIGGER) && !(in.held & SCE_CTRL_SELECT)) {
-            dmg::Info d;
-            d.amount = 10.f;  // [Ours] debug hit size
-            d.type = dmg::kSlash | dmg::kClub;
-            d.attacker = dmg::Attacker::Infected;
-            d.has_from = true;
-            const float yr = pl.yaw * 3.14159265f / 180.f;
-            d.from[0] = pl.mv.pos[0] + 40.f * cosf(yr);
-            d.from[1] = pl.mv.pos[1] + 40.f * sinf(yr);
-            d.from[2] = pl.mv.pos[2];
-            const player::Life before = pl.life;
-            const player::Result r = player::take_damage(pl, d);
-            if (pl.life == player::Life::Alive)
-                LOGI("test hit: %.0f taken, health %.0f+%.0f, incaps %d", r.taken, pl.health, pl.temp_health, pl.incap_count);
-            else
-                LOGI("test hit: %.0f taken, incapacitated health %.0f, incaps %d", r.taken, pl.incap_health, pl.incap_count);
-            if (pl.life != before) LOGI("player: %s -> %s (hit)", player::life_name(before), player::life_name(pl.life));
-        }
         if (walk && (in.pressed & SCE_CTRL_LTRIGGER) && (in.held & SCE_CTRL_SELECT)) {
             select_chord = true;
             clips = !clips;
@@ -545,12 +644,80 @@ int main() {
             pin.right = in.lx;
             pin.look_x = in.rx;
             pin.look_y = in.ry;
-            pin.jump = (in.pressed & SCE_CTRL_CROSS) != 0;
+            pin.jump = (in.pressed & SCE_CTRL_CROSS) && !(in.held & SCE_CTRL_SELECT);
             const player::Life before = pl.life;
+            // Task 24: the map's entities first (they move the platform the player stands on).
+            if (ents.stats().entities) {
+                ent::PlayerView pv;
+                pv.present = true;
+                pv.alive = pl.life != player::Life::Dead;
+                pv.incapacitated = pl.life == player::Life::Incapacitated;
+                memcpy(pv.feet, pl.mv.pos, sizeof pv.feet);
+                memcpy(pv.mins, pl.mp.hull_mins, sizeof pv.mins);
+                memcpy(pv.maxs, pl.mp.hull_maxs, sizeof pv.maxs);
+                pv.eye[0] = cam.pos.x;
+                pv.eye[1] = cam.pos.y;
+                pv.eye[2] = cam.pos.z;
+                const float yr = pl.yaw * 3.14159265f / 180.f, pr = pl.pitch * 3.14159265f / 180.f;
+                pv.fwd[0] = cosf(pr) * cosf(yr);
+                pv.fwd[1] = cosf(pr) * sinf(yr);
+                pv.fwd[2] = -sinf(pr);
+                pv.use = use_pressed;
+                pv.ground_model = pl.mv.on_ground ? pl.mv.ground_model : -1;
+                ent::Effects fx;
+                ents.update(dt, pv, &fx);
+                for (int a = 0; a < 3; ++a) pl.mv.pos[a] += fx.carry[a];
+                // trigger_push: at least the push speed along its direction (its base velocity). [Ours]
+                const float pl2 = fx.push[0] * fx.push[0] + fx.push[1] * fx.push[1] + fx.push[2] * fx.push[2];
+                if (pl2 > 0) {
+                    const float plen = sqrtf(pl2);
+                    const float along = (pl.mv.vel[0] * fx.push[0] + pl.mv.vel[1] * fx.push[1] + pl.mv.vel[2] * fx.push[2]) / plen;
+                    if (along < plen)
+                        for (int a = 0; a < 3; ++a) pl.mv.vel[a] += fx.push[a] / plen * (plen - along);
+                    if (fx.push[2] > 0) pl.mv.on_ground = false;
+                }
+                if (fx.damage > 0 && pl.life != player::Life::Dead) {
+                    dmg::Info d;
+                    d.amount = fx.damage;
+                    d.type = fx.damage_type;
+                    d.attacker = dmg::Attacker::World;
+                    const player::Result r = player::take_damage(pl, d);
+                    LOGI("trigger_hurt: %.0f taken (type 0x%x)", r.taken, static_cast<unsigned>(fx.damage_type));
+                }
+                if (fx.used >= 0) {
+                    char cn[48];
+                    LOGI("use: entity %d (%s)", fx.used, ents.classname(fx.used, cn, sizeof cn));
+                }
+                instr::View iv;
+                iv.present = true;
+                memcpy(iv.eye, pv.eye, sizeof iv.eye);
+                memcpy(iv.fwd, pv.fwd, sizeof iv.fwd);
+                memcpy(iv.feet, pv.feet, sizeof iv.feet);
+                iv.health = pl.health;
+                iv.use_target = fx.use_target;
+                run_instructor(dt, iv);
+            }
             const uint64_t tm = plat::now_us();
             player::update(pl, pin, dt, collision);
             move_ms = (plat::now_us() - tm) / 1000.f;
             if (pl.life != before) LOGI("player: %s -> %s", player::life_name(before), player::life_name(pl.life));
+            // Task 18: the pistol. [Bin]/[SDK] an incapacitated survivor still fires a pistol
+            // but cannot shove; the dead do neither.
+            {
+                weapon::Input wi;
+                const bool sel = (in.held & SCE_CTRL_SELECT) != 0;
+                const bool can = pl.life != player::Life::Dead;
+                wi.fire = can && !sel && (in.held & SCE_CTRL_RTRIGGER);
+                wi.shove = can && pl.life == player::Life::Alive && !sel && (in.held & SCE_CTRL_LTRIGGER);
+                wi.reload = can && !sel && (in.pressed & SCE_CTRL_SQUARE);
+                wi.in_air = !pl.mv.on_ground;
+                wi.speed = sqrtf(pl.mv.vel[0] * pl.mv.vel[0] + pl.mv.vel[1] * pl.mv.vel[1]);
+                weapon::update(&wstate, wscript, shove_tune, wi, dt, &wev);
+                if (wev.punch > 0) pl.punch[0] -= wev.punch;  // [Data] VerticalPunch: the view kicks up
+                if (wev.anim != weapon::Anim::None && vm.active())
+                    // [Data] v_pistolA's last-shot sequence "fire_last" has no activity of its own.
+                    vm.play(weapon::anim_activity(wev.anim), wev.anim == weapon::Anim::FireLast ? "fire_last" : nullptr);
+            }
             if (map.ok && player.pos[2] < map.view.header->bounds_min[2] - 1024.f) {
                 LOGI("fell out of the region at (%.0f %.0f %.0f): respawn", player.pos[0], player.pos[1], player.pos[2]);
                 respawn();
@@ -567,12 +734,18 @@ int main() {
             fi.fast = (in.held & SCE_CTRL_SQUARE) != 0;
             cam.roll_deg = 0;
             rcam::fly_update(cam, fi, dt);
+            if (ents.stats().entities) {  // scripts keep running while flying
+                ent::PlayerView pv;
+                ent::Effects fx;
+                ents.update(dt, pv, &fx);
+                run_instructor(dt, instr::View());
+            }
             move_ms = 0;
         }
 
         glViewport(0, 0, kScreenW, kScreenH);
         glClearColor(0.42f, 0.47f, 0.55f, 1.f);  // overcast sky stand-in
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);  // stencil: glow outlines
         const rmath::Mat4 proj = projection();
         const rmath::Mat4 vp = rmath::mul(proj, rcam::view_matrix(cam));
         if (gb_cfg == GpuBreakdown::kScissor) {  // only an 8x8 corner is shaded: geometry cost
@@ -595,12 +768,128 @@ int main() {
         if (chars.active() && map.ok) {
             chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, player::eye_height(pl),
                              pl.life != player::Life::Alive, &vp);
+            // Task 19: the infected's claw hits and their hulls.
+            if (walk && pl.life != player::Life::Dead) {
+                float from[demo::kMaxAgents * 2][3];
+                const int nh = chars.take_hits(from, demo::kMaxAgents * 2);
+                for (int h = 0; h < nh; ++h) {
+                    dmg::Info d;
+                    d.amount = tune::common_claw_damage(pl.difficulty, pl.life == player::Life::Incapacitated);
+                    d.type = dmg::kSlash | dmg::kClub;  // [Ours] the claw's damage type bits
+                    d.attacker = dmg::Attacker::Infected;
+                    d.has_from = true;
+                    memcpy(d.from, from[h], sizeof d.from);
+                    const player::Life before = pl.life;
+                    const player::Result r = player::take_damage(pl, d);
+                    ++claw_hits;
+                    claw_taken += r.taken;
+                    if (pl.life != before) LOGI("player: %s -> %s (claw)", player::life_name(before), player::life_name(pl.life));
+                }
+                float feet[3];
+                memcpy(feet, pl.mv.pos, sizeof feet);
+                if (chars.push_out(feet, pl.mp.hull_maxs[0], pl.mp.hull_maxs[2])) {
+                    // Only as far as the world lets the hull go.
+                    coll::Trace tr;
+                    collision.trace(pl.mv.pos, feet, pl.mp.hull_mins, pl.mp.hull_maxs, pl.mp.mask, &tr);
+                    if (!tr.start_solid) memcpy(pl.mv.pos, tr.end, sizeof tr.end);
+                }
+            }
+            // Task 18/19: this step's shots and shove, against the bones just posed.
+            if (walk && (wev.shots > 0 || wev.shove)) {
+                const rcam::Basis bs = rcam::basis(cam);
+                const float eye_p[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
+                const float fwd[3] = {bs.fwd.x, bs.fwd.y, bs.fwd.z};
+                for (int sh = 0; sh < wev.shots; ++sh) {
+                    // [Ours] spread: a uniform point in a cone of `spread` degrees (diameter).
+                    const float r1 = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
+                    const float r2 = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
+                    const float rad = tanf(wev.spread * 0.5f * 3.14159265f / 180.f) * sqrtf(r1), ang = r2 * 6.2831853f;
+                    float dir[3];
+                    for (int k = 0; k < 3; ++k) {
+                        const float rv = k == 0 ? bs.right.x : k == 1 ? bs.right.y : bs.right.z;
+                        const float uv = k == 0 ? bs.up.x : k == 1 ? bs.up.y : bs.up.z;
+                        dir[k] = fwd[k] + rv * rad * cosf(ang) + uv * rad * sinf(ang);
+                    }
+                    const float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+                    float a0[3], end[3];
+                    for (int k = 0; k < 3; ++k) {
+                        dir[k] /= dl;
+                        a0[k] = eye_p[k];
+                        end[k] = eye_p[k] + dir[k] * wscript.range;  // [Data] "Range"
+                    }
+                    ++shots_fired;
+                    float travelled = 0;
+                    // Up to 4 breakables on the way (the bullet goes on through broken glass [Ours]).
+                    for (int seg = 0; seg < 4; ++seg) {
+                        coll::Trace tr;
+                        const float zero[3] = {0, 0, 0};
+                        collision.trace(a0, end, zero, zero, vmapfmt::MASK_SHOT, &tr);
+                        float bf = 1.f;
+                        const int bp = ents.stats().entities ? ents.trace_breakable(a0, end, &bf) : -1;
+                        float inf_f = 1.f;
+                        int group = 0;
+                        const int hit = chars.trace(a0, end, &inf_f, &group);
+                        const float seg_len = sqrtf((end[0] - a0[0]) * (end[0] - a0[0]) + (end[1] - a0[1]) * (end[1] - a0[1]) + (end[2] - a0[2]) * (end[2] - a0[2]));
+                        const float world_f = tr.fraction;
+                        const int brush_ent = tr.fraction < 1.f && tr.model >= 0 ? ents.model_entity(tr.model) : -1;
+                        if (hit >= 0 && inf_f <= world_f && (bp < 0 || inf_f <= bf)) {
+                            const float dist = travelled + inf_f * seg_len;
+                            const bool head = group == 1;  // [Bin] hit group 1 is the head
+                            const float amount = weapon::damage_at(wscript, dist) * (head ? 1.f : tune::non_head_damage_factor(pl.difficulty));
+                            const bool died = chars.damage(hit, amount, head, eye_p);
+                            ++shots_hit;
+                            if (head) ++headshots;
+                            if (died) LOGI("shot: infected %d killed (%s, %.0f damage at %.0f units)", hit, head ? "headshot" : "body", amount, dist);
+                            break;
+                        }
+                        const bool prop_first = bp >= 0 && bf <= world_f;
+                        const int be = prop_first ? bp : brush_ent;
+                        const float f = prop_first ? bf : world_f;
+                        if (be >= 0 && ents.damage(be, weapon::damage_at(wscript, travelled + f * seg_len))) {
+                            ++broken;
+                            travelled += f * seg_len;
+                            for (int k = 0; k < 3; ++k) a0[k] += (end[k] - a0[k]) * f + dir[k] * 1.f;
+                            continue;
+                        }
+                        break;  // the world (or something unbreakable) stopped it
+                    }
+                }
+                if (wev.shove) {
+                    const int n = chars.shove(eye_p, fwd, shove_tune.range, shove_tune.cone_cos);
+                    shoved += static_cast<unsigned>(n);
+                    if (n) LOGI("shove: %d infected", n);
+                }
+            }
+            wev = weapon::Events();
             const uint64_t tch = plat::now_us();
             const vmapfmt::Fog& wf = world.fog();
             float fogp[3];
             rmath::fog_params(wf.enabled && world.tweaks().fog && shade == render::ShadeMode::Textured, wf.start, wf.end, wf.max_density, fogp);
             if (gb_cfg < 0 || GpuBreakdown::kDrawInfected[gb_cfg]) chars.draw(vp, fogp, wf.color, &cs);
             chars_ms = (plat::now_us() - tch) / 1000.f;
+        }
+
+        // Task 18: the weapon in the survivor's hands, over everything else in the world.
+        if (vm.active()) {
+            vm.update(dt);
+            if (walk && pl.life != player::Life::Dead && gb_cfg < 0) {
+                // [Bin] cl_viewmodelfovsurvivor 51 against cl_fov 90: the same ratio of
+                // half-angle tangents as the world's projection.
+                const float world_vfov = rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect);
+                const float vm_vfov = 2.f * atanf(tanf(world_vfov * 0.5f) * tanf(51.f * 0.5f * 3.14159265f / 180.f));
+                const rmath::Mat4 vproj = rmath::perspective(vm_vfov, aspect, 1.f, 1024.f);
+                rcam::Basis bs = rcam::basis(cam);
+                if (cam.roll_deg != 0) {
+                    const float r = cam.roll_deg * 3.14159265f / 180.f, cr = cosf(r), sr = sinf(r);
+                    const rmath::Vec3 right = rmath::add(rmath::scale(bs.right, cr), rmath::scale(bs.up, -sr));
+                    const rmath::Vec3 up = rmath::add(rmath::scale(bs.up, cr), rmath::scale(bs.right, sr));
+                    bs.right = right;
+                    bs.up = up;
+                }
+                const float e3[3] = {cam.pos.x, cam.pos.y, cam.pos.z}, f3[3] = {bs.fwd.x, bs.fwd.y, bs.fwd.z},
+                            r3[3] = {bs.right.x, bs.right.y, bs.right.z}, u3[3] = {bs.up.x, bs.up.y, bs.up.z};
+                vm.draw(vproj, rcam::view_matrix(cam), e3, f3, r3, u3, &cs);
+            }
         }
 
         const uint64_t to = plat::now_us();
@@ -677,11 +966,117 @@ int main() {
                                     map.tex.ms, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), ds.texture_binds);
                 y += lh;
                 render::debug_text(8, kScreenH - 3 * lh - 4, s, rgba(255, 220, 120),
-                                   "LSTICK MOVE  RSTICK LOOK  X JUMP  TRIANGLE WALK/FLY  O RESPAWN  FLY: R/L UP/DOWN  SQUARE FAST\n"
+                                   "LSTICK MOVE  RSTICK LOOK  X JUMP  O USE  SELECT+O RESPAWN  TRIANGLE WALK/FLY  FLY: R/L UP/DOWN  SQUARE FAST\n"
                                    "WALK: SQUARE SPAWN 4 INFECTED  R REMOVE ALL  L TEST HIT  SELECT+L CLIPS  SELECT+R GPU BREAKDOWN\n"
                                    "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  SELECT+DOWN PVS  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
             }
             render::debug_end();
+        }
+        // Instructor hints (task 24b), laid out as the game's locator does [Data]: the lesson's
+        // onscreen_icon (scripts/mod_textures.txt) on the target, the binding's key icon, then the
+        // caption in InstructorTitle with its drop shadow, no background (Locator.res leaves
+        // LocatorBG without an image). "use_binding" as the icon shows the key alone. Off screen
+        // (unless no_offscreen): the offscreen_icon at the screen edge with icon_arrow_plain
+        // turned towards the target. Sizes [Ours, after Alien Swarm's locator]: icons 0.04 of
+        // the screen width, 5 pixels apart. The Vita's use button is CIRCLE, drawn on the key
+        // cap as "O" [Ours]; the game's console button glyphs are a font we do not have.
+        {
+            const float fade_step = dt / 0.3f;
+            for (ShownHint& sh : shown_hints) sh.live = false;
+            if (walk && instructor.drawing())
+                for (const instr::Hint& h : instructor.hints()) {
+                    ShownHint* m = nullptr;
+                    for (ShownHint& sh : shown_hints)
+                        if (sh.h.target == h.target && sh.h.caption == h.caption) m = &sh;
+                    if (!m) {
+                        shown_hints.push_back(ShownHint());
+                        m = &shown_hints.back();
+                    }
+                    m->h = h;
+                    m->live = true;
+                }
+            for (size_t i = 0; i < shown_hints.size();) {
+                ShownHint& sh = shown_hints[i];
+                sh.alpha = fminf(1.f, fmaxf(0.f, sh.alpha + (sh.live ? fade_step : -fade_step)));
+                if (!sh.live && sh.alpha <= 0.f) shown_hints.erase(shown_hints.begin() + static_cast<long>(i));
+                else ++i;
+            }
+        }
+        if (!shown_hints.empty() && hint_font.ok()) {
+            render::hud_begin(kScreenW, kScreenH);
+            const float isz = roundf(kScreenW * 0.04f), gap = 5.f;
+            float stack = 0;
+            for (const ShownHint& sh : shown_hints) {
+                const instr::Hint& h = sh.h;
+                const uint32_t a = static_cast<uint32_t>(sh.alpha * 255.f + 0.5f);
+                const uint32_t white = 0xFFFFFF00u | a;
+                float sx = kScreenW * 0.5f, sy = kScreenH * 0.68f + stack;
+                bool off = false;
+                float arrow = 0;
+                if (h.target != ent::kPlayerEntity) {
+                    const rmath::Vec4 c = rmath::transform(vp, rmath::v3(h.pos[0], h.pos[1], h.pos[2]));
+                    bool on = c.w > 1.f;
+                    float nx = 0, ny = 0;
+                    if (on) {
+                        nx = c.x / c.w;
+                        ny = c.y / c.w;
+                        on = fabsf(nx) <= 0.95f && fabsf(ny) <= 0.9f;
+                    }
+                    if (!on) {
+                        if (!h.offscreen) continue;
+                        off = true;
+                        nx = c.w > 0.f ? c.x / c.w : -c.x;
+                        ny = c.w > 0.f ? c.y / c.w : -c.y;
+                        arrow = atan2f(-ny, nx);  // towards the target, clockwise on screen from +x
+                        const float m = fmaxf(fabsf(nx) / 0.85f, fabsf(ny) / 0.8f);
+                        if (m > 1e-4f) { nx /= m; ny /= m; }
+                    }
+                    sx = (nx * 0.5f + 0.5f) * kScreenW;
+                    sy = (0.5f - ny * 0.5f) * kScreenH;
+                }
+                const bool use_key = !h.binding.empty();
+                const char* key = use_key ? (strcasecmp(h.binding.c_str(), "+use") == 0 ? "O" : "?") : "";
+                const std::string& iname = off && !h.offscreen_icon.empty() ? h.offscreen_icon : h.icon;
+                const bool icon_is_key = strcasecmp(iname.c_str(), "use_binding") == 0;
+                render::HudIcon icon, keycap, arr;
+                const bool has_icon = !icon_is_key && hud_icons.find(iname.c_str(), &icon);
+                const bool has_key = use_key && hud_icons.find("icon_key_generic", &keycap);
+                // Width of the row: [icon] [key] caption.
+                const float tw = hint_font.width(h.caption.c_str());
+                float row = tw;
+                if (has_icon) row += isz + gap;
+                if (has_key) row += isz + gap;
+                // The first icon sits on the target; the row stays on screen.
+                float x = sx - isz * 0.5f, y = sy - isz * 0.5f;
+                if (h.target == ent::kPlayerEntity) x = sx - row * 0.5f;
+                x = fminf(fmaxf(x, 8.f), kScreenW - row - 8.f);
+                y = fminf(fmaxf(y, 8.f), kScreenH - isz - 8.f);
+                if (has_icon) {
+                    render::hud_icon(icon, x, y, isz, isz, white);
+                    if (off && hud_icons.find("icon_arrow_plain", &arr)) {
+                        // The arrow image points down; turned to point at the target, outside the icon.
+                        const float ax = x + isz * 0.5f + cosf(arrow) * isz * 0.75f - isz * 0.25f;
+                        const float ay = y + isz * 0.5f + sinf(arrow) * isz * 0.75f - isz * 0.25f;
+                        render::hud_icon(arr, ax, ay, isz * 0.5f, isz * 0.5f, white, arrow - 1.5707963f);
+                    }
+                    x += isz + gap;
+                }
+                if (has_key) {
+                    render::hud_icon(keycap, x, y, isz, isz, white);
+                    const float kw = hint_font.width(key);
+                    render::hud_text(hint_font, roundf(x + (isz - kw) * 0.5f), roundf(y + (isz - hint_font.h.cell) * 0.5f), 0x00000000u | a, key, false);
+                    x += isz + gap;
+                }
+                render::hud_text(hint_font, x, roundf(y + (isz - hint_font.h.cell) * 0.5f), (h.color & 0xFFFFFF00u) | a, h.caption.c_str(), true);
+                if (h.target == ent::kPlayerEntity) stack += isz + 8.f;
+            }
+            render::hud_end();
+        }
+        // Task 19: the survivor's health panel (bottom left, the game's own layout and images).
+        if (walk && health_panel.ok() && gb_cfg < 0 && !overlay_off) {
+            render::hud_begin(kScreenW, kScreenH);
+            health_panel.draw(pl, kScreenW, kScreenH);
+            render::hud_end();
         }
         overlay_ms = (plat::now_us() - to) / 1000.f;
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
@@ -707,6 +1102,7 @@ int main() {
         ++frames;
     }
 
+    if (ents.stats().entities) ents.log_ignored();
     LOGI("shutting down");
     world.unload();
     textures.unload();

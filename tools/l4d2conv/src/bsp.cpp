@@ -148,10 +148,14 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
     m.leaf_num_brushes.resize(nleafs);
     m.leaf_bounds.resize(nleafs);
     m.leaf_cluster.resize(nleafs);
+    m.leaf_flags.resize(nleafs);
+    m.leaf_contents.resize(nleafs);
     m.leaf_first_face.resize(nleafs);
     m.leaf_num_faces.resize(nleafs);
     for (size_t i = 0; i < nleafs; ++i) {
         m.leaf_cluster[i] = rd<int16_t>(&leafs[i * 32 + 4]);
+        m.leaf_contents[i] = rd<int32_t>(&leafs[i * 32]);
+        m.leaf_flags[i] = static_cast<uint8_t>(rd<uint16_t>(&leafs[i * 32 + 6]) >> 9);
         m.leaf_first_face[i] = rd<uint16_t>(&leafs[i * 32 + 20]);
         m.leaf_num_faces[i] = rd<uint16_t>(&leafs[i * 32 + 22]);
         m.leaf_first_brush[i] = rd<uint16_t>(&leafs[i * 32 + 24]);
@@ -185,6 +189,33 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
                     a.pos = {lb[0] + (lb[3] - lb[0]) * p[24] / 255.0, lb[1] + (lb[4] - lb[1]) * p[25] / 255.0, lb[2] + (lb[5] - lb[2]) * p[26] / 255.0};
                 }
             }
+        }
+    }
+    {
+        const bool hdr = lumps[LUMP_WORLDLIGHTS_HDR].len > 0;
+        const int id = hdr ? LUMP_WORLDLIGHTS_HDR : LUMP_WORLDLIGHTS;
+        const size_t sz = lumps[id].version >= 1 ? 100 : 88;
+        auto wl = read_lump(id, sz, "WORLDLIGHTS");
+        const size_t sh = sz == 100 ? 12 : 0;  // shadow_cast_offset (version 1) after normal
+        for (size_t i = 0; i + sz <= wl.size(); i += sz) {
+            const uint8_t* p = &wl[i];
+            Map::WorldLight w;
+            w.origin = {rd<float>(p), rd<float>(p + 4), rd<float>(p + 8)};
+            w.intensity = {rd<float>(p + 12), rd<float>(p + 16), rd<float>(p + 20)};
+            w.normal = {rd<float>(p + 24), rd<float>(p + 28), rd<float>(p + 32)};
+            p += sh;
+            w.cluster = rd<int32_t>(p + 36);
+            w.type = rd<int32_t>(p + 40);
+            w.style = rd<int32_t>(p + 44);
+            w.stopdot = rd<float>(p + 48);
+            w.stopdot2 = rd<float>(p + 52);
+            w.exponent = rd<float>(p + 56);
+            w.radius = rd<float>(p + 60);
+            w.constant = rd<float>(p + 64);
+            w.linear = rd<float>(p + 68);
+            w.quadratic = rd<float>(p + 72);
+            w.flags = rd<int32_t>(p + 76);
+            m.worldlights.push_back(w);
         }
     }
     auto lb = read_lump(LUMP_LEAFBRUSHES, 2, "LEAFBRUSHES");
@@ -393,10 +424,12 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
     return m;
 }
 
-std::vector<int> Map::world_brushes() const {
+std::vector<int> Map::world_brushes() const { return model_brushes(0); }
+
+std::vector<int> Map::model_brushes(int model) const {
     std::vector<char> seen(brushes.size(), 0);
-    if (models.empty()) return {};
-    std::vector<int> stack = {models[0].head_node};
+    if (model < 0 || static_cast<size_t>(model) >= models.size()) return {};
+    std::vector<int> stack = {models[static_cast<size_t>(model)].head_node};
     std::vector<char> node_seen(node_children.size(), 0);
     while (!stack.empty()) {
         const int n = stack.back();
@@ -430,6 +463,61 @@ int find_leaf(const Map& m, const vmf::Vec3& p) {
         node = m.node_children[static_cast<size_t>(node)][d >= 0 ? 0 : 1];
     }
     return node < 0 ? -node - 1 : -1;
+}
+
+namespace {
+// Walks the segment [t0, t1] of a->b front to back; returns the first t in a matching leaf.
+double line_hit_r(const Map& m, int node, const vmf::Vec3& a, const vmf::Vec3& d, double t0, double t1, uint32_t mask, int depth) {
+    if (depth > 4096) return 1.0;
+    if (node < 0) {
+        const size_t l = static_cast<size_t>(-node - 1);
+        return (l < m.leaf_contents.size() && (static_cast<uint32_t>(m.leaf_contents[l]) & mask)) ? t0 : 1.0;
+    }
+    if (static_cast<size_t>(node) >= m.node_children.size()) return 1.0;
+    const Plane& pl = m.planes[static_cast<size_t>(m.node_plane[static_cast<size_t>(node)])];
+    const double s0 = pl.n.x * (a.x + d.x * t0) + pl.n.y * (a.y + d.y * t0) + pl.n.z * (a.z + d.z * t0) - pl.d;
+    const double s1 = pl.n.x * (a.x + d.x * t1) + pl.n.y * (a.y + d.y * t1) + pl.n.z * (a.z + d.z * t1) - pl.d;
+    const auto& ch = m.node_children[static_cast<size_t>(node)];
+    if (s0 >= 0 && s1 >= 0) return line_hit_r(m, ch[0], a, d, t0, t1, mask, depth + 1);
+    if (s0 < 0 && s1 < 0) return line_hit_r(m, ch[1], a, d, t0, t1, mask, depth + 1);
+    const double tm = t0 + (t1 - t0) * (s0 / (s0 - s1));
+    const size_t near = s0 >= 0 ? 0 : 1;
+    const double h = line_hit_r(m, ch[near], a, d, t0, tm, mask, depth + 1);
+    if (h < 1.0) return h;
+    return line_hit_r(m, ch[1 - near], a, d, tm, t1, mask, depth + 1);
+}
+}  // namespace
+
+double line_hit(const Map& m, const vmf::Vec3& a, const vmf::Vec3& b, uint32_t mask) {
+    if (m.models.empty()) return 1.0;
+    const vmf::Vec3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+    return line_hit_r(m, m.models[0].head_node, a, d, 0.0, 1.0, mask, 0);
+}
+
+bool sees_sky(const Map& m, const vmf::Vec3& p, const vmf::Vec3& dir) {
+    const double far = 32768;
+    const vmf::Vec3 e{p.x + dir.x * far, p.y + dir.y * far, p.z + dir.z * far};
+    const double h = line_hit(m, p, e, 0x1);
+    if (h >= 1.0) return false;
+    const double t = h * far + 1.0;  // just inside the solid
+    const vmf::Vec3 q{p.x + dir.x * t, p.y + dir.y * t, p.z + dir.z * t};
+    const int leaf = find_leaf(m, q);
+    if (leaf < 0 || static_cast<size_t>(leaf) >= m.leaf_first_brush.size()) return false;
+    for (uint32_t k = 0; k < m.leaf_num_brushes[static_cast<size_t>(leaf)]; ++k) {
+        const size_t lb = m.leaf_first_brush[static_cast<size_t>(leaf)] + k;
+        if (lb >= m.leafbrushes.size()) break;
+        const Brush& b = m.brushes[m.leafbrushes[lb]];
+        bool inside = true, sky = false;
+        for (int s = 0; s < b.num_sides && inside; ++s) {
+            const BrushSide& sd = m.sides[static_cast<size_t>(b.first_side + s)];
+            const Plane& pl = m.planes[sd.plane];
+            if (pl.n.x * q.x + pl.n.y * q.y + pl.n.z * q.z - pl.d > 0.5) inside = false;
+            if (sd.texinfo >= 0 && static_cast<size_t>(sd.texinfo) < m.texinfo.size() && (m.texinfo[static_cast<size_t>(sd.texinfo)].flags & (SURF_SKY | SURF_SKY2D)))
+                sky = true;
+        }
+        if (inside && sky) return true;
+    }
+    return false;
 }
 
 std::vector<int> leaves_in_box(const Map& m, const vmf::Bounds& b) {
@@ -513,16 +601,20 @@ bool ambient_cube(const Map& m, const vmf::Vec3& p, float cube[6][3]) {
     const int leaf = find_leaf(m, p);
     if (leaf < 0 || static_cast<size_t>(leaf) >= m.leaf_ambient.size()) return false;
     const auto& ia = m.leaf_ambient[static_cast<size_t>(leaf)];
-    double best = 1e300;
-    const Map::AmbientSample* s = nullptr;
+    // All the leaf's samples, weighted by inverse squared distance [Ours].
+    double acc[6][3] = {}, wsum = 0;
     for (uint32_t k = 0; k < ia[0]; ++k) {
         if (ia[1] + k >= m.ambient_samples.size()) break;
         const Map::AmbientSample& a = m.ambient_samples[ia[1] + k];
         const double d = (a.pos.x - p.x) * (a.pos.x - p.x) + (a.pos.y - p.y) * (a.pos.y - p.y) + (a.pos.z - p.z) * (a.pos.z - p.z);
-        if (d < best) { best = d; s = &a; }
+        const double w = 1.0 / (d + 1.0);
+        for (int f = 0; f < 6; ++f)
+            for (int ch = 0; ch < 3; ++ch) acc[f][ch] += w * a.cube[f][ch];
+        wsum += w;
     }
-    if (!s) return false;
-    std::memcpy(cube, s->cube, sizeof s->cube);
+    if (wsum <= 0) return false;
+    for (int f = 0; f < 6; ++f)
+        for (int ch = 0; ch < 3; ++ch) cube[f][ch] = static_cast<float>(acc[f][ch] / wsum);
     return true;
 }
 
@@ -586,7 +678,10 @@ std::vector<vmf::Entity> parse_entities(std::string_view t) {
 
 vmf::Map entity_map(const Map& m) {
     vmf::Map out;
+    size_t ent_index = 0;
     for (vmf::Entity& e : parse_entities(m.entities)) {
+        // Task 24: the entity's position in the lump, the index the Vita runtime uses.
+        e.keys.push_back({"_ent_index", std::to_string(ent_index++)});
         if (e.classname == "worldspawn") {
             out.world_keys = std::move(e.keys);
             continue;

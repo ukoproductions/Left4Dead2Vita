@@ -60,12 +60,13 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: chrconv [--game DIR] [--out DIR] [--variants N] [--tex-max N] [--body a,b,..] model.mdl...\n"
+                 "usage: chrconv [--game DIR] [--out DIR] [--variants N] [--tex-max N] [--body a,b,..] [--dir NAME] model.mdl...\n"
                  "  --game DIR      Left 4 Dead 2 install (default %s)\n"
                  "  --out DIR       output root (default %s)\n"
                  "  --variants N    Infected-shader colour variants per material (default 4)\n"
                  "  --tex-max N     largest texture side (default 512)\n"
-                 "  --body a,b,..   sub-model per body part (default 0 for every part)\n",
+                 "  --body a,b,..   sub-model per body part (default 0 for every part)\n"
+                 "  --dir NAME      output folder under the root (default characters; weapons for viewmodels)\n",
                  L4D2CONV_DEFAULT_GAME_DIR, L4D2CONV_DEFAULT_OUT_DIR);
 }
 
@@ -73,6 +74,7 @@ void usage() {
 
 int main(int argc, char** argv) {
     std::string game = L4D2CONV_DEFAULT_GAME_DIR, out_dir = L4D2CONV_DEFAULT_OUT_DIR;
+    std::string sub_dir = "characters";
     int variants = 4, tex_max = 512;
     std::vector<int> body;
     std::vector<std::string> models;
@@ -82,6 +84,7 @@ int main(int argc, char** argv) {
         if (a == "--game") game = next();
         else if (a == "--out") out_dir = next();
         else if (a == "--variants") variants = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--dir") sub_dir = next();
         else if (a == "--tex-max") tex_max = std::max(4, std::atoi(next().c_str()));
         else if (a == "--body") {
             std::string s = next();
@@ -131,6 +134,7 @@ int main(int argc, char** argv) {
         in.name = lower(model_path);
         in.model = &m;
         in.attachments = meta.attachments;
+        in.hitboxes = meta.hitboxes;
         in.variant_count = static_cast<uint32_t>(variants);
 
         // Animation libraries: the model's includes, plus the model itself when it has its own.
@@ -150,7 +154,7 @@ int main(int argc, char** argv) {
             }
             std::vector<uint8_t> bytes;
             chrw::VanmStats st;
-            if (!chrw::build_vanm(lib, bytes, &err, &st) || !write_file(fs::path(out_dir) / "characters" / (name + ".vanm"), bytes, &err)) {
+            if (!chrw::build_vanm(lib, bytes, &err, &st) || !write_file(fs::path(out_dir) / sub_dir / (name + ".vanm"), bytes, &err)) {
                 std::fprintf(stderr, "  %s: %s\n", lp.c_str(), err.c_str());
                 ++failures;
                 continue;
@@ -223,7 +227,7 @@ int main(int argc, char** argv) {
 
         std::vector<uint8_t> bytes;
         chrw::VchrStats st;
-        const fs::path out = fs::path(out_dir) / "characters" / (stem(model_path) + ".vchr");
+        const fs::path out = fs::path(out_dir) / sub_dir / (stem(model_path) + ".vchr");
         if (!chrw::build_vchr(in, bytes, &err, &st) || !write_file(out, bytes, &err)) {
             std::fprintf(stderr, "%s: %s\n", model_path.c_str(), err.c_str());
             ++failures;

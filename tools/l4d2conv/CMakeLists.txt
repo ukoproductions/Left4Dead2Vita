@@ -29,6 +29,7 @@ add_library(l4d2conv_core STATIC
   src/bspmesh.cpp
   src/mdl.cpp
   src/studio.cpp
+  src/ttf.cpp
   src/infected_material.cpp
   src/chr_writer.cpp
   src/phy.cpp
@@ -66,6 +67,20 @@ add_executable(mapconv src/mapconv_main.cpp)
 target_link_libraries(mapconv PRIVATE l4d2conv_core)
 target_compile_options(mapconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(mapconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+
+# Task 24b: game files copied byte for byte (instructor lessons, English text).
+add_executable(gamefile src/gamefile_main.cpp)
+target_link_libraries(gamefile PRIVATE l4d2conv_core)
+target_compile_options(gamefile PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(gamefile PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+
+# Task 24b: HUD assets (instructor icons and font) from the user's install.
+add_executable(hudconv src/hudconv_main.cpp)
+target_link_libraries(hudconv PRIVATE l4d2conv_core)
+target_compile_options(hudconv PRIVATE -Wall -Wextra)
+target_compile_definitions(hudconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
 
 # Task 16a: the one command users run over their install (docs/SPEC_filesystem.md).
@@ -128,6 +143,25 @@ if(L4D2CONV_TESTS)
   target_link_libraries(player_test PRIVATE l4d2conv_core)
   target_compile_options(player_test PRIVATE -Wall -Wextra)
   add_test(NAME player_test COMMAND player_test)
+
+  # Task 18: the pistol and shove rules.
+  add_executable(weapon_test ${TEST_DIR}/weapon_test.cpp ${L4D2VITA_ROOT}/source/game/weapon.cpp)
+  target_include_directories(weapon_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(weapon_test PRIVATE l4d2conv_core)
+  target_compile_options(weapon_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(weapon_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME weapon_test COMMAND weapon_test)
+
+  # Task 24: map scripting (entity I/O) on hand-written lumps and c1m1's elevator.
+  add_executable(entities_test ${TEST_DIR}/entities_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp
+    ${L4D2VITA_ROOT}/source/game/instructor.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
+  target_include_directories(entities_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(entities_test PRIVATE l4d2conv_core)
+  target_compile_options(entities_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(entities_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}" L4D2VITA_ROOT="${L4D2VITA_ROOT}")
+  add_test(NAME entities_test COMMAND entities_test)
+  set_tests_properties(entities_test PROPERTIES TIMEOUT 300)
 
   add_executable(props_test ${TEST_DIR}/props_test.cpp)
   target_include_directories(props_test PRIVATE ${TEST_DIR})

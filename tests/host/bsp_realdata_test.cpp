@@ -349,7 +349,12 @@ TEST(instanced_props_match_baked) {
     props::add_props(em, gfs, po, inst_mesh, si);
     std::printf("  baked %zu props (%zu tris); instanced %zu props of %zu models (%zu tris)\n", sb.placed, sb.triangles, si.instanced,
                 I.models.size(), si.triangles);
-    CHECK_EQ(sb.placed, si.placed);
+    // Task 24: entity props with StartDisabled 1 are instanced (hidden until Enable) where
+    // baking drops them; the rest must match.
+    size_t hidden = 0;
+    for (const props::Instance& in : I.list) hidden += in.start_disabled;
+    std::printf("  %zu instanced props start disabled\n", hidden);
+    CHECK_EQ(sb.placed, si.placed - hidden);
     CHECK_EQ(si.instanced, si.placed);
     using Tri = std::array<long, 9>;
     auto key = [](const vmf::Vec3 c[3]) {
@@ -371,6 +376,7 @@ TEST(instanced_props_match_baked) {
     size_t total = 0, found = 0;
     std::vector<Tri> unmatched;
     for (const props::Instance& in : I.list) {
+        if (in.start_disabled) continue;
         const props::InstModel& im = I.models[in.model];
         auto world = [&](uint32_t i) {
             const vmf::Vec3& p = im.pos[i];

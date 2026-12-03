@@ -41,7 +41,7 @@ constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENT
 enum Lump : int {
     LUMP_ENTITIES = 0, LUMP_PLANES = 1, LUMP_VISIBILITY = 4, LUMP_LEAFFACES = 16, LUMP_TEXDATA = 2, LUMP_VERTEXES = 3, LUMP_NODES = 5, LUMP_TEXINFO = 6,
     LUMP_FACES = 7, LUMP_LIGHTING = 8, LUMP_LEAFS = 10, LUMP_FACEIDS = 11, LUMP_EDGES = 12, LUMP_SURFEDGES = 13, LUMP_DISPINFO = 26, LUMP_GAME_LUMP = 35, LUMP_LEAF_AMBIENT_INDEX_HDR = 51, LUMP_LEAF_AMBIENT_INDEX = 52,
-    LUMP_LEAF_AMBIENT_LIGHTING_HDR = 55, LUMP_LEAF_AMBIENT_LIGHTING = 56,
+    LUMP_LEAF_AMBIENT_LIGHTING_HDR = 55, LUMP_LEAF_AMBIENT_LIGHTING = 56, LUMP_WORLDLIGHTS = 15, LUMP_WORLDLIGHTS_HDR = 54,
     LUMP_MODELS = 14, LUMP_LEAFBRUSHES = 17, LUMP_BRUSHES = 18, LUMP_BRUSHSIDES = 19, LUMP_PAKFILE = 40,
     LUMP_TEXDATA_STRING_DATA = 43, LUMP_TEXDATA_STRING_TABLE = 44, LUMP_LIGHTING_HDR = 53, LUMP_FACES_HDR = 58,
     LUMP_DISP_VERTS = 33, LUMP_DISP_TRIS = 48,
@@ -127,6 +127,18 @@ struct Map {
     // faces (LUMP_LEAFFACES), and LUMP_VISIBILITY byte for byte ([SDK] dvis_t: numclusters,
     // then {pvs, pas} byte offsets per cluster, then run-length compressed rows).
     std::vector<int16_t> leaf_cluster;
+    std::vector<int32_t> leaf_contents;  // dleaf_t contents (CONTENTS_*)
+    std::vector<uint8_t> leaf_flags;  // dleaf_t flags (7 bits above the 9-bit area): 0x1 sky visible, 0x4 2D sky
+    // Compiled light sources (LUMP_WORLDLIGHTS_HDR when present; [SDK] dworldlight_t, 100 bytes
+    // in lump version 1, 88 in version 0). The engine lights models from these and the leaf
+    // ambient cubes. type: 0 surface, 1 point, 2 spotlight, 3 skylight, 4 quake, 5 sky ambient.
+    struct WorldLight {
+        vmf::Vec3 origin, intensity, normal;
+        int cluster = -1, type = 0, style = 0, flags = 0;
+        float stopdot = 0, stopdot2 = 0, exponent = 0, radius = 0;
+        float constant = 0, linear = 0, quadratic = 0;
+    };
+    std::vector<WorldLight> worldlights;
     std::vector<uint16_t> leaf_first_face, leaf_num_faces;
     std::vector<uint16_t> leaffaces;
     std::vector<uint8_t> visibility;
@@ -187,6 +199,8 @@ struct Map {
     // Brushes reachable from model 0 (the world, including merged func_detail): unique,
     // ascending. Brush entities (doors, elevators, breakables) live under other models.
     std::vector<int> world_brushes() const;
+    // Task 24: the same for any model (its head node's leaves).
+    std::vector<int> model_brushes(int model) const;
 };
 
 // A lump file ([SDK] "<map>_l_<n>.lmp" beside the map): replaces one lump of the .bsp when the
@@ -219,6 +233,13 @@ vmf::Map entity_map(const Map& m);
 
 // Leaf containing point p (walks model 0's node tree), or -1.
 int find_leaf(const Map& m, const vmf::Vec3& p);
+// Fraction along a-b where the segment first enters a leaf whose contents match `mask` (world
+// model; light visibility uses CONTENTS_SOLID); 1 if it never does, 0 if a is inside one.
+// Point-sized, through the BSP tree.
+double line_hit(const Map& m, const vmf::Vec3& a, const vmf::Vec3& b, uint32_t mask);
+// Whether a ray from p along `dir` (unit) reaches the sky: its first solid leaf holds a brush
+// that contains the hit point and has a SURF_SKY or SURF_SKY2D side.
+bool sees_sky(const Map& m, const vmf::Vec3& p, const vmf::Vec3& dir);
 
 // Leaves of model 0's tree that a box touches (as vbsp places static props in leaves).
 std::vector<int> leaves_in_box(const Map& m, const vmf::Bounds& box);

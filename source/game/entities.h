@@ -1,0 +1,274 @@
+// Map scripting (task 24, docs/DESIGN_entity_io.md): the map's own entity lump, parsed on the
+// Vita, with Source's input/output model ([SDK] entity I/O: outputs post inputs to named
+// targets through a timed event queue). Implements the logic, mover, trigger and toggle
+// classes the campaign scripts need first; other inputs are accepted and counted, so the log
+// shows what is not acted on yet. Platform-independent; host-tested (tests/entities_test.cpp).
+#pragma once
+
+#include <stdint.h>
+
+#include <deque>
+#include <string>
+#include <vector>
+
+#include "collision.h"
+#include "vmap_reader.h"
+
+namespace ent {
+
+constexpr int kPlayerEntity = -2;  // the survivor, where an entity index is expected
+
+// A piece of text: into the map's entity lump (which must outlive the System) or into the
+// System's own storage.
+struct Str {
+    const char* p = nullptr;
+    uint32_t n = 0;
+    bool empty() const { return n == 0; }
+};
+
+// A rigid transform from an entity's spawn placement to where it is now, rows {R | t}:
+// world point = R * spawn point + t (task 24b: doors turn).
+struct Xf {
+    float m[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    bool identity() const {
+        static const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        for (int i = 0; i < 12; ++i)
+            if (m[i] != id[i]) return false;
+        return true;
+    }
+    void apply(const float p[3], float out[3]) const {
+        for (int r = 0; r < 3; ++r) out[r] = m[r * 4] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3];
+    }
+    void apply_inverse(const float p[3], float out[3]) const {  // R^T (p - t)
+        const float d[3] = {p[0] - m[3], p[1] - m[7], p[2] - m[11]};
+        for (int c = 0; c < 3; ++c) out[c] = m[c] * d[0] + m[4 + c] * d[1] + m[8 + c] * d[2];
+    }
+};
+
+// Per brush model (VmapView::brush_models): where it is drawn and traced, and whether.
+struct ModelState {
+    Xf xf;
+    bool visible = true;
+    bool solid = true;
+};
+
+// Per prop instance (VmapView::prop_instances). Static props never change.
+struct PropState {
+    Xf xf;
+    bool visible = true;
+    bool glow = false;  // StartGlowing (L4D2's outline highlight); also for undrawn props
+};
+
+// A game event for the game instructor ([SDK] IGameEvent: a name and fields). userid 1 is the
+// player; entities are lump indices.
+struct GameEvent {
+    std::string name;
+    int userid = 0, subject = -1, targetid = -1;
+    std::string classname, entityname;
+};
+
+// What the entities need to know about the survivor this tick.
+struct PlayerView {
+    bool present = false;          // walking (not free flight)
+    bool alive = true;             // not dead (incapacitated counts as alive)
+    bool incapacitated = false;
+    float feet[3] = {0, 0, 0};     // bottom centre of the hull
+    float mins[3] = {-16, -16, 0}, maxs[3] = {16, 16, 71};
+    float eye[3] = {0, 0, 0};
+    float fwd[3] = {1, 0, 0};      // view direction, unit
+    bool use = false;              // the use button was pressed this tick
+    int ground_model = -1;         // brush model the player stands on (move::State::ground_model)
+};
+
+// What the entities did to the survivor this tick; the app applies it.
+struct Effects {
+    float carry[3] = {0, 0, 0};    // movement of the model the player stands on
+    float damage = 0;              // trigger_hurt
+    uint32_t damage_type = 0;      // dmg::Type bits
+    float push[3] = {0, 0, 0};     // trigger_push velocity (units/s) for this tick
+    int used = -1;                 // entity used this tick, or -1
+    int use_target = -1;           // what use would pick now (for the instructor), or -1
+};
+
+struct Stats {
+    uint32_t entities = 0, outputs = 0, unspawned = 0;
+    uint32_t events_fired = 0;     // inputs delivered
+    uint32_t inputs_ignored = 0;   // delivered but not acted on (class or input not implemented)
+    uint32_t no_target = 0;        // outputs whose target matched nothing
+};
+
+class System {
+public:
+    // Parses the lump and links brush models, prop instances and the collision world (which
+    // must be initialised from the same view). Returns false (and an empty system) if the map
+    // has no entities.
+    bool init(const vmapfmt::VmapView& v, coll::World* world);
+    void clear();
+
+    // One tick: use, touch, the event queue, movers; then pushes model offsets into the
+    // collision world.
+    void update(float dt, const PlayerView& pv, Effects* fx);
+
+    const ModelState* model_states() const { return models_.empty() ? nullptr : models_.data(); }
+    uint32_t model_count() const { return static_cast<uint32_t>(models_.size()); }
+    const PropState* prop_states() const { return props_.empty() ? nullptr : props_.data(); }
+    uint32_t prop_count() const { return static_cast<uint32_t>(props_.size()); }
+    const Stats& stats() const { return stats_; }
+    float now() const { return time_; }
+
+    // Log sink (one line, no newline); may be null.
+    void (*log)(const char* line) = nullptr;
+    // Also log every input as it is delivered (verbose).
+    bool trace_io = false;
+    // Logs the inputs and classes that were delivered but not acted on, with counts.
+    void log_ignored() const;
+
+    // For tests and the overlay.
+    int find(const char* targetname) const;  // first live entity of that name, or -1
+    void post(const char* target, const char* input, const char* param, float delay);
+    const float* offset(int e) const;        // entity's current offset from its spawn origin
+    bool alive(int e) const;                 // spawned and not killed
+    bool locked(int e) const;
+    bool glowing(int e) const;               // StartGlowing / StopGlowing state
+    float door_angle(int e) const;           // rotating doors: degrees from closed
+    const char* classname(int e, char* buf, int size) const;
+    const char* targetname(int e, char* buf, int size) const;
+    bool is_class(int e, const char* cls) const;
+    // Where the entity is now: its brush or hull model's centre, else its moved origin.
+    void position(int e, float out[3]) const;
+    // Whether the world (or another model) hides the entity's position from this point.
+    bool in_sight(const float from[3], int e) const;
+    uint32_t count() const { return static_cast<uint32_t>(ents_.size()); }
+    // Task 19: breakable entity props (prop_data health > 0, e.g. the hotel's window glass).
+    // The nearest live one the segment a->b passes through (its turned model bounds), with the
+    // fraction along the segment; -1 if none.
+    int trace_breakable(const float a[3], const float b[3], float* frac) const;
+    // Damage to a breakable prop entity; at 0 health it breaks ([SDK] killed, OnBreak fired).
+    // Returns true if it broke.
+    bool damage(int e, float amount);
+    // The entity owning brush model m (coll::Trace::model), or -1.
+    int model_entity(int m) const { return m >= 0 && static_cast<size_t>(m) < model_entity_.size() ? model_entity_[static_cast<size_t>(m)] : -1; }
+    // Game events raised since the last call (info_game_event_proxy, player_use).
+    std::vector<GameEvent>& events() { return events_; }
+
+private:
+    enum class Cls : uint8_t {
+        Other, LogicAuto, LogicRelay, LogicTimer, LogicCase, MathCounter, DirectorQuery, PointTemplate,
+        Button, MoveLinear, Door, Elevator, Brush, WallToggle, Illusionary, Breakable, PropDoor, DoorRotating, EventProxy,
+        TriggerOnce, TriggerMultiple, TriggerHurt, TriggerPush, PropDynamic, FilterTeam,
+    };
+    struct KV {
+        Str key, value;
+    };
+    struct Output {
+        Str name, target, input, param;
+        float delay = 0;
+        int times = -1;  // -1 = always
+        int owner = 0;
+    };
+    struct Event {
+        float time;
+        uint32_t seq;
+        int only = -1;   // deliver to this entity only (when posted to an entity, not a name)
+        Str target, input;
+        std::string param;
+        int activator, caller;
+    };
+    struct Entity {
+        Cls cls = Cls::Other;
+        Str classname, targetname, parentname;
+        uint32_t first_key = 0, key_count = 0;
+        float origin[3] = {0, 0, 0};
+        int parent = -1;
+        int model = -1;                  // brush model index
+        uint32_t first_prop = 0, prop_count = 0;  // into prop_owner_ order
+        uint32_t spawnflags = 0;
+        bool spawned = true, killed = false;
+        bool enabled = true;             // Enable/Disable, TurnOn/TurnOff
+        bool locked = false;
+        bool visible = true;             // drawn (when spawned)
+        bool solid = true;
+        bool touching = false;           // trigger: the player is inside
+        // Movement: own offset from the spawn origin (before the parent's).
+        float pos[3] = {0, 0, 0};
+        float world[3] = {0, 0, 0};      // how far the origin has moved (parents included)
+        Xf xf;                           // spawn -> now (parents included)
+        // Rotating doors: angle (degrees) about axis through the origin.
+        float axis[3] = {0, 0, 1};
+        float angle = 0, target_angle = 0, distance = 90, return_delay = -1;
+        int opendir = 0;
+        bool glow = false;
+        bool render_none = false;        // rendermode 10: not drawn (a glow can still show)
+        // Linear movers (movelinear, door): offset = pos1 + (pos2 - pos1) * frac.
+        float pos1[3] = {0, 0, 0}, pos2[3] = {0, 0, 0};
+        float frac = 0, target_frac = 0, speed = 0, travel = 0;
+        bool moving = false;
+        // Elevator.
+        float top_extent = 0;            // car floor surface above its origin
+        float top_z = 0, bottom_z = 0, accel = 0, vel = 0, dest_z = 0, start_at = 0;
+        bool has_top = false, has_bottom = false;
+        // Logic and timers.
+        float wait = 0, next_time = 0, value = 0, minv = 0, maxv = 0;
+        bool hit_min = false, hit_max = false;
+        float t_lo = 0, t_hi = 0;        // logic_timer random bounds
+        // Trigger damage / push.
+        float damage = 0, damage_cap = 0, push[3] = {0, 0, 0};
+        uint32_t damage_type = 0;
+        int filter = -1;
+        float health = 0;                // task 19: breakable props (prop_data health), 0 = not
+    };
+
+    Str key(int e, const char* k) const;
+    float keyf(int e, const char* k, float def) const;
+    int keyi(int e, const char* k, int def) const;
+    Str own(const std::string& s);
+    void say(const char* fmt, ...) const;
+
+    void match(const Str& target, int activator, int caller, std::vector<int>& out) const;
+    void fire(int e, const char* output, int activator, const char* value = nullptr);
+    void deliver(int e, const Event& ev);
+    bool input(int e, const Str& in, const char* param, int activator, int caller);
+    void add_output(int e, const char* spec);
+    void ignored(int e, const Str& in);
+
+    void start_move(int e, float to_frac);
+    void step_movers(float dt);
+    void update_world_offsets();
+    bool passes_filter(int e) const;
+    void touch(float dt, const PlayerView& pv, Effects* fx);
+    void use(const PlayerView& pv, Effects* fx);
+    bool usable(int e) const;
+    void press(int e, int activator);
+    int find_use_target(const PlayerView& pv) const;
+    void open_door(int e, bool toward_forward);
+    void open_away(int e, const float from[3]);
+
+    std::vector<Entity> ents_;
+    std::vector<KV> keys_;
+    std::vector<Output> outputs_;
+    std::deque<std::string> owned_;
+    std::vector<Event> queue_;
+    uint32_t seq_ = 0;
+    std::vector<int> order_;          // entities parents first (for world offsets)
+    std::vector<int> prop_index_;     // prop instance indices grouped by owning entity
+    std::vector<int> triggers_, movers_, usables_;
+    std::vector<ModelState> models_;
+    std::vector<PropState> props_;
+    std::vector<int> model_entity_;   // brush model -> entity
+    const vmapfmt::BrushModel* bm_ = nullptr;
+    const vmapfmt::PropInstance* pinst_ = nullptr;
+    const vmapfmt::PropModel* pmodels_ = nullptr;
+    std::vector<int> breakables_;
+    coll::World* world_ = nullptr;
+    float time_ = 0;
+    bool started_ = false;
+    Stats stats_;
+    struct Count {
+        std::string what;
+        uint32_t n;
+    };
+    std::vector<Count> ignored_;
+    std::vector<GameEvent> events_;
+};
+
+}  // namespace ent

@@ -1,5 +1,8 @@
 #include "props.h"
 
+#include "studio.h"
+#include "kv.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -50,7 +53,95 @@ struct Cached {
     std::map<int, std::string> materials;  // texture index -> resolved material ("" = not found)
     bool phy_loaded = false, phy_ok = false;
     phy::Collision phy;
+    bool posed = false;                    // vertices moved to the default pose
 };
+
+// Models not compiled as static props are drawn by the game through their bones, in the pose
+// of the sequence they play ([SDK] prop_dynamic and doors: sequence 0 unless told otherwise).
+// Their .vvd vertices are in bind space, which for some (c1m1's metal_door_112: the root
+// bone's reference frame turns x->y->z->x) is not where the model stands. Applies sequence 0,
+// frame 0 to the vertices and normals. Returns true if anything moved.
+bool apply_default_pose(const gamefs::GameFS& fs, const std::string& path, mdl::Model& md) {
+    if ((md.flags & 0x10) || md.bones.empty()) return false;  // STUDIO_STATIC_PROP: already placed
+    studio::Library lib;
+    std::string err;
+    if (!studio::load(fs, path, &lib, &err, true) || lib.sequences.empty() || lib.sequences[0].anims.empty()) return false;
+    const int ai = lib.sequences[0].anims[0];
+    if (ai < 0 || static_cast<size_t>(ai) >= lib.anims.size()) return false;
+    const studio::Animation& an = lib.anims[static_cast<size_t>(ai)];
+    const size_t nb = md.bones.size();
+    if (an.frames < 1 || an.delta() || an.rot.size() < nb || an.pos.size() < nb || lib.bones.size() != nb) return false;
+    std::vector<studio::Mat34> pose;
+    studio::pose_to_model(md.bones, an.rot.data(), an.pos.data(), &pose);
+    std::vector<studio::Mat34> skin(nb);
+    for (size_t b = 0; b < nb; ++b) skin[b] = studio::skin_matrix(pose[b], md.bones[b]);
+    bool moved = false;
+    for (mdl::Vertex& v : md.verts) {
+        mdl::Vec3 p{0, 0, 0}, n{0, 0, 0};
+        for (int k = 0; k < v.bones && k < 3; ++k) {
+            const studio::Mat34& m = skin[v.bone[k] < nb ? v.bone[k] : 0];
+            const mdl::Vec3 tp = studio::transform(m, v.pos);
+            const float w = v.weight[k];
+            p.x += w * tp.x; p.y += w * tp.y; p.z += w * tp.z;
+            n.x += w * (m.m[0][0] * v.normal.x + m.m[0][1] * v.normal.y + m.m[0][2] * v.normal.z);
+            n.y += w * (m.m[1][0] * v.normal.x + m.m[1][1] * v.normal.y + m.m[1][2] * v.normal.z);
+            n.z += w * (m.m[2][0] * v.normal.x + m.m[2][1] * v.normal.y + m.m[2][2] * v.normal.z);
+        }
+        const double nl = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+        if (nl > 1e-9) { n.x /= nl; n.y /= nl; n.z /= nl; }
+        if (std::fabs(p.x - v.pos.x) + std::fabs(p.y - v.pos.y) + std::fabs(p.z - v.pos.z) > 1e-3) moved = true;
+        v.pos = p;
+        v.normal = n;
+    }
+    return moved;
+}
+
+// [Data] a model's prop_data health: the "prop_data" block of the .mdl's keyvalues text, its
+// "health" or else its "base" entry's in scripts/propdata.txt (following "base" links).
+// 0 when there is none (not breakable).
+int propdata_health(const gamefs::GameFS& fs, const std::string& model) {
+    static std::map<std::string, int> cache;
+    static std::unique_ptr<kv::Document> table;
+    static bool table_tried = false;
+    auto it = cache.find(model);
+    if (it != cache.end()) return it->second;
+    int health = 0;
+    std::vector<uint8_t> b;
+    if (fs.read(model, b)) {
+        const std::string text(b.begin(), b.end());
+        const size_t p = text.find("prop_data");
+        const size_t open = p == std::string::npos ? p : text.find('{', p);
+        const size_t close = open == std::string::npos ? open : text.find('}', open);
+        if (close != std::string::npos) {
+            try {
+                const kv::Document d = kv::parse("prop_data " + text.substr(open, close - open + 1));
+                const kv::Node* pd = d.root.find("prop_data");
+                std::string hv = pd ? std::string(pd->get("health")) : std::string();
+                std::string base = pd ? std::string(pd->get("base")) : std::string();
+                if (!table_tried) {
+                    table_tried = true;
+                    std::vector<uint8_t> t;
+                    if (fs.read("scripts/propdata.txt", t)) {
+                        try { table = std::make_unique<kv::Document>(kv::parse(std::string(t.begin(), t.end()))); } catch (...) {}
+                    }
+                }
+                for (int depth = 0; hv.empty() && !base.empty() && table && depth < 8; ++depth) {
+                    // [Data] the table's root block is named "PropData.txt".
+                    const kv::Node* pdt = table->root.find("PropData.txt");
+                    if (!pdt) pdt = table->root.find("PropData");
+                    const kv::Node* e = pdt ? pdt->find(base) : nullptr;
+                    if (!e) break;
+                    hv = std::string(e->get("health"));
+                    base = std::string(e->get("base"));
+                }
+                if (!hv.empty()) health = std::atoi(hv.c_str());
+            } catch (...) {
+            }
+        }
+    }
+    cache[model] = health;
+    return health;
+}
 
 }  // namespace
 
@@ -65,7 +156,11 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         if (!opt.classes.count(e.classname) || !e.origin) continue;
         const bool physics = e.classname.rfind("prop_physics", 0) == 0;
         if (physics != (pass == 1)) continue;
-        if (e.get("StartDisabled") == "1") {
+        // Task 24: an entity prop (it has a lump index) that starts disabled is still placed
+        // as an instance, hidden until an Enable input; baked props cannot be shown later.
+        const bool start_disabled = e.get("StartDisabled") == "1";
+        const std::string_view ent_index = e.get("_ent_index");
+        if (start_disabled && !(opt.instances && !ent_index.empty())) {
             ++st.disabled;
             continue;
         }
@@ -78,8 +173,12 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         if (!slot) {
             slot = std::make_unique<Cached>();
             slot->ok = mdl::load(fs, model, &slot->model, &slot->error);
+            if (slot->ok) slot->posed = apply_default_pose(fs, model, slot->model);
             if (slot->ok)
                 for (const mdl::Vertex& v : slot->model.verts) slot->bounds.add(v.pos);
+            if (slot->posed && std::getenv("PROPS_DEBUG"))
+                std::printf("  posed %s: bounds %.0f %.0f %.0f .. %.0f %.0f %.0f\n", model.c_str(), slot->bounds.lo.x, slot->bounds.lo.y, slot->bounds.lo.z,
+                            slot->bounds.hi.x, slot->bounds.hi.y, slot->bounds.hi.z);
         }
         Cached& c = *slot;
         if (!c.ok || c.model.verts.empty()) {
@@ -202,12 +301,23 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             in.fade_min = fkey("fademindist", -1.f);
             in.fade_max = fkey("fademaxdist", 0.f);
             in.fade_scale = fkey("fadescale", 1.f);
+            if (!ent_index.empty()) in.entity = std::atoi(std::string(ent_index).c_str());
+            in.start_disabled = start_disabled;
+            if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0)) {
+                // [SDK] an entity's own "health" key overrides the model's prop_data.
+                const std::string_view hk = e.get("health");
+                in.health = !hk.empty() && std::atoi(std::string(hk).c_str()) > 0 ? std::atoi(std::string(hk).c_str()) : propdata_health(fs, model);
+                if (in.health > 0) ++st.breakable;
+                if (std::getenv("PROPS_DEBUG")) std::printf("  health: %s %s ent %s -> %d\n", e.classname.c_str(), model.c_str(), std::string(ent_index).c_str(), in.health);
+            }
             size_t tris = 0;
             for (const InstModel::Part& part : I.models[in.model].parts) tris += part.idx.size() / 3;
             st.triangles += tris;
             st.tris_by_model[model] += tris;
             I.list.push_back(std::move(in));
             ++st.instanced;
+        } else if (start_disabled) {
+            ++st.disabled;  // too big to instance: cannot be shown later, so left out as before
         } else {
         const int32_t cl_set = out.cluster_set_index(clusters);
         size_t mesh_i = 0;
@@ -244,10 +354,12 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         }  // baked
         ++st.placed;
         ++st.by_class[e.classname];
+        if (start_disabled) continue;  // hidden at spawn: not solid (static hulls cannot follow Enable) [Ours]
 
         if (opt.collision || (opt.settle_physics && !physics)) {
+            // Task 24b: doors collide now, as entity hulls that turn with the door.
             const bool door = e.classname.rfind("prop_door", 0) == 0;
-            if (door || e.get("solid") == "0") {
+            if ((door && (ent_index.empty() || !opt.instances)) || e.get("solid") == "0") {
                 ++st.coll_not_solid;
                 continue;
             }
@@ -277,6 +389,11 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 wp.reserve(h.points.size());
                 for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
                 CollisionHull ch;
+                // Only doors move (other entity props' hulls stay in the static grid, as before).
+                if (door && !ent_index.empty() && opt.instances) {
+                    ch.entity = std::atoi(std::string(ent_index).c_str());
+                    ch.origin = o;
+                }
                 if (!phy::hull_planes(wp, h.tris, ch.planes)) { ++st.coll_bad_hulls; continue; }
                 for (const vmf::Vec3& p : wp) ch.bounds.add(p);
                 placed_hulls.push_back(std::move(ch));

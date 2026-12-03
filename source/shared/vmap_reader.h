@@ -35,6 +35,10 @@ struct VmapView {
     const PropModel* prop_models = nullptr;
     const PropInstance* prop_instances = nullptr;
     const uint8_t* prop_colors = nullptr;  // 4 bytes per entry
+    // v10 map scripting (null / 0 when the map has none)
+    const char* entities = nullptr;  // entity lump text, NUL-terminated
+    uint32_t entities_size = 0;      // bytes including the NUL
+    const BrushModel* brush_models = nullptr;
 
     // Returns "" for invalid offsets (validated at parse time for all stored offsets).
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
@@ -252,6 +256,18 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
             *err = "prop instance cluster list out of range";
             return false;
         }
+    }
+    if (h->entities.count) {
+        if (uint64_t(h->entities.offset) + h->entities.count > size) { *err = "entities out of range"; return false; }
+        v->entities = reinterpret_cast<const char*>(base + h->entities.offset);
+        if (v->entities[h->entities.count - 1] != 0) { *err = "entities not terminated"; return false; }
+        v->entities_size = h->entities.count;
+    }
+    if (!section(base, size, h->brush_models, &v->brush_models, err, "brush models out of range")) return false;
+    for (uint32_t i = 0; i < h->brush_models.count; ++i) {
+        const BrushModel& b = v->brush_models[i];
+        if (uint64_t(b.first_chunk) + b.chunk_count > h->chunks.count) { *err = "brush model chunks out of range"; return false; }
+        if (uint64_t(b.first_brush) + b.brush_count > h->coll_brushes.count) { *err = "brush model brushes out of range"; return false; }
     }
     for (uint32_t c = 0; c < h->chunks.count; ++c) {
         const Chunk& ch = v->chunks[c];

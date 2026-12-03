@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "bspmesh.h"
@@ -48,30 +50,7 @@ static double percentile(std::vector<double> v, double p) {
 Lighting::Lighting(const bsp::Map& bm, const gamefs::GameFS& fs, const std::optional<vmf::Bounds>& region) : bm_(bm), fs_(fs) {
     for (size_t i = 0; i < bm.static_props.size(); ++i) statics_[key(bm.static_props[i].model, bm.static_props[i].origin)] = static_cast<int>(i);
     calibrate_baked(region);
-    // Calibration: .vhv mean vs ambient cube mean for static props in the region with both.
-    std::vector<double> ratios;
-    for (size_t i = 0; i < bm.static_props.size(); ++i) {
-        const auto& sp = bm.static_props[i];
-        if (region && !region->contains(sp.origin)) continue;
-        std::vector<uint8_t> d;
-        if (!fs.read("sp_hdr_" + std::to_string(i) + ".vhv", d) || d.size() < 68) continue;
-        const uint32_t vcount = u32(d, 40 + 4), ofs = u32(d, 40 + 8);
-        if (!vcount || ofs + static_cast<size_t>(vcount) * 4 > d.size()) continue;
-        double vm = 0;
-        for (uint32_t k = 0; k < vcount; ++k) vm += (d[ofs + k * 4] + d[ofs + k * 4 + 1] + d[ofs + k * 4 + 2]) / 3.0 / 255.0;
-        vm = vm / vcount * baked_scale_;
-        float cube[6][3];
-        vmf::Vec3 p = sp.origin;
-        p.z += 16;
-        if (!bsp::ambient_cube(bm, p, cube)) continue;
-        const double am = cube_mean(cube);
-        if (am > 1e-6 && vm > 1e-6) ratios.push_back(vm / am);
-    }
-    calibration_props_ = ratios.size();
-    if (ratios.size() >= 5) {
-        std::nth_element(ratios.begin(), ratios.begin() + static_cast<std::ptrdiff_t>(ratios.size() / 2), ratios.end());
-        ambient_scale_ = std::clamp(ratios[ratios.size() / 2], 1.0, 30.0);
-    }
+    check_engine_light(region);
 }
 
 // Baked prop colours come out brighter than the lightmaps around them: in open c2m1 moonlight,
@@ -227,21 +206,175 @@ bool Lighting::vertex_light(const std::string& classname, const std::string& mod
         ++unlit;
         return false;
     }
-    std::vector<std::array<float, 3>> per_vertex(md.verts.size());
+    std::vector<vmf::Vec3> pos(md.verts.size()), nrm(md.verts.size());
     for (size_t i = 0; i < md.verts.size(); ++i) {
+        const vmf::Vec3& p = md.verts[i].pos;
         const vmf::Vec3& n = md.verts[i].normal;
+        pos[i] = {origin.x + rot[0][0] * p.x + rot[0][1] * p.y + rot[0][2] * p.z, origin.y + rot[1][0] * p.x + rot[1][1] * p.y + rot[1][2] * p.z,
+                  origin.z + rot[2][0] * p.x + rot[2][1] * p.y + rot[2][2] * p.z};
         const vmf::Vec3 wn{rot[0][0] * n.x + rot[0][1] * n.y + rot[0][2] * n.z, rot[1][0] * n.x + rot[1][1] * n.y + rot[1][2] * n.z,
                            rot[2][0] * n.x + rot[2][1] * n.y + rot[2][2] * n.z};
         const double len = std::sqrt(wn.x * wn.x + wn.y * wn.y + wn.z * wn.z);
-        std::array<float, 3> c = cube_light(cube, len > 1e-9 ? vmf::Vec3{wn.x / len, wn.y / len, wn.z / len} : vmf::Vec3{0, 0, 1});
-        for (float& x : c) x = static_cast<float>(x * ambient_scale_);
-        per_vertex[i] = c;
+        nrm[i] = len > 1e-9 ? vmf::Vec3{wn.x / len, wn.y / len, wn.z / len} : vmf::Vec3{0, 0, 1};
     }
+    std::vector<std::array<float, 3>> per_vertex;
+    engine_light(centre, pos, nrm, per_vertex);
+    const float k = static_cast<float>(match_scale(centre));
+    for (auto& c : per_vertex)
+        for (float& x : c) x *= k;
     out.assign(md.meshes.size(), {});
     for (size_t mi = 0; mi < md.meshes.size(); ++mi)
         for (uint32_t vi : md.meshes[mi].tris) out[mi].push_back(per_vertex[vi]);
     ++ambient;
     return true;
+}
+
+void Lighting::engine_light(const vmf::Vec3& centre, const std::vector<vmf::Vec3>& pos, const std::vector<vmf::Vec3>& nrm,
+                            std::vector<std::array<float, 3>>& out) {
+    out.assign(pos.size(), {0, 0, 0});
+    float cube[6][3];
+    // The cube as bsp::ambient_cube decodes it (without the lightmaps' /255; see there).
+    if (bsp::ambient_cube(bm_, centre, cube))
+        for (size_t i = 0; i < pos.size(); ++i) out[i] = cube_light(cube, nrm[i]);
+    const int leaf = bsp::find_leaf(bm_, centre);
+    const int cl = leaf >= 0 && static_cast<size_t>(leaf) < bm_.leaf_cluster.size() ? bm_.leaf_cluster[static_cast<size_t>(leaf)] : -1;
+    const bool sky = leaf >= 0 && static_cast<size_t>(leaf) < bm_.leaf_flags.size() && (bm_.leaf_flags[static_cast<size_t>(leaf)] & 0x1);
+    const std::vector<uint8_t>* pvs = nullptr;
+    if (cl >= 0) {
+        auto it = pvs_.find(cl);
+        if (it == pvs_.end()) {
+            std::vector<uint8_t> row;
+            if (!bsp::pvs_row(bm_, cl, row)) row.clear();
+            it = pvs_.emplace(cl, std::move(row)).first;
+        }
+        if (!it->second.empty()) pvs = &it->second;
+    }
+    for (const bsp::Map::WorldLight& L : bm_.worldlights) {
+        if (L.type == 5) continue;  // sky ambient: already in the cubes
+        if (L.type == 3) {  // [SDK] skylight: only where a ray towards the sun reaches the sky
+            if (!sky || !bsp::sees_sky(bm_, {centre.x, centre.y, centre.z + 4}, {-L.normal.x, -L.normal.y, -L.normal.z})) continue;
+        } else if (pvs && (L.cluster < 0 || static_cast<size_t>(L.cluster) >= pvs->size() || !(*pvs)[static_cast<size_t>(L.cluster)])) {
+            continue;
+        }
+        // [SDK] the light cache tests each world light's line of sight to the lit point. One
+        // test per prop, from its centre to the light, as the cache samples points, not
+        // vertices. Lights sit in their fixtures, so a hit within 16 units of the light counts
+        // as clear [Ours]. Skylights: the leaf's sky flag above.
+        if (L.type != 3) {
+            const vmf::Vec3 from{centre.x, centre.y, centre.z + 4};
+            const double dx = L.origin.x - from.x, dy = L.origin.y - from.y, dz = L.origin.z - from.z;
+            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const double h = bsp::line_hit(bm_, from, L.origin, 0x1);  // CONTENTS_SOLID
+            if (h < 1.0 && (1.0 - h) * len > 16.0) continue;
+        }
+        bool used = false;
+        for (size_t i = 0; i < pos.size(); ++i) {
+            double dir[3], ratio;
+            if (L.type == 3) {  // skylight: parallel, from -normal
+                dir[0] = -L.normal.x; dir[1] = -L.normal.y; dir[2] = -L.normal.z;
+                ratio = 1;
+            } else {
+                const double d[3] = {L.origin.x - pos[i].x, L.origin.y - pos[i].y, L.origin.z - pos[i].z};
+                const double dist2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                const double dist = std::sqrt(std::max(dist2, 1e-6));
+                if (L.radius > 0 && dist > L.radius) continue;
+                for (int a = 0; a < 3; ++a) dir[a] = d[a] / dist;
+                if (L.type == 0) {  // emitting surface: cosine at the emitter, inverse square
+                    const double c = -(dir[0] * L.normal.x + dir[1] * L.normal.y + dir[2] * L.normal.z);
+                    if (c <= 0) continue;
+                    ratio = c / std::max(dist2, 1.0);
+                } else {  // point, spot, quake: [SDK] 1 / (constant + linear d + quadratic d^2)
+                    const double den = L.constant + L.linear * dist + L.quadratic * dist2;
+                    ratio = den > 1e-9 ? 1.0 / den : 0.0;
+                    if (L.type == 2) {
+                        const double c = -(dir[0] * L.normal.x + dir[1] * L.normal.y + dir[2] * L.normal.z);
+                        if (c <= L.stopdot2) continue;
+                        if (c < L.stopdot) {
+                            double f = (c - L.stopdot2) / std::max(1e-6, double(L.stopdot - L.stopdot2));
+                            if (L.exponent != 0 && L.exponent != 1) f = std::pow(f, double(L.exponent));
+                            ratio *= f;
+                        }
+                    }
+                }
+            }
+            const double ndl = nrm[i].x * dir[0] + nrm[i].y * dir[1] + nrm[i].z * dir[2];
+            if (ndl <= 0 || ratio <= 0) continue;
+            out[i][0] += static_cast<float>(L.intensity.x * ratio * ndl);
+            out[i][1] += static_cast<float>(L.intensity.y * ratio * ndl);
+            out[i][2] += static_cast<float>(L.intensity.z * ratio * ndl);
+            used = true;
+        }
+        lights_used += used;
+    }
+}
+
+// Engine-lit props are drawn beside baked ones, and the two disagree indoors (c1m1's hotel:
+// baked / engine-style median 2.8, with outdoor regions near 1: bounce light the cubes undersample
+// is the likely reason, not established). So an engine-lit prop takes the median ratio of the
+// baked static props within 400 units (at least 3), else the map's median (if measured on at
+// least 20 props; else 1), clamped 0.5..4 [Ours]:
+// a door then matches the furniture around it.
+double Lighting::match_scale(const vmf::Vec3& centre) {
+    std::vector<double> near;
+    for (const CheckSample& s : check_)
+        if (std::hypot(s.centre.x - centre.x, s.centre.y - centre.y) < 400 && std::fabs(s.centre.z - centre.z) < 160) near.push_back(s.ratio);
+    double r = engine_check_props >= 20 ? engine_check_ratio : 1.0;
+    if (near.size() >= 3) {
+        r = percentile(std::move(near), 0.5);
+        ++matched_local;
+    }
+    return std::clamp(r, 0.5, 4.0);
+}
+
+void Lighting::check_engine_light(const std::optional<vmf::Bounds>& region) {
+    std::vector<double> ratios;
+    for (size_t i = 0; i < bm_.static_props.size(); ++i) {
+        const auto& sp = bm_.static_props[i];
+        if (region && !region->contains(sp.origin)) continue;
+        mdl::Model md;
+        std::string err;
+        if (!mdl::load(fs_, sp.model, &md, &err)) continue;
+        std::vector<std::vector<std::array<float, 3>>> col;
+        if (!vhv(static_cast<int>(i), md, col)) continue;
+        double baked = 0;
+        size_t nb = 0;
+        for (const auto& mc : col)
+            for (const auto& c : mc) { baked += (c[0] + c[1] + c[2]) / 3.0; ++nb; }  // as drawn (after baked_scale_)
+        double m[3][3];
+        props::angle_matrix(sp.angles.x, sp.angles.y, sp.angles.z, m);
+        std::vector<vmf::Vec3> pos, nrm;
+        vmf::Vec3 c{0, 0, 0};
+        for (const mdl::Vertex& v : md.verts) {
+            const vmf::Vec3 p{sp.origin.x + m[0][0] * v.pos.x + m[0][1] * v.pos.y + m[0][2] * v.pos.z,
+                              sp.origin.y + m[1][0] * v.pos.x + m[1][1] * v.pos.y + m[1][2] * v.pos.z,
+                              sp.origin.z + m[2][0] * v.pos.x + m[2][1] * v.pos.y + m[2][2] * v.pos.z};
+            pos.push_back(p);
+            nrm.push_back({m[0][0] * v.normal.x + m[0][1] * v.normal.y + m[0][2] * v.normal.z, m[1][0] * v.normal.x + m[1][1] * v.normal.y + m[1][2] * v.normal.z,
+                           m[2][0] * v.normal.x + m[2][1] * v.normal.y + m[2][2] * v.normal.z});
+            c = {c.x + p.x, c.y + p.y, c.z + p.z};
+        }
+        if (pos.empty() || !nb) continue;
+        c = {c.x / pos.size(), c.y / pos.size(), c.z / pos.size()};
+        std::vector<std::array<float, 3>> el;
+        const size_t lu = lights_used;
+        engine_light(c, pos, nrm, el);
+        lights_used = lu;
+        double comp = 0;
+        for (const auto& q : el) comp += (q[0] + q[1] + q[2]) / 3.0;
+        comp /= el.size();
+        if (comp > 1e-6 && baked > 1e-6) {
+            ratios.push_back((baked / nb) / comp);
+            check_.push_back({c, ratios.back()});
+        }
+        if (std::getenv("PROPLIGHT_DEBUG") && ratios.size() % 40 == 1) {
+            float cube[6][3];
+            double am = 0;
+            if (bsp::ambient_cube(bm_, c, cube)) am = cube_mean(cube);
+            std::printf("  dbg %s at (%.0f %.0f %.0f): baked %.4f, computed %.4f (ambient %.5f)\n", sp.model.c_str(), c.x, c.y, c.z, baked / nb, comp, am);
+        }
+    }
+    engine_check_props = ratios.size();
+    if (!ratios.empty()) engine_check_ratio = percentile(ratios, 0.5);
 }
 
 }  // namespace proplight

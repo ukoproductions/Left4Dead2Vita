@@ -216,6 +216,12 @@ const char* shade_mode_name(ShadeMode m) {
     }
 }
 
+// Glow outline: position only, one colour.
+static const char kVsGlow[] =
+    "void main(float3 aPosition, uniform float4x4 uMVP, float4 out vPos : POSITION) {\n"
+    "    vPos = mul(float4(aPosition, 1.0), uMVP);\n}\n";
+static const char kFsGlow[] = "float4 main(uniform float4 uColor) : COLOR {\n    return uColor;\n}\n";
+
 bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* name, Program& p) {
     char vname[48], fname[48];
     snprintf(vname, sizeof vname, "%s vertex", name);
@@ -281,6 +287,9 @@ bool WorldRenderer::init() {
         return true;
     };
     if (!link_set(false, "") || prog_[0][kLitBase].lightmap == -1) return false;
+    link(kVsGlow, kFsGlow, "glow", glow_);  // no texture, so link() reports it as incomplete
+    if (glow_.mvp == -1 || glow_.color == -1) glow_.id = 0;
+    LOGI("glow program: %s", glow_.id ? "ready" : "unavailable (no outlines)");
     have_fog_ = link_set(true, "");
     LOGI("fog programs: %s", have_fog_ ? "ready" : "unavailable (fog off)");
     return true;
@@ -317,11 +326,16 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
         chunks_[i].first_draw = c.first_draw;
         chunks_[i].draw_count = c.draw_count;
         chunks_[i].vis = c;
+        chunks_[i].model = -1;
         glGenBuffers(1, &chunks_[i].vbo);
         glBindBuffer(GL_ARRAY_BUFFER, chunks_[i].vbo);
         glBufferData(GL_ARRAY_BUFFER, c.vertex_count * sizeof(vmapfmt::Vertex), v.vertices + c.first_vertex, GL_STATIC_DRAW);
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    for (uint32_t m = 0; m < h.brush_models.count; ++m) {  // task 24: chunks of brush models
+        const vmapfmt::BrushModel& bm = v.brush_models[m];
+        for (uint32_t c = bm.first_chunk; c < bm.first_chunk + bm.chunk_count && c < chunk_count_; ++c) chunks_[c].model = static_cast<int32_t>(m);
+    }
     draw_count_ = h.draws.count;
     draws_ = static_cast<DrawInfo*>(malloc(sizeof(DrawInfo) * (draw_count_ ? draw_count_ : 1)));
     lit_draws_ = 0;
@@ -454,7 +468,7 @@ void WorldRenderer::unload() {
     free(mats_); mats_ = nullptr; material_count_ = 0;
 }
 
-void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s) {
+void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s) {
     unsigned bound = 0, bound2 = 0, bound_lm = 0;
     const Program* cur = nullptr;
     const bool textured = mode == ShadeMode::Textured;
@@ -465,6 +479,11 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
         const uint32_t c = visible_[back_to_front ? visible_count_ - 1 - k : k];
         const ChunkInfo& ch = chunks_[c];
         bool pointers_set = false;
+        // A moved brush model: its own uMVP (view-projection x translation).
+        const ent::Xf* off = chunk_xf(c);
+        rmath::Mat4 cmvp;
+        if (off) cmvp = rmath::mul(vp, xf_matrix(*off));
+        const int want = off ? static_cast<int>(c) : -1;
         float cc[4];
         if (mode == ShadeMode::Chunks) chunk_color(c, cc);
         for (uint32_t d = 0; d < ch.draw_count; ++d) {
@@ -532,6 +551,10 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                     ++s.texture_binds;
                 }
             }
+            if (mvp_state_[pi] != want) {
+                glUniformMatrix4fv(p.mvp, 1, GL_FALSE, off ? cmvp.m : vp.m);
+                mvp_state_[pi] = want;
+            }
             if (mode == ShadeMode::Chunks) glUniform4fv(p.color, 1, cc);
             else if (textured) glUniform4fv(p.color, 1, white);
             else glUniform4fv(p.color, 1, m.color);
@@ -589,6 +612,9 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                 glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
                 rmath::Mat4 model;
                 memcpy(model.m, in.model, sizeof model.m);
+                const uint32_t ii = list[k];
+                if (pstate_ && ii < pstate_n_ && !pstate_[ii].xf.identity())  // task 24: moved with its entity
+                    model = rmath::mul(xf_matrix(pstate_[ii].xf), model);
                 mvp = rmath::mul(vp, model);
                 inst_ready = true;
             }
@@ -624,7 +650,76 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
     for (int pi : {kVcolBase, kVcolBaseAlpha}) {
         glUseProgram(prog_[set_][pi].id);
         glUniformMatrix4fv(prog_[set_][pi].mvp, 1, GL_FALSE, vp.m);
+        mvp_state_[pi] = -1;
     }
+}
+
+void WorldRenderer::draw_glows(const rmath::Mat4& vp, DrawStats& s) {
+    if (!glow_.id || !pstate_ || !pinst_count_) return;
+    const uint32_t n = pinst_count_ < pstate_n_ ? pinst_count_ : pstate_n_;
+    bool any = false;
+    for (uint32_t i = 0; i < n && !any; ++i) any = pstate_[i].glow;
+    if (!any) return;
+    // [Ours] colour until the game's cl_glow_item_r/g/b defaults are read from its console; the
+    // shape (an outline of the silhouette, through walls) is what the game shows. [Obs]
+    const float color[4] = {0.7f, 0.7f, 1.0f, 1.0f};
+    glUseProgram(glow_.id);
+    glUniform4fv(glow_.color, 1, color);
+    for (int a = 1; a <= 4; ++a) glDisableVertexAttribArray(a);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_STENCIL_TEST);
+    glStencilMask(0xFF);
+    // Pass 0 marks the silhouettes; pass 1 draws them shifted a few pixels in 8 directions
+    // where nothing was marked, which leaves a ring round each.
+    const float px = 2.f * 2.f / 960.f, py = 2.f * 2.f / 544.f;
+    const float offs[9][2] = {{0, 0}, {px, 0}, {-px, 0}, {0, py}, {0, -py}, {px, py}, {-px, py}, {px, -py}, {-px, -py}};
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 0) {
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            glStencilFunc(GL_ALWAYS, 1, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        } else {
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        }
+        uint32_t bound_model = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!pstate_[i].glow) continue;
+            const PropInstInfo& in = pinst_[i];
+            const PropModelInfo& pm = pmodels_[in.model_index];
+            if (in.model_index != bound_model) {
+                glBindBuffer(GL_ARRAY_BUFFER, pm.vbo);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::PropVertex),
+                                      reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, pos)));
+                bound_model = in.model_index;
+            }
+            rmath::Mat4 model;
+            memcpy(model.m, in.model, sizeof model.m);
+            if (!pstate_[i].xf.identity()) model = rmath::mul(xf_matrix(pstate_[i].xf), model);
+            const rmath::Mat4 mvp = rmath::mul(vp, model);
+            for (int o = pass == 0 ? 0 : 1; o < (pass == 0 ? 1 : 9); ++o) {
+                rmath::Mat4 shift = rmath::identity();  // clip x += dx * w moves dx in NDC
+                shift.m[12] = offs[o][0];
+                shift.m[13] = offs[o][1];
+                const rmath::Mat4 m = rmath::mul(shift, mvp);
+                glUniformMatrix4fv(glow_.mvp, 1, GL_FALSE, m.m);
+                for (uint32_t d = 0; d < pm.draw_count; ++d) {
+                    const DrawInfo& dr = pdraws_[pm.first_draw + d];
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
+                                   reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
+                    ++s.draws;
+                }
+            }
+        }
+    }
+    glDisable(GL_STENCIL_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+    for (int a = 1; a <= 4; ++a) glEnableVertexAttribArray(a);
 }
 
 void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* st) {
@@ -649,11 +744,15 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     }
     for (uint32_t c = 0; c < chunk_count_; ++c) {
         const ChunkInfo& ch = chunks_[c];
-        if (rmath::aabb_outside(fr, ch.mn, ch.mx)) continue;
+        // Task 24: hidden brush models are skipped, moved ones tested where they are now.
+        if (ch.model >= 0 && mstate_ && static_cast<uint32_t>(ch.model) < mstate_n_ && !mstate_[ch.model].visible) continue;
+        float mn[3], mx[3];
+        xf_box(chunk_xf(c), ch.mn, ch.mx, mn, mx);
+        if (rmath::aabb_outside(fr, mn, mx)) continue;
         if (!vmapfmt::vis_chunk_visible(vis_, ch.vis, pvs)) { ++s.chunks_pvs_culled; continue; }
         float d2 = 0;
         for (int a = 0; a < 3; ++a) {
-            const float v = eye[a] < ch.mn[a] ? ch.mn[a] - eye[a] : (eye[a] > ch.mx[a] ? eye[a] - ch.mx[a] : 0.f);
+            const float v = eye[a] < mn[a] ? mn[a] - eye[a] : (eye[a] > mx[a] ? eye[a] - mx[a] : 0.f);
             d2 += v * v;
         }
         if (far > 0 && d2 > far * far) continue;  // wholly beyond the far clip
@@ -680,14 +779,23 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     pvis_count_ = ptrans_count_ = 0;
     for (uint32_t i = 0; i < pinst_count_; ++i) {
         const PropInstInfo& in = pinst_[i];
-        if (rmath::aabb_outside(fr, in.mn, in.mx)) continue;
+        // Task 24: entity props can be hidden or moved (then their spawn clusters no longer
+        // apply, so only the frustum culls them).
+        const ent::Xf* off = nullptr;
+        if (pstate_ && i < pstate_n_) {
+            if (!pstate_[i].visible) continue;
+            if (!pstate_[i].xf.identity()) off = &pstate_[i].xf;
+        }
+        float mn[3], mx[3];
+        xf_box(off, in.mn, in.mx, mn, mx);
+        if (rmath::aabb_outside(fr, mn, mx)) continue;
         float d2 = 0;
         for (int a = 0; a < 3; ++a) {
-            const float v = eye[a] < in.mn[a] ? in.mn[a] - eye[a] : (eye[a] > in.mx[a] ? eye[a] - in.mx[a] : 0.f);
+            const float v = eye[a] < mn[a] ? mn[a] - eye[a] : (eye[a] > mx[a] ? eye[a] - mx[a] : 0.f);
             d2 += v * v;
         }
         if (far > 0 && d2 > far * far) continue;
-        if (!vmapfmt::vis_clusters_visible(vis_, in.first_cluster, in.cluster_count, pvs)) { ++s.props_pvs_culled; continue; }
+        if (!off && !vmapfmt::vis_clusters_visible(vis_, in.first_cluster, in.cluster_count, pvs)) { ++s.props_pvs_culled; continue; }
         pvis_[pvis_count_++] = (in.model_index << 16) | i;
         if (in.flags & vmapfmt::PROP_TRANSLUCENT) {
             ptrans_dist_[ptrans_count_] = d2;
@@ -740,6 +848,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         if (p->fog != -1) glUniform3f(p->fog, fog[0], fog[1], fog[2]);
         if (p->fog_color != -1) glUniform3f(p->fog_color, fog_.color[0], fog_.color[1], fog_.color[2]);
     }
+    for (int& m : mvp_state_) m = -1;
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(0);
@@ -749,21 +858,23 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     glEnableVertexAttribArray(4);
 
     // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
-    draw_pass(Pass::Opaque, mode, tex, s);
+    draw_pass(Pass::Opaque, mode, tex, vp, s);
     draw_props(Pass::Opaque, mode, tex, vp, s);
     if (!(tweaks_.skip & SKIP_ALPHATEST)) {
-        draw_pass(Pass::AlphaTest, mode, tex, s);
+        draw_pass(Pass::AlphaTest, mode, tex, vp, s);
         draw_props(Pass::AlphaTest, mode, tex, vp, s);
     }
     if ((any_translucent_ || any_prop_translucent_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
-        draw_pass(Pass::Translucent, mode, tex, s);
+        draw_pass(Pass::Translucent, mode, tex, vp, s);
         draw_props(Pass::Translucent, mode, tex, vp, s);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
     }
+
+    if (mode == ShadeMode::Textured || mode == ShadeMode::MaterialLit) draw_glows(vp, s);
 
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);

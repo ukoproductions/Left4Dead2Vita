@@ -21,6 +21,7 @@ struct Trace {
     float normal[3] = {0, 0, 0};  // plane hit (valid if fraction < 1)
     uint32_t contents = 0;      // contents of the brush hit
     int brush = -1;
+    int model = -1;             // brush model of the brush hit (task 24), -1 = static world
     bool start_solid = false;   // started inside a brush
     bool all_solid = false;     // never left it
 };
@@ -37,12 +38,45 @@ public:
                Trace* tr) const;
 
     uint32_t brush_count() const { return brush_count_; }
+
+    // Task 24: brush models (VmapView::brush_models). Their brushes are traced at the model's
+    // offset from its spawn position, and only while solid; triggers never block traces.
+    uint32_t model_count() const { return static_cast<uint32_t>(models_.size()); }
+    // xf: rigid transform from the model's spawn position to where it is now, rows {R | t}
+    // (world point = R * spawn point + t). Task 24b: rotation for doors.
+    void set_model(uint32_t m, const float xf[12], bool solid);
+    // Does a box at `pos` overlap any brush of model m (at its offset), whatever their
+    // contents? For trigger volumes.
+    bool box_in_model(uint32_t m, const float pos[3], const float mins[3], const float maxs[3]) const;
+    // Sweep against model m's brushes only, whatever their contents (use traces).
+    void trace_model(uint32_t m, const float start[3], const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
+    // Current world bounds of model m's brushes.
+    void model_bounds(uint32_t m, float mn[3], float mx[3]) const;
     // Number of brush tests done by the last trace (broadphase effectiveness, for stats).
     uint32_t last_tests() const { return last_tests_; }
 
 private:
     void trace_brush(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3],
                      Trace* tr) const;
+    // The same against explicit planes (a moved model's world-space copy).
+    void trace_planes(const vmapfmt::Plane* planes, uint32_t count, uint32_t contents, uint32_t brush, const float start[3],
+                      const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
+    void trace_moved(uint32_t m, const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
+                     bool any_contents, Trace* tr) const;
+
+    struct Model {
+        uint32_t first = 0, count = 0;
+        float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};  // spawn bounds of its brushes
+        bool solid = true, trigger = false, moved = false;
+        // While moved: world-space planes (brush by brush, same order) and bounds.
+        std::vector<vmapfmt::Plane> planes;
+        std::vector<uint32_t> first_plane;  // per brush, into planes
+        std::vector<float> bmn, bmx;        // per brush, 3 floats each
+        float wmn[3] = {0, 0, 0}, wmx[3] = {0, 0, 0};
+    };
+    std::vector<Model> models_;
+    std::vector<int> model_of_;        // per brush: model index or -1
+    std::vector<uint32_t> moving_;     // solid models that have left their spawn position
 
     const vmapfmt::CollisionBrush* brushes_ = nullptr;
     const vmapfmt::Plane* planes_ = nullptr;

@@ -79,6 +79,9 @@ struct Instance {
     std::vector<std::array<uint8_t, 4>> colors;  // per model vertex, RGBA8 at half brightness
     std::vector<uint16_t> clusters;  // sorted; empty = always drawn
     float fade_min = -1, fade_max = 0, fade_scale = 1;
+    int entity = -1;               // task 24: entity index in the lump (-1 = static prop)
+    bool start_disabled = false;   // task 24: StartDisabled 1 (kept so Enable can show it)
+    int health = 0;                // task 19: prop_data health (entity props), 0 = unbreakable
 };
 struct Instances {
     std::vector<InstModel> models;
@@ -92,9 +95,14 @@ struct Instances {
 struct CollisionHull {
     std::vector<phy::Plane> planes;
     vmf::Bounds bounds;
+    // Task 24b: the prop's entity index in the lump (-1 = static prop) and its origin. Entity
+    // props' hulls move, rotate and vanish with their entity (vmapfmt::BM_PROP models).
+    int entity = -1;
+    vmf::Vec3 origin;
 };
 
 struct Stats {
+    size_t breakable = 0;  // entity props with health (task 19: prop_data / "health")
     size_t placed = 0;            // props placed (baked into the mesh or instanced)
     size_t instanced = 0;         // of which as instances
     size_t outside = 0;           // outside the region

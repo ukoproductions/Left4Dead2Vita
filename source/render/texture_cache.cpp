@@ -195,7 +195,8 @@ unsigned upload_vtex(const vmapfmt::VtexView& v, const char* name, TexFilter fil
 
 }  // namespace
 
-unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes, float* read_ms) {
+unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes, float* read_ms, uint32_t* width,
+                        uint32_t* height) {
     char path[256];
     snprintf(path, sizeof path, "%s/textures/%s.vtex", data_dir, name);
     plat::FileData f;
@@ -221,6 +222,8 @@ unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter
     LOGI("texture %s: %ux%u, %u mips, %s path, %u bytes, %.1f ms", name, tv.header->width, tv.header->height, tv.header->mip_count,
          !fast ? "per-level" : bc ? "swizzled" : "linear", static_cast<unsigned>(f.size), (plat::now_us() - tu0) / 1000.0);
     if (t && bytes) *bytes = tv.header->data_size;
+    if (width) *width = tv.header->width;
+    if (height) *height = tv.header->height;
     f.release();  // vitaGL keeps its own (swizzled) copy in GPU memory
     return t;
 }

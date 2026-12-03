@@ -18,6 +18,7 @@
 #include "chr_writer.h"
 #include "collision.h"
 #include "infected.h"
+#include "tuning.h"
 #include "mdl.h"
 #include "mesh.h"
 #include "nav.h"
@@ -59,10 +60,13 @@ Character& load_character(const char* model, const char* library) {
     mdl::Model m;
     studio::Library L;
     std::string err;
-    if (!mdl::load(gfs(), model, &m, &err) || !studio::load(gfs(), library, &L, &err)) return c;
+    studio::Library meta;
+    if (!mdl::load(gfs(), model, &m, &err) || !studio::load(gfs(), library, &L, &err) || !studio::load(gfs(), model, &meta, &err, false))
+        return c;
     chrw::CharacterInput in;
     in.name = "body";
     in.model = &m;
+    in.hitboxes = meta.hitboxes;
     in.materials = {{"a", "ta", 0}};
     in.mesh_material.assign(m.meshes.size(), 0);
     if (!chrw::build_vchr(in, c.vb, &err) || !chrw::build_vanm(L, c.ab, &err)) return c;
@@ -677,6 +681,151 @@ TEST(commons_punch_low_at_a_downed_survivor) {
     ctx.player_down = false;
     for (int i = 0; i < 30; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
     CHECK(std::strcmp(a.activity, "ACT_TERROR_ATTACK_CONTINUOUSLY") == 0);
+}
+
+// Task 19: a punching common lands its animation's AE_ATTACK_HIT events on the survivor, about
+// one a second, and none once the survivor is out of reach.
+TEST(punching_commons_land_claw_hits_about_once_a_second) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-200, 0, 0}, player[3] = {-170, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 90.f, 11, t));
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    for (int i = 0; i < 30 * 6; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    CHECK(a.state == infected::State::Attack);
+    a.hits_on_player = 0;
+    int hits = 0;
+    for (int i = 0; i < 30 * 20; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        hits += a.hits_on_player;
+        a.hits_on_player = 0;
+    }
+    std::printf("    %d claw hits in 20 s of punching\n", hits);
+    CHECK(hits >= 12 && hits <= 30);
+    // Taken out of reach (400 units away in one step): no hit lands.
+    const float away[3] = {-170, 400, 0};
+    ctx.player = away;
+    infected::update(&a, 1.f / 30.f, ctx, t);
+    a.hits_on_player = 0;
+    for (int i = 0; i < 10; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    CHECK(a.hits_on_player == 0);
+    CHECK(tune::common_claw_damage(tune::Difficulty::Normal, false) == 2.f);
+    CHECK(tune::common_claw_damage(tune::Difficulty::Impossible, false) == 20.f);
+    CHECK(tune::common_claw_damage(tune::Difficulty::Easy, true) == 10.f);
+}
+
+// Task 18/19: bullets against the posed hitboxes; [Bin] a headshot kills a common, body shots
+// take z_health (50) down; the dead play a death clip and are removed after the corpse time.
+TEST(shots_find_the_head_and_body_hitboxes_and_kill) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    CHECK(c.body.header->hitboxes.count > 10);
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-200, 0, 0}, far_player[3] = {3000, 3000, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 5, t));  // facing +X
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = far_player;
+    infected::update(&a, 1.f / 30.f, ctx, t);
+    static anim::Pose pose;
+    static float skin[anim::kMaxBones * 12];
+    auto pose_now = [&] {
+        float m[12];
+        a.model_matrix(m);
+        a.anim.pose(&pose);
+        anim::skin_matrices(c.body, pose, m, skin);
+    };
+    pose_now();
+    // Rays along -X from 200 units in front of the infected, at several heights.
+    int head_at = -1, body_at = -1, miss_above = 0;
+    for (int z = 0; z <= 90; z += 2) {
+        const float from[3] = {a.pos[0] + 200, a.pos[1], a.pos[2] + z}, d[3] = {-400, 0, 0};
+        int g = -1;
+        const float th = infected::ray_hitboxes(c.body, skin, from, d, 1.f, &g);
+        if (th >= 0 && g == 1 && head_at < 0) head_at = z;
+        if (th >= 0 && g != 1 && z > 30 && z < 55) body_at = z;
+        if (z > 80 && th < 0) ++miss_above;
+    }
+    std::printf("    head first hit at %d units, body at %d, %d misses above 80\n", head_at, body_at, miss_above);
+    CHECK(head_at >= 55 && head_at <= 72);
+    CHECK(body_at > 0);
+    CHECK(miss_above > 0);
+    // A ray beside the infected misses.
+    {
+        const float from[3] = {a.pos[0] + 200, a.pos[1] + 60, a.pos[2] + 40}, d[3] = {-400, 0, 0};
+        CHECK(infected::ray_hitboxes(c.body, skin, from, d, 1.f, nullptr) < 0);
+    }
+    // Damage: two pistol body shots at close range on Normal (36 each) kill; one headshot does.
+    const float shooter[3] = {a.pos[0] + 200, a.pos[1], a.pos[2]};
+    CHECK(!infected::damage(&a, 36.f * tune::non_head_damage_factor(tune::Difficulty::Normal), false, shooter, t));
+    CHECK(infected::alive(&a) && a.health > 0);
+    CHECK(infected::damage(&a, 36.f, false, shooter, t));
+    CHECK(!infected::alive(&a));
+    CHECK(tune::non_head_damage_factor(tune::Difficulty::Impossible) == 0.5f);
+    infected::Agent b;
+    CHECK(infected::spawn(&b, &c.rig, start, 0.f, 6, t));
+    CHECK(infected::damage(&b, 1.f, true, shooter, t));
+    CHECK(!infected::alive(&b) && b.state == infected::State::Dead);
+    std::printf("    death clip: %s\n", b.activity);
+    // The dead play their clip, then lie until the corpse time is up.
+    float t_dead = 0;
+    while (!infected::expired(&b, t) && t_dead < 60.f) {
+        infected::update(&b, 1.f / 30.f, ctx, t);
+        t_dead += 1.f / 30.f;
+        CHECK(b.state == infected::State::Dead);
+        if (b.state != infected::State::Dead) break;
+    }
+    std::printf("    corpse removed after %.1f s\n", t_dead);
+    CHECK(t_dead > t.corpse_time && t_dead < t.corpse_time + 10.f);
+    CHECK(b.hits_on_player == 0);
+}
+
+// [Bin] z_gun_*: a shove staggers a common away from the shover with the clip for its push
+// direction; it then goes back to the chase.
+TEST(shoved_commons_stagger_away_and_recover) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-200, 0, 0}, player[3] = {-170, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    for (int i = 0; i < 30 * 6; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    CHECK(a.state == infected::State::Attack);
+    const float before[3] = {a.pos[0], a.pos[1], a.pos[2]};
+    infected::shove(&a, player, t);
+    CHECK(a.state == infected::State::Shoved);
+    std::printf("    shoved (facing %.0f): %s\n", a.yaw_deg, a.activity);
+    int shoved_frames = 0, hits = 0;
+    for (int i = 0; i < 30 * 4 && a.state == infected::State::Shoved; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        hits += a.hits_on_player;
+        ++shoved_frames;
+    }
+    const float moved = std::sqrt((a.pos[0] - before[0]) * (a.pos[0] - before[0]) + (a.pos[1] - before[1]) * (a.pos[1] - before[1]));
+    const float away = (a.pos[0] - before[0]) * (before[0] - player[0]) + (a.pos[1] - before[1]) * (before[1] - player[1]);
+    std::printf("    staggered %.2f s, moved %.0f units (away: %s), then %s\n", shoved_frames / 30.f, moved, away < 0 ? "no" : "yes",
+                infected::state_name(a.state));
+    CHECK(a.state != infected::State::Shoved && infected::alive(&a));
+    CHECK(shoved_frames > 10);
+    CHECK(hits == 0);
+    CHECK(moved < 1.f || away > 0);  // never towards the shover
 }
 
 // Task 14d: what posing 32 chasing commons costs per frame (host timing; the ratios between

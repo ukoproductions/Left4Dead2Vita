@@ -78,6 +78,7 @@ int slide_move(State& s, float dt, const coll::World& w, const Params& p) {
 
 void categorize(State& s, const coll::World& w, const Params& p) {
     // Moving up fast (jumping) is never "on ground".
+    s.ground_model = -1;
     if (s.vel[2] > 140.f) { s.on_ground = false; return; }
     const float down[3] = {s.pos[0], s.pos[1], s.pos[2] - 2.f};
     coll::Trace tr;
@@ -85,6 +86,7 @@ void categorize(State& s, const coll::World& w, const Params& p) {
     if (tr.fraction < 1.f && tr.normal[2] >= p.walkable_normal_z) {
         s.on_ground = true;
         copy3(s.ground_normal, tr.normal);
+        s.ground_model = tr.model;
         if (!tr.start_solid) copy3(s.pos, tr.end);  // stick to the ground
     } else {
         s.on_ground = false;

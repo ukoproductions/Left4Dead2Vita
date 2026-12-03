@@ -31,8 +31,10 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // leaf), its compressed PVS lump unchanged, and each chunk's list of clusters.
 // v9 (task 16b-2 phase B): props stored once per model and skin (PropModel, PropVertex, prop
 // indices and draws) and placed by PropInstance, each with its own baked colours.
+// v10 (task 24): the compiled entity lump (text, unchanged) and separate brush entity models
+// (BrushModel: own chunks and collision brushes, moved at runtime); PropInstance::entity.
 // Older files are rejected (reconvert with mapconv).
-constexpr uint32_t kVmapVersion  = 9;
+constexpr uint32_t kVmapVersion  = 10;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 // Draw::lightmap value: per-vertex baked colour. The 4 bytes of Vertex::lm are R G B A (half
@@ -103,7 +105,31 @@ struct VmapHeader {
     Section  prop_models;     // PropModel[]
     Section  prop_instances;  // PropInstance[]
     Section  prop_colors;     // uint8_t[4][]: R G B A at half brightness (x2), as Vertex::lm
-    uint32_t reserved2[6];
+    // v10: map scripting. `entities` is the BSP entity lump text (count = bytes, NUL-terminated
+    // by the writer), entity index = position of its { } block (0 = worldspawn).
+    Section  entities;        // char[]
+    Section  brush_models;    // BrushModel[]
+    uint32_t reserved2[2];
+};
+
+enum BrushModelFlags : uint32_t {
+    BM_TRIGGER = 1u << 0,  // a trigger volume: never solid, never drawn
+    BM_MOVER   = 1u << 1,  // a class that moves (button, door, movelinear, elevator, ...)
+    BM_PROP    = 1u << 2,  // v10 (task 24b): the .phy hulls of an entity prop; no chunks, bsp_model = kNone
+};
+
+// A brush entity kept apart from the static world so it can move, hide or be used. Its chunks
+// and collision brushes are in world space at the entity's spawn position; at runtime they are
+// drawn and traced with the entity's offset from `origin`.
+struct BrushModel {
+    uint32_t entity;      // entity index in the lump
+    uint32_t bsp_model;   // N of "*N"
+    float    origin[3];   // spawn origin
+    float    bounds_min[3];
+    float    bounds_max[3];
+    uint32_t first_chunk, chunk_count;
+    uint32_t first_brush, brush_count;  // into coll_brushes (any contents, incl. non-solid)
+    uint32_t flags;       // BrushModelFlags
 };
 
 struct PropVertex {
@@ -122,7 +148,12 @@ struct PropModel {
 
 enum PropFlags : uint32_t {
     PROP_TRANSLUCENT = 1u << 0,  // the model has a translucent draw (drawn back to front)
+    PROP_START_DISABLED = 1u << 1,  // v10: an entity prop with StartDisabled 1 (hidden until Enable)
+    // Task 19: bits 16..31 hold an entity prop's health from its model's prop_data [Data]
+    // (scripts/propdata.txt, following "base"); 0 = not breakable by damage.
+    PROP_HEALTH_SHIFT = 16,
 };
+inline uint32_t prop_health(uint32_t flags) { return flags >> PROP_HEALTH_SHIFT; }
 
 // A placed prop. World position = R * p + t with xform rows {R[0][0..2], t.x}, {R[1].., t.y},
 // {R[2].., t.z}.
@@ -138,6 +169,7 @@ struct PropInstance {
     // phase C.
     float    fade_min, fade_max, fade_scale;
     uint32_t flags;          // PropFlags
+    uint32_t entity;         // v10: entity index in the lump (prop_dynamic, ...), kNone = static
 };
 
 // A BSP node: point p is in front when dot(n, p) - d >= 0 (child[0]), else behind (child[1]).
@@ -214,6 +246,9 @@ enum ContentsFlags : uint32_t {
 };
 // What blocks a player (Source MASK_PLAYERSOLID without the runtime-only MONSTER bit).
 constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_PLAYERCLIP | CONTENTS_MOVEABLE;
+// What stops a bullet (Source MASK_SHOT without the runtime-only MONSTER / HITBOX bits;
+// 0x4000000 = CONTENTS_DEBRIS).
+constexpr uint32_t MASK_SHOT = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_MOVEABLE | 0x4000000u;
 
 struct CollisionBrush {
     float    bounds_min[3];
@@ -281,7 +316,8 @@ static_assert(sizeof(Fog) == 32, "layout");
 static_assert(sizeof(VmapHeader) == 288, "layout");
 static_assert(sizeof(PropVertex) == 20, "layout");
 static_assert(sizeof(PropModel) == 40, "layout");
-static_assert(sizeof(PropInstance) == 104, "layout");
+static_assert(sizeof(PropInstance) == 108, "layout");
+static_assert(sizeof(BrushModel) == 64, "layout");
 static_assert(sizeof(VisNode) == 24, "layout");
 static_assert(sizeof(Vertex) == 28, "layout");
 static_assert(sizeof(Draw) == 16, "layout");

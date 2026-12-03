@@ -1441,3 +1441,261 @@ The user asked for this on 2026-12-03 ("Commit, then phase B").
     |---|---|---|
     | Whole c1m1 | 260 (50.9 MB) | 818 KB |
     | Whole c2m1 | 259 (49.8 MB) | 72 KB; it spilled into system RAM (43.6 MB left) |
+
+## Task 24: map scripting (version 0.25.0)
+
+The user asked for this on 2026-12-03: c1m1's elevator had no script, so the lower floors
+could not be reached. Design: `docs/DESIGN_entity_io.md` (section 5 lists the decisions made
+while implementing).
+
+### Added
+- `.vmap` version 10:
+  - `entities`: the map's entity lump, byte for byte, after its `_l_<n>.lmp` lump files.
+  - `brush_models`: each brush entity that can move, toggle or be used, kept apart from the
+    static world (movers, triggers, and named or parented static brush classes). Each has its
+    own chunks (always drawn, frustum-culled) and every brush of its BSP model, with its own
+    contents, placed at the entity's spawn origin.
+  - `PropInstance.entity` (the prop's lump index) and `PROP_START_DISABLED`. Entity props
+    with `StartDisabled 1` are now converted, hidden, instead of dropped.
+- Converter: `bsp::Map::model_brushes`, `bspmesh::brush_entities`, the `entities (v10)` line
+  in `mapconv`. Whole c1m1: 331 brush models (121 triggers), 416 entity props. Whole c2m1: 81
+  brush models, 350 entity props.
+- `source/game/entities.*` runs the lump on the Vita with Source's input/output model
+  ([SDK]):
+  - outputs (ESC- or comma-separated), a timed event queue, `!activator` / `!caller` /
+    `!self` / `!player`, `*` wildcards, classname targets;
+  - `Kill`, `KillHierarchy`, `FireUser1`–`4`, `AddOutput`;
+  - classes: `logic_auto`, `logic_relay`, `logic_timer`, `logic_case`, `math_counter`,
+    `logic_director_query` (no director yet: the low end of its range [Ours]),
+    `point_template`, `func_button`, `func_movelinear`, `func_door`, `func_elevator`
+    ([Bin] `elevator_movedelay` 0.75 s), `func_brush`, `func_wall_toggle`,
+    `func_illusionary`, `func_breakable` (`Break`), `trigger_once`, `trigger_multiple`,
+    `trigger_hurt`, `trigger_push`, `prop_dynamic` (`Enable` / `Disable`),
+    `filter_activator_team`;
+  - parenting (translation), so the elevator's doors, buttons, clips and props ride with it;
+  - every other input is counted and listed in the log ("not acted on") on map change,
+    respawn and exit.
+- Collision: brush models are traced at their current offset and only while solid; ones that
+  never move stay in the grid. `Trace.model` and `move::State::ground_model`. The player
+  rides the model it stands on.
+- Rendering: hidden brush models are skipped, moved ones drawn with their own `uMVP`; entity
+  props move and hide with their entity.
+- Controls: CIRCLE uses (view ray up to 96 units [Ours], or the nearest usable within the
+  [Bin] `z_use_tolerance` 0.82 cone); SELECT+CIRCLE respawns and restarts the map's scripts.
+  CIRCLE still respawns when dead or flying.
+- `entities_test`: three I/O cases on hand-written lumps, and c1m1's elevator on the converted
+  map. The player stands in the car, the button unlocks, use presses it. The car takes the
+  player down 1,280 units to `stop1`. The bottom button unlocks and is pressed by the relay
+  after 60 s, the bottom doors open to 0.9, and the player walks out onto the lobby floor.
+
+### Fixed
+- The Vita link failed in `vita-elf-create` ("segment 1 overlaps") once the code grew: the SDK
+  script starts data at the next 64 KB boundary, leaving 2,208 bytes where the tool needs
+  about 3.3 KB. `source/CMakeLists.txt` now links with the SDK's own default script (read from
+  the linker at configure time) plus an 8 KB gap.
+
+### Changed
+- `bsp_realdata_test` `instanced_props_match_baked`: the rooftop's 3 start-disabled props are
+  set aside before comparing with baking.
+- Maps converted before this version are rejected ("unsupported version"); reconvert with
+  `mapconv` or `tools/convert_test_maps.sh`.
+
+### Verified
+- Host: all 20 suites pass (`entities_test` new).
+- Vita3K (0.25.0), whole c1m1:
+  - the map loads; 1,894 entities, 331 brush models and 416 entity props start in 58 ms;
+  - the player spawns on the ground, and it ran 30 s without faults.
+  - The elevator was not played in Vita3K (its window cannot be driven from here).
+- PS Vita 1000 (`build/hwlog/log_24_1.txt`): the user played c1m1 from the start to the
+  safehouse, through the elevator, at 59.9 fps. Entities start in about 180 ms.
+
+## Task 24b: doors, glows and the game instructor (version 0.26.0)
+
+The user asked for this on 2026-12-03, after reaching c1m1's safehouse on the Vita: no hint
+showed at the elevator button or at the bottom doors, and doors did not open. Design:
+`docs/DESIGN_entity_io.md` section 6.
+
+### Added
+- Rotating doors ([SDK] rules): `prop_door_rotating` (and `_checkpoint`) and
+  `func_door_rotating` open on use or input, turn at their speed about their hinge, away from
+  the player when both ways are allowed [Ours], close on use where the flags say so, return
+  after `returndelay` / `wait`, and fire their outputs. Locked doors fire `OnLockedUse`.
+- Door collision: each door's `.phy` hulls are an entity model (`BM_PROP`) that turns with the
+  door. Whole c1m1: 30 door hull sets.
+- Entity transforms: brush models, props and their children now turn as well as move
+  (rows {R|t}). Collision re-planes moved brushes; the renderer draws and culls them with
+  their transform; the player rides where the spot under the feet has gone.
+- Glows: `StartGlowing` / `StopGlowing` and `glowstate` on `prop_dynamic`, drawn as an
+  outline seen through walls (stencil). `rendermode 10` props are not drawn but can glow, as
+  c1m1's bottom elevator doors do. Colour [Ours] (see Known issues).
+- The game instructor (`source/game/instructor.*`), from the game's own
+  `scripts/instructor_lessons.txt` and `resource/left4dead2_english.txt` (250 lessons, 299
+  captions): open, close, success and update rules with the lessons' variables and
+  operators, instance types, limits, timeouts and ranges. Game events come from
+  `info_game_event_proxy`, use (`player_use`) and `entity_visible`. Hints are drawn at their
+  target on screen, or at the screen edge, with `+use` shown as `[O]`.
+- `gamefile` (converter): copies game files byte for byte; `tools/convert_test_maps.sh`
+  copies the two instructor files.
+- Tests: `entities_test` checks the elevator panel and bottom-door glows and the "Pry open
+  the doors..." / "Be ready to fight the horde" hint; a new case turns a real c1m1 door on use
+  (hull and hint "Open/close door" included) and closes it again.
+
+### Changed
+- `ModelState` / `PropState` hold a transform instead of an offset.
+- Doors are no longer left out of collision when the map has an entity runtime; without one
+  (baked builds, tests) they still are.
+
+### Verified
+- Host: all 20 suites pass. `entities_test` covers the elevator glows and hints and a real
+  c1m1 door (entity 146: hint shown while looking at it, opened 90° away from the player,
+  doorway clear, closed again on use).
+- Vita3K (0.26.0), whole c1m1: loads, glow program links, instructor loads in 68 ms,
+  entities start in 93 ms; ran without faults. A hotel-room door was seen drawn opened.
+  The elevator hints and glows were not checked in Vita3K.
+- PS Vita 1000: the eboot, c1m1_hotel.vmap and the two instructor files are uploaded; not yet
+  played.
+
+## Task 24b, continued: upright doors, prop light and the game's hint look (version 0.27.0)
+
+The user's report on 0.26.0 (hardware, 2026-12-03): doors open and close, but they were drawn
+lying on the floor and too bright, and the hints did not look like the game's.
+
+### Fixed
+- Doors lying on the floor: animated models (no `STUDIO_STATIC_PROP` flag) have their `.vvd`
+  vertices in bind space; metal_door_112's root bone turns x->y->z->x in its reference
+  animation. The converter now poses such models with sequence 0, frame 0 (`props.cpp`
+  `apply_default_pose`). c1m1's doors: 111 tall, 54 wide, 8 thick.
+- Doors too bright: props without baked `.vhv` colours were lit by the ambient cube times a
+  calibration of up to 30x. They are now lit as the engine lights models [SDK]: the leaf's
+  ambient samples (blended by inverse squared distance [Ours]) plus the world lights
+  (`LUMP_WORLDLIGHTS(_HDR)`, versions 0 and 1) the prop's cluster can see and has a line of
+  sight to (16 units of slack for lights inside fittings [Ours]); skylights only where a ray
+  towards the sun reaches a sky brush. Falloff 1/(c + l d + q d^2), spot cones, surface lights.
+  Measured against baked static props: rooftop 0.95 and c2m1 highway ~0.85 (baked / engine as
+  drawn), whole c1m1 2.3 (indoors darker). So each engine-lit prop is scaled by the median of
+  the baked/engine ratio of baked static props within 400 units (at least 3), else the map's when measured on 20 or more (else 1),
+  clamped 0.5..4 [Ours]: a door matches the furniture around it.
+
+### Added
+- Hints in the game's look [Data]: the lesson's `onscreen_icon` / `offscreen_icon` from
+  `scripts/mod_textures.txt` (sheet `vgui/hud/iconsheet`), the key cap `icon_key_generic` for
+  the binding, the caption in clientscheme's `InstructorTitle` font (Trade Gothic Bold, the
+  face it names for screens that are not high definition) with its drop shadow, no background
+  (`Locator.res` gives `LocatorBG` no image), `caption_color`. Off screen: the offscreen icon
+  at the edge with `icon_arrow_plain` turned towards the target. Hints fade in and out.
+- `hudconv` (converter): copies `mod_textures.txt`, converts the icon sheet, and rasterises the
+  font from the game's own `.vfont` (Valve's wrapper decoded [Obs]; a TrueType reader and
+  anti-aliased rasteriser in `ttf.cpp`) into `fonts/instructortitle.vfnt` plus an atlas.
+  `tools/convert_test_maps.sh` runs it.
+- `source/render/hud_draw.*`: icon sheets, fonts and batched screen-space quads.
+
+### Verified
+- Host: all 20 suites pass. Converter: c1m1's doors come out upright (bounds 8 x 54 x 111);
+  baked / engine ratio rooftop 0.95, c2m1 highway region 0.84, whole c2m1 1.37, whole c1m1
+  2.34 (before the neighbour match). `hudconv`: 211 icons, Trade Gothic Bold from TGB.vfont at
+  20 px, 104 glyphs.
+- Vita3K (0.27.0), whole c1m1: the icon table and font load; it ran without faults. No hint
+  was looked at (the emulator's window cannot be driven from here).
+- PS Vita 1000: the eboot, all converted maps, the font, the icon sheet and
+  `mod_textures.txt` are uploaded; not yet played.
+
+## Task 19a: infected hurt the player and block them; body piles (version 0.28.0)
+
+The user's report on 0.27.0 (hardware, 2026-12-03): it looks good; the piles of dead bodies
+had the wrong texture. They asked for the rest: infected hurting the player plus collision,
+pistol and shove, zombie damage and breakable glass, the health bar, and fire.
+
+### Added
+- Claw hits [Bin]: the attack animations' `AE_ATTACK_HIT` events (Melee_01: 21 over 20.9 s)
+  are the hits; each reaches the player within `z_attack_max_range` (20) of the hull, the range
+  server.dll's hit handler reads. Damage, from server.dll's claw damage routine: 1 times 1 / 2
+  / 5 / 20 (Easy / Normal / Advanced / Expert), at least 1; `z_attack_incapacitated_damage`
+  (10) on an incapacitated survivor. The player's own rules (from behind x0.5, incapacitated
+  factor, slow-down, view kick, flash) were already in place (task 17). The log sums the hits
+  on each perf line ("claws: ..."). The L button's debug hit stays.
+- Infected block the player [Ours]: after moving, the player is pushed out of each infected's
+  upright hull, only as far as a hull trace against the world allows.
+- `infected_test`: a punching common lands 16 hits in 20 s; none once the player is out of
+  reach; the damage table.
+
+### Fixed
+- Dead body piles (`models/deadbodies/*`) drawn in flat purple and yellow: their materials use
+  the Infected shader (luminance + skin mask coloured from `$gradienttexture`). The map
+  converter now bakes them like the character converter, with each material's own rows
+  `$skintintgradient` (skin, 0-7) and `$colortintgradient` (clothes, 8-15) [Data].
+
+### Verified
+- Host: `infected_test` passes (16 claw hits in 20 s). Baked body textures checked by eye
+  (decoded to PNG). Vita build links.
+- PS Vita 1000: eboot, c1m1 and the 72 baked body textures uploaded; not yet played.
+
+## Task 18 and 19: the pistol, shove, infected damage and death, breakable glass, the health panel (version 0.29.0)
+
+The user's report on 0.28.0 is still to come; this continues their list (pistol and shove,
+zombie damage and breakable glass, the health bar, fire).
+
+### Added
+- The pistol (`game/weapon`, host-tested): rules from the game's `scripts/weapon_pistol.txt`
+  [Data], read on the Vita at start-up: damage 36, range 2500, damage x 0.75 per 500 units,
+  0.175 s between shots, 15 rounds, 0.5 s deploy, 2 degrees of kick per shot, spread 1.5 at
+  rest + 1 per shot (max 30, decays 5 per second), more when moving or in the air. One shot
+  per press. Reloads last as long as the viewmodel's reload sequences (1.70 s, 2.03 s empty)
+  [SDK]; an empty pistol reloads by itself [Ours].
+- Shove [Bin]: `z_gun_swing_interval` 0.7 s apart, `z_gun_swing_duration` 0.2 s, reach
+  `z_gun_range` 75; infected within 45 degrees of the aim [Ours] are staggered with the clip for
+  the push direction (ACT_TERROR_SHOVED_BACKWARD / FORWARD / LEFTWARD / RIGHTWARD) for
+  `z_gun_stun_duration` 1.25 s, moved away along the push, then back to the chase. A swing in
+  progress is cut off.
+- The first-person view (`app/viewmodel`): `v_pistolA` with the Gambler's arms
+  (`v_arms_gambler_new`, the c1 survivor's), the arms' bones following the pistol's by name
+  [SDK bone merge]. Deploy, idle, fire, the last shot (`fire_last`), reload, empty reload and
+  shove animations. Field of view `cl_viewmodelfovsurvivor` 51 against `cl_fov` 90 [Bin
+  client defaults], drawn over the world. `chrconv --dir weapons` writes them to `weapons/`.
+- Shots: from the eye along the view (with the kick), spread as a uniform cone [Ours], against
+  the world (`MASK_SHOT`), the infected's hitboxes and breakable props. Hitboxes [SDK]: the
+  model's hitbox set 0 (now in `.vchr`, 23 boxes on a common), tested against this frame's
+  posed bones. A bullet stops at the first infected [Ours; the script's penetration fields are
+  not used yet].
+- Infected damage and death [Bin]: `z_health` 50; a head hit (hit group 1) kills a common;
+  other hits are multiplied by `z_non_head_damage_factor_<difficulty>` (Easy 2, Normal 1,
+  Advanced 0.75, Expert 0.5). The dead play ACT_TERROR_DIE_FROM_STAND or
+  ACT_TERROR_DIE_WHILE_RUNNING, stop blocking, and are removed 20 s after the clip [Ours]. A
+  wounded calm infected turns on the shooter [Ours].
+- Breakable glass: props take their health from the model's `prop_data` and
+  `scripts/propdata.txt` [Data] (the hotel windows: base Glass.CSWindow2, health 1), stored in
+  the `.vmap` prop flags; `func_breakable` from its `health` key. A shot breaks them (OnBreak
+  fires, the pane disappears) and goes on through.
+- The health panel (`app/health_panel`), from `resource/ui/hud/localplayerpanel.res` and
+  `localplayerpanel_incap.res` placed by `scripts/hudlayout.res` (CHudTeamDisplay, x 5, y r73)
+  [Data], in the game's own images (`healthbar_bg_player`, `healthbar_withglow_*`,
+  `s_panel_gambler`, `s_panel_gambler_incap`, `overlay_dead`) and fonts (HUDHealth: Trade
+  Gothic Bold 18; the cross from L4D_Icons: ToolBox). The bar turns orange under 40
+  (`survivor_limp_health` [Bin]) and red under 25 [Ours]; temporary health follows in white
+  [Ours]. Incapacitated: the incap layout and bar (out of 300).
+- Controls (walk mode): R fire, L shove, SQUARE reload. Spawning infected moved to
+  SELECT + SQUARE, clearing them to SELECT + CROSS. The L debug hit is gone (the infected hit
+  for real now).
+- Tests: `weapon_test` (3 cases: tapping fires 5 shots a second, reload, shove interval);
+  `infected_test` (hitboxes find the head at 60 units and the body below; two body shots or one
+  headshot kill; the corpse goes after 21 s; a shove staggers for 1.27 s, 89 units away, then
+  the chase); `entities_test` (a c1m1 hotel window pane breaks from one bullet).
+
+### Fixed
+- `mapconv`: the prop-lighting summary's second line read the prop lighting even when it was
+  off (missing braces).
+
+### Not done
+- Fire: c1m1's fire is 83 particle systems (`inferno_grow`, `inferno_wall`, `env_fire_medium`,
+  `fire_window_hotel`, ...) from the game's `.pcf` files. That needs a particle system (a
+  binary DMX reader, the emitters and operators, and a sprite renderer); it is proposed as its
+  own task rather than started here.
+
+### Verified
+- Host: all 21 suites pass. The reconverted c1m1 has 128 breakable entity props; a hotel window
+  pane breaks from one 36-damage bullet and the trace then passes. `mapconv` first found no
+  glass health: `scripts/propdata.txt`'s root block is `"PropData.txt"`, now looked up by
+  that name.
+- Vita build: no warnings. Uploaded to the PS Vita 1000: eboot, c1m1_hotel.vmap, the infected
+  `.vchr` with hitboxes, `weapons/` (pistol and arms), `scripts/weapon_pistol.txt`, the HUD
+  fonts and images. Not yet played: the viewmodel's placement, the arms binding and the panel
+  have not been seen on screen.

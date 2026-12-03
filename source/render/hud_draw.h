@@ -1,0 +1,64 @@
+// HUD drawing (task 24b): screen-space textured quads from the game's own HUD art (icon sheets
+// named in scripts/mod_textures.txt) and text in the game's own fonts (fonts/*.vfnt, rasterised
+// by tools/l4d2conv hudconv). Batched per texture; drawn with vitaGL's fixed function in
+// 960x544 pixel space, origin top-left.
+#pragma once
+
+#include <stdint.h>
+
+#include <string>
+#include <vector>
+
+#include "vfnt_format.h"
+
+namespace render {
+
+struct HudFont {
+    unsigned tex = 0;
+    vfnt::Header h{};
+    std::vector<vfnt::Glyph> glyphs;
+    bool ok() const { return tex != 0 && !glyphs.empty(); }
+    const vfnt::Glyph* find(uint32_t cp) const;
+    float width(const char* utf8) const;
+};
+bool hud_load_font(const char* data_dir, const char* name, HudFont* out);
+
+struct HudIcon {
+    unsigned tex = 0;
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    float w = 0, h = 0;  // rectangle size in the sheet (pixels)
+};
+
+// The icon table of scripts/mod_textures.txt; sheets are loaded on first use from
+// textures/<file>.vtex.
+class HudIcons {
+public:
+    bool load(const char* data_dir);
+    bool find(const char* name, HudIcon* out);
+    size_t count() const { return entries_.size(); }
+
+private:
+    struct Entry {
+        std::string name, file;
+        float x, y, w, h;
+    };
+    struct Sheet {
+        std::string file;
+        unsigned tex;
+        float w, h;
+    };
+    std::vector<Entry> entries_;
+    std::vector<Sheet> sheets_;
+    std::string dir_;
+};
+
+void hud_begin(int screen_w, int screen_h);
+// A textured quad, turned by `angle` (radians, clockwise on screen) about its centre.
+void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t rgba, float angle = 0);
+void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t rgba, float angle = 0);
+// Text with its cell top at y; a 1-pixel drop shadow when `shadow` (vgui "dropshadow").
+// Returns the pen x after the text.
+float hud_text(const HudFont& f, float x, float y, uint32_t rgba, const char* utf8, bool shadow);
+void hud_end();
+
+}  // namespace render

@@ -66,11 +66,11 @@ GLuint compile(GLenum type, const char* src, const char* what) {
 
 }  // namespace
 
-bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilter filter) {
+bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilter filter, const char* dir) {
     unload();
     snprintf(name, sizeof name, "%s", model_name);
     char path[192];
-    snprintf(path, sizeof path, "%s/characters/%s.vchr", data_dir, model_name);
+    snprintf(path, sizeof path, "%s/%s/%s.vchr", data_dir, dir, model_name);
     const uint64_t t0 = plat::now_us();
     int code = 0;
     if (!plat::read_file(path, &file, &code)) {
@@ -147,11 +147,11 @@ void CharacterModel::unload() {
     ok = false;
 }
 
-bool AnimLibrary::load(const char* data_dir, const char* lib_name) {
+bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* dir) {
     unload();
     snprintf(name, sizeof name, "%s", lib_name);
     char path[192];
-    snprintf(path, sizeof path, "%s/characters/%s.vanm", data_dir, lib_name);
+    snprintf(path, sizeof path, "%s/%s/%s.vanm", data_dir, dir, lib_name);
     const uint64_t t0 = plat::now_us();
     int code = 0;
     if (!plat::read_file(path, &file, &code)) {

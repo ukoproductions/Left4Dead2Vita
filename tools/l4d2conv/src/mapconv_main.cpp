@@ -34,6 +34,8 @@
 #include "fog.h"
 #include "nav.h"
 #include "vmap_writer.h"
+#include "chr_writer.h"
+#include "infected_material.h"
 #include "vmf.h"
 #include "vmt.h"
 #include "vtf.h"
@@ -332,10 +334,14 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < heavy.size() && i < 6; ++i) std::printf("                %7zu tris  %s\n", heavy[i].first, heavy[i].second.c_str());
         std::printf("                %zu physics props settled onto the surface below (largest drop %.1f units)\n", pst.settled,
                     pst.settled_max);
-        if (prop_lighting)
-            std::printf("prop lighting   %zu baked (.vhv, scale %.2fx from %zu props), %zu ambient cube (scale %.1fx from %zu props), %zu unlit\n",
+        if (prop_lighting) {
+            std::printf("prop lighting   %zu baked (.vhv, scale %.2fx from %zu props), %zu engine-lit (ambient cube + world lights), %zu unlit\n",
                         prop_lighting->baked, prop_lighting->baked_scale(), prop_lighting->baked_calibration_props(), prop_lighting->ambient,
-                        prop_lighting->ambient_scale(), prop_lighting->calibration_props(), prop_lighting->unlit);
+                        prop_lighting->unlit);
+            std::printf("                %zu world lights; check: baked / (ambient + lights) median %.2f over %zu static props; %zu engine-lit matched to neighbours\n",
+                        bmap.worldlights.size(), prop_lighting->engine_check_ratio, prop_lighting->engine_check_props, prop_lighting->matched_local);
+        }
+        std::printf("                %zu entity props breakable (health from prop_data or their key)\n", pst.breakable);
         for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
         for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
         (void)faces_before;
@@ -472,7 +478,11 @@ int main(int argc, char** argv) {
     for (const auto& t : lib.textures) {
         if (!t.ok) continue;
         std::vector<uint8_t> vt;
-        if (!vmapw::build_vtex(t.vtf, tex_max, vt, &err)) { std::fprintf(stderr, "vtex %s: %s\n", t.name.c_str(), err.c_str()); return 3; }
+        if (!t.baked.empty()) {  // an Infected-shader texture coloured offline (assets.cpp)
+            std::vector<infmat::Image> chain = infmat::mip_chain({t.baked_w, t.baked_h, t.baked});
+            while (chain.size() > 1 && (chain[0].w > tex_max || chain[0].h > tex_max)) chain.erase(chain.begin());
+            if (!chrw::build_vtex_dxt1(chain, vt, &err)) { std::fprintf(stderr, "vtex %s: %s\n", t.name.c_str(), err.c_str()); return 3; }
+        } else if (!vmapw::build_vtex(t.vtf, tex_max, vt, &err)) { std::fprintf(stderr, "vtex %s: %s\n", t.name.c_str(), err.c_str()); return 3; }
         vmapfmt::VtexView tv;
         if (!vmapfmt::parse_vtex(vt.data(), vt.size(), &tv, &perr)) {
             std::fprintf(stderr, "internal error: %s.vtex fails validation: %s\n", t.name.c_str(), perr);
@@ -517,6 +527,8 @@ int main(int argc, char** argv) {
         std::printf("props (v9)      %zu models (%zu vertices), %zu instances (%zu triangles, %zu always drawn), %zu colours (%.1f MB)\n",
                     vst.prop_models, vst.prop_vertices, vst.prop_instances, vst.prop_triangles, vst.prop_instances_always, vst.prop_colors,
                     vst.prop_colors * 4 / 1048576.0);
+    std::printf("entities (v10)  %zu bytes of entity lump; %zu brush models (%zu chunks, %zu brushes, %zu triggers, %zu entity prop hull sets); %zu prop instances are entities\n",
+                vst.entity_bytes, vst.brush_models, vst.model_chunks, vst.model_brushes, vst.triggers, vst.prop_models_coll, vst.prop_entities);
     std::printf("collision       %zu brushes, %zu planes incl. %zu bevel (source: %s; %zu non-solid/invalid skipped)\n", vst.coll_brushes,
                 vst.coll_planes, vst.coll_bevel_planes, vst.coll_source.c_str(), vst.coll_skipped);
     std::printf("                + %zu displacement triangles as prisms (%zu displacements without hull collision)\n", vst.coll_disp_tris,

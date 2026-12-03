@@ -20,6 +20,20 @@
 
 namespace bspmesh {
 
+// Task 24: brush entities of the compiled map (entities whose "model" is "*N", N > 0).
+struct BrushEntity {
+    int entity = 0;  // index of its { } block in the entity lump (0 = worldspawn)
+    int model = 0;   // N of "*N"
+    std::string classname, targetname;
+    vmf::Vec3 origin;
+    bool separate = false;  // kept apart (named, parented, or a class that moves or acts)
+    bool merged = false;    // merged into the static world (as before task 24)
+    bool trigger = false;   // trigger_* volume: brushes only, never drawn or solid
+    bool mover = false;     // a class that moves
+};
+// docs/DESIGN_entity_io.md section 3.
+std::vector<BrushEntity> brush_entities(const bsp::Map& bm);
+
 struct Options {
     std::optional<vmf::Bounds> bbox;  // region; faces are clipped to it
     // Scale applied to linear lighting before tone mapping. <= 0: automatic per region, in the
@@ -47,6 +61,7 @@ struct Stats {
     // Task 16b-2: added faces with no cluster (always drawn): world (model 0) faces, brush
     // entity faces, displacement triangles.
     size_t no_cluster_world = 0, no_cluster_entity = 0, no_cluster_disp = 0;
+    size_t separate_models = 0;  // task 24: brush entities kept apart
     double exposure = 1;        // scale actually used
     double p90 = 0;             // region's 90th-percentile linear luxel value
 };
