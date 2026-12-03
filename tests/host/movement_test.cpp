@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "bsp.h"
+#include "bspmesh.h"
 #include "collision.h"
 #include "mesh.h"
 #include "movement.h"
@@ -21,9 +22,6 @@
 #include "vmap_writer.h"
 #include "vmf.h"
 
-#ifndef VMF_DIR
-#error "VMF_DIR must be defined"
-#endif
 #ifndef L4D2_GAME_DIR
 #error "L4D2_GAME_DIR must be defined"
 #endif
@@ -222,15 +220,16 @@ TEST(wall_blocks_and_slides) {
 namespace {
 bool have_game() { return std::filesystem::exists(std::string(L4D2_GAME_DIR) + "/left4dead2/maps/c1m1_hotel.bsp"); }
 
-bool build_real(const char* vmf_file, const char* bsp_file, const vmf::Bounds& box_, TestWorld& tw, vmapw::Stats* st_out,
-                bool with_props = false, const vmf::Map** map_out = nullptr) {
+bool build_real(const char* bsp_file, const vmf::Bounds& box_, TestWorld& tw, vmapw::Stats* st_out, bool with_props = false,
+                const vmf::Map** map_out = nullptr) {
     static vmf::Map keep;  // for map_out
-    vmf::Map map = vmf::load_file(std::string(VMF_DIR) + "/" + vmf_file);
     bsp::Map bm = bsp::load(std::string(L4D2_GAME_DIR) + "/left4dead2/maps/" + bsp_file);
-    mesh::BuildOptions bo;
+    vmf::Map map = bsp::entity_map(bm);
+    mesh::Mesh me;
+    bspmesh::Options bo;
     bo.bbox = box_;
-    mesh::BuildStats bs;
-    mesh::Mesh me = mesh::build(map, bo, bs);
+    bspmesh::Stats bs;
+    bspmesh::add_faces(bm, bo, me, bs);
     std::vector<props::CollisionHull> hulls;
     if (with_props) {
         gamefs::GameFS fs;
@@ -273,7 +272,7 @@ TEST(rooftop_spawn_lands_and_walks_without_falling_through) {
     b.hi = {1300, 6400, 3050};
     TestWorld tw;
     vmapw::Stats st;
-    CHECK(build_real("c1m1_hotel_d.vmf", "c1m1_hotel.bsp", b, tw, &st));
+    CHECK(build_real("c1m1_hotel.bsp", b, tw, &st));
     CHECK_EQ(st.coll_source, std::string("bsp"));
     std::printf("  rooftop collision: %zu brushes (%zu displacement prisms)\n", st.coll_brushes, st.coll_disp_tris);
     const vmapfmt::VmapHeader& h = *tw.view.header;
@@ -307,7 +306,7 @@ TEST(highway_terrain_walk_stays_on_displacements) {
     b.hi = {12700, 9900, 1000};
     TestWorld tw;
     vmapw::Stats st;
-    CHECK(build_real("c2m1_highway_d.vmf", "c2m1_highway.bsp", b, tw, &st));
+    CHECK(build_real("c2m1_highway.bsp", b, tw, &st));
     std::printf("  highway collision: %zu brushes (%zu displacement prisms)\n", st.coll_brushes, st.coll_disp_tris);
     CHECK(st.coll_disp_tris > 1000);
     const vmapfmt::VmapHeader& h = *tw.view.header;
@@ -347,7 +346,7 @@ TEST(highway_player_clip_blocks_only_with_clip_mask) {
     b.lo = {8700, 5800, -1500};
     b.hi = {12700, 9900, 1000};
     TestWorld tw;
-    CHECK(build_real("c2m1_highway_d.vmf", "c2m1_highway.bsp", b, tw, nullptr));
+    CHECK(build_real("c2m1_highway.bsp", b, tw, nullptr));
     move::Params p;
     const float a[3] = {10800, 7400, -440}, e[3] = {10800, 7000, -440};
     coll::Trace with, without;
@@ -373,8 +372,8 @@ TEST(highway_concrete_barriers_block_the_player) {
     TestWorld with, without;
     const vmf::Map* map = nullptr;
     vmapw::Stats st;
-    CHECK(build_real("c2m1_highway_d.vmf", "c2m1_highway.bsp", b, with, &st, true, &map));
-    CHECK(build_real("c2m1_highway_d.vmf", "c2m1_highway.bsp", b, without, nullptr));
+    CHECK(build_real("c2m1_highway.bsp", b, with, &st, true, &map));
+    CHECK(build_real("c2m1_highway.bsp", b, without, nullptr));
     std::printf("  %zu prop hulls in collision\n", st.coll_prop_hulls);
     CHECK(st.coll_prop_hulls > 500);
     move::Params p;
@@ -517,7 +516,7 @@ TEST(saferoom_checkpoint_doorway_is_passable) {
     b.hi = {-1700, -4300, 800};
     TestWorld tw;
     vmapw::Stats st;
-    CHECK(build_real("c1m4_atrium_d.vmf", "c1m4_atrium.bsp", b, tw, &st, true));
+    CHECK(build_real("c1m4_atrium.bsp", b, tw, &st, true));
     move::Params p;
     const uint32_t mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
     auto through = [&](float x) {

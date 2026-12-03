@@ -36,7 +36,7 @@ if [[ -d "$ASSETS" ]]; then
   cp -r "$ASSETS"/. "$DEST"/
   echo "copied assets -> $DEST ($(find "$ASSETS" -type f | wc -l) files)"
 else
-  echo "warning: $ASSETS does not exist (run build/host/vmfconv first)"
+  echo "warning: $ASSETS does not exist (run tools/convert_test_maps.sh first)"
 fi
 
 if [[ $INSTALL == 1 ]]; then

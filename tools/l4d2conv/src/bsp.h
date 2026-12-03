@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "vmf.h"
@@ -42,6 +43,7 @@ enum Lump : int {
     LUMP_LEAF_AMBIENT_LIGHTING_HDR = 55, LUMP_LEAF_AMBIENT_LIGHTING = 56,
     LUMP_MODELS = 14, LUMP_LEAFBRUSHES = 17, LUMP_BRUSHES = 18, LUMP_BRUSHSIDES = 19, LUMP_PAKFILE = 40,
     LUMP_TEXDATA_STRING_DATA = 43, LUMP_TEXDATA_STRING_TABLE = 44, LUMP_LIGHTING_HDR = 53, LUMP_FACES_HDR = 58,
+    LUMP_DISP_VERTS = 33, LUMP_DISP_TRIS = 48,
 };
 
 // texinfo flags (public/bspflags.h SURF_*).
@@ -132,12 +134,41 @@ struct Map {
     bool lighting_hdr = false;
     std::vector<uint8_t> pakfile;   // embedded zip (cubemap-patched materials, static prop lighting)
     std::vector<vmf::Vec3> disp_start;  // per dispinfo (176 bytes): startPosition
+    // ddispinfo_t (176 bytes; [SDK] public/bspfile.h), the fields used here.
+    struct DispInfo {
+        vmf::Vec3 start;           // base-face corner the grid starts at
+        int vert_start = 0;        // first of (2^power + 1)^2 entries in disp_verts
+        int tri_start = 0;         // first of 2 * (2^power)^2 entries in disp_tris
+        int power = 0;
+        // Hammer's displacement flags, stored in minTess's low bits when its top bit is set
+        // ([Data] checked against the decompiled VMFs): 0x2 no physics, 0x4 no hull, 0x8 no ray.
+        int flags = 0;
+        uint32_t contents = 0;
+        int map_face = -1;         // the displacement's base face
+        int grid() const { return (1 << power) + 1; }
+    };
+    std::vector<DispInfo> disps;
+    // dDispVert (20 bytes): displaced = flat grid point + vec * dist; alpha 0..255 blend.
+    struct DispVert {
+        vmf::Vec3 vec;
+        float dist = 0, alpha = 0;
+    };
+    std::vector<DispVert> disp_verts;
+    std::vector<uint16_t> disp_tris;  // CDispTri tags per triangle (walkable, buildable, ...)
     // Static props (game lump "sprp", versions 4-11 share the leading fields). The index in
     // this list is N of the pakfile's baked lighting file sp_hdr_N.vhv.
     struct StaticProp {
         vmf::Vec3 origin, angles;
         std::string model;  // lower-cased, as in the dictionary
         int skin = 0;
+        // Version 9 record (72 bytes) fields, as the prop_static keyvalues Hammer wrote them.
+        int solid = 6;      // SOLID_* (0 none, 2 bbox, 6 vphysics)
+        int flags = 0;      // STATIC_PROP_* ([SDK] 0x1 fades, 0x10 no shadow, 0x40 no per-vertex lighting)
+        float fade_min = 0, fade_max = 0;
+        vmf::Vec3 lighting_origin;
+        float fade_scale = 1;
+        int min_cpu = 0, max_cpu = 0, min_gpu = 0, max_gpu = 0;
+        uint32_t diffuse = 0xFFFFFFFF;  // RGBA modulation
     };
     std::vector<StaticProp> static_props;
     int static_prop_version = 0;
@@ -148,8 +179,32 @@ struct Map {
     std::vector<int> world_brushes() const;
 };
 
-// Throws std::runtime_error on unreadable/invalid files.
-Map load(const std::string& path);
+// A lump file ([SDK] "<map>_l_<n>.lmp" beside the map): replaces one lump of the .bsp when the
+// map loads. L4D2 ships them in update/maps/ (entity fixes, one brush lump). Header: lump
+// offset, id, version, length, map revision (5 x int32), then the lump data.
+struct LumpFile {
+    int id = -1, version = 0, revision = 0;
+    std::vector<uint8_t> data;
+};
+// False (and *error) if the bytes are not a lump file.
+bool parse_lump_file(const std::vector<uint8_t>& bytes, LumpFile* out, std::string* error);
+
+// Throws std::runtime_error on unreadable/invalid files. `patches` (applied in order, a later
+// one replacing an earlier one with the same id) stand in for the file's own lumps; the game
+// lump (absolute offsets) cannot be patched.
+Map load(const std::string& path, const std::vector<LumpFile>* patches = nullptr);
+// The same from bytes already read (a map inside a VPK); `path` names it in errors.
+Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, const std::vector<LumpFile>* patches = nullptr);
+
+// Entity lump text: a sequence of { "key" "value" ... } blocks. Classname and origin are
+// filled from their keys; key order is kept.
+std::vector<vmf::Entity> parse_entities(std::string_view text);
+
+// The map's entities as a vmf::Map with no brushes: worldspawn's keys, every other entity of
+// the entity lump, and one prop_static per static prop record (keys model, origin, angles,
+// skin, solid, fademindist, fademaxdist, disableshadows, ...), so code that reads entities
+// works the same on the compiled map.
+vmf::Map entity_map(const Map& m);
 
 // Leaf containing point p (walks model 0's node tree), or -1.
 int find_leaf(const Map& m, const vmf::Vec3& p);

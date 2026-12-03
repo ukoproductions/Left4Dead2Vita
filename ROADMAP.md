@@ -40,7 +40,8 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 
 Every rule names the game's own mechanism ([Data] / [SDK] / [Bin]); [Ours] rules are debt.
 - [x] 16a. Filesystem: gameinfo search paths, VPK v1/v2 mounting, add-ons (addoninfo.txt, addonlist.txt) on the PC side; one converter command over the user's install that writes a mirrored, Vita-ready tree (`game/<search path>/...`, `addons/<addon>/...`), text and scripts copied byte for byte
-- [ ] 16b. Maps from the user's own `.bsp` (v21: geometry, displacements, lightmaps, static props, entities, PVS); remove the decompiled-map submodule
+- [x] 16b. Maps from the user's own `.bsp` (v21: faces, displacements, lightmaps, collision, static props, entities, lump files); `mapconv` replaces `vmfconv`; decompiled-map submodule removed (docs/SPEC_maps.md)
+- [ ] 16b-2. Whole maps on the Vita: PVS (visibility lump) culling, prop fade distances and model LODs, maps through `l4d2vita-convert`; the region box stays for debugging
 - [ ] 16c. Vita runtime virtual filesystem: search-path order, add-on overrides, addonlist.txt
 - [ ] 16d. NextBot core per [SDK]/[Bin]: locomotion (nb_acceleration, friction, gravity), PathFollower (look-ahead, feeler avoidance nb_avoid, climbing, gap jumping), vision; replaces our avoidance and climb trigger
 - [ ] 16e. Common infected actions per [Bin] (InfectedWander/Alert/Attack/SitDown/LieDown/LeanOnWall/ChangePosture/...), retiring the remaining [Ours] rules

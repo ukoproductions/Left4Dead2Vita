@@ -148,8 +148,8 @@ int main(int argc, char** argv) {
     }
     const auto t1 = clock::now();
     mesh::BuildStats st;
-    if (!lightmap_bsp.empty()) bopt.brush_faces = false;
-    mesh::Mesh m = mesh::build(map, bopt, st);
+    // With a compiled map, every drawn surface (displacements included) comes from it.
+    mesh::Mesh m = lightmap_bsp.empty() ? mesh::build(map, bopt, st) : mesh::Mesh{};
     bsp::Map lbsp;
     double lexposure = 1.0;
     if (!lightmap_bsp.empty()) {
@@ -159,10 +159,10 @@ int main(int argc, char** argv) {
         lo.exposure = exposure;
         bspmesh::Stats ls;
         bspmesh::add_faces(lbsp, lo, m, ls);
-        std::printf("compiled faces  %zu (%zu lit, %zu fullbright; %zu luxels), skipped %zu flags, %zu tools, %zu displacement, %zu outside\n",
-                    ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.skipped_flags, ls.skipped_tool, ls.skipped_disp, ls.outside);
-        std::printf("lighting        p90 %.3f linear, exposure %.1fx; %zu displacements lit, %zu unmatched\n", ls.p90, ls.exposure,
-                    ls.disp_lit, ls.disp_unmatched);
+        std::printf("compiled faces  %zu (%zu lit, %zu fullbright; %zu luxels), skipped %zu flags, %zu tools, %zu outside\n",
+                    ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.skipped_flags, ls.skipped_tool, ls.outside);
+        std::printf("displacements   %zu (%zu lit, %zu failed); lighting p90 %.3f linear, exposure %.1fx\n", ls.disp_surfaces, ls.disp_lit,
+                    ls.disp_unmatched, ls.p90, ls.exposure);
         lexposure = ls.exposure;
     }
     const auto t2 = clock::now();

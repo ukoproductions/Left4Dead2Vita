@@ -54,31 +54,22 @@ cmake --build build/host -j
 ctest --test-dir build/host --output-on-failure
 ```
 
-`vmfinfo` prints statistics for a VMF, optionally restricted to a bounding box:
+`mapconv` converts one of the game's maps from your own install into the Vita runtime files
+(`assets/converted/maps/<name>.vmap`, `.vnav` and `assets/converted/textures/*.vtex`, which are
+git-ignored). It finds `maps/<name>.bsp` through the game's search paths and applies the map's
+lump files (`docs/SPEC_maps.md`). `--bbox` limits it to a region. `vmapinfo` validates the
+output with the Vita reader:
 
 ```bash
-build/host/vmfinfo third_party/left4dead2_decompiled_maps/c1m1_hotel_d.vmf --bbox 0,5000,2780,1300,6400,3050 --materials
-```
-
-`vmf2obj` polygonizes the brushes into an OBJ and can render a PNG preview. For example, the
-c1m1 rooftop start region from a camera at the survivor spawn:
-
-```bash
-build/host/vmf2obj third_party/left4dead2_decompiled_maps/c1m1_hotel_d.vmf --bbox 0,5000,2780,1300,6400,3050 -o build/preview/regionA.obj --preview build/preview/regionA_cam.png --camera 540,5560,2912,172,5,90
-```
-
-Add `--textures` to resolve materials in the game install. This exports texture PNGs next to
-the OBJ (`textures/...`) and renders a textured preview. The game dir defaults to the CMake
-variable `L4D2_GAME_DIR`; override it with `--game-dir` or `$L4D2_GAME_DIR`.
-
-`vmfconv` writes the Vita runtime files (`assets/converted/maps/<name>.vmap` and
-`assets/converted/textures/*.vtex`, which are git-ignored). `vmapinfo` validates them with the
-Vita reader:
-
-```bash
-build/host/vmfconv third_party/left4dead2_decompiled_maps/c1m1_hotel_d.vmf --bbox 0,5000,2780,1300,6400,3050 --name c1m1_rooftop
+build/host/mapconv c1m1_hotel --bbox 0,5000,2780,1300,6400,3050 --name c1m1_rooftop
 build/host/vmapinfo assets/converted/maps/c1m1_rooftop.vmap --materials
 ```
+
+`tools/convert_test_maps.sh` converts the three test regions. The game dir defaults to the
+CMake variable `L4D2_GAME_DIR`; override it with `--game-dir` or `$L4D2_GAME_DIR`.
+
+`vmfinfo` and `vmf2obj` still read Hammer `.vmf` sources (for example a mod's own), and
+`vmf2obj` renders PNG previews.
 
 ### Vita viewer
 

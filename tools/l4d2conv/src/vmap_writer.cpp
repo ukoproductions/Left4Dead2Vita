@@ -413,63 +413,81 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     // not part of the brush lump). Each triangle becomes a thin convex prism so the same box
     // trace handles it: surface plane, back plane kDispThickness below, three edge planes and
     // the prism's six axial bevel planes. Hammer's "no hull collision" flag (0x4) is honoured.
-    if (opt.collision && opt.disp_collision && in.map) {
+    if (opt.collision && opt.disp_collision && (in.bsp || in.map)) {
         constexpr double kDispThickness = 4.0;
-        auto add_disp = [&](const vmf::Solid& s) {
-            bool any = false;
-            for (const vmf::Side& sd : s.sides) any = any || sd.disp.has_value();
-            if (!any) return;
-            geom::BrushPolys bp = geom::build_brush(s);
-            if (!bp.ok) return;
-            // Same region rule as the render mesh: centroid inside, or (with clipping) overlapping.
-            if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) {
-                if (!opt.clip_overlapping) return;
-                vmf::Bounds bb;
-                for (const geom::Face& f : bp.faces)
-                    for (const vmf::Vec3& v : f.verts) bb.add(v);
-                const vmf::Bounds& r = *in.bbox;
-                if (bb.hi.x <= r.lo.x || bb.lo.x >= r.hi.x || bb.hi.y <= r.lo.y || bb.lo.y >= r.hi.y || bb.hi.z <= r.lo.z ||
-                    bb.lo.z >= r.hi.z)
-                    return;
-            }
-            for (const geom::Face& gf : bp.faces) {
-                const vmf::Side& sd = s.sides[static_cast<size_t>(gf.side_index)];
-                if (!sd.disp) continue;
-                if (sd.disp->flags & 0x4) { ++st.coll_disp_skipped; continue; }  // no hull collision
-                disp::DispMesh dm;
-                if (!disp::build(sd, gf, dm, nullptr)) continue;
-                for (size_t t = 0; t + 2 < dm.tris.size(); t += 3) {
-                    const vmf::Vec3 a = dm.pos[dm.tris[t]], b = dm.pos[dm.tris[t + 1]], c = dm.pos[dm.tris[t + 2]];
-                    vmf::Vec3 n = geom::cross(b - a, c - a);
-                    if (geom::length(n) < 1e-6) continue;
-                    n = geom::normalize(n);
-                    std::vector<vmf::Vec3> pts = {a, b, c, a - n * kDispThickness, b - n * kDispThickness, c - n * kDispThickness};
-                    std::vector<Plane> planes;
-                    auto add_plane = [&](const vmf::Vec3& pn, const vmf::Vec3& on) {
-                        planes.push_back({{static_cast<float>(pn.x), static_cast<float>(pn.y), static_cast<float>(pn.z)},
-                                          static_cast<float>(geom::dot(pn, on))});
-                    };
-                    add_plane(n, a);
-                    add_plane(n * -1.0, a - n * kDispThickness);
-                    const vmf::Vec3 tri[3] = {a, b, c};
-                    for (int e = 0; e < 3; ++e) {  // edge planes, facing out of the triangle (CCW)
-                        const vmf::Vec3 en = geom::normalize(geom::cross(tri[(e + 1) % 3] - tri[e], n));
-                        add_plane(en, tri[e]);
-                    }
-                    vmf::Bounds bb;
-                    for (const vmf::Vec3& p : pts) bb.add(p);
-                    add_plane({1, 0, 0}, bb.hi); add_plane({-1, 0, 0}, bb.lo);
-                    add_plane({0, 1, 0}, bb.hi); add_plane({0, -1, 0}, bb.lo);
-                    add_plane({0, 0, 1}, bb.hi); add_plane({0, 0, -1}, bb.lo);
-                    push_brush(bb, CONTENTS_SOLID, planes);
-                    ++st.coll_disp_tris;
+        auto add_tris = [&](const disp::DispMesh& dm) {
+            for (size_t t = 0; t + 2 < dm.tris.size(); t += 3) {
+                const vmf::Vec3 a = dm.pos[dm.tris[t]], b = dm.pos[dm.tris[t + 1]], c = dm.pos[dm.tris[t + 2]];
+                vmf::Vec3 n = geom::cross(b - a, c - a);
+                if (geom::length(n) < 1e-6) continue;
+                n = geom::normalize(n);
+                std::vector<vmf::Vec3> pts = {a, b, c, a - n * kDispThickness, b - n * kDispThickness, c - n * kDispThickness};
+                std::vector<Plane> planes;
+                auto add_plane = [&](const vmf::Vec3& pn, const vmf::Vec3& on) {
+                    planes.push_back({{static_cast<float>(pn.x), static_cast<float>(pn.y), static_cast<float>(pn.z)},
+                                      static_cast<float>(geom::dot(pn, on))});
+                };
+                add_plane(n, a);
+                add_plane(n * -1.0, a - n * kDispThickness);
+                const vmf::Vec3 tri[3] = {a, b, c};
+                for (int e = 0; e < 3; ++e) {  // edge planes, facing out of the triangle (CCW)
+                    const vmf::Vec3 en = geom::normalize(geom::cross(tri[(e + 1) % 3] - tri[e], n));
+                    add_plane(en, tri[e]);
                 }
+                vmf::Bounds bb;
+                for (const vmf::Vec3& p : pts) bb.add(p);
+                add_plane({1, 0, 0}, bb.hi); add_plane({-1, 0, 0}, bb.lo);
+                add_plane({0, 1, 0}, bb.hi); add_plane({0, -1, 0}, bb.lo);
+                add_plane({0, 0, 1}, bb.hi); add_plane({0, 0, -1}, bb.lo);
+                push_brush(bb, CONTENTS_SOLID, planes);
+                ++st.coll_disp_tris;
             }
         };
-        for (const vmf::Solid& s : in.map->world_solids) add_disp(s);
-        for (const vmf::Entity& e : in.map->entities)
-            if (vmf::is_static_brush_class(e.classname))
-                for (const vmf::Solid& s : e.solids) add_disp(s);
+        auto outside = [&](const vmf::Bounds& bb) {
+            if (!in.bbox) return false;
+            const vmf::Bounds& r = *in.bbox;
+            return bb.hi.x <= r.lo.x || bb.lo.x >= r.hi.x || bb.hi.y <= r.lo.y || bb.lo.y >= r.hi.y || bb.hi.z <= r.lo.z || bb.lo.z >= r.hi.z;
+        };
+        if (in.bsp) {
+            // Compiled displacements (task 16b), with the flags Hammer stored in the dispinfo.
+            const bsp::Map& bm = *in.bsp;
+            for (size_t di = 0; di < bm.disps.size(); ++di) {
+                if (bm.disps[di].flags & 0x4) { ++st.coll_disp_skipped; continue; }  // no hull collision
+                disp::DispMesh dm;
+                if (!disp::build_bsp(bm, static_cast<int>(di), dm, nullptr)) continue;
+                vmf::Bounds bb;
+                for (const vmf::Vec3& p : dm.pos) bb.add(p);
+                if (outside(bb)) continue;
+                add_tris(dm);
+            }
+        } else {
+            auto add_disp = [&](const vmf::Solid& s) {
+                bool any = false;
+                for (const vmf::Side& sd : s.sides) any = any || sd.disp.has_value();
+                if (!any) return;
+                geom::BrushPolys bp = geom::build_brush(s);
+                if (!bp.ok) return;
+                // Same region rule as the render mesh: centroid inside, or (with clipping) overlapping.
+                if (in.bbox && !in.bbox->contains(vmf::solid_centroid(s))) {
+                    if (!opt.clip_overlapping) return;
+                    vmf::Bounds bb;
+                    for (const geom::Face& f : bp.faces)
+                        for (const vmf::Vec3& v : f.verts) bb.add(v);
+                    if (outside(bb)) return;
+                }
+                for (const geom::Face& gf : bp.faces) {
+                    const vmf::Side& sd = s.sides[static_cast<size_t>(gf.side_index)];
+                    if (!sd.disp) continue;
+                    if (sd.disp->flags & 0x4) { ++st.coll_disp_skipped; continue; }  // no hull collision
+                    disp::DispMesh dm;
+                    if (disp::build(sd, gf, dm, nullptr)) add_tris(dm);
+                }
+            };
+            for (const vmf::Solid& s : in.map->world_solids) add_disp(s);
+            for (const vmf::Entity& e : in.map->entities)
+                if (vmf::is_static_brush_class(e.classname))
+                    for (const vmf::Solid& s : e.solids) add_disp(s);
+        }
     }
 
     // Prop collision: convex .phy pieces placed in world space by props::add_props.

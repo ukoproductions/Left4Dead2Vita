@@ -36,10 +36,9 @@ climb trigger, ...). Each gets checked against [Bin]/[SDK] and replaced, or kept
 ### Legal lines (unchanged, made explicit)
 - No Valve code, assets or decompiled content in the repository or in what we ship. The user
   supplies their own install; the converter runs on their PC.
-- **To fix:** the maps are currently converted from `third_party/left4dead2_decompiled_maps`,
-  third-party decompiled copies of Valve's maps fetched from GitHub. That is Valve content we
-  must not depend on, and it is not what the game runs either (lighting, props and visibility
-  are only in the `.bsp`). Proposal: read the user's own `.bsp` files and remove the submodule.
+- **Fixed in task 16b:** the maps were converted from `third_party/left4dead2_decompiled_maps`,
+  third-party decompiled copies of Valve's maps. They now come from the user's own `.bsp`, and
+  the submodule is removed (`docs/SPEC_maps.md`).
 - Open-source dependencies only with the user's approval. Likely: Squirrel 3 (MIT; the
   scripting language L4D2's VScripts use), an MP3/WAV decoder (e.g. dr_libs, public domain).
 - **Encrypted scripts (`.nuc`):** some of Valve's own VScripts and a few add-ons ship encrypted.

@@ -57,7 +57,7 @@ if [[ -d "$ASSETS" ]]; then
   done < <(find "$ASSETS" -type f -print0)
   echo "uploaded $n asset files -> ux0:data/l4d2vita/"
 else
-  echo "warning: $ASSETS missing (run build/host/vmfconv first)"
+  echo "warning: $ASSETS missing (run tools/convert_test_maps.sh first)"
 fi
 
 if [[ $MODE == eboot ]]; then

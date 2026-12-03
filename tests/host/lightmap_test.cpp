@@ -73,25 +73,20 @@ TEST(saferoom_faces_are_lit_with_coordinates_in_range) {
     CHECK_EQ(out_of_range, size_t(0));
 }
 
-// Stage 2: every displacement side in the highway region gets its compiled lightmap, and its
-// triangles' flat grid corners map inside it.
+// Every displacement in the highway region gets its base face's lightmap (task 16b: the
+// surfaces come from the compiled map), and its triangles' flat grid corners map inside it.
 TEST(highway_displacements_get_their_lightmaps) {
     if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
-    const vmf::Map map = vmf::load_file(std::string(VMF_DIR) + "/c2m1_highway_d.vmf");
     const bsp::Map bm = bsp::load(bsp_path("c2m1_highway.bsp"));
-    mesh::BuildOptions bo;
-    bo.bbox = box(8700, 5800, -1500, 12700, 9900, 1000);
-    bo.brush_faces = false;
-    mesh::BuildStats bst;
-    mesh::Mesh m = mesh::build(map, bo, bst);
+    mesh::Mesh m;
     bspmesh::Options o;
-    o.bbox = bo.bbox;
+    o.bbox = box(8700, 5800, -1500, 12700, 9900, 1000);
     bspmesh::Stats st;
     bspmesh::add_faces(bm, o, m, st);
-    std::printf("  %zu displacement surfaces, %zu lit, %zu unmatched\n", bst.displacement_faces, st.disp_lit, st.disp_unmatched);
+    std::printf("  %zu displacement surfaces, %zu lit, %zu failed\n", st.disp_surfaces, st.disp_lit, st.disp_unmatched);
     CHECK(st.disp_lit > 20);
     CHECK_EQ(st.disp_unmatched, size_t(0));
-    CHECK_EQ(st.disp_lit, bst.displacement_faces);
+    CHECK_EQ(st.disp_lit, st.disp_surfaces);
     size_t corners = 0, out_of_range = 0;
     for (const mesh::Face& f : m.faces) {
         if (f.kind != mesh::FaceKind::Displacement) continue;
@@ -124,7 +119,7 @@ TEST(highway_displacements_get_their_lightmaps) {
             const vmf::Vec3& p = m.verts[f.idx[k]];
             const auto key = std::make_tuple(std::lround(p.x * 4), std::lround(p.y * 4), std::lround(p.z * 4));
             const double ss = geom::dot(f.uv_pos[k], f.lm_s.axis) + f.lm_s.offset, tt = geom::dot(f.uv_pos[k], f.lm_t.axis) + f.lm_t.offset;
-            shared[key][f.side_id] = sample(m.lightmaps[static_cast<size_t>(f.lightmap)], ss, tt);
+            shared[key][f.solid_id] = sample(m.lightmaps[static_cast<size_t>(f.lightmap)], ss, tt);
         }
     }
     double diff = 0;

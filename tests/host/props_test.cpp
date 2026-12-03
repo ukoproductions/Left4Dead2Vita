@@ -81,7 +81,7 @@ TEST(saferoom_props_are_placed_inside_the_region) {
     if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
     gamefs::GameFS fs;
     CHECK(mount(fs));
-    vmf::Map map = vmf::load_file(std::string(VMF_DIR) + "/c1m4_atrium_d.vmf");
+    const vmf::Map map = bsp::entity_map(bsp::load(std::string(L4D2_GAME_DIR) + "/left4dead2/maps/c1m4_atrium.bsp"));
     props::Options po;
     vmf::Bounds b;
     b.lo = {-2400, -5000, 450};
@@ -190,7 +190,7 @@ TEST(baked_prop_lighting_is_aligned_per_corner) {
     b.lo = {8700, 5800, -1500};
     b.hi = {12700, 9900, 1000};
     proplight::Lighting L(bm, fs, b);
-    const vmf::Map map = vmf::load_file(std::string(VMF_DIR) + "/c2m1_highway_d.vmf");
+    const vmf::Map map = bsp::entity_map(bm);
     size_t props = 0, pairs = 0;
     double diff = 0;
     for (const vmf::Entity& e : map.entities) {

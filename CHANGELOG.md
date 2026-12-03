@@ -853,3 +853,60 @@
 - Still [Pending]: the order between add-ons (`show_addon_load_order` listed none at the main
   menu), and VPK versus loose within one search path (not shown by either command).
 - Nothing runs on the Vita yet: the Vita reads this tree in task 16c.
+
+## Task 16b: maps from the user's own compiled maps
+
+### Changed
+- `vmfconv` is now `mapconv <map name | path.bsp>`. It reads only the user's `.bsp`:
+  - finds `maps/<name>.bsp` through the game's search paths (add-ons with `--addons`, maps
+    inside VPKs too);
+  - applies the map's lump files `maps/<name>_l_<n>.lmp` (58 in `update/maps/`) as the engine
+    does;
+  - faces, displacements, lightmaps, collision, entities and static props all come from the map.
+- The decompiled-map submodule `third_party/left4dead2_decompiled_maps` is removed. No Valve
+  map content is in the repository any more.
+- `tools/convert_test_maps.sh` converts the three test regions from the `.bsp`.
+
+### Added
+- `docs/SPEC_maps.md`: what is read from the map, each part referenced to the game's format.
+- `bsp`:
+  - displacements (`DISPINFO`, `DISP_VERTS`, `DISP_TRIS`), with Hammer's flags from `minTess`;
+  - all static-prop fields of the version-9 record;
+  - lump files (`parse_lump_file`, patches applied in `load`);
+  - loading from memory;
+  - the entity lump parsed into entities (`parse_entities`, `entity_map`), with static props as
+    `prop_static` and brush entities given their compiled model's box.
+- `disp::build_bsp`: a displacement from the compiled map, sharing the grid and triangle rules
+  with the VMF builder.
+- `bspmesh` draws displacements from the map with their lightmaps, replacing the matching
+  against VMF sides.
+- `vmap_writer` builds displacement collision from the map.
+- `bsp_realdata_test` replaces `vmf_realdata_test`. It covers:
+  - all 62 retail maps loading with their lump files;
+  - c1m1 facts;
+  - displacement seams;
+  - region A mesh, materials and `.vmap`;
+  - region clipping;
+  - fog per region.
+
+  `lightmap_test`, `props_test` and `movement_test` read only the `.bsp`.
+
+### Fixed
+- Fog volumes on compiled maps: the rooftop and saferoom pick their `fog_volume` controller
+  again (with only the `.bsp`, they had fallen back to the master controller).
+
+### Verified
+- BSP against BSPSource's decompile, on c1m1, c2m1 and c5m3 (a scratch check, run before the
+  submodule was removed):
+  - all 1,652 displacements match: positions within 0.04 units, identical alphas and flags;
+  - all 5,430 static props match by model, origin, angles and shadow flag.
+- All 62 maps load, and all 16,306 displacements build. The sweep takes 179 s, mostly reading
+  from the G: drive.
+- The three test regions convert with identical vertex, triangle and draw counts. c1m4 is
+  identical in size. Collision planes differ (c1m1 +2, c2m1 −52) because prop hulls now use
+  the exact float angles.
+- A whole map (c1m1) converts: 2.2 million triangles, an 80 MB `.vmap`, 2 min 40 s. That is too
+  much for the Vita without PVS culling and prop LOD (task 16b-2).
+- Host: all 18 tests pass.
+- Not run on the Vita: the converted regions match the previous ones, but this build was not
+  deployed.

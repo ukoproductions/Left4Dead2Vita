@@ -45,6 +45,11 @@ std::optional<vmf::Bounds> brush_bounds(const vmf::Entity& e) {
                 b.lo = {std::min(b.lo.x, p.x), std::min(b.lo.y, p.y), std::min(b.lo.z, p.z)};
                 b.hi = {std::max(b.hi.x, p.x), std::max(b.hi.y, p.y), std::max(b.hi.z, p.z)};
             }
+    if (!any && e.model_bounds) {  // compiled map: the brush model's box
+        b.lo = (*e.model_bounds)[0];
+        b.hi = (*e.model_bounds)[1];
+        any = true;
+    }
     if (!any) return std::nullopt;
     return b;
 }

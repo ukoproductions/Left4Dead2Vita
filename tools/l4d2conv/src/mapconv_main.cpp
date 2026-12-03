@@ -1,14 +1,15 @@
-// vmfconv: convert a VMF (or a region of it) into Vita runtime files.
+// mapconv: convert one of the game's compiled maps (or a region of it) into Vita runtime files.
 //
-//   vmfconv <in.vmf> [--bbox x0,y0,z0,x1,y1,z1] [--name NAME] [-o OUTDIR]
-//           [--game-dir DIR] [--mod left4dead2] [--tex-max N] [--chunk N]
-//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision] [--bsp PATH | --no-bsp] [--no-sky] [--no-props]
+//   mapconv <map name | path/to/map.bsp> [--bbox x0,y0,z0,x1,y1,z1] [--name NAME] [-o OUTDIR]
+//           [--game-dir DIR] [--mod left4dead2] [--addons] [--tex-max N] [--chunk N]
+//           [--spawn x,y,z,yaw] [--no-textures] [--no-collision] [--no-sky] [--no-props] ...
 //
-// Collision comes from the compiled map (<search path>/maps/<vmf base name>.bsp, found through
-// gameinfo.txt) when available: exact contents flags and vbsp bevel planes. Otherwise it falls
-// back to the VMF brushes with contents guessed from materials.
+// Everything comes from the user's own .bsp (task 16b, docs/SPEC_maps.md): drawn faces and
+// displacements with their lightmaps, collision brushes, entities, static props. A map name is
+// found as maps/<name>.bsp through the game's search paths (and add-ons with --addons), and the
+// map's lump files maps/<name>_l_<n>.lmp are applied as the engine does.
 //
-// Writes OUTDIR/maps/NAME.vmap and OUTDIR/textures/<texture>.vtex
+// Writes OUTDIR/maps/NAME.vmap, NAME.vnav and OUTDIR/textures/<texture>.vtex
 // (default OUTDIR: <repo>/assets/converted, which is git-ignored).
 // Exit codes: 0 ok, 1 usage, 2 input error, 3 write error.
 #include <algorithm>
@@ -50,24 +51,24 @@ namespace {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: vmfconv <in.vmf> [options]\n"
-                 "  --bbox x0,y0,z0,x1,y1,z1  only brushes whose centroid is inside\n"
-                 "  --name NAME               output name (default: VMF file name without _d.vmf/.vmf)\n"
+                 "usage: mapconv <map name | path/to/map.bsp> [options]\n"
+                 "  --bbox x0,y0,z0,x1,y1,z1  only this region (debugging; default: whole map)\n"
+                 "  --name NAME               output name (default: the map name)\n"
                  "  -o OUTDIR                 output root (default " L4D2CONV_DEFAULT_OUT_DIR ")\n"
                  "  --game-dir DIR            game root (default $L4D2_GAME_DIR or the build default)\n"
                  "  --mod NAME                default left4dead2\n"
+                 "  --addons                  also search add-ons (addons/, addonlist.txt) for the map\n"
                  "  --tex-max N               largest texture side kept in .vtex (default 512)\n"
                  "  --chunk N                 render chunk size in Source units (default 512)\n"
                  "  --spawn x,y,z,yaw         camera start (eye position); default: survivor spawn in region\n"
                  "  --no-textures             skip game assets (flat colours, 512x512 UV space)\n"
                  "  --no-collision            omit collision brushes\n"
-                 "  --bsp PATH                compiled map for collision (default: found via the game dir)\n"
-                 "  --no-bsp                  use VMF brushes for collision (contents guessed)\n"
                  "  --no-nav                  skip the navigation mesh (<name>.vnav)\n"
                  "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n"
                  "  --no-fog                  omit distance fog and far clip (env_fog_controller)\n"
-                 "  --no-lightmaps            brush surfaces from the VMF, unlit (default: compiled faces + lightmaps)\n"
+                 "  --no-lightmaps            no baked lighting\n"
                  "  --no-props                omit studio-model props (prop_static, prop_dynamic, ...)\n"
+                 "  --no-lump-files           ignore maps/<name>_l_<n>.lmp\n"
                  "  --chunk-verts N           max vertices per render chunk (default 65536)\n");
 }
 
@@ -103,9 +104,9 @@ int main(int argc, char** argv) {
     bool fog = true;
     bool with_props = true;
     bool lightmaps = true;
-    bool use_bsp = true;
     bool use_nav = true;
-    std::string bsp_path;
+    bool addons = false;
+    bool lump_files = true;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -136,8 +137,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-props") with_props = false;
         else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--no-collision") vopt.collision = false;
-        else if (a == "--bsp") bsp_path = next();
-        else if (a == "--no-bsp") use_bsp = false;
+        else if (a == "--addons") addons = true;
+        else if (a == "--no-lump-files") lump_files = false;
         else if (a == "--no-nav") use_nav = false;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 1; }
@@ -145,87 +146,101 @@ int main(int argc, char** argv) {
         else { usage(); return 1; }
     }
     if (in.empty()) { usage(); return 1; }
-    if (name.empty()) {
-        name = fs::path(in).filename().string();
-        for (const char* suf : {"_d.vmf", ".vmf"}) {
-            const std::string s(suf);
-            if (name.size() > s.size() && name.compare(name.size() - s.size(), s.size(), s) == 0) { name.resize(name.size() - s.size()); break; }
-        }
-    }
+    // "c1m1_hotel", "maps/c1m1_hotel.bsp" or a path: the map's base name.
+    std::string base = fs::path(in).filename().string();
+    if (base.size() > 4 && base.compare(base.size() - 4, 4, ".bsp") == 0) base.resize(base.size() - 4);
+    if (name.empty()) name = base;
 
     using clock = std::chrono::steady_clock;
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto t0 = clock::now();
-    vmf::Map map;
-    try {
-        map = vmf::load_file(in);
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "%s: %s\n", in.c_str(), e.what());
-        return 2;
-    }
-    mesh::BuildStats bst;
-    mesh::Mesh m = mesh::build(map, bopt, bst);
-    std::printf("input           %s -> %s\n", in.c_str(), name.c_str());
-    std::printf("brushes         %zu (%zu invalid, skipped; %zu outside-centred, clipped to the region), %zu render faces\n", bst.brushes,
-                bst.brushes_failed, bst.brushes_clipped, bst.faces);
-
-    // Base map name of the VMF: "c1m1_hotel_d.vmf" -> "c1m1_hotel".
-    std::string base = fs::path(in).filename().string();
-    for (const char* suf : {"_d.vmf", ".vmf"}) {
-        const std::string s(suf);
-        if (base.size() > s.size() && base.compare(base.size() - s.size(), s.size(), s) == 0) { base.resize(base.size() - s.size()); break; }
-    }
     gamefs::GameFS gfs;
     bool gfs_ok = false;
     std::string gfs_err;
-    if (!game_dir.empty()) gfs_ok = gfs.mount_gameinfo(game_dir, mod, &gfs_err);
-    bsp::Map bmap;
-    bool have_bsp = false;
-    if (use_bsp && vopt.collision) {
-        if (bsp_path.empty() && gfs_ok)
-            for (const auto& mi : gfs.mounts()) {
-                const fs::path p = fs::path(mi.dir) / "maps" / (base + ".bsp");
-                std::error_code ec;
-                if (fs::is_regular_file(p, ec)) { bsp_path = p.string(); break; }
-            }
-        if (!bsp_path.empty()) {
-            try {
-                bmap = bsp::load(bsp_path);
-                have_bsp = true;
-                std::printf("compiled map    %s (revision %d)\n", bsp_path.c_str(), bmap.map_revision);
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "bsp: %s (falling back to VMF collision)\n", e.what());
-            }
-        } else {
-            std::printf("compiled map    %s.bsp not found; VMF collision fallback\n", base.c_str());
+    if (!game_dir.empty()) {
+        gfs_ok = gfs.mount_gameinfo(game_dir, mod, &gfs_err);
+        int n_addons = 0;
+        if (gfs_ok && addons && !gfs.mount_addons(game_dir, mod, &n_addons, &gfs_err)) {
+            std::fprintf(stderr, "add-ons: %s\n", gfs_err.c_str());
+            return 2;
         }
     }
 
-    // Lightmaps (task 12): brush surfaces come from the compiled map's faces, which carry the
-    // lightmaps; the VMF still provides displacements (stage 1), props, collision fallback, spawn.
+    // The map: a file given by path, else maps/<name>.bsp through the search paths.
+    std::vector<uint8_t> bsp_bytes;
+    std::string bsp_source;
+    std::error_code fec;
+    const bool is_file = fs::is_regular_file(in, fec);
+    if (is_file) {
+        std::ifstream f(in, std::ios::binary);
+        bsp_bytes.assign(std::istreambuf_iterator<char>(f), {});
+        bsp_source = in;
+    } else if (!gfs_ok || !gfs.read("maps/" + base + ".bsp", bsp_bytes, &bsp_source)) {
+        std::fprintf(stderr, "%s: no such file, and maps/%s.bsp not found in the game%s\n", in.c_str(), base.c_str(),
+                     gfs_ok ? "" : (" (" + (gfs_err.empty() ? std::string("no game dir") : gfs_err) + ")").c_str());
+        return 2;
+    }
+    // Lump files ([SDK] "<map>_l_<n>.lmp"): looked up like the map, in index order; a later one
+    // replaces an earlier one for the same lump.
+    std::vector<bsp::LumpFile> patches;
+    if (lump_files)
+        for (int n = 0; n < 128; ++n) {
+            const std::string rel = "maps/" + base + "_l_" + std::to_string(n) + ".lmp";
+            std::vector<uint8_t> lb;
+            std::string src;
+            bool got = false;
+            if (is_file) {
+                const fs::path beside = fs::path(in).parent_path() / (base + "_l_" + std::to_string(n) + ".lmp");
+                if (fs::is_regular_file(beside, fec)) {
+                    std::ifstream f(beside, std::ios::binary);
+                    lb.assign(std::istreambuf_iterator<char>(f), {});
+                    src = beside.string();
+                    got = true;
+                }
+            }
+            if (!got && gfs_ok) got = gfs.read(rel, lb, &src);
+            if (!got) continue;
+            bsp::LumpFile lf;
+            std::string lerr;
+            if (!bsp::parse_lump_file(lb, &lf, &lerr)) {
+                std::printf("lump file       %s: %s (ignored)\n", src.c_str(), lerr.c_str());
+                continue;
+            }
+            std::printf("lump file       %s: lump %d, %zu bytes, revision %d\n", src.c_str(), lf.id, lf.data.size(), lf.revision);
+            patches.push_back(std::move(lf));
+        }
+    bsp::Map bmap;
+    try {
+        bmap = bsp::load_memory(bsp_bytes, bsp_source, &patches);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s: %s\n", bsp_source.c_str(), e.what());
+        return 2;
+    }
+    bsp_bytes.clear();
+    bsp_bytes.shrink_to_fit();
+    const vmf::Map map = bsp::entity_map(bmap);
+    std::printf("input           %s (%s, revision %d) -> %s\n", in.c_str(), bsp_source.c_str(), bmap.map_revision, name.c_str());
+    std::printf("entities        %zu (%zu static props)\n", map.entities.size(), bmap.static_props.size());
+
+    // Drawn surfaces: faces and displacements with their lightmaps (tasks 12, 16b).
+    mesh::Mesh m;
     double lm_exposure = 1.0;
     std::unique_ptr<proplight::Lighting> prop_lighting;
-    if (lightmaps && have_bsp && textures && gfs_ok) {
+    {
         std::string perr;
-        if (!gfs.add_pakfile(bmap.pakfile, base + ".bsp pakfile", &perr)) std::printf("pakfile         %s\n", perr.c_str());
-        mesh::BuildOptions bo2 = bopt;
-        bo2.brush_faces = false;
-        mesh::BuildStats bst2;
-        m = mesh::build(map, bo2, bst2);
+        if (gfs_ok && !gfs.add_pakfile(bmap.pakfile, base + ".bsp pakfile", &perr)) std::printf("pakfile         %s\n", perr.c_str());
         bspmesh::Options lo;
         lo.bbox = bopt.bbox;
+        lo.lightmaps = lightmaps;
         bspmesh::Stats ls;
         bspmesh::add_faces(bmap, lo, m, ls);
-        std::printf("compiled faces  %zu (%zu lit, %zu fullbright; %zu luxels; %zu brush entity models), skipped %zu flags, %zu tools, %zu outside\n",
+        std::printf("faces           %zu (%zu lit, %zu fullbright; %zu luxels; %zu brush entity models), skipped %zu flags, %zu tools, %zu outside\n",
                     ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.brush_models, ls.skipped_flags, ls.skipped_tool, ls.outside);
-        std::printf("lighting        p90 %.3f linear, exposure %.1fx; %zu displacements lit, %zu unmatched\n", ls.p90, ls.exposure,
-                    ls.disp_lit, ls.disp_unmatched);
+        std::printf("displacements   %zu (%zu lit, %zu failed)\n", ls.disp_surfaces, ls.disp_lit, ls.disp_unmatched);
+        if (lightmaps) std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
         lm_exposure = ls.exposure;
-        prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
-    } else if (lightmaps) {
-        std::printf("lighting        none (needs the compiled map and game textures)\n");
+        if (lightmaps && textures && gfs_ok) prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
     }
-
     std::vector<props::CollisionHull> prop_hulls;
     if (with_props && textures && gfs_ok) {
         props::Options po;
@@ -235,8 +250,7 @@ int main(int argc, char** argv) {
         // Settling physics props needs the world's solid surfaces: compiled brushes (exact).
         struct GroundBrush { vmf::Bounds bb; std::vector<phy::Plane> planes; };
         std::vector<GroundBrush> ground;
-        if (have_bsp)
-            for (int bi : bmap.world_brushes()) {
+        for (int bi : bmap.world_brushes()) {
                 const bsp::Brush& br = bmap.brushes[static_cast<size_t>(bi)];
                 if (!(br.contents & (bsp::CONTENTS_SOLID | bsp::CONTENTS_WINDOW | bsp::CONTENTS_GRATE))) continue;
                 GroundBrush g;
@@ -366,7 +380,7 @@ int main(int argc, char** argv) {
     vin.mesh = &m;
     vin.prop_hulls = &prop_hulls;
     vin.map = &map;
-    if (have_bsp) vin.bsp = &bmap;
+    vin.bsp = &bmap;
     vin.bbox = bopt.bbox;
     vin.source_name = name;
     if (fog) {
@@ -398,11 +412,16 @@ int main(int argc, char** argv) {
 
     // Task 14e: the map's navigation mesh, cropped to the region, as <name>.vnav.
     if (use_nav && gfs_ok) {
+        // Like the map: beside a .bsp given by path, else maps/<name>.nav in the search paths.
         std::string nav_path;
-        for (const auto& mi : gfs.mounts()) {
-            const fs::path p = fs::path(mi.dir) / "maps" / (base + ".nav");
-            std::error_code ec;
-            if (fs::is_regular_file(p, ec)) { nav_path = p.string(); break; }
+        std::vector<uint8_t> nav_bytes;
+        const fs::path beside = fs::path(in).parent_path() / (base + ".nav");
+        if (is_file && fs::is_regular_file(beside, fec)) {
+            std::ifstream f(beside, std::ios::binary);
+            nav_bytes.assign(std::istreambuf_iterator<char>(f), {});
+            nav_path = beside.string();
+        } else if (!gfs.read("maps/" + base + ".nav", nav_bytes, &nav_path)) {
+            nav_path.clear();
         }
         nav::Mesh nm;
         std::vector<uint8_t> vn;
@@ -410,7 +429,7 @@ int main(int argc, char** argv) {
         std::string nerr;
         if (nav_path.empty()) {
             std::printf("navigation      none (no maps/%s.nav)\n", base.c_str());
-        } else if (!nav::load(nav_path, &nm, &nerr) || !nav::build_vnav(nm, bopt.bbox, 64.f, vn, &ns, &nerr)) {
+        } else if (!nav::parse(nav_bytes, &nm, &nerr) || !nav::build_vnav(nm, bopt.bbox, 64.f, vn, &ns, &nerr)) {
             std::printf("navigation      %s: %s (skipped)\n", nav_path.c_str(), nerr.c_str());
         } else {
             if (!write_file(fs::path(out_dir) / "maps" / (name + ".vnav"), vn, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }

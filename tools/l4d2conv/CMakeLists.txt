@@ -62,10 +62,10 @@ target_compile_options(chrconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(chrconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
 
-add_executable(vmfconv src/vmfconv_main.cpp)
-target_link_libraries(vmfconv PRIVATE l4d2conv_core)
-target_compile_options(vmfconv PRIVATE -Wall -Wextra -Wpedantic)
-target_compile_definitions(vmfconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
+add_executable(mapconv src/mapconv_main.cpp)
+target_link_libraries(mapconv PRIVATE l4d2conv_core)
+target_compile_options(mapconv PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(mapconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
 
 # Task 16a: the one command users run over their install (docs/SPEC_filesystem.md).
@@ -84,7 +84,7 @@ if(L4D2CONV_TESTS)
   enable_testing()
   set(TEST_DIR "${L4D2VITA_ROOT}/tests/host")
 
-  foreach(t kv_test vmf_test geom_test assets_test vmap_test vmf_realdata_test)
+  foreach(t kv_test vmf_test geom_test assets_test vmap_test bsp_realdata_test)
     add_executable(${t} ${TEST_DIR}/${t}.cpp)
     target_include_directories(${t} PRIVATE ${TEST_DIR})
     target_link_libraries(${t} PRIVATE l4d2conv_core)
@@ -97,9 +97,8 @@ if(L4D2CONV_TESTS)
     TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(assets_test PRIVATE TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(vmap_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data")
-  target_compile_definitions(vmf_realdata_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
-    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
-  set_tests_properties(vmf_realdata_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  target_compile_definitions(bsp_realdata_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  set_tests_properties(bsp_realdata_test PROPERTIES TIMEOUT 900)
 
   # Platform-independent parts of the Vita runtime (source/), compiled for the host.
   add_executable(platform_test ${TEST_DIR}/platform_test.cpp ${L4D2VITA_ROOT}/source/platform/input_common.cpp)
@@ -118,8 +117,7 @@ if(L4D2CONV_TESTS)
   target_include_directories(movement_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(movement_test PRIVATE l4d2conv_core)
   target_compile_options(movement_test PRIVATE -Wall -Wextra)
-  target_compile_definitions(movement_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
-    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
+  target_compile_definitions(movement_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME movement_test COMMAND movement_test)
   set_tests_properties(movement_test PROPERTIES TIMEOUT 300)
 
@@ -127,8 +125,7 @@ if(L4D2CONV_TESTS)
   target_include_directories(props_test PRIVATE ${TEST_DIR})
   target_link_libraries(props_test PRIVATE l4d2conv_core)
   target_compile_options(props_test PRIVATE -Wall -Wextra)
-  target_compile_definitions(props_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
-    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
+  target_compile_definitions(props_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME props_test COMMAND props_test)
   set_tests_properties(props_test PROPERTIES TIMEOUT 300)
 
@@ -136,8 +133,7 @@ if(L4D2CONV_TESTS)
   target_include_directories(lightmap_test PRIVATE ${TEST_DIR})
   target_link_libraries(lightmap_test PRIVATE l4d2conv_core)
   target_compile_options(lightmap_test PRIVATE -Wall -Wextra)
-  target_compile_definitions(lightmap_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}"
-    VMF_DIR="${L4D2VITA_ROOT}/third_party/left4dead2_decompiled_maps")
+  target_compile_definitions(lightmap_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME lightmap_test COMMAND lightmap_test)
   set_tests_properties(lightmap_test PROPERTIES TIMEOUT 300)
 

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "bsp.h"
 #include "geom.h"
 #include "vmf.h"
 
@@ -34,5 +35,9 @@ struct DispMesh {
 // `base` must be the polygonized face of `side` (4 corners). Returns false with *err set if
 // the face is not a quad or the dispinfo is unusable.
 bool build(const vmf::Side& side, const geom::Face& base, DispMesh& out, std::string* err);
+
+// The same surface from a compiled map: dispinfo `disp_index`, its base face and its
+// dDispVert entries (row j, column i at vert_start + j * n + i, as the VMF rows).
+bool build_bsp(const bsp::Map& bm, int disp_index, DispMesh& out, std::string* err);
 
 }  // namespace disp

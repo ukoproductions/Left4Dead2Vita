@@ -1,5 +1,7 @@
 #include "bspmesh.h"
 
+#include "disp.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -79,7 +81,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             if (f.texinfo < 0) { ++st.skipped_flags; continue; }
             const bsp::TexInfo& ti = bm.texinfo[static_cast<size_t>(f.texinfo)];
             if (ti.flags & kSkipFlags) { ++st.skipped_flags; continue; }
-            if (f.dispinfo >= 0) { ++st.skipped_disp; continue; }
+            if (f.dispinfo >= 0) continue;  // drawn as its displacement below
             const std::string& mat = bm.texinfo_material[static_cast<size_t>(f.texinfo)];
             if (mat.rfind("tools/", 0) == 0) { ++st.skipped_tool; continue; }
 
@@ -123,7 +125,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             // Lightmap: style 0, first page (bumped faces store 4 pages: flat + 3 bump bases).
             const int lw = f.lm_size[0] + 1, lh = f.lm_size[1] + 1;
             const size_t samples = static_cast<size_t>(lw) * static_cast<size_t>(lh);
-            const bool has_lm = !(ti.flags & bsp::SURF_NOLIGHT) && f.light_ofs >= 0 && f.styles[0] != 255 && lw > 0 && lh > 0 &&
+            const bool has_lm = opt.lightmaps && !(ti.flags & bsp::SURF_NOLIGHT) && f.light_ofs >= 0 && f.styles[0] != 255 && lw > 0 && lh > 0 &&
                                 static_cast<size_t>(f.light_ofs) + samples * 4 <= bm.lighting.size();
             if (has_lm) {
                 mesh::Lightmap lm;
@@ -146,7 +148,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
                 }
                 ++st.lit;
                 st.luxels += samples;
-            } else {
+            } else if (opt.lightmaps) {
                 mf.lightmap = mesh::Face::kFullbright;
                 ++st.fullbright;
             }
@@ -159,104 +161,105 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
         }
     }
 
-    // Displacements (stage 2): the VMF provides their surfaces (same tessellation as the game,
-    // blend factors included); the compiled map provides each one's lightmap. A displacement's
-    // lightmap is mapped linearly over its flat base face, so the face's lightmap vectors applied
-    // to a triangle corner's flat grid position (Face::uv_pos) give its luxel coordinates.
-    // Matching: the compiled displacement face is the base face, so its centroid and normal
-    // equal those of the flat grid of the VMF side.
+    // Displacements (task 16b): surfaces from the compiled map's dispinfo and dDispVert entries
+    // (disp::build_bsp, identical to the VMF tessellation), each with its base face's lightmap.
     if (opt.displacements) {
-        struct DispFace { vmf::Vec3 c, n; int fi; };
-        std::vector<DispFace> dfaces;
-        const bsp::Model& world = bm.models[0];
-        for (int fi = world.first_face; fi < world.first_face + world.num_faces; ++fi) {
-            const bsp::Face& f = bm.faces[static_cast<size_t>(fi)];
-            if (f.dispinfo < 0 || f.texinfo < 0) continue;
-            const std::vector<vmf::Vec3> poly = bsp::face_polygon(bm, f);
-            vmf::Vec3 c{0, 0, 0}, pn{0, 0, 0};
-            for (const vmf::Vec3& p : poly) c = c + p;
-            c = c * (1.0 / static_cast<double>(poly.size()));
-            for (size_t i = 1; i + 1 < poly.size(); ++i) pn = pn + geom::cross(poly[i] - poly[0], poly[i + 1] - poly[0]);
-            if (geom::length(pn) < 1e-9) continue;
-            dfaces.push_back({c, geom::normalize(pn * -1.0), fi});
-        }
-        // Group the mesh's displacement triangles by VMF side.
-        std::map<std::pair<int64_t, int64_t>, std::vector<size_t>> sides;
-        for (size_t i = 0; i < out.faces.size(); ++i) {
-            const mesh::Face& f = out.faces[i];
-            if (f.kind == mesh::FaceKind::Displacement && f.lightmap == mesh::Face::kFakeLit && f.uv_pos.size() == f.idx.size())
-                sides[{f.solid_id, f.side_id}].push_back(i);
-        }
-        for (const auto& [key, tris] : sides) {
-            vmf::Bounds fb;
-            for (size_t ti : tris)
-                for (const vmf::Vec3& p : out.faces[ti].uv_pos) fb.add(p);
-            const vmf::Vec3 c = (fb.lo + fb.hi) * 0.5;
-            const mesh::Face& t0 = out.faces[tris[0]];
-            const vmf::Vec3 fn = geom::normalize(geom::cross(t0.uv_pos[1] - t0.uv_pos[0], t0.uv_pos[2] - t0.uv_pos[0]));
-            const DispFace* best = nullptr;
-            double best_d = 2.0;  // units
-            for (const DispFace& d : dfaces) {
-                const double dist = geom::length(d.c - c);
-                if (dist < best_d && geom::dot(d.n, fn) > 0.99) { best = &d; best_d = dist; }
-            }
-            if (!best) { ++st.disp_unmatched; continue; }
-            const bsp::Face& f = bm.faces[static_cast<size_t>(best->fi)];
+        for (size_t di = 0; di < bm.disps.size(); ++di) {
+            const bsp::Map::DispInfo& d = bm.disps[di];
+            const bsp::Face& f = bm.faces[static_cast<size_t>(d.map_face)];
+            if (f.texinfo < 0) continue;
             const bsp::TexInfo& ti = bm.texinfo[static_cast<size_t>(f.texinfo)];
+            if (ti.flags & kSkipFlags) { ++st.skipped_flags; continue; }
+            const std::string& mat = bm.texinfo_material[static_cast<size_t>(f.texinfo)];
+            if (mat.rfind("tools/", 0) == 0) { ++st.skipped_tool; continue; }
+            disp::DispMesh dm;
+            if (!disp::build_bsp(bm, static_cast<int>(di), dm, nullptr)) { ++st.disp_unmatched; continue; }
+            if (opt.bbox) {  // kept whole when it reaches into the region (as mesh::build)
+                vmf::Bounds db;
+                for (const vmf::Vec3& p : dm.pos) db.add(p);
+                const vmf::Bounds& r = *opt.bbox;
+                if (db.hi.x <= r.lo.x || db.lo.x >= r.hi.x || db.hi.y <= r.lo.y || db.lo.y >= r.hi.y || db.hi.z <= r.lo.z ||
+                    db.lo.z >= r.hi.z) {
+                    ++st.outside;
+                    continue;
+                }
+            }
+
+            // Lightmap of the base face. Displacement lightmaps are laid out over the
+            // displacement's own grid, not by the face's lightmap vectors: with c0 the base corner
+            // nearest the dispinfo start position (corners in the file's winding), u along
+            // c0->c1 and v along c0->c3 (0..1), luxel s = v * lm_size[0] and t = u * lm_size[1].
+            // Found on c2m1 by lighting continuity across 250 corners shared by neighbouring
+            // displacements: this variant differs by 4.4 of 255 on average, the planar vectors
+            // (and their flips) by 12.9-18.9, the seven other grid variants by 11.4-24.9. The
+            // base face is a parallelogram, so u and v are linear in the flat position and fit the
+            // planar lm_s/lm_t representation.
+            int lightmap = mesh::Face::kFakeLit;
+            vmf::TexAxis lm_s, lm_t;
             const int lw = f.lm_size[0] + 1, lh = f.lm_size[1] + 1;
             const size_t samples = static_cast<size_t>(lw) * static_cast<size_t>(lh);
-            if (f.light_ofs < 0 || f.styles[0] == 255 || static_cast<size_t>(f.light_ofs) + samples * 4 > bm.lighting.size()) {
-                ++st.disp_unmatched;
-                continue;
-            }
-            const uint8_t* src = bm.lighting.data() + f.light_ofs;
-            std::vector<float> lin(samples * 3);
-            for (size_t k = 0; k < samples; ++k) {
-                const int8_t e = static_cast<int8_t>(src[k * 4 + 3]);
-                for (size_t ch = 0; ch < 3; ++ch) lin[k * 3 + ch] = static_cast<float>(luxel_linear(src[k * 4 + ch], e));
-            }
-            mesh::Lightmap lm;
-            lm.w = lw;
-            lm.h = lh;
-            const int index = static_cast<int>(out.lightmaps.size());
-            out.lightmaps.push_back(std::move(lm));
-            linear.push_back(std::move(lin));
-            // Displacement lightmaps are laid out over the displacement's own grid, not by the
-            // face's lightmap vectors: with c0 the base corner nearest the dispinfo start position
-            // (the corner the grid starts at), u along c0->c1 and v along c0->c3 (0..1), luxel
-            // s = v * lm_size[0] and t = u * lm_size[1]. Found on c2m1 by lighting continuity
-            // across 250 corners shared by neighbouring displacements: this variant differs by
-            // 4.4 of 255 on average, the planar vectors (and their flips) by 12.9-18.9, the
-            // seven other grid variants by 11.4-24.9. The base face is a parallelogram, so u and v
-            // are linear in the flat position and fit the planar lm_s/lm_t representation.
             const std::vector<vmf::Vec3> base = bsp::face_polygon(bm, f);
-            if (base.size() != 4 || f.dispinfo >= static_cast<int>(bm.disp_start.size())) {
-                ++st.disp_unmatched;
-                out.lightmaps.pop_back();
-                linear.pop_back();
-                continue;
+            if (!opt.lightmaps || (ti.flags & bsp::SURF_NOLIGHT)) {
+                lightmap = opt.lightmaps ? mesh::Face::kFullbright : mesh::Face::kFakeLit;
+            } else if (f.light_ofs >= 0 && f.styles[0] != 255 && static_cast<size_t>(f.light_ofs) + samples * 4 <= bm.lighting.size() &&
+                       base.size() == 4) {
+                int k0 = 0;
+                for (int k = 1; k < 4; ++k)
+                    if (geom::length(base[static_cast<size_t>(k)] - d.start) < geom::length(base[static_cast<size_t>(k0)] - d.start)) k0 = k;
+                const vmf::Vec3 c0 = base[static_cast<size_t>(k0)];
+                const vmf::Vec3 e1 = base[static_cast<size_t>((k0 + 1) % 4)] - c0, e3 = base[static_cast<size_t>((k0 + 3) % 4)] - c0;
+                const double ga = geom::dot(e1, e1), gb = geom::dot(e1, e3), gc = geom::dot(e3, e3), den = ga * gc - gb * gb;
+                if (std::fabs(den) > 1e-9) {
+                    const vmf::Vec3 du = (e1 * gc - e3 * gb) * (1.0 / den);  // u = dot(p - c0, du)
+                    const vmf::Vec3 dv = (e3 * ga - e1 * gb) * (1.0 / den);  // v = dot(p - c0, dv)
+                    const vmf::Vec3 as = dv * static_cast<double>(f.lm_size[0]), at = du * static_cast<double>(f.lm_size[1]);
+                    lm_s = {as, -geom::dot(as, c0), 1.0};
+                    lm_t = {at, -geom::dot(at, c0), 1.0};
+                    const uint8_t* src = bm.lighting.data() + f.light_ofs;
+                    std::vector<float> lin(samples * 3);
+                    for (size_t k = 0; k < samples; ++k) {
+                        const int8_t e = static_cast<int8_t>(src[k * 4 + 3]);
+                        for (size_t ch = 0; ch < 3; ++ch) lin[k * 3 + ch] = static_cast<float>(luxel_linear(src[k * 4 + ch], e));
+                    }
+                    mesh::Lightmap lm;
+                    lm.w = lw;
+                    lm.h = lh;
+                    lightmap = static_cast<int>(out.lightmaps.size());
+                    out.lightmaps.push_back(std::move(lm));
+                    linear.push_back(std::move(lin));
+                    ++st.disp_lit;
+                    st.luxels += samples;
+                }
             }
-            int k0 = 0;
-            for (int k = 1; k < 4; ++k)
-                if (geom::length(base[static_cast<size_t>(k)] - bm.disp_start[static_cast<size_t>(f.dispinfo)]) <
-                    geom::length(base[static_cast<size_t>(k0)] - bm.disp_start[static_cast<size_t>(f.dispinfo)]))
-                    k0 = k;
-            const vmf::Vec3 c0 = base[static_cast<size_t>(k0)];
-            const vmf::Vec3 e1 = base[static_cast<size_t>((k0 + 1) % 4)] - c0, e3 = base[static_cast<size_t>((k0 + 3) % 4)] - c0;
-            const double ga = geom::dot(e1, e1), gb = geom::dot(e1, e3), gc = geom::dot(e3, e3), den = ga * gc - gb * gb;
-            if (std::fabs(den) < 1e-9) { ++st.disp_unmatched; out.lightmaps.pop_back(); linear.pop_back(); continue; }
-            const vmf::Vec3 du = (e1 * gc - e3 * gb) * (1.0 / den);  // u = dot(p - c0, du)
-            const vmf::Vec3 dv = (e3 * ga - e1 * gb) * (1.0 / den);  // v = dot(p - c0, dv)
-            const vmf::Vec3 as = dv * static_cast<double>(f.lm_size[0]), at = du * static_cast<double>(f.lm_size[1]);
-            (void)ti;
-            for (size_t tri : tris) {
-                mesh::Face& mf = out.faces[tri];
-                mf.lightmap = index;
-                mf.lm_s = {as, -geom::dot(as, c0), 1.0};
-                mf.lm_t = {at, -geom::dot(at, c0), 1.0};
+
+            const uint32_t mi = out.material_index(mat);
+            std::vector<uint32_t> vidx(dm.pos.size());
+            for (size_t k = 0; k < dm.pos.size(); ++k) vidx[k] = out.add_vertex(dm.pos[k]);
+            for (size_t t = 0; t + 2 < dm.tris.size(); t += 3) {
+                const uint32_t a = dm.tris[t], b = dm.tris[t + 1], c2 = dm.tris[t + 2];
+                if (vidx[a] == vidx[b] || vidx[b] == vidx[c2] || vidx[a] == vidx[c2]) continue;  // collapsed
+                const vmf::Vec3 fn = geom::cross(dm.pos[b] - dm.pos[a], dm.pos[c2] - dm.pos[a]);
+                if (geom::length(fn) < 1e-9) continue;
+                mesh::Face mf;
+                mf.kind = mesh::FaceKind::Displacement;
+                mf.material = mi;
+                mf.solid_id = -static_cast<int64_t>(d.map_face) - 1;
+                mf.side_id = f.hammer_face;
+                mf.normal = geom::normalize(fn);
+                mf.uaxis = {{ti.tex[0][0], ti.tex[0][1], ti.tex[0][2]}, ti.tex[0][3], 1.0};
+                mf.vaxis = {{ti.tex[1][0], ti.tex[1][1], ti.tex[1][2]}, ti.tex[1][3], 1.0};
+                mf.lightmap = lightmap;
+                mf.lm_s = lm_s;
+                mf.lm_t = lm_t;
+                for (uint32_t g : {a, b, c2}) {
+                    mf.idx.push_back(vidx[g]);
+                    mf.uv_pos.push_back(dm.flat[g]);
+                    mf.corner_normals.push_back(dm.normal[g]);
+                    mf.blend.push_back(dm.alpha[g] / 255.f);
+                }
+                out.faces.push_back(std::move(mf));
             }
-            ++st.disp_lit;
-            st.luxels += samples;
+            ++st.disp_surfaces;
         }
     }
 

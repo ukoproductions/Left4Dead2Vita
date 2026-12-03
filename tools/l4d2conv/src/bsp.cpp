@@ -1,10 +1,15 @@
 #include "bsp.h"
+#include "geom.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <sstream>
 #include <stdexcept>
 
 namespace bsp {
@@ -24,9 +29,32 @@ T rd(const uint8_t* p) {
 
 }  // namespace
 
-Map load(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + path);
+bool parse_lump_file(const std::vector<uint8_t>& b, LumpFile* out, std::string* error) {
+    if (b.size() < 20) {
+        if (error) *error = "lump file shorter than its header";
+        return false;
+    }
+    const int32_t ofs = rd<int32_t>(&b[0]), id = rd<int32_t>(&b[4]), ver = rd<int32_t>(&b[8]), len = rd<int32_t>(&b[12]);
+    if (id < 0 || id >= 64 || ofs < 20 || len < 0 || static_cast<size_t>(ofs) + static_cast<size_t>(len) > b.size()) {
+        if (error) *error = "bad lump file header (id " + std::to_string(id) + ")";
+        return false;
+    }
+    out->id = id;
+    out->version = ver;
+    out->revision = rd<int32_t>(&b[16]);
+    out->data.assign(b.begin() + ofs, b.begin() + ofs + len);
+    return true;
+}
+
+Map load(const std::string& path, const std::vector<LumpFile>* patches) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + path);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return load_memory(bytes, path, patches);
+}
+
+Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, const std::vector<LumpFile>* patches) {
+    std::istringstream f(std::string(bytes.begin(), bytes.end()), std::ios::binary);
     std::vector<uint8_t> hdr(1036);
     if (!f.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size())))
         throw std::runtime_error("truncated BSP header: " + path);
@@ -40,7 +68,19 @@ Map load(const std::string& path) {
         const uint8_t* p = &hdr[8 + 16 * i];
         lumps[i] = {rd<int32_t>(p), rd<int32_t>(p + 4), rd<int32_t>(p + 8)};  // L4D2: version first
     }
+    const LumpFile* patch[64] = {};
+    if (patches)
+        for (const LumpFile& lf : *patches)
+            if (lf.id >= 0 && lf.id < 64 && lf.id != LUMP_GAME_LUMP) {
+                patch[lf.id] = &lf;
+                lumps[lf.id].version = lf.version;
+            }
     auto read_lump = [&](int i, size_t elem, const char* name) {
+        if (patch[i]) {
+            if (elem && patch[i]->data.size() % elem != 0)
+                throw std::runtime_error(std::string("lump file for ") + name + " has a bad length");
+            return patch[i]->data;
+        }
         const LumpRef& l = lumps[i];
         if (l.len < 0 || l.ofs < 0) throw std::runtime_error(std::string("bad lump ") + name);
         if (elem && l.len % static_cast<int>(elem) != 0)
@@ -258,7 +298,20 @@ Map load(const std::string& path) {
                     sp.angles = {rd<float>(r + 12), rd<float>(r + 16), rd<float>(r + 20)};
                     const uint16_t type = rd<uint16_t>(r + 24);
                     if (type < names.size()) sp.model = names[type];
+                    sp.solid = r[30];
+                    sp.flags = r[31];
                     sp.skin = rd<int32_t>(r + 32);
+                    sp.fade_min = rd<float>(r + 36);
+                    sp.fade_max = rd<float>(r + 40);
+                    sp.lighting_origin = {rd<float>(r + 44), rd<float>(r + 48), rd<float>(r + 52)};
+                    if (version >= 5 && rec >= 60) sp.fade_scale = rd<float>(r + 56);
+                    if (version >= 8 && rec >= 64) {  // v8+: min/max CPU and GPU level (u8 each)
+                        sp.min_cpu = r[60];
+                        sp.max_cpu = r[61];
+                        sp.min_gpu = r[62];
+                        sp.max_gpu = r[63];
+                    }
+                    if (version >= 7 && rec >= 68) sp.diffuse = rd<uint32_t>(r + 64);
                     m.static_props.push_back(sp);
                 }
             }
@@ -266,8 +319,37 @@ Map load(const std::string& path) {
     }
     auto dinfo = read_lump(LUMP_DISPINFO, 176, "DISPINFO");
     m.disp_start.resize(dinfo.size() / 176);
-    for (size_t i = 0; i < m.disp_start.size(); ++i)
-        m.disp_start[i] = {rd<float>(&dinfo[i * 176]), rd<float>(&dinfo[i * 176 + 4]), rd<float>(&dinfo[i * 176 + 8])};
+    m.disps.resize(dinfo.size() / 176);
+    // ddispinfo_t: startPosition (0), DispVertStart (12), DispTriStart (16), power (20),
+    // minTess (24), smoothingAngle (28), contents (32), MapFace u16 (36), then neighbours.
+    for (size_t i = 0; i < m.disps.size(); ++i) {
+        const uint8_t* p = &dinfo[i * 176];
+        Map::DispInfo& d = m.disps[i];
+        d.start = {rd<float>(p), rd<float>(p + 4), rd<float>(p + 8)};
+        d.vert_start = rd<int32_t>(p + 12);
+        d.tri_start = rd<int32_t>(p + 16);
+        d.power = rd<int32_t>(p + 20);
+        const uint32_t min_tess = rd<uint32_t>(p + 24);
+        d.flags = (min_tess & 0x80000000u) ? static_cast<int>(min_tess & 0x7FFFFFFFu) : 0;
+        d.contents = rd<uint32_t>(p + 32);
+        d.map_face = rd<uint16_t>(p + 36);
+        m.disp_start[i] = d.start;
+    }
+    auto dverts = read_lump(LUMP_DISP_VERTS, 20, "DISP_VERTS");
+    m.disp_verts.resize(dverts.size() / 20);
+    for (size_t i = 0; i < m.disp_verts.size(); ++i) {
+        const uint8_t* p = &dverts[i * 20];
+        m.disp_verts[i] = {{rd<float>(p), rd<float>(p + 4), rd<float>(p + 8)}, rd<float>(p + 12), rd<float>(p + 16)};
+    }
+    auto dtris = read_lump(LUMP_DISP_TRIS, 2, "DISP_TRIS");
+    m.disp_tris.resize(dtris.size() / 2);
+    if (!dtris.empty()) std::memcpy(m.disp_tris.data(), dtris.data(), dtris.size());
+    for (const Map::DispInfo& d : m.disps) {
+        const int g = d.grid();
+        if (d.power < 2 || d.power > 4 || d.vert_start < 0 || static_cast<size_t>(d.vert_start) + static_cast<size_t>(g * g) > m.disp_verts.size() ||
+            d.map_face < 0 || static_cast<size_t>(d.map_face) >= m.faces.size())
+            throw std::runtime_error("dispinfo out of range");
+    }
     for (const Face& fc : m.faces) {
         if (fc.first_edge < 0 || fc.num_edges < 3 || static_cast<size_t>(fc.first_edge) + static_cast<size_t>(fc.num_edges) > m.surfedges.size())
             throw std::runtime_error("face edges out of range");
@@ -364,6 +446,100 @@ std::vector<vmf::Vec3> face_polygon(const Map& m, const Face& f) {
 std::string side_material(const Map& m, const BrushSide& s) {
     if (s.texinfo < 0 || static_cast<size_t>(s.texinfo) >= m.texinfo_material.size()) return "";
     return m.texinfo_material[static_cast<size_t>(s.texinfo)];
+}
+
+
+std::vector<vmf::Entity> parse_entities(std::string_view t) {
+    std::vector<vmf::Entity> out;
+    size_t i = 0;
+    auto skip_ws = [&]() {
+        while (i < t.size() && (std::isspace(static_cast<unsigned char>(t[i])) || t[i] == '\0')) ++i;
+    };
+    auto quoted = [&](std::string* s) {
+        skip_ws();
+        if (i >= t.size() || t[i] != '"') return false;
+        const size_t end = t.find('"', i + 1);
+        if (end == std::string_view::npos) return false;
+        s->assign(t.substr(i + 1, end - i - 1));
+        i = end + 1;
+        return true;
+    };
+    for (;;) {
+        skip_ws();
+        if (i >= t.size() || t[i] != '{') break;
+        ++i;
+        vmf::Entity e;
+        for (;;) {
+            skip_ws();
+            if (i >= t.size()) return out;
+            if (t[i] == '}') {
+                ++i;
+                break;
+            }
+            std::string k, v;
+            if (!quoted(&k) || !quoted(&v)) return out;
+            if (kv::iequals(k, "classname")) e.classname = v;
+            else if (kv::iequals(k, "hammerid")) e.id = std::atoll(v.c_str());
+            else if (kv::iequals(k, "origin")) {
+                vmf::Vec3 o;
+                if (vmf::parse_vec3(v, o)) e.origin = o;
+            }
+            e.keys.push_back({std::move(k), std::move(v)});
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+vmf::Map entity_map(const Map& m) {
+    vmf::Map out;
+    for (vmf::Entity& e : parse_entities(m.entities)) {
+        if (e.classname == "worldspawn") {
+            out.world_keys = std::move(e.keys);
+            continue;
+        }
+        // Brush entities name their compiled model "*N"; vbsp stores its box relative to the
+        // entity's origin.
+        const std::string_view model = e.get("model");
+        if (model.size() > 1 && model[0] == '*') {
+            const int mi = std::atoi(std::string(model.substr(1)).c_str());
+            if (mi > 0 && static_cast<size_t>(mi) < m.models.size()) {
+                const Model& md = m.models[static_cast<size_t>(mi)];
+                const vmf::Vec3 o = e.origin.value_or(vmf::Vec3{});
+                e.model_bounds = std::array<vmf::Vec3, 2>{md.mins + o, md.maxs + o};
+            }
+        }
+        out.entities.push_back(std::move(e));
+    }
+    auto num = [](double v) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%.9g", v);  // float precision: hull and plane maths depend on it
+        return std::string(b);
+    };
+    auto vec = [&](const vmf::Vec3& v) { return num(v.x) + " " + num(v.y) + " " + num(v.z); };
+    for (const Map::StaticProp& sp : m.static_props) {
+        vmf::Entity e;
+        e.classname = "prop_static";
+        e.origin = sp.origin;
+        e.keys = {{"classname", "prop_static"},
+                  {"origin", vec(sp.origin)},
+                  {"angles", vec(sp.angles)},
+                  {"model", sp.model},
+                  {"skin", std::to_string(sp.skin)},
+                  {"solid", std::to_string(sp.solid)},
+                  {"fademindist", num(sp.fade_min)},
+                  {"fademaxdist", num(sp.fade_max)},
+                  {"fadescale", num(sp.fade_scale)},
+                  {"disableshadows", (sp.flags & 0x10) ? "1" : "0"},  // STATIC_PROP_NO_SHADOW
+                  {"mincpulevel", std::to_string(sp.min_cpu)},
+                  {"maxcpulevel", std::to_string(sp.max_cpu)},
+                  {"mingpulevel", std::to_string(sp.min_gpu)},
+                  {"maxgpulevel", std::to_string(sp.max_gpu)},
+                  {"rendercolor", std::to_string(sp.diffuse & 0xFF) + " " + std::to_string((sp.diffuse >> 8) & 0xFF) + " " +
+                                      std::to_string((sp.diffuse >> 16) & 0xFF)}};
+        out.entities.push_back(std::move(e));
+    }
+    return out;
 }
 
 }  // namespace bsp

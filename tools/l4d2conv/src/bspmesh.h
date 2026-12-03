@@ -1,15 +1,13 @@
-// Drawn brush surfaces from a compiled map (task 12, lightmaps stage 1).
+// Drawn surfaces of a compiled map (tasks 12, 16b).
 //
 // vbsp splits every Hammer side into several faces and gives each its own lightmap, so a
-// lit surface has to be drawn as those faces rather than as the decompiled VMF polygons.
-// This adds the world model's faces (and those of static brush entities) to a mesh::Mesh as
-// FaceKind::Brush polygons with:
-//  - the material of their texinfo (cubemap-patched names resolve through the BSP pakfile),
-//  - the texinfo texture vectors as the planar UV projection (the same Hammer convention
-//    compute_uvs already applies),
-//  - the lightmap vectors and a tone-mapped copy of the face's HDR lightmap.
-// Displacement base faces are not drawn: the mesh's VMF displacement triangles get their
-// lightmaps instead (stage 2, see add_faces).
+// lit surface is drawn as those faces. This adds to a mesh::Mesh:
+//  - the world model's faces and those of static brush entities, as FaceKind::Brush polygons
+//    with their texinfo's material (cubemap-patched names resolve through the BSP pakfile), the
+//    texinfo texture vectors as the planar UV projection (the Hammer convention compute_uvs
+//    applies), and the lightmap vectors with a tone-mapped copy of the face's HDR lightmap;
+//  - every displacement, tessellated from its dispinfo (disp::build_bsp), as FaceKind::
+//    Displacement triangles with blend factors and its base face's lightmap.
 #pragma once
 
 #include <cstddef>
@@ -30,8 +28,9 @@ struct Options {
     // saferoom median 0.005), so a fixed scale shows indoor and night areas almost black.
     double exposure = 0;
     double auto_target = 0.6;
-    // Attach compiled displacement lightmaps to the mesh's (VMF) displacement triangles.
     bool displacements = true;
+    // false: no baked lighting (every surface kFakeLit).
+    bool lightmaps = true;
 };
 
 struct Stats {
@@ -39,12 +38,12 @@ struct Stats {
     size_t lit = 0, fullbright = 0;
     size_t skipped_flags = 0;   // nodraw, sky, hint, skip, trigger
     size_t skipped_tool = 0;    // tools/* materials
-    size_t skipped_disp = 0;
     size_t outside = 0;         // entirely outside the region
     size_t luxels = 0;          // lightmap samples kept
     size_t brush_models = 0;    // static brush entity models included
-    size_t disp_lit = 0;        // VMF displacement sides given their compiled lightmap
-    size_t disp_unmatched = 0;  // displacement sides with no matching compiled face (stay fake-lit)
+    size_t disp_surfaces = 0;   // displacements added
+    size_t disp_lit = 0;        // of which with a lightmap
+    size_t disp_unmatched = 0;  // displacements that failed to build
     double exposure = 1;        // scale actually used
     double p90 = 0;             // region's 90th-percentile linear luxel value
 };

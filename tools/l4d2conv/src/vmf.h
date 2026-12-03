@@ -66,6 +66,9 @@ struct Entity {
     std::vector<KeyValue> keys;  // all key/values, in file order (classname included)
     std::vector<Solid> solids;   // brush entities only
     std::optional<Vec3> origin;
+    // From a compiled map instead of solids ("model" "*N"): the brush model's world-space box,
+    // {lo, hi} (bsp::entity_map).
+    std::optional<std::array<Vec3, 2>> model_bounds;
 
     // Value of the first key matching case-insensitively, or empty.
     std::string_view get(std::string_view key) const;

@@ -91,7 +91,7 @@ What happens to each file type:
 | Action | Types | Why |
 |---|---|---|
 | **copy** (byte for byte) | `txt res nut cfg vdf lst vmt vcd image manifest rad dict ttf vfont vfe`; `raw` (colour-correction tables), `dat` (compiled captions), `tbl` (VScript save tables), `ekv scr rc` (configs), `vbf` (bitmap fonts) | Text, scripts and data the Vita reads in the game's own format. |
-| **pending, then converted** | `bsp lmp nav ain` → 16b; `mdl vvd vtx phy ani` → models; `vtf` → textures; `wav mp3` → sound; `pcf` → particles; `bik` → video | Heavy binaries that get a Vita-ready form in their own task. Listed in the manifest until then. |
+| **pending, then converted** | `bsp lmp nav ain` → 16b-2 (maps); `mdl vvd vtx phy ani` → models; `vtf` → textures; `wav mp3` → sound; `pcf` → particles; `bik` → video | Heavy binaries that get a Vita-ready form in their own task. Listed in the manifest until then. |
 | **excluded** | `nuc` (user decision: not decrypted); `dll exe so dylib` (program code, never copied); `vcs` (compiled Direct3D shaders, no use on the Vita GPU); `bak tmp log mdmp` | |
 | **unhandled** | anything else | Listed in the manifest, so nothing is dropped silently. |
 
