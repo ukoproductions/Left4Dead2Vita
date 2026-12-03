@@ -627,5 +627,5 @@
   - pose 0.11–0.19 ms per frame, draw about 0.05 ms
   - 1.5 MB of VRAM for the characters
 - 0.14.2: the hunter's lunge/pounce idles were confirmed on hardware.
-- 0.14.3 (layers after the base pose) is checked on the host only: host tests and probes. It has
-  not yet been deployed.
+- 0.14.3: sitting, lying and leaning commons breathe and sway on hardware. Of the looping
+  sequences, only `Crouch_Idle_Upper_KNIFE` stays still, as in the data.
