@@ -49,7 +49,7 @@ struct CharacterDrawStats {
 class CharacterRenderer {
 public:
     bool init();  // compiles the skinning program; false (logged) on error
-    bool ready() const { return prog_ != 0; }
+    bool ready() const { return prog_.id != 0; }
     // Per frame, before draw(): camera and fog (fog[3] from rmath::fog_params, z = 0 off).
     void begin(const rmath::Mat4& view_proj, const float fog[3], const float fog_color[3]);
     // One character: `skin` = 12 floats per bone (anim::skin_matrices), `variant` < variant_count.
@@ -57,8 +57,14 @@ public:
     void end();
 
 private:
-    unsigned prog_ = 0, white_ = 0;
-    int u_vp_ = -1, u_bones_ = -1, u_light_ = -1, u_fog_ = -1, u_fog_color_ = -1, u_tex_ = -1;
+    struct Program {
+        unsigned id = 0;
+        int vp = -1, bones = -1, light = -1, fog = -1, fog_color = -1, tex = -1;
+    };
+    bool link(Program& p);
+    Program prog_;
+    const Program* cur_ = nullptr;
+    unsigned white_ = 0;
 };
 
 }  // namespace render

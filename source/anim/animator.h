@@ -78,7 +78,8 @@ public:
     bool finished() const;
     bool looping() const;
     // The composed local pose (bind pose, previous sequence, current faded in on top).
-    void pose(Pose* out) const;
+    // `scratch`: this thread's posing memory (null: the shared default, one thread only).
+    void pose(Pose* out, PoseScratch* scratch = nullptr) const;
 
     // Gesture slot (the engine's gesture layers): a sequence composed on top of the main one at
     // full weight, with its own cycle, dropped when a non-looping one ends. Used for wrapper

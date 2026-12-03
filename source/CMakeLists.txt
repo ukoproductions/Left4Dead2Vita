@@ -33,6 +33,7 @@ set(CMAKE_C_STANDARD 17)
 add_executable(l4d2vita
   app/main.cpp
   platform/log.cpp
+  platform/jobs.cpp
   platform/input.cpp
   platform/input_common.cpp
   platform/file.cpp
@@ -58,7 +59,7 @@ target_compile_options(l4d2vita PRIVATE -Wall -Wextra -O2 -mtune=cortex-a9 -mfpu
 target_link_libraries(l4d2vita
   vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
-  SceSysmodule_stub SceIofilemgr_stub stdc++ m c)
+  SceSysmodule_stub SceIofilemgr_stub ScePower_stub stdc++ m c)
 
 vita_create_self(eboot.bin l4d2vita)
 vita_create_vpk(l4d2vita.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME})

@@ -7,6 +7,11 @@
 
 namespace anim {
 
+PoseScratch& default_scratch() {
+    static PoseScratch s;
+    return s;
+}
+
 uint32_t bind(const vchrfmt::VchrView& body, const vchrfmt::VanmView& lib, int16_t* map) {
     uint32_t bound = 0;
     const uint32_t nb = body.header->bones.count, nl = lib.bone_count();
@@ -98,9 +103,9 @@ void mul34(const float a[12], const float b[12], float o[12]) {
     }
 }
 
-void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out) {
+void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out, PoseScratch* scratch) {
     const uint32_t nb = body.header->bones.count;
-    static float world[kMaxBones * 12];
+    float* world = (scratch ? scratch : &default_scratch())->world;
     float local[12];
     for (uint32_t b = 0; b < nb && b < kMaxBones; ++b) {
         quat_to_matrix(pose.rot + b * 4, pose.pos + b * 3, local);
@@ -119,19 +124,14 @@ void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float 
 namespace anim {
 namespace {
 
-constexpr int kMaxDepth = 4;  // layers of layers
+constexpr int kMaxDepth = kMaxLayerDepth;
+using LibPose = PoseScratch::LibPose;
 constexpr uint32_t kStudioDelta = 0x4, kStudioPost = 0x10, kStudioCyclePose = 0x80;
 constexpr uint32_t kAlSpline = 0x40, kAlXFade = 0x80, kAlNoBlend = 0x200, kAlLocal = 0x1000, kAlPose = 0x4000;
 
-// Library-space pose of one sequence (scratch, one set per recursion depth).
-struct LibPose {
-    float rot[kMaxBones * 4];
-    float pos[kMaxBones * 3];
-};
-LibPose g_cell[kMaxDepth][3];
 
 // One animation at `cycle` in library bone space, frames interpolated as sample() does.
-void sample_lib(const vchrfmt::VanmView& lib, const vchrfmt::VanmAnim& a, float cycle, bool loop, LibPose* out) {
+void sample_lib(const vchrfmt::VanmView& lib, const vchrfmt::VanmAnim& a, float cycle, bool loop, LibPose* out, PoseScratch& sc) {
     if (loop) cycle -= floorf(cycle);
     else cycle = cycle < 0 ? 0 : cycle > 1 ? 1 : cycle;
     const float f = cycle * static_cast<float>(a.frames > 1 ? a.frames - 1 : 0);
@@ -140,8 +140,11 @@ void sample_lib(const vchrfmt::VanmView& lib, const vchrfmt::VanmAnim& a, float 
     const uint32_t f1 = f0 + 1 < a.frames ? f0 + 1 : f0;
     const float s = f - static_cast<float>(f0);
     vchrfmt::sample_frame(lib, a, f0, out->rot, out->pos);
+    ++sc.counters.frames_decoded;
     if (f1 == f0 || s <= 0) return;
-    static float r1[kMaxBones * 4], p1[kMaxBones * 3];
+    ++sc.counters.frames_decoded;
+    float* r1 = sc.next.rot;
+    float* p1 = sc.next.pos;
     vchrfmt::sample_frame(lib, a, f1, r1, p1);
     const uint32_t nl = lib.bone_count();
     for (uint32_t k = 0; k < nl; ++k) {
@@ -202,24 +205,25 @@ void cells(const vchrfmt::VanmView& lib, const vchrfmt::VanmSequence& s, const f
 }
 
 // Sequence `seq` without its layers, in library space (CalcPoseSingle).
-void sequence_pose(const vchrfmt::VanmView& lib, const vchrfmt::VanmSequence& s, float cycle, const float* params, int depth) {
+void sequence_pose(const vchrfmt::VanmView& lib, const vchrfmt::VanmSequence& s, float cycle, const float* params, int depth,
+                   PoseScratch& sc) {
     uint16_t an[4];
     float w[4], s0, s1;
     cells(lib, s, params, an, w, &s0, &s1);
     const bool loop = (s.flags & vchrfmt::VANMS_LOOPING) != 0;
     const uint32_t nl = lib.bone_count();
-    LibPose* out = &g_cell[depth][0];
-    sample_lib(lib, lib.anims[an[0]], cycle, loop, out);
+    LibPose* out = &sc.cell[depth][0];
+    sample_lib(lib, lib.anims[an[0]], cycle, loop, out, sc);
     if (s0 > 0) {
-        sample_lib(lib, lib.anims[an[1]], cycle, loop, &g_cell[depth][1]);
-        blend_lib(out, g_cell[depth][1], s0, nl);
+        sample_lib(lib, lib.anims[an[1]], cycle, loop, &sc.cell[depth][1], sc);
+        blend_lib(out, sc.cell[depth][1], s0, nl);
     }
     if (s1 > 0) {
-        LibPose* row = &g_cell[depth][1];
-        sample_lib(lib, lib.anims[an[2]], cycle, loop, row);
+        LibPose* row = &sc.cell[depth][1];
+        sample_lib(lib, lib.anims[an[2]], cycle, loop, row, sc);
         if (s0 > 0) {
-            sample_lib(lib, lib.anims[an[3]], cycle, loop, &g_cell[depth][2]);
-            blend_lib(row, g_cell[depth][2], s0, nl);
+            sample_lib(lib, lib.anims[an[3]], cycle, loop, &sc.cell[depth][2], sc);
+            blend_lib(row, sc.cell[depth][2], s0, nl);
         }
         blend_lib(out, *row, s1, nl);
     }
@@ -254,11 +258,11 @@ void qscale(const float p[4], float s, float out[4]) {
 }
 
 void accumulate_at(const vchrfmt::VanmView& lib, int seq, float cycle, float weight, const float* params, const int16_t* map,
-                   uint32_t body_bones, Pose* pose, int depth);
+                   uint32_t body_bones, Pose* pose, int depth, PoseScratch& sc);
 
 // Auto layers (AddSequenceLayers / AddLocalLayers).
 void add_layers(const vchrfmt::VanmView& lib, const vchrfmt::VanmSequence& s, float cycle, float weight, const float* params,
-                const int16_t* map, uint32_t body_bones, Pose* pose, int depth, bool local) {
+                const int16_t* map, uint32_t body_bones, Pose* pose, int depth, bool local, PoseScratch& sc) {
     for (uint32_t i = 0; i < s.layer_count; ++i) {
         const vchrfmt::VanmLayer& L = lib.layers[s.layer_first + i];
         if (((L.flags & kAlLocal) != 0) != local || L.sequence < 0) continue;
@@ -275,21 +279,22 @@ void add_layers(const vchrfmt::VanmView& lib, const vchrfmt::VanmSequence& s, fl
             else lweight = weight * w;
             if (!(L.flags & kAlPose)) lcycle = (cycle - L.start) / (L.end - L.start);
         }
-        accumulate_at(lib, L.sequence, lcycle, lweight, params, map, body_bones, pose, depth + 1);
+        accumulate_at(lib, L.sequence, lcycle, lweight, params, map, body_bones, pose, depth + 1, sc);
     }
 }
 
 void accumulate_at(const vchrfmt::VanmView& lib, int seq, float cycle, float weight, const float* params, const int16_t* map,
-                   uint32_t body_bones, Pose* pose, int depth) {
+                   uint32_t body_bones, Pose* pose, int depth, PoseScratch& sc) {
     if (weight <= 0 || depth >= kMaxDepth || seq < 0 || static_cast<uint32_t>(seq) >= lib.header->sequences.count ||
         lib.bone_count() > kMaxBones || lib.header->pose_params.count > kMaxPoseParams)
         return;
     const vchrfmt::VanmSequence& s = lib.sequences[seq];
+    ++sc.counters.sequences;
     if (weight > 1) weight = 1;
     float c = cycle;
     if ((s.flags & kStudioCyclePose) && s.cycle_pose >= 0) c = normalized(lib, s.cycle_pose, params);
-    sequence_pose(lib, s, c, params, depth);
-    const LibPose& src = g_cell[depth][0];
+    sequence_pose(lib, s, c, params, depth, sc);
+    const LibPose& src = sc.cell[depth][0];
     const float* bw = lib.bone_weights(s);
     const bool delta = (s.flags & kStudioDelta) != 0, post = (s.flags & kStudioPost) != 0;
     for (uint32_t b = 0; b < body_bones && b < kMaxBones; ++b) {
@@ -302,6 +307,7 @@ void accumulate_at(const vchrfmt::VanmView& lib, int seq, float cycle, float wei
         const float* r2 = src.rot + k * 4;
         const float* p2 = src.pos + k * 3;
         if (delta) {  // SlerpBones, additive
+            ++sc.counters.bone_deltas;
             float d[4];
             qscale(r2, s2, d);
             if (post) qmul(R, d, R);   // QuaternionMA: q1 * delta^s
@@ -310,9 +316,11 @@ void accumulate_at(const vchrfmt::VanmView& lib, int seq, float cycle, float wei
             for (int j = 0; j < 4; ++j) R[j] *= l;
             for (int j = 0; j < 3; ++j) P[j] += p2[j] * s2;
         } else if (s2 >= 1) {
+            ++sc.counters.bone_copies;
             memcpy(R, r2, 16);
             memcpy(P, p2, 12);
         } else {
+            ++sc.counters.bone_slerps;
             slerp(R, r2, s2, R);
             for (int j = 0; j < 3; ++j) P[j] += (p2[j] - P[j]) * s2;
         }
@@ -320,8 +328,8 @@ void accumulate_at(const vchrfmt::VanmView& lib, int seq, float cycle, float wei
     // Layers go on top of the sequence's own pose (AccumulatePose: SlerpBones, then
     // AddSequenceLayers). E.g. common Sitting01 is a still pose whose breathing is the additive
     // SittingIdlenoise layer; applying layers first would let the base pose overwrite them.
-    add_layers(lib, s, cycle, weight, params, map, body_bones, pose, depth, false);
-    add_layers(lib, s, cycle, weight, params, map, body_bones, pose, depth, true);
+    add_layers(lib, s, cycle, weight, params, map, body_bones, pose, depth, false, sc);
+    add_layers(lib, s, cycle, weight, params, map, body_bones, pose, depth, true, sc);
 }
 
 }  // namespace
@@ -383,8 +391,8 @@ float cycle_rate(const vchrfmt::VanmView& lib, int seq, const float* params) {
 }
 
 void accumulate(const vchrfmt::VanmView& lib, int seq, float cycle, float weight, const float* params, const int16_t* map,
-                uint32_t body_bones, Pose* pose) {
-    accumulate_at(lib, seq, cycle, weight, params, map, body_bones, pose, 0);
+                uint32_t body_bones, Pose* pose, PoseScratch* scratch) {
+    accumulate_at(lib, seq, cycle, weight, params, map, body_bones, pose, 0, scratch ? *scratch : default_scratch());
 }
 
 }  // namespace anim

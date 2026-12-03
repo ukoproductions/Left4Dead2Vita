@@ -7,8 +7,113 @@
 
 #include "../platform/log.h"
 #include "../platform/timer.h"
+#include "vanm_sample.h"
 
 namespace demo {
+
+namespace {
+
+// Task 14d: a one-off timing of the posing stages on this CPU, logged at start-up.
+uint32_t fpscr_get() {
+    uint32_t v;
+    asm volatile("vmrs %0, fpscr" : "=r"(v));
+    return v;
+}
+void fpscr_set(uint32_t v) { asm volatile("vmsr fpscr, %0" : : "r"(v)); }
+
+volatile float g_sink;
+
+struct BenchJob {
+    anim::Animator* an;
+    const vchrfmt::VchrView* body;
+    anim::PoseScratch* scratch;
+    anim::Pose* pose;
+    float (*skin)[anim::kMaxBones * 12];
+};
+
+void bench_job(void* ctx, int i, int w) {
+    BenchJob* b = static_cast<BenchJob*>(ctx);
+    const float m[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    b->an[i].pose(&b->pose[w], &b->scratch[w]);
+    anim::skin_matrices(*b->body, b->pose[w], m, b->skin[i], &b->scratch[w]);
+}
+
+void bench_pose(const anim::Rig& rig, const vchrfmt::VchrView& body, plat::Jobs& jobs, anim::PoseScratch* scratch, anim::Pose* tpose) {
+    constexpr int kN = 32, kReps = 10;
+    static anim::Animator an[kN];
+    uint32_t rng = 7;
+    const anim::SeqRef s = anim::select_weighted(rig, "ACT_TERROR_RUN_INTENSE", &rng);
+    if (!s.valid()) {
+        LOGI("posebench: no run sequence");
+        return;
+    }
+    for (int i = 0; i < kN; ++i) {
+        an[i].reset(&rig);
+        an[i].set_param("move_x", 1.f);
+        an[i].set_param("move_y", 0.3f);
+        an[i].play(s);
+        an[i].advance(0.5f + 0.037f * i, nullptr);  // past the fade, spread over the cycle
+    }
+    static anim::Pose pose;
+    static float skin[kN][anim::kMaxBones * 12];
+    float m[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    auto pose_all = [&]() {
+        for (int r = 0; r < kReps; ++r)
+            for (int i = 0; i < kN; ++i) an[i].pose(&pose);
+    };
+    // Full pose.
+    anim::default_scratch().counters = anim::PoseCounters();
+    uint64_t t0 = plat::now_us();
+    pose_all();
+    const float pose_ms = (plat::now_us() - t0) / 1000.f / kReps;
+    const anim::PoseCounters pc = anim::default_scratch().counters;
+    // Same with flush-to-zero (denormals read as 0).
+    const uint32_t fp = fpscr_get();
+    fpscr_set(fp | (1u << 24));
+    t0 = plat::now_us();
+    pose_all();
+    const float pose_fz_ms = (plat::now_us() - t0) / 1000.f / kReps;
+    fpscr_set(fp);
+    // Frame decoding alone, as many as the poses did.
+    const vchrfmt::VanmView& lib = *rig.lib[s.lib];
+    static float rot[anim::kMaxBones * 4], pos[anim::kMaxBones * 3];
+    const uint32_t decodes = pc.frames_decoded / kReps;
+    const vchrfmt::VanmAnim& a0 = lib.anims[lib.grid(lib.sequences[s.seq])[0]];
+    t0 = plat::now_us();
+    for (uint32_t k = 0; k < decodes; ++k) vchrfmt::sample_frame(lib, a0, k % (a0.frames ? a0.frames : 1), rot, pos);
+    const float decode_ms = (plat::now_us() - t0) / 1000.f;
+    // The additive bones' trigonometry (asinf + sinf each), as many as the poses did.
+    const uint32_t deltas = pc.bone_deltas / kReps;
+    t0 = plat::now_us();
+    float acc = 0;
+    for (uint32_t k = 0; k < deltas; ++k) acc += sinf(asinf(0.001f * (k & 511)) * 0.37f);
+    g_sink = acc;
+    const float trig_ms = (plat::now_us() - t0) / 1000.f;
+    // Skinning matrices.
+    t0 = plat::now_us();
+    for (int r = 0; r < kReps; ++r)
+        for (int i = 0; i < kN; ++i) anim::skin_matrices(body, pose, m, skin[i]);
+    const float skin_ms = (plat::now_us() - t0) / 1000.f / kReps;
+    // Pose and skin together, on one core and then on every core through the job system.
+    t0 = plat::now_us();
+    for (int r = 0; r < kReps; ++r)
+        for (int i = 0; i < kN; ++i) {
+            an[i].pose(&pose);
+            anim::skin_matrices(body, pose, m, skin[i]);
+        }
+    const float one_ms = (plat::now_us() - t0) / 1000.f / kReps;
+    BenchJob bj = {an, &body, scratch, tpose, skin};
+    t0 = plat::now_us();
+    for (int r = 0; r < kReps; ++r) jobs.parallel_for(kN, bench_job, &bj);
+    const float all_ms = (plat::now_us() - t0) / 1000.f / kReps;
+    LOGI("posebench: pose + skin for %d: %.2f ms on one core, %.2f ms on %d threads", kN, one_ms, all_ms, jobs.workers());
+    LOGI("posebench: %d running commons (%s, %u library bones): pose %.2f ms, with flush-to-zero %.2f ms, skin %.2f ms | "
+         "per frame: %u sequences, %u frame decodes (%.2f ms alone), %u copied, %u slerped, %u additive bones (trig alone %.2f ms) | fpscr %08x",
+         kN, lib.str(lib.sequences[s.seq].label), lib.bone_count(), pose_ms, pose_fz_ms, skin_ms, pc.sequences / kReps, decodes, decode_ms,
+         pc.bone_copies / kReps, pc.bone_slerps / kReps, deltas, trig_ms, fp);
+}
+
+}  // namespace
 
 bool InfectedCrowd::init(const char* data_dir, render::TexFilter filter) {
     data_dir_ = data_dir;
@@ -66,6 +171,9 @@ bool InfectedCrowd::init(const char* data_dir, render::TexFilter filter) {
         ++model_count_;
     }
     LOGI("infected: %d model(s), %d animation librar%s", model_count_, lib_count_, lib_count_ == 1 ? "y" : "ies");
+    const bool threads = jobs_.init();
+    LOGI("infected: posing on %d thread(s)%s", jobs_.workers(), threads ? "" : " (worker threads unavailable)");
+    if (model_count_ > 1) bench_pose(rigs_[1], models_[1].view, jobs_, scratch_, pose_);
     return model_count_ > 0;
 }
 
@@ -111,13 +219,41 @@ void InfectedCrowd::remove(int i) {
     if (i != agent_count_) {
         agents_[i] = agents_[agent_count_];
         memcpy(skin_[i], skin_[agent_count_], sizeof skin_[i]);
+        visible_[i] = visible_[agent_count_];
     }
 }
 
 void InfectedCrowd::clear() { agent_count_ = 0; }
 
+namespace {
+
+// A sphere around an infected is at least partly inside the view frustum of `vp` (planes from
+// the clip-space rows, Gribb-Hartmann). [SDK] the engine sets up bones only for models it draws.
+bool in_view(const rmath::Mat4& vp, const float c[3], float r) {
+    for (int k = 0; k < 6; ++k) {
+        const int row = k / 2;
+        const float sg = (k & 1) ? -1.f : 1.f;
+        const float a = vp.at(3, 0) + sg * vp.at(row, 0), b = vp.at(3, 1) + sg * vp.at(row, 1), cc = vp.at(3, 2) + sg * vp.at(row, 2),
+                    d = vp.at(3, 3) + sg * vp.at(row, 3);
+        if (a * c[0] + b * c[1] + cc * c[2] + d < -r * sqrtf(a * a + b * b + cc * cc)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+void InfectedCrowd::pose_job(void* self, int index, int worker) {
+    InfectedCrowd* c = static_cast<InfectedCrowd*>(self);
+    const int i = c->posing_[index];
+    const infected::Agent& a = c->agents_[i];
+    float m[12];
+    a.model_matrix(m);
+    a.anim.pose(&c->pose_[worker], &c->scratch_[worker]);
+    anim::skin_matrices(c->models_[a.model].view, c->pose_[worker], m, c->skin_[i], &c->scratch_[worker]);
+}
+
 void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3],
-                           float player_eye_height, bool player_down) {
+                           float player_eye_height, bool player_down, const rmath::Mat4* vp) {
     infected::Context ctx;
     ctx.world = &world;
     ctx.nav = nav;
@@ -156,14 +292,18 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     }
     infected::separate(agents_, agent_count_, world, tuning_);
     const uint64_t t1 = plat::now_us();
-    static anim::Pose pose;
+    int n = 0;
     for (int i = 0; i < agent_count_; ++i) {
         const infected::Agent& a = agents_[i];
-        float m[12];
-        a.model_matrix(m);
-        a.anim.pose(&pose);
-        anim::skin_matrices(models_[a.model].view, pose, m, skin_[i]);
+        // [Ours] sphere: centre at mid height, radius covering a standing, climbing or
+        // reaching infected (72 units tall, arms out).
+        const float centre[3] = {a.pos[0], a.pos[1], a.pos[2] + 36.f};
+        visible_[i] = !vp || in_view(*vp, centre, 60.f);
+        if (visible_[i]) posing_[n++] = i;
     }
+    jobs_.parallel_for(n, pose_job, this);
+    s.posed = n;
+    s.pose_threads = jobs_.workers();
     s.agents = agent_count_;
     s.behaviour_ms = (t1 - t0) / 1000.f;
     s.pose_ms = (plat::now_us() - t1) / 1000.f;
@@ -173,7 +313,8 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
 void InfectedCrowd::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats) {
     if (agent_count_ == 0) return;
     renderer_.begin(vp, fog, fog_color);
-    for (int i = 0; i < agent_count_; ++i) renderer_.draw(models_[agents_[i].model], skin_[i], agents_[i].variant, stats);
+    for (int i = 0; i < agent_count_; ++i)
+        if (visible_[i]) renderer_.draw(models_[agents_[i].model], skin_[i], agents_[i].variant, stats);
     renderer_.end();
 }
 

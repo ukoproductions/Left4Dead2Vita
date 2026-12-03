@@ -1,6 +1,7 @@
 // Character conversion (task 14): Infected palette bake, DXT1 encoder, and .vchr / .vanm
 // round trips through the shared readers (real game data; skipped without the install).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include "test.h"
 #include "vanm_sample.h"
 #include "vchr_reader.h"
+#include "vertex_cache.h"
 #include "vtf.h"
 
 namespace {
@@ -178,6 +180,81 @@ TEST(vchr_round_trip_keeps_mesh_skeleton_and_weights) {
     for (uint32_t b = 0; b < v.header->bones.count; ++b) {
         CHECK_EQ(std::string(v.str(v.bones[b].name)), m.bones[b].name);
         CHECK_EQ(v.bones[b].parent, m.bones[b].parent);
+    }
+}
+
+TEST(vertex_cache_reorder_keeps_every_triangle_and_its_winding) {
+    if (!have_game()) return;
+    mdl::Model m;
+    std::string err;
+    CHECK(mdl::load(gfs(), "models/infected/common_male_tshirt_cargos.mdl", &m, &err));
+    for (const mdl::Mesh& me : m.meshes) {
+        std::vector<uint16_t> in(me.tris.begin(), me.tris.end()), out(in.size());
+        CHECK(vcache::optimize(in.data(), uint32_t(in.size()), uint32_t(m.verts.size()), out.data()));
+        // The same multiset of triangles, each rotated to a canonical start (winding kept).
+        auto canon = [](const std::vector<uint16_t>& ix) {
+            std::vector<std::array<uint16_t, 3>> t;
+            for (size_t i = 0; i < ix.size(); i += 3) {
+                std::array<uint16_t, 3> a = {ix[i], ix[i + 1], ix[i + 2]};
+                while (a[0] != std::min({a[0], a[1], a[2]})) std::rotate(a.begin(), a.begin() + 1, a.end());
+                t.push_back(a);
+            }
+            std::sort(t.begin(), t.end());
+            return t;
+        };
+        CHECK(canon(in) == canon(out));
+        const float before = vcache::fifo_acmr(in.data(), uint32_t(in.size()), 16);
+        const float after = vcache::fifo_acmr(out.data(), uint32_t(out.size()), 16);
+        std::printf("    mesh: %zu tris, FIFO-16 misses per triangle %.3f -> %.3f\n", in.size() / 3, before, after);
+        CHECK(after < before);
+    }
+}
+
+TEST(vchr_meshes_in_vertex_cache_order_keep_every_triangle) {
+    if (!have_game()) return;
+    for (const char* path : {"models/infected/common_male_tshirt_cargos.mdl", "models/infected/hunter.mdl"}) {
+        mdl::Model m;
+        std::string err;
+        CHECK(mdl::load(gfs(), path, &m, &err));
+        chrw::CharacterInput in;
+        in.name = path;
+        in.model = &m;
+        in.materials = {{"a", "ta", 1}};
+        in.mesh_material.assign(m.meshes.size(), 0);
+        std::vector<uint8_t> bytes;
+        CHECK(chrw::build_vchr(in, bytes, &err));
+        vchrfmt::VchrView v;
+        const char* perr = nullptr;
+        CHECK(vchrfmt::parse_vchr(bytes.data(), bytes.size(), &v, &perr));  // also checks weights past `bones` are 0
+        if (!v.header) continue;
+        // The same triangles (winding kept) as the model, in any order and split.
+        auto canon = [](const uint16_t* ix, size_t n) {
+            std::vector<std::array<uint16_t, 3>> t;
+            for (size_t i = 0; i + 2 < n; i += 3) {
+                std::array<uint16_t, 3> a = {ix[i], ix[i + 1], ix[i + 2]};
+                while (a[0] != std::min({a[0], a[1], a[2]})) std::rotate(a.begin(), a.begin() + 1, a.end());
+                t.push_back(a);
+            }
+            return t;
+        };
+        std::vector<std::array<uint16_t, 3>> want, got;
+        std::vector<uint16_t> orig;
+        for (const mdl::Mesh& me : m.meshes) orig.insert(orig.end(), me.tris.begin(), me.tris.end());
+        want = canon(orig.data(), orig.size());
+        got = canon(v.indices, v.header->indices.count);
+        std::sort(want.begin(), want.end());
+        std::sort(got.begin(), got.end());
+        CHECK(want == got);
+        float before = 0, after = 0;
+        for (uint32_t i = 0; i < v.header->meshes.count; ++i) {
+            const vchrfmt::VchrMesh& me = v.meshes[i];
+            CHECK_EQ(me.bones, 3u);
+            after += vcache::fifo_acmr(v.indices + me.index_start, me.index_count, 16) * (me.index_count / 3);
+        }
+        before = vcache::fifo_acmr(orig.data(), uint32_t(orig.size()), 16) * (orig.size() / 3);
+        std::printf("    %s: %u meshes, FIFO-16 misses %.0f -> %.0f\n", path, v.header->meshes.count, before, after);
+        CHECK_EQ(size_t(v.header->meshes.count), m.meshes.size());
+        CHECK(after < before);
     }
 }
 

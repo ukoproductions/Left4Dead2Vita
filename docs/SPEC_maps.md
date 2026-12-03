@@ -114,3 +114,34 @@ The differences:
   models switch LOD.
 - These are needed before whole maps run on the Vita. The `--bbox` region stays as a debugging
   option.
+
+### Measured for task 16b-2 (host, 2026-12-03)
+
+| | c1m1_hotel | c2m1_highway |
+|---|---|---|
+| Leaves / visibility clusters ([Data] `LUMP_VISIBILITY`) | 7,053 / 1,812 | 3,760 / 1,108 |
+| Static props (sprp v9) / unique models | 1,748 / 185 | 2,043 / 221 |
+| Props that never fade (`fademaxdist` ≤ 0) | 547 | 666 |
+| `fademaxdist` of the rest | 500–3,000 | 500–4,500 |
+| Prop triangles, every instance at LOD0 | 1.94 M | 3.93 M |
+| The same at each model's last LOD | 1.81 M | 3.76 M |
+| Unique models' LOD0 triangles (stored once) | 335 k | 609 k |
+| Models with 1 / 2 / 3 LOD levels | 160 / 18 / 7 | 194 / 16 / 11 |
+
+- [Data] worldspawn `maxpropscreenwidth` is -1 on both maps.
+- [Data] Fade scale is 1.0 on every prop but three.
+- Prop LODs remove only 4–7% of the triangles, because most models have one level.
+- Storing each model once instead of every placed copy is 6 times smaller.
+- From the c2m1 test region's start (the highway views measured on the Vita):
+  - The PVS holds 72–78 of 1,108 clusters.
+  - Of the region's 112 props (331 k triangles), 321 k–330 k triangles are within fade distance
+    and in the PVS (by the prop's origin leaf).
+  - The props there are close and visible, as on PC, so fading and PVS cut almost nothing
+    there.
+- From the c1m1 test region's spawn, 301 k of 496 k triangles remain (39% culled, nearly all of
+  it by PVS).
+- Converted prop vertices: 1.07–1.18 per triangle, all distinct (foliage cards and hard edges;
+  0.81 by position alone). Vertex-cache order lowers FIFO-16 misses only from 1.21 to 1.18 per
+  triangle.
+- Five models make up about half of the region's prop triangles: shrub walls, giant trees, a
+  bus, guardrails, a race car.

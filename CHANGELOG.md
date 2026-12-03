@@ -998,3 +998,259 @@
   at 0, hits while down, respawns. Two problems were reported: health hard to read while being
   hit, and no downed-attack animations. Both are addressed in 0.19.1.
 - Host: all 19 tests pass, including `bsp_realdata_test`.
+
+## Task 14d (first part): posing infected on three cores (version 0.20.0)
+
+Approved by the user on 2026-12-03 ("Use the other cores"), after the start-up benchmark
+showed no single slow step.
+
+### Measured on PS Vita 1000 (0.19.4, 333 MHz)
+- 32 running commons: pose 8.96 ms and skinning 2.12 ms on one core. Frame decoding alone was
+  2.62 ms; the additive layers' `asinf`/`sinf` 0.52 ms. In play, with cross-fades and attack
+  gestures, posing took 15–20 ms.
+- Flush-to-zero made no difference: it is already on (fpscr `0x83000010`). The test build's
+  switch for it was removed.
+
+### Changed
+- Posing is thread-safe. Its scratch memory moved from `static` arrays into
+  `anim::PoseScratch`, one per thread. Callers that pass none use a shared default
+  (`anim::default_scratch()`). The counters it keeps (`PoseCounters`) live there too.
+- `plat::Jobs` (`source/platform/jobs.*`): two worker threads pinned to cores 1 and 2. The main
+  thread moves to core 0 and joins in. Items are handed out from a shared counter.
+- `InfectedCrowd::update` poses the infected in view across the three cores. Infected outside
+  the view frustum are neither posed nor drawn ([SDK] the engine sets up bones only for models
+  it draws). The visibility sphere, 60 units around mid height, is [Ours].
+- The perf line and overlay show how many infected were in view and how many threads posed.
+- A start-up `posebench` line times 32 running commons stage by stage, then pose plus skinning
+  on one core and on every core.
+
+### Verified
+- Host: posing 32 agents on three threads gives skinning matrices bit-identical to posing them
+  in turn. ThreadSanitizer reports no races. All 19 host suites pass.
+- Vita3K: 0.20.0 starts three posing threads and runs the threaded benchmark. Its timings do
+  not reflect hardware.
+- PS Vita 1000 (333 MHz, `build/hwlog/log_14d_2.txt`): start-up benchmark, pose + skinning for
+  32 is 11.18 ms on one core, 3.89 ms on three threads. In play with 32 chasing on three maps,
+  posing took 4.1–5.8 ms with all 30–32 in view (was 15–20 ms), and the frame's CPU time
+  10–12.8 ms. Frame rate was 52–60 fps with all 32 in view (was 35–45), and 60 fps when some were
+  off-screen. The remaining drops are single missed vsyncs (max 33 ms) while the CPU stays under
+  16.7 ms. They line up with about 200,000 infected triangles in view, so the GPU is the likely
+  limit now. That is not yet measured. Hitches only at map loads; 8 minutes, clean exit.
+
+## Task 14d (second part): GPU timing (version 0.20.1)
+
+Approved by the user on 2026-12-03 ("Measure GPU, then LODs").
+
+### Changed
+- The perf line reports GPU time: `gpu A ms avg, M max (N samples)`. Every 30th frame drains the
+  GPU first, then waits for the frame with `glFinish()` after submitting it. The wait is that
+  frame's GPU time, assuming GXM starts the scene when it is ended. A sampled frame loses the
+  CPU/GPU overlap and may miss a vsync, so expect up to about 2 fps less. [Ours] diagnostic.
+
+### Found: the game's own LODs do not reduce the infected
+- [Data] `common_male_tshirt_cargos`, `common_female_tshirt_skirt` and `hunter` have 4, 4 and 2
+  LOD levels in `.dx90.vtx` (switch points 0/10/20/40 and 0/30). Every level has the same strip
+  groups, with the same vertex and index counts, for every sub-model. The male torso, for
+  example, is 2430 triangles at each level. The `.vvd` LOD vertex counts do fall (26332 to
+  13895 for the male), but the VTX never references the extra vertices. Drawing a lower LOD
+  would draw the same triangles, so it cannot cut GPU cost.
+
+### Verified
+- Vita3K: 0.20.1 runs and reports GPU samples. Its timings do not reflect hardware.
+- PS Vita 1000 at default clocks (`build/hwlog/log_14d_3.txt`): the GPU is now the limit.
+  - c2m1 start view, no infected (107k world triangles): GPU 14.2–14.5 ms, CPU 2.2 ms.
+  - Same map, 32 in view: GPU 17.5 ms average (23.5 max), CPU 11 ms, 54 fps.
+  - Third map, 21–32 in view (183k–248k world triangles): GPU 22–30 ms, 36–50 fps.
+  - CPU time stayed under 11 ms throughout. Most of the GPU time is the world, not the infected.
+- Target (user, 2026-12-03): the game shows at most about 30 commons on screen on PC and 25 on
+  the Xbox 360. The Vita's CPU and GPU still run at their default clocks.
+
+## Task 14d (third part): GPU breakdown (version 0.20.2)
+
+Approved by the user on 2026-12-03 ("Yes, start there"). They asked for optimisations that
+don't lower quality, and want the clocks raised only after those.
+
+### Found
+- [Data] The commons and the hunter have no flexes: no flex descriptors, controllers or rules,
+  and no mesh flexes. Their faces are skeleton bones (`ValveBiped.Exp_Jaw`, `Exp_Eyebrows`,
+  `Exp_Eyelids_Upper`, `Exp_LipsUpper`), which we already pose.
+
+### Changed
+- SELECT + R runs a GPU breakdown of the current view: 8 variants × 12 rounds, about 2 s, with
+  flicker. Each frame drains the GPU and times one variant. The variants are: full; without
+  infected; without props; without alpha-tested; without translucent; without the world; nothing
+  (clear and overlay only); and full with only an 8×8 corner shaded (geometry cost). The log
+  shows each variant's median and range, and the derived cost of each part. [Ours] diagnostic.
+- `RenderTweaks::skip` (`SKIP_WORLD`, `SKIP_PROPS`, `SKIP_ALPHATEST`, `SKIP_TRANSLUCENT`); 0 in
+  play.
+- In walk mode, R removes the infected only without SELECT held.
+
+### Verified
+- Vita and host builds have no warnings. Vita3K: 0.20.2 starts and runs. SELECT + R was not
+  pressed there.
+- PS Vita 1000 at default clocks (`build/hwlog/log_14d_4.txt`), medians of 12 frames. The
+  geometry-only figure is the full frame with only an 8×8 corner shaded.
+
+  | View | Full | Infected | Props | Alpha-tested | Translucent | Whole world | Geometry only |
+  |---|---|---|---|---|---|---|---|
+  | c1m1 rooftop, 28 infected (176k tris), 133k world tris | 19.9 | 8.6 | 5.7 | 0.4 | 1.5 | 6.9 | 16.1 |
+  | c2m1 highway, 24 infected (152k tris), 261k world tris | 29.5 | 9.6 | 15.2 | 7.3 | 0.7 | 16.2 | 20.7 |
+
+  Clearing the screen and drawing the overlay alone takes 2.5 ms. In both views the GPU spends
+  most of its time on geometry, not on pixels.
+- Correction: the first run, at the c1m1 start with no infected, is invalid. Even "nothing"
+  measured 15.3 ms, so `glFinish` was waiting for the display (vsync), not for GPU work. The same
+  applies to 0.20.1's "14.5 ms for the map alone": a light frame's sample measures the display
+  wait. Heavy frames, like the two in the table, measure GPU work.
+
+## Task 14d (fourth part): 32 MB GXM parameter buffer (version 0.20.3)
+
+Approved by the user on 2026-12-03 ("Yes, that order": the parameter buffer, then prop fading
+and LODs, then vertex-cache order, then smaller vertex data).
+
+### Changed
+- `vglSetParamBufferSize(32 MB)` before `vglInitExtended` (vitaGL's default is GXM's 16 MB). A
+  scene that overflows the parameter buffer is rendered in parts. Whether ours did is not
+  known: GXM reports it only through Razor, which needs a devkit. The test is to run the GPU
+  breakdown on the same views as 0.20.2. [Ours]
+
+### Verified
+- Vita build has no warnings. Vita3K: starts and runs. Its memory figures are not meaningful.
+- PS Vita 1000 (`build/hwlog/log_14d_5.txt`): no gain. The c1m1 view with 29 infected (194k
+  infected + 114k world triangles) took 19.94 ms. With 16 MB, a c1m1 view with 309k triangles
+  took 19.9 ms. Free VRAM at start fell from 85.9 MB to 69.5 MB.
+- Reverted in 0.20.4 (16 MB again).
+- The new views confirm the infected's GPU cost: 10.0–10.7 ms for 27–29 in view (172k–194k
+  triangles, about 0.36 ms each), with world views of 48k–114k triangles. Geometry only (8×8)
+  was 12.6–15.9 ms of 18.1–19.9 ms.
+
+## Task 14d (fifth part): infected GPU variants for the breakdown (version 0.20.5)
+
+Approved by the user on 2026-12-03 ("Infected first"). At 25–30 infected in view the
+infected are the largest GPU cost (about 10 ms). This version measures which lossless change is
+worth making before making it.
+
+### Found (host, from the converted models)
+- Vertices per triangle (the floor for vertex shading): 0.59–0.67. The file's order (Valve's VTX
+  strips) misses a 16-entry FIFO 0.89–0.93 times per triangle and a 32-entry FIFO 0.72–0.79
+  times. Vertex-cache reordering brings that to 0.71–0.79 and 0.67–0.74.
+- Bone influences: 1 bone for 1325 of 2404 vertices (male), 1341 of 2870 (female) and 4273 of
+  6896 (hunter). By the most influences of any of its vertices, 35–53% of triangles need only
+  one bone.
+
+### Changed
+- `source/shared/vertex_cache.h`: triangle reordering after Forsyth's published linear-speed
+  method (our own implementation), plus a FIFO miss measure. Same triangles, same winding. The
+  Vita builds a reordered index buffer per model at load (14–47 ms).
+- The character renderer has two vertex-program variants for the breakdown only: one bone per
+  vertex; and full skinning without normal, lighting or fog. It can also draw the reordered
+  indices. In play: the file's order and the full program, as before.
+- The GPU breakdown (SELECT + R) adds three variants with every infected drawn: vertex-cache
+  order, one bone, unlit. It logs the time each one saves. 11 variants × 12 rounds, about 2.5 s.
+
+### Verified
+- Host: test `vertex_cache_reorder_keeps_every_triangle_and_its_winding` (the male common's two
+  meshes: same triangle set and winding, FIFO-16 0.888 to 0.735 and 0.928 to 0.790). All 19
+  suites pass.
+- Vita3K: all three programs compile and link. The reordered buffers build (FIFO-16 0.896 to 0.739,
+  0.901 to 0.754, 0.886 to 0.711).
+- PS Vita 1000 (`build/hwlog/log_14d_6.txt`): four views with 31–32 infected in view
+  (203k–215k infected triangles). Medians, in ms:
+
+  | View | Infected cost | Saved by vertex-cache order | One bone (upper bound) | No lighting/fog |
+  |---|---|---|---|---|
+  | c1m1, 130k world tris | 9.0 | 1.54 | 2.63 | 1.84 |
+  | c1m1, 113k world tris | 12.0 | 2.79 | 3.91 | 2.43 |
+  | c2m1, 215k world tris | 12.6 | 2.51 | 3.52 | 2.08 |
+  | c2m1, 48k world tris | 11.9 | 2.63 | 3.76 | 2.44 |
+
+  The first view's samples were spread widely (full 13.0–23.7 ms), so it is the least reliable.
+  Vertex-cache order saves about 2.5–2.8 ms (about 22% of the infected's cost) and changes
+  nothing on screen. Building the order on the Vita took 128–435 ms per model at start-up, so it
+  belongs in the converter.
+
+## Task 14d (sixth part): infected in vertex-cache order, 1–3 bone programs (version 0.21.0)
+
+Approved by the user on 2026-12-03 ("Yes, both").
+
+### Changed
+- The converter (`build_vchr`) splits each model mesh by the most bone weights any vertex of a
+  triangle uses (1, 2 or 3). It writes up to three `VchrMesh` entries per mesh, with
+  `VchrMesh::bones` (previously `reserved`; 0 = up to 3, so older files still load). Each entry's
+  triangles are in vertex-cache order (`source/shared/vertex_cache.h`). Same triangles, same
+  winding. The reader rejects a mesh with a vertex weight past its `bones`.
+- The character renderer compiles three skinning programs (reading 1, 2 or 3 bones) and draws
+  each mesh with the one its `bones` names. The skipped terms are weights of 0, so the picture
+  is the same. Per-frame uniforms are set on all three; the bone palette is uploaded once per
+  program per character. The load-time reorder and the breakdown's one-bone and unlit variants
+  are gone.
+- Temporary, for one comparison: each model also builds a merged copy at load (one draw per
+  material, 3 bones, vertex-cache order). The GPU breakdown times it as "infected unsplit, 3
+  bones" against the split meshes, because splitting costs vertex reuse at the seams. On host,
+  FIFO-16 misses for the male common were 3313 unsplit in the file's order, 3220 split and about
+  2770 unsplit reordered. The hunter's were 10369 and 9061, split.
+- Converted models must be regenerated (`chrconv`). The three were reconverted here and deployed.
+
+### Verified
+- Host: `vchr_meshes_split_by_bone_count_keep_every_triangle` (male common and hunter: same
+  triangle set and winding, every split non-empty, fewer FIFO misses) and the reader's weight
+  check. All 19 suites pass.
+- Vita3K: the three programs link; the reconverted models load (6, 6 and 3 meshes). The infected
+  were not looked at there.
+- PS Vita 1000 (`build/hwlog/log_14d_7.txt`), four views with 28–32 infected in view:
+
+  | View | Infected, split by bone count | Unsplit, 3 bones |
+  |---|---|---|
+  | c1m1, 32 in view | 7.94 ms | 7.90 ms |
+  | c1m1, 31 in view | 9.72 ms | 9.41 ms |
+  | c2m1, 28 in view | 8.94 ms | 8.82 ms |
+  | c2m1, 32 in view | 9.63 ms | 9.84 ms |
+
+  The split saves nothing: the cheaper programs are cancelled by vertices shaded twice at the
+  seams and by the extra draws. Both versions are in vertex-cache order. The infected now cost
+  7.9–9.7 ms for 28–32 in view, against 9.0–12.6 ms in 0.20.5.
+
+## Task 14d (seventh part): infected in vertex-cache order only (version 0.21.1)
+
+### Changed
+- The converter writes one mesh per model mesh again, in vertex-cache order, with
+  `VchrMesh::bones` = 3. The renderer has one skinning program again. The split, the three
+  programs and the merged comparison are removed.
+- The models were reconverted and deployed.
+
+### Verified
+- Host: `vchr_meshes_in_vertex_cache_order_keep_every_triangle` (same triangles and winding, one
+  mesh per model mesh; FIFO-16 misses 3313 to 2770 for the male common, 10369 to 8318 for the
+  hunter). All 19 suites pass.
+- Vita3K: starts; the program links and the three models load (2, 2 and 1 meshes).
+- PS Vita 1000 (`build/hwlog/log_14d_8.txt`), play with 32 infected:
+  - c1m1 with all 32 in view: 54–58 fps; GPU 18–19.5 ms average; CPU 10.8–12.4 ms.
+  - c2m1 highway with 32 in view: 42–48 fps; GPU 24–27 ms; 130k–230k world triangles.
+  - A breakdown on the highway (196k world triangles): props 12.5 ms, alpha-tested 6.5 ms,
+    whole world 14 ms. The long open views are now limited by the map's props.
+  - No crash; hitches only at map loads, plus one of 115 ms.
+
+## Task 14d (eighth part): clock readout (version 0.22.0)
+
+The user chose to try higher clocks first (2026-12-03). They raise the clocks themselves with
+their own tool (up to 500 MHz CPU), so the game only reads them.
+
+### Changed
+- At start, the log records `clocks at start: cpu / bus / gpu / xbar` MHz. Each perf line has
+  `clocks c/b/g/x`. The overlay's top line shows CPU/GPU MHz, refreshed twice a second.
+  `ScePower_stub` is linked (VitaSDK).
+- An in-game clock switch was built first and dropped before anyone tried it: setting clocks
+  from the game could fight the user's own tool.
+
+### Verified
+- Vita3K reports 444/222/222/166 (its own values, not the Vita's). The Vita build has no
+  warnings.
+- PS Vita 1000 (`build/hwlog/log_14d_9.txt`): the game starts at 333/222/111/111. The user
+  raised the clocks during play to CPU 500, bus 222, GPU 222, crossbar 166.
+  - c1m1 with 24–32 infected in view: 59.9 fps; GPU 10–12 ms; CPU 6–8 ms.
+  - c2m1 highway with 24–32 in view (137k–265k world triangles): 59.9 fps on every perf line;
+    GPU 12–14 ms average, 15 ms max; CPU 6–8 ms. At default clocks: 42–48 fps, GPU 24–27 ms.
+  - Breakdown on the highway (238k world and 215k infected triangles): full 14.2 ms, was 29.5 ms
+    at default clocks in a similar view. Infected 4.9 ms; props 5.4 ms.
+  - With vsync off and no infected: 188–271 fps.
+  - One dip to 57.9 fps (one 47 ms frame) while spawning; hitches only at map loads.

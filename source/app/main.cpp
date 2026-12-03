@@ -16,7 +16,11 @@
 //   START (tap)     texture filtering    SELECT (tap)    full / compact overlay
 //   START + SELECT  exit
 // Task 14c (walk mode): SQUARE spawns 4 infected ahead, R removes them all.
+// Task 14d: SELECT + R measures where the GPU time goes (about 2 s of flicker; see gpu_breakdown).
+// The CPU/bus/GPU clocks are read (not set): the user raises them with their own tool, and the
+// log and overlay show the speeds in use.
 #include <psp2/ctrl.h>
+#include <psp2/power.h>
 #include <psp2/io/dirent.h>
 #include <psp2/kernel/processmgr.h>
 #include <math.h>
@@ -55,7 +59,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.19.3 (task 17 player, health and damage)";
+constexpr const char* kVersion = "0.22.0 (task 14d clock readout)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -168,6 +172,67 @@ bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr, render:
     return true;
 }
 
+
+// Task 14d: clock speeds in use (MHz). Read only: the user sets them with their own tool
+// (the defaults for applications are CPU 333, bus 222, GPU 111, GPU crossbar 111).
+struct Clocks {
+    int cpu, bus, gpu, xbar;
+    static Clocks now() {
+        return {scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(),
+                scePowerGetGpuXbarClockFrequency()};
+    }
+};
+
+// Task 14d: where the GPU time goes. For kRounds rounds, each frame draws one of kConfigs
+// variants of the same view (some draws left out), drains the GPU before it and waits for it
+// after it. The differences from the full frame are what each part costs. On a tile-based GPU
+// they are not strictly additive: leaving out an occluder can reveal what it hid. [Ours]
+// diagnostic; the frames it leaves things out of are visible as flicker.
+struct GpuBreakdown {
+    enum { kFull, kNoInfected, kNoProps, kNoAlphaTest, kNoTranslucent, kNoWorld, kNothing, kScissor, kConfigs };
+    static constexpr int kRounds = 12;
+    static constexpr const char* kName[kConfigs] = {"full", "no infected", "no props", "no alpha-tested", "no translucent",
+                                                    "no world", "nothing (clear + overlay)", "full, 8x8 pixels shaded"};
+    static constexpr uint32_t kWorldSkip[kConfigs] = {0, 0, render::SKIP_PROPS, render::SKIP_ALPHATEST, render::SKIP_TRANSLUCENT,
+                                                      render::SKIP_WORLD, render::SKIP_WORLD, 0};
+    static constexpr bool kDrawInfected[kConfigs] = {true, false, true, true, true, true, false, true};
+
+    int frame = -1;  // -1 = idle
+    float ms[kConfigs][kRounds];
+
+    bool active() const { return frame >= 0; }
+    void start() { frame = 0; }
+    int config() const { return frame % kConfigs; }
+    // Records this frame's GPU time; true when the run is complete.
+    bool add(float g) {
+        ms[frame % kConfigs][frame / kConfigs] = g;
+        if (++frame < kConfigs * kRounds) return false;
+        frame = -1;
+        return true;
+    }
+    static float median(const float* v) {
+        float t[kRounds];
+        memcpy(t, v, sizeof t);
+        for (int i = 1; i < kRounds; ++i)
+            for (int j = i; j > 0 && t[j - 1] > t[j]; --j) { const float x = t[j]; t[j] = t[j - 1]; t[j - 1] = x; }
+        return 0.5f * (t[kRounds / 2 - 1] + t[kRounds / 2]);
+    }
+    void report(float x, float y, float z, float yaw, float pitch, unsigned world_tris, int infected_in_view, unsigned infected_tris) const {
+        float m[kConfigs];
+        for (int c = 0; c < kConfigs; ++c) m[c] = median(ms[c]);
+        LOGI("gpu breakdown at (%.0f %.0f %.0f) yaw %.0f pitch %.0f: %u world tris, %d infected in view (%u tris); medians of %d:", x, y, z,
+             yaw, pitch, world_tris, infected_in_view, infected_tris, kRounds);
+        for (int c = 0; c < kConfigs; ++c) {
+            float lo = ms[c][0], hi = ms[c][0];
+            for (int r = 1; r < kRounds; ++r) { lo = ms[c][r] < lo ? ms[c][r] : lo; hi = ms[c][r] > hi ? ms[c][r] : hi; }
+            LOGI("gpu breakdown:   %-26s %6.2f ms (%.2f-%.2f)", kName[c], m[c], lo, hi);
+        }
+        LOGI("gpu breakdown: infected %.2f, props %.2f, alpha-tested %.2f, translucent %.2f, whole world %.2f, sky+clear+overlay %.2f, "
+             "geometry only (8x8) %.2f ms",
+             m[kFull] - m[kNoInfected], m[kFull] - m[kNoProps], m[kFull] - m[kNoAlphaTest], m[kFull] - m[kNoTranslucent],
+             m[kFull] - m[kNoWorld], m[kNoWorld] - (m[kFull] - m[kNoInfected]), m[kScissor]);
+    }
+};
 }  // namespace
 
 int main() {
@@ -179,12 +244,18 @@ int main() {
     // vglInit*() returns GL_TRUE only when the resolution fell back (it does not report
     // success). Plain vglInit() would also enable 4x MSAA; start without MSAA.
     const uint64_t t_init = plat::now_us();
+    // GXM's parameter buffer stays at vitaGL's default (16 MB): 32 MB was measured in task 14d
+    // (0.20.3) and changed nothing on 300k-triangle frames while costing 16 MB of VRAM.
     if (vglInitExtended(0x800000, kScreenW, kScreenH, 0x1000000, SCE_GXM_MULTISAMPLE_NONE))
         LOGI("vitaGL: display resolution fell back below %dx%d", kScreenW, kScreenH);
     vglWaitVblankStart(GL_TRUE);
     LOGI("vitaGL ready in %.0f ms: free VRAM %u KB, RAM %u KB", (plat::now_us() - t_init) / 1000.0,
          static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
     plat::input_init();
+    {
+        const Clocks c = Clocks::now();
+        LOGI("clocks at start: cpu %d bus %d gpu %d xbar %d MHz", c.cpu, c.bus, c.gpu, c.xbar);
+    }
 
     render::WorldRenderer world;
     render::TextureCache textures;
@@ -311,24 +382,37 @@ int main() {
         bench_apply();
     }
     float world_ms = 0, overlay_ms = 0;
+    // GPU time, sampled (task 14d): every kGpuSampleEvery frames the GPU is drained before the
+    // frame and waited for after it is submitted, so the wait is that frame's GPU work. A
+    // sampled frame loses the CPU/GPU overlap and may miss one vsync. [Ours] diagnostic.
+    constexpr uint64_t kGpuSampleEvery = 30;
+    float gpu_sum = 0, gpu_max = 0;
+    int gpu_n = 0;
+    GpuBreakdown gb;
 
     for (;;) {
+        const int gb_cfg = gb.active() ? gb.config() : -1;  // breakdown configuration this frame
+        const bool gpu_sample = gb_cfg >= 0 || frames % kGpuSampleEvery == 0;
+        if (gpu_sample) glFinish();  // nothing of the previous frame still on the GPU
         const uint64_t t = plat::now_us();
         const float dt_ms = stats.tick(t);
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
+            const Clocks clk = Clocks::now();
             LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks, %u draws, %u tris, "
-                 "%u binds, %u prog | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f draw %.2f, "
+                 "%u binds, %u prog | gpu %.2f ms avg, %.2f max (%d samples) | clocks %d/%d/%d/%d | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f (%d in view, %d threads) draw %.2f, "
                  "events %u footsteps %u | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
-                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, chars.stats().agents, chars.calm(), chars.stats().by_state[1],
+                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, gpu_n ? gpu_sum / gpu_n : 0.f, gpu_max, gpu_n, clk.cpu, clk.bus, clk.gpu, clk.xbar, chars.stats().agents, chars.calm(), chars.stats().by_state[1],
                  chars.chasing(), chars.stats().by_state[7], chars.stats().by_state[8], cs.triangles, chars.stats().behaviour_ms,
-                 chars.stats().pose_ms, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
+                 chars.stats().pose_ms, chars.stats().posed, chars.stats().pose_threads, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
                  cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
                  world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
             // The background log writer's slowest calls since the last perf line.
             const plat::LogStats ls = plat::log_stats();
             plat::log_reset_max();
+            gpu_sum = gpu_max = 0;
+            gpu_n = 0;
             LOGI("log io: printf max %.1f ms, write max %.1f ms, %u bytes, %u dropped", ls.printf_max_ms, ls.write_max_ms, ls.bytes,
                  ls.dropped);
         }
@@ -388,7 +472,11 @@ int main() {
             const int made = chars.spawn_group(collision, player.pos, cam.yaw_deg, 4);
             LOGI("infected: spawned %d, %d total", made, chars.count());
         }
-        if (walk && (in.pressed & SCE_CTRL_RTRIGGER)) {
+        if ((in.pressed & SCE_CTRL_RTRIGGER) && (in.held & SCE_CTRL_SELECT) && !gb.active()) {
+            select_chord = true;
+            gb.start();
+            LOGI("gpu breakdown: started (%d frames)", GpuBreakdown::kConfigs * GpuBreakdown::kRounds);
+        } else if (walk && (in.pressed & SCE_CTRL_RTRIGGER) && !(in.held & SCE_CTRL_SELECT)) {
             chars.clear();
             LOGI("infected: cleared");
         }
@@ -478,12 +566,17 @@ int main() {
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         const rmath::Mat4 proj = projection();
         const rmath::Mat4 vp = rmath::mul(proj, rcam::view_matrix(cam));
-        if (shade == render::ShadeMode::Textured && sky.has_sky()) {
+        if (gb_cfg == GpuBreakdown::kScissor) {  // only an 8x8 corner is shaded: geometry cost
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, 8, 8);
+        }
+        if (shade == render::ShadeMode::Textured && sky.has_sky() && gb_cfg != GpuBreakdown::kNothing) {
             rcam::Camera at_origin = cam;
             at_origin.pos = {0, 0, 0};
             sky.draw(rmath::mul(proj, rcam::view_matrix(at_origin)));
         }
         const float eye[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
+        world.tweaks().skip = gb_cfg >= 0 ? GpuBreakdown::kWorldSkip[gb_cfg] : 0;
         const uint64_t tw = plat::now_us();
         world.draw(vp, eye, shade, textures, &ds);
         world_ms = (plat::now_us() - tw) / 1000.f;
@@ -492,12 +585,12 @@ int main() {
         cs = render::CharacterDrawStats();
         if (chars.active() && map.ok) {
             chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, player::eye_height(pl),
-                             pl.life != player::Life::Alive);
+                             pl.life != player::Life::Alive, &vp);
             const uint64_t tch = plat::now_us();
             const vmapfmt::Fog& wf = world.fog();
             float fogp[3];
             rmath::fog_params(wf.enabled && world.tweaks().fog && shade == render::ShadeMode::Textured, wf.start, wf.end, wf.max_density, fogp);
-            chars.draw(vp, fogp, wf.color, &cs);
+            if (gb_cfg < 0 || GpuBreakdown::kDrawInfected[gb_cfg]) chars.draw(vp, fogp, wf.color, &cs);
             chars_ms = (plat::now_us() - tch) / 1000.f;
         }
 
@@ -510,8 +603,11 @@ int main() {
                 render::debug_rect(0, 0, kScreenW, kScreenH, rgba(255, 0, 0, static_cast<uint8_t>(player::flash_alpha(pl) * 255.f)));
             const float s = 2, lh = 7 * s;
             float y = 8;
-            render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS", stats.fps(),
-                                stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles);
+            static Clocks overlay_clk = Clocks::now();  // CPU / GPU, refreshed twice a second
+            if (frames % 30 == 0) overlay_clk = Clocks::now();
+            render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS  %d/%d MHZ", stats.fps(),
+                                stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles, overlay_clk.cpu,
+                                overlay_clk.gpu);
             y += lh;
             const float hs = sqrtf(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
             render::debug_textf(8, y, s, map.ok ? rgba(220, 220, 220) : rgba(255, 120, 100), "%s  [%s%s %s]  %s%s%s %3.0f U/S", map.status,
@@ -534,9 +630,9 @@ int main() {
             {
                 const demo::CrowdStats& st = chars.stats();
                 render::debug_textf(8, y, s, rgba(255, 200, 160),
-                                    "INFECTED %d (CALM %d WANDER %d CHASE %d ATTACK %d LOST %d)  AI %.2f POSE %.2f DRAW %.2f MS  NAV %u",
+                                    "INFECTED %d (CALM %d WANDER %d CHASE %d ATTACK %d LOST %d)  AI %.2f POSE %.2f (%d IN VIEW) DRAW %.2f MS  NAV %u",
                                     st.agents, chars.calm(), st.by_state[1], chars.chasing(), st.by_state[7], st.by_state[8], st.behaviour_ms,
-                                    st.pose_ms, chars_ms, map.nav.area_count());
+                                    st.pose_ms, st.posed, chars_ms, map.nav.area_count());
                 y += lh;
             }
             // Health, large at the bottom left until the HUD (task 20), so it reads while hits
@@ -573,13 +669,30 @@ int main() {
                 y += lh;
                 render::debug_text(8, kScreenH - 3 * lh - 4, s, rgba(255, 220, 120),
                                    "LSTICK MOVE  RSTICK LOOK  X JUMP  TRIANGLE WALK/FLY  O RESPAWN  FLY: R/L UP/DOWN  SQUARE FAST\n"
-                                   "WALK: SQUARE SPAWN 4 INFECTED  R REMOVE ALL  L TEST HIT  SELECT+L CLIPS\n"
+                                   "WALK: SQUARE SPAWN 4 INFECTED  R REMOVE ALL  L TEST HIT  SELECT+L CLIPS  SELECT+R GPU BREAKDOWN\n"
                                    "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
             }
             render::debug_end();
         }
         overlay_ms = (plat::now_us() - to) / 1000.f;
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
+        if (gpu_sample) {
+            // vitaGL hands the scene to the GPU here; its end is when the GPU is done.
+            const uint64_t tg = plat::now_us();
+            glFinish();
+            const float g = (plat::now_us() - tg) / 1000.f;
+            if (gb_cfg >= 0) {
+                glDisable(GL_SCISSOR_TEST);
+                world.tweaks().skip = 0;
+                if (gb.add(g)) {
+                    gb.report(cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg, ds.triangles, chars.stats().posed, cs.triangles);
+                }
+            } else {
+                gpu_sum += g;
+                if (g > gpu_max) gpu_max = g;
+                ++gpu_n;
+            }
+        }
 
         vglSwapBuffers(GL_FALSE);
         ++frames;

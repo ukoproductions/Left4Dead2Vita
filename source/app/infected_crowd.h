@@ -8,6 +8,7 @@
 #include "../game/collision.h"
 #include "../game/infected.h"
 #include "../render/character_renderer.h"
+#include "../platform/jobs.h"
 #include "../render/mat4.h"
 
 namespace demo {
@@ -18,6 +19,8 @@ struct CrowdStats {
     int agents = 0, by_state[static_cast<int>(infected::State::kCount)] = {};
     uint32_t events = 0, footsteps = 0;  // fired since spawn, all agents
     float behaviour_ms = 0, pose_ms = 0; // last update
+    int posed = 0;                       // agents in view, posed and drawn
+    int pose_threads = 1;
 };
 
 class InfectedCrowd {
@@ -28,9 +31,10 @@ public:
     // models; returns how many found room.
     int spawn_group(const coll::World& world, const float feet[3], float yaw_deg, int n);
     void clear();
-    // Behaviour, animation and skinning matrices for every agent. `nav` may be null.
+    // Behaviour and animation for every agent, then skinning matrices for those in view of
+    // `vp` (all when null), posed across the CPU cores. `nav` may be null.
     void update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3], float player_eye_height,
-                bool player_down = false);
+                bool player_down = false, const rmath::Mat4* vp = nullptr);
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats);
     const CrowdStats& stats() const { return stats_; }
     int count() const { return agent_count_; }
@@ -41,6 +45,7 @@ public:
 private:
     int lib_index(const char* name);
     void remove(int i);
+    static void pose_job(void* self, int index, int worker);
 
     const char* data_dir_ = nullptr;
     render::CharacterRenderer renderer_;
@@ -52,6 +57,11 @@ private:
     infected::Tuning tuning_;
     infected::Agent agents_[kMaxAgents];
     float skin_[kMaxAgents][render::kMaxSkinBones * 12] = {};
+    bool visible_[kMaxAgents] = {};
+    int posing_[kMaxAgents] = {};          // this frame's visible agents
+    plat::Jobs jobs_;
+    anim::PoseScratch scratch_[plat::Jobs::kMaxWorkers];
+    anim::Pose pose_[plat::Jobs::kMaxWorkers];
     int agent_count_ = 0;
     int next_model_ = 0;
     uint32_t seed_ = 0x2545f491u;

@@ -2,6 +2,9 @@
 // infected behaviour (game/infected) on synthetic collision worlds. Real-data cases are
 // skipped without the install.
 #include <algorithm>
+#include <atomic>
+#include <thread>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -674,6 +677,94 @@ TEST(commons_punch_low_at_a_downed_survivor) {
     ctx.player_down = false;
     for (int i = 0; i < 30; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
     CHECK(std::strcmp(a.activity, "ACT_TERROR_ATTACK_CONTINUOUSLY") == 0);
+}
+
+// Task 14d: what posing 32 chasing commons costs per frame (host timing; the ratios between
+// the parts guide the Vita work, the absolute numbers do not carry over).
+TEST(posing_cost_of_32_chasing_commons) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    constexpr int kN = 32;
+    static infected::Agent agents[kN];
+    const float player[3] = {-200, 0, 0};
+    for (int i = 0; i < kN; ++i) {
+        const float start[3] = {-300.f + 20.f * (i % 8), -150.f + 60.f * (i / 8), 0};
+        agents[i] = infected::Agent();
+        CHECK(infected::spawn(&agents[i], &c.rig, start, 0.f, 100 + i, t));
+    }
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    const float dt = 1.f / 30.f;
+    // Moving survivor (as on the Vita, chasing a player who runs): they chase rather than punch.
+    float vel[3] = {0, 200, 0}, pl[3] = {player[0], player[1], player[2]};
+    ctx.player = pl;
+    ctx.player_vel = vel;
+    for (int f = 0; f < 150; ++f) {
+        pl[1] = 200.f * std::sin(f * dt);
+        for (auto& a : agents) infected::update(&a, dt, ctx, t);
+    }
+    int chasing = 0;
+    for (auto& a : agents) chasing += a.state == infected::State::Chase || a.state == infected::State::Attack;
+    static anim::Pose pose;
+    static float skin[kN][anim::kMaxBones * 12];
+    float m[12];
+    double pose_s = 0, skin_s = 0;
+    anim::default_scratch().counters = anim::PoseCounters();
+    constexpr int kFrames = 200;
+    for (int f = 0; f < kFrames; ++f) {
+        for (auto& a : agents) a.anim.advance(dt, nullptr);
+        for (int i = 0; i < kN; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            agents[i].anim.pose(&pose);
+            const auto t1 = std::chrono::steady_clock::now();
+            agents[i].model_matrix(m);
+            anim::skin_matrices(c.body, pose, m, skin[i]);
+            const auto t2 = std::chrono::steady_clock::now();
+            pose_s += std::chrono::duration<double>(t1 - t0).count();
+            skin_s += std::chrono::duration<double>(t2 - t1).count();
+        }
+    }
+    std::printf("    %d of %d chasing or attacking; per frame for all: pose %.3f ms, skin %.3f ms (%u body bones, %u library bones)\n", chasing, kN,
+                pose_s * 1000.0 / kFrames, skin_s * 1000.0 / kFrames, c.body.header->bones.count, c.lib.bone_count());
+    const anim::PoseCounters& pc = anim::default_scratch().counters;
+    const double per = 1.0 / (kFrames * kN);
+    std::printf("    per agent per frame: %.1f sequences, %.1f frame decodes, bones: %.1f copied, %.1f slerped, %.1f additive\n",
+                pc.sequences * per, pc.frames_decoded * per, pc.bone_copies * per, pc.bone_slerps * per, pc.bone_deltas * per);
+    CHECK(chasing > kN / 2);
+
+    // Task 14d: posing on several threads, each with its own scratch, gives exactly what posing
+    // them one after another does (the Vita poses infected on three cores).
+    static float serial[kN][anim::kMaxBones * 12], parallel[kN][anim::kMaxBones * 12];
+    for (int i = 0; i < kN; ++i) {
+        agents[i].anim.pose(&pose);
+        agents[i].model_matrix(m);
+        anim::skin_matrices(c.body, pose, m, serial[i]);
+    }
+    static anim::PoseScratch scratch[3];
+    static anim::Pose tpose[3];
+    std::atomic<int> next{0};
+    auto worker = [&](int w) {
+        for (int i; (i = next.fetch_add(1)) < kN;) {
+            float mm[12];
+            agents[i].anim.pose(&tpose[w], &scratch[w]);
+            agents[i].model_matrix(mm);
+            anim::skin_matrices(c.body, tpose[w], mm, parallel[i], &scratch[w]);
+        }
+    };
+    std::thread t1(worker, 1), t2(worker, 2);
+    worker(0);
+    t1.join();
+    t2.join();
+    const size_t bytes = c.body.header->bones.count * 12 * sizeof(float);
+    int same = 0;
+    for (int i = 0; i < kN; ++i) same += std::memcmp(serial[i], parallel[i], bytes) == 0;
+    std::printf("    three threads: %d of %d skins identical to the serial ones\n", same, kN);
+    CHECK_EQ(same, kN);
 }
 
 TEST(hunter_claws_with_its_gesture_over_the_idle) {

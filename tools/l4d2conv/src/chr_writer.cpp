@@ -1,5 +1,7 @@
 #include "chr_writer.h"
 
+#include "vertex_cache.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -125,7 +127,10 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
         h.bounds_max[k] = hi[k];
     }
 
-    // Meshes: one draw per (model mesh); consecutive meshes keep their own material entry.
+    // Meshes: one draw per model mesh, its triangles in vertex-cache order (task 14d:
+    // source/shared/vertex_cache.h; same triangles and winding, about 2.5 ms less GPU time for
+    // 30 infected on hardware). Splitting meshes by bone count was measured too and saved
+    // nothing, so every mesh is drawn with the three-bone program (`bones` = 3).
     std::vector<uint16_t> idx;
     std::vector<VchrMesh> meshes;
     size_t tris = 0;
@@ -134,12 +139,16 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
         if (me.tris.empty()) continue;
         const int mat = in.mesh_material[i];
         if (mat < 0 || static_cast<size_t>(mat) >= in.materials.size()) return fail("mesh material out of range");
+        const std::vector<uint16_t> g(me.tris.begin(), me.tris.end());
         VchrMesh o{};
         o.index_start = static_cast<uint32_t>(idx.size());
-        for (uint32_t t : me.tris) idx.push_back(static_cast<uint16_t>(t));
-        o.index_count = static_cast<uint32_t>(me.tris.size());
+        o.index_count = static_cast<uint32_t>(g.size());
         o.material = static_cast<uint32_t>(mat);
-        tris += me.tris.size() / 3;
+        o.bones = kMaxWeights;
+        idx.resize(idx.size() + g.size());
+        if (!vcache::optimize(g.data(), o.index_count, static_cast<uint32_t>(verts.size()), idx.data() + o.index_start))
+            return fail("out of memory reordering triangles");
+        tris += g.size() / 3;
         meshes.push_back(o);
     }
     std::vector<VchrMaterial> mats;

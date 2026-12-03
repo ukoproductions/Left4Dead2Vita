@@ -22,7 +22,7 @@ namespace {
 // the amount rides in vColor.a and the fragment adds uFogColor * amount.
 #define CR_STR2(x) #x
 #define CR_STR(x) CR_STR2(x)
-const char* kVs =
+const char* kVsHead =
     "void main(\n"
     "    float3 aPosition,\n    float3 aNormal,\n    float2 aTexCoord,\n    float4 aBones,\n    float4 aWeights,\n"
     "    uniform float4x4 uVP,\n    uniform float4 uBones[" CR_STR(240) "],\n    uniform float3 uLight,\n    uniform float3 uFog,\n"
@@ -31,7 +31,8 @@ const char* kVs =
     "    int i0 = int(aBones.x) * 3, i1 = int(aBones.y) * 3, i2 = int(aBones.z) * 3;\n"
     "    float4 r0 = uBones[i0] * aWeights.x + uBones[i1] * aWeights.y + uBones[i2] * aWeights.z;\n"
     "    float4 r1 = uBones[i0 + 1] * aWeights.x + uBones[i1 + 1] * aWeights.y + uBones[i2 + 1] * aWeights.z;\n"
-    "    float4 r2 = uBones[i0 + 2] * aWeights.x + uBones[i1 + 2] * aWeights.y + uBones[i2 + 2] * aWeights.z;\n"
+    "    float4 r2 = uBones[i0 + 2] * aWeights.x + uBones[i1 + 2] * aWeights.y + uBones[i2 + 2] * aWeights.z;\n";
+const char* kVsTail =  // appended to kVsHead
     "    float4 p = float4(aPosition, 1.0);\n"
     "    float3 wp = float3(dot(r0, p), dot(r1, p), dot(r2, p));\n"
     "    float3 n = normalize(float3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal)));\n"
@@ -183,67 +184,75 @@ int AnimLibrary::find_sequence(const char* label) const {
     return -1;
 }
 
-bool CharacterRenderer::init() {
-    const uint64_t t0 = plat::now_us();
-    GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kVs, "character vertex");
+bool CharacterRenderer::link(Program& p) {
+    static char src[3072];
+    snprintf(src, sizeof src, "%s%s", kVsHead, kVsTail);
+    GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, src, "character vertex");
     GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kFs, "character fragment");
     if (!vs || !fs) return false;
-    prog_ = glCreateProgram();
-    glAttachShader(prog_, vs);
-    glAttachShader(prog_, fs);
-    glBindAttribLocation(prog_, 0, "aPosition");
-    glBindAttribLocation(prog_, 1, "aNormal");
-    glBindAttribLocation(prog_, 2, "aTexCoord");
-    glBindAttribLocation(prog_, 3, "aBones");
-    glBindAttribLocation(prog_, 4, "aWeights");
-    glLinkProgram(prog_);
+    p.id = glCreateProgram();
+    glAttachShader(p.id, vs);
+    glAttachShader(p.id, fs);
+    glBindAttribLocation(p.id, 0, "aPosition");
+    glBindAttribLocation(p.id, 1, "aNormal");
+    glBindAttribLocation(p.id, 2, "aTexCoord");
+    glBindAttribLocation(p.id, 3, "aBones");
+    glBindAttribLocation(p.id, 4, "aWeights");
+    glLinkProgram(p.id);
     GLint ok = 0;
-    glGetProgramiv(prog_, GL_LINK_STATUS, &ok);
+    glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
     if (!ok) {
         LOGI("character program link failed");
-        glDeleteProgram(prog_);
-        prog_ = 0;
+        glDeleteProgram(p.id);
+        p.id = 0;
         return false;
     }
-    u_vp_ = glGetUniformLocation(prog_, "uVP");
-    u_bones_ = glGetUniformLocation(prog_, "uBones");
-    u_light_ = glGetUniformLocation(prog_, "uLight");
-    u_fog_ = glGetUniformLocation(prog_, "uFog");
-    u_fog_color_ = glGetUniformLocation(prog_, "uFogColor");
-    u_tex_ = glGetUniformLocation(prog_, "uTex");
+    p.vp = glGetUniformLocation(p.id, "uVP");
+    p.bones = glGetUniformLocation(p.id, "uBones");
+    p.light = glGetUniformLocation(p.id, "uLight");
+    p.fog = glGetUniformLocation(p.id, "uFog");
+    p.fog_color = glGetUniformLocation(p.id, "uFogColor");
+    p.tex = glGetUniformLocation(p.id, "uTex");
+    return p.bones != -1;
+}
+
+bool CharacterRenderer::init() {
+    const uint64_t t0 = plat::now_us();
+    if (!link(prog_)) return false;
     const uint8_t px[4] = {255, 255, 255, 255};
     glGenTextures(1, &white_);
     glBindTexture(GL_TEXTURE_2D, white_);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    LOGI("character program ready in %.0f ms (uVP %d, uBones %d, uLight %d, uFog %d, uFogColor %d, uTex %d)",
-         (plat::now_us() - t0) / 1000.0, u_vp_, u_bones_, u_light_, u_fog_, u_fog_color_, u_tex_);
-    return u_bones_ != -1;
+    LOGI("character program ready in %.0f ms", (plat::now_us() - t0) / 1000.0);
+    return true;
 }
 
 void CharacterRenderer::begin(const rmath::Mat4& vp, const float fog[3], const float fog_color[3]) {
-    glUseProgram(prog_);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
     glFrontFace(GL_CCW);
-    glUniformMatrix4fv(u_vp_, 1, GL_FALSE, vp.m);
     const rmath::Vec3 light = rmath::normalize({0.35f, 0.55f, 0.75f});  // as WorldRenderer
-    glUniform3f(u_light_, light.x, light.y, light.z);
-    glUniform3f(u_fog_, fog[0], fog[1], fog[2]);
-    glUniform3f(u_fog_color_, fog_color[0], fog_color[1], fog_color[2]);
-    glUniform1i(u_tex_, 0);
+    const Program& p = prog_;
+    glUseProgram(p.id);
+    glUniformMatrix4fv(p.vp, 1, GL_FALSE, vp.m);
+    glUniform3f(p.light, light.x, light.y, light.z);
+    glUniform3f(p.fog, fog[0], fog[1], fog[2]);
+    glUniform3f(p.fog_color, fog_color[0], fog_color[1], fog_color[2]);
+    glUniform1i(p.tex, 0);
+    cur_ = &prog_;
     glActiveTexture(GL_TEXTURE0);
     for (int i = 0; i < 5; ++i) glEnableVertexAttribArray(static_cast<GLuint>(i));
 }
 
 void CharacterRenderer::draw(const CharacterModel& m, const float* skin, uint32_t variant, CharacterDrawStats* stats) {
-    if (!m.ok || !prog_) return;
+    if (!m.ok || !cur_) return;
     const vchrfmt::VchrHeader& h = *m.view.header;
     if (variant >= h.variant_count) variant = 0;
-    glUniform4fv(u_bones_, static_cast<GLsizei>(h.bones.count * 3), skin);
     glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glUniform4fv(cur_->bones, static_cast<GLsizei>(h.bones.count * 3), skin);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
     const GLsizei stride = sizeof(vchrfmt::VchrVertex);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, pos)));
@@ -277,6 +286,7 @@ void CharacterRenderer::end() {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, 0);
     glUseProgram(0);
+    cur_ = nullptr;
 }
 
 }  // namespace render

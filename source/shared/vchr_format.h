@@ -73,7 +73,10 @@ struct VchrMesh {
     uint32_t index_start;      // into indices
     uint32_t index_count;
     uint32_t material;         // into materials
-    uint32_t reserved;
+    // Most bone weights any of its vertices uses (1..3; 0 = up to 3, files from before task
+    // 14d): every vertex's weights past this slot are 0. The converter writes 3; a split by
+    // bone count with smaller programs was measured in task 14d and saved nothing.
+    uint32_t bones;
 };
 
 // Material textures are "textures/<texture>_v<k>.vtex" for variant k in [0, variant_count)

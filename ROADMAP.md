@@ -31,7 +31,7 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
   - [x] 14c. Animation runtime: playback, cross-fades, activities, root motion, events, spawn/despawn
   - [x] 14e. Clean-room infected AI (docs/SPEC_infected_behaviour.md): wander, notice, chase on the game's .nav meshes, attack animations, no damage; tuning from server.dll facts (verified on PS Vita 1000)
   - [x] 15a. Infected climbing: ledges and boxes up to 168 units with the models' CLIMB clips, so infected reach a player who jumps up on something; obstacle sidestep and progress watchdog (host-verified; on the Vita as 0.17.1, not yet checked)
-  - [ ] 14d. Posing performance and spawner benchmark on PS Vita 1000 at 333 MHz, with report (32 infected currently drop to 37-41 fps)
+  - [x] 14d. Posing and GPU performance on PS Vita 1000: posing on three cores, off-screen infected skipped, infected in vertex-cache order, GPU breakdown (SELECT+R); 32 infected at 60 fps on c1m1 and the c2m1 highway with the user's clocks (500/222/222/166); at default clocks 42-58 fps. Report in CHANGELOG 0.20.0-0.22.0
   - [ ] 15b. Every common and uncommon infected model, mixed per nav place by the game's scripts/population.txt
   - [ ] 15c+. Special infected, one per task, with their abilities acting on the player (pulled, pinned, ridden, knocked back, vomit, acid) but no health or death: smoker, boomer/boomette, jockey, charger, spitter, hunter pounce, tank, witch / witch bride
 - [ ] Later: overlays/decals (requested 2026-12-02, deferred behind task 14), larger regions

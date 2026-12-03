@@ -385,6 +385,7 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                 case Pass::AlphaTest: if (!is_alpha) continue; break;
                 case Pass::Translucent: if (!is_trans) continue; break;
             }
+            if ((tweaks_.skip & SKIP_PROPS) && dr.lightmap == vmapfmt::kVertexColor) continue;
             if (!pointers_set) {
                 // Chunk-relative 16-bit indices into the chunk's own VBO.
                 glBindBuffer(GL_ARRAY_BUFFER, ch.vbo);
@@ -453,7 +454,7 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
 void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* st) {
     DrawStats s;
     s.chunks_total = chunk_count_;
-    if (!vbo_) { if (st) *st = s; return; }
+    if (!vbo_ || (tweaks_.skip & SKIP_WORLD)) { if (st) *st = s; return; }
     const rmath::Frustum fr = rmath::frustum_from(vp);
 
     // Visible chunks, optionally sorted front to back by the distance from the eye to the
@@ -522,8 +523,8 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
 
     // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
     draw_pass(Pass::Opaque, mode, tex, s);
-    draw_pass(Pass::AlphaTest, mode, tex, s);
-    if (any_translucent_) {
+    if (!(tweaks_.skip & SKIP_ALPHATEST)) draw_pass(Pass::AlphaTest, mode, tex, s);
+    if (any_translucent_ && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);

@@ -218,18 +218,18 @@ void Animator::advance(float dt, EventSink* sink) {
     }
 }
 
-void Animator::pose(Pose* out) const {
+void Animator::pose(Pose* out, PoseScratch* scratch) const {
     if (!rig_) return;
     const vchrfmt::VchrView& body = *rig_->body;
     const uint32_t nb = body.header->bones.count;
     bind_pose(body, out);
     if (prev_.ref.valid())
-        accumulate(*rig_->lib[prev_.ref.lib], prev_.ref.seq, prev_.cycle, 1.f, params_[prev_.ref.lib], rig_->map[prev_.ref.lib], nb, out);
+        accumulate(*rig_->lib[prev_.ref.lib], prev_.ref.seq, prev_.cycle, 1.f, params_[prev_.ref.lib], rig_->map[prev_.ref.lib], nb, out, scratch);
     if (cur_.ref.valid())
         accumulate(*rig_->lib[cur_.ref.lib], cur_.ref.seq, cur_.cycle, prev_.ref.valid() ? fade() : 1.f, params_[cur_.ref.lib],
-                   rig_->map[cur_.ref.lib], nb, out);
+                   rig_->map[cur_.ref.lib], nb, out, scratch);
     if (gest_.ref.valid())
-        accumulate(*rig_->lib[gest_.ref.lib], gest_.ref.seq, gest_.cycle, 1.f, params_[gest_.ref.lib], rig_->map[gest_.ref.lib], nb, out);
+        accumulate(*rig_->lib[gest_.ref.lib], gest_.ref.seq, gest_.cycle, 1.f, params_[gest_.ref.lib], rig_->map[gest_.ref.lib], nb, out, scratch);
 }
 
 float Animator::ground_speed() const { return rig_ && cur_.ref.valid() ? anim::ground_speed(*rig_, cur_.ref, params_[cur_.ref.lib]) : 0.f; }

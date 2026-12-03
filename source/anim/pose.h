@@ -15,6 +15,8 @@ namespace anim {
 
 constexpr uint32_t kMaxBones = 128;  // body or library skeleton
 
+struct PoseScratch;  // per-thread working memory (below)
+
 // map[body_bone] = library bone or -1. Returns the number of bound bones.
 uint32_t bind(const vchrfmt::VchrView& body, const vchrfmt::VanmView& lib, int16_t* map);
 
@@ -60,11 +62,33 @@ void grid_cells(const vchrfmt::VanmView& lib, int seq, const float* params, uint
 // Blends sequence `seq` at `cycle` with `weight` (0..1) into `pose`, including its layers.
 // Start each frame from bind_pose(). Bones the library does not animate are left alone.
 void accumulate(const vchrfmt::VanmView& lib, int seq, float cycle, float weight, const float* params, const int16_t* map,
-                uint32_t body_bones, Pose* pose);
+                uint32_t body_bones, Pose* pose, PoseScratch* scratch = nullptr);
 
 // World-space skinning matrices: model (3x4: the character's placement) * forward
 // kinematics of `pose` * the bone's poseToBone. out: 12 floats per body bone.
-void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out);
+void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out, PoseScratch* scratch = nullptr);
+
+// Work done by the posing functions (task 14d profiling; cheap counters).
+struct PoseCounters {
+    uint32_t frames_decoded = 0;   // frame decodes (each decodes every library bone)
+    uint32_t sequences = 0;        // sequences accumulated, layers included
+    uint32_t bone_copies = 0, bone_slerps = 0, bone_deltas = 0;
+};
+
+// Working memory for posing. One per thread that poses (task 14d: infected are posed on
+// several cores); functions given none use a shared default, for single-threaded callers.
+constexpr int kMaxLayerDepth = 4;  // layers of layers
+struct PoseScratch {
+    struct LibPose {
+        float rot[kMaxBones * 4];
+        float pos[kMaxBones * 3];
+    };
+    LibPose cell[kMaxLayerDepth][3];   // one sequence's grid cells, per layer depth
+    LibPose next;                      // the following frame, for interpolation
+    float world[kMaxBones * 12];       // skin_matrices' forward kinematics
+    PoseCounters counters;
+};
+PoseScratch& default_scratch();
 
 // Helpers (exposed for tests).
 void quat_to_matrix(const float q[4], const float t[3], float out[12]);

@@ -36,6 +36,14 @@ struct RenderTweaks {
     // the caller also uses far_z() for the projection).
     bool fog = true;
     bool far_clip = true;
+    // Task 14d GPU breakdown: draws to leave out (SKIP_* bits). Diagnostic only; 0 in play.
+    uint32_t skip = 0;
+};
+enum : uint32_t {
+    SKIP_WORLD = 1u << 0,        // the whole map
+    SKIP_PROPS = 1u << 1,        // vertex-lit draws (static props)
+    SKIP_ALPHATEST = 1u << 2,    // the alpha-tested pass
+    SKIP_TRANSLUCENT = 1u << 3,  // the blended pass
 };
 
 class WorldRenderer {
