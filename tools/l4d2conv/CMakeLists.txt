@@ -121,6 +121,14 @@ if(L4D2CONV_TESTS)
   add_test(NAME movement_test COMMAND movement_test)
   set_tests_properties(movement_test PROPERTIES TIMEOUT 300)
 
+  # Task 17: the survivor's health rules and view effects.
+  add_executable(player_test ${TEST_DIR}/player_test.cpp ${L4D2VITA_ROOT}/source/game/player.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
+  target_include_directories(player_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(player_test PRIVATE l4d2conv_core)
+  target_compile_options(player_test PRIVATE -Wall -Wextra)
+  add_test(NAME player_test COMMAND player_test)
+
   add_executable(props_test ${TEST_DIR}/props_test.cpp)
   target_include_directories(props_test PRIVATE ${TEST_DIR})
   target_link_libraries(props_test PRIVATE l4d2conv_core)

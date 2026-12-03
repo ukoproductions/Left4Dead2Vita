@@ -36,6 +36,7 @@
 #include "../platform/timer.h"
 #include "../game/collision.h"
 #include "../game/movement.h"
+#include "../game/player.h"
 #include "../render/camera.h"
 #include "../render/debug_draw.h"
 #include "../render/mat4.h"
@@ -54,7 +55,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.17.1 (task 15a climbing, obstacle avoidance)";
+constexpr const char* kVersion = "0.19.3 (task 17 player, health and damage)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -213,18 +214,20 @@ int main() {
     LoadedMap map;
     rcam::Camera cam;
     coll::World collision;
-    move::Params mp;
-    move::State player;
+    // Task 17: the survivor (movement, health rules, view effects).
+    player::Player pl;
+    const move::State& player = pl.mv;
     bool walk = true;  // walking with collision; TRIANGLE switches to free flight
     // Player-clip brushes are invisible walls the game uses for map bounds and to back props.
     // We draw no props, so by default the viewer ignores them (L toggles them in walk mode).
     bool clips = false;
-    mp.mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
+    pl.mp.mask = vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP;
     // Puts the player on the map's spawn (eye position stored in the .vmap).
     auto respawn = [&]() {
         cam = map.spawn;
-        const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - mp.eye_height};
-        move::spawn(player, feet, collision, mp);
+        const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - pl.mp.eye_height};
+        player::spawn(pl, feet, cam.yaw_deg, collision);
+        pl.pitch = cam.pitch_deg;
         chars.clear();
         LOGI("spawn at (%.0f %.0f %.0f), on ground %d, stuck %d", player.pos[0], player.pos[1], player.pos[2], player.on_ground,
              player.stuck);
@@ -256,6 +259,7 @@ int main() {
     bool overlay_off = false;   // benchmark only
     bool vsync = true;
     plat::InputState in;
+    bool select_chord = false;  // SELECT was used in a chord: its release does not toggle the overlay
     plat::FrameStats stats;
     render::DrawStats ds;
     uint64_t frames = 0;
@@ -322,7 +326,14 @@ int main() {
                  chars.stats().pose_ms, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
                  cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
                  world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
+            // The background log writer's slowest calls since the last perf line.
+            const plat::LogStats ls = plat::log_stats();
+            plat::log_reset_max();
+            LOGI("log io: printf max %.1f ms, write max %.1f ms, %u bytes, %u dropped", ls.printf_max_ms, ls.write_max_ms, ls.bytes,
+                 ls.dropped);
         }
+        // The perf line covers only its last window: report every long frame.
+        if (!benching && dt_ms > 100.f) LOGI("hitch: %.0f ms frame (previous frame cpu %.2f ms)", dt_ms, cpu_ms);
 
         plat::input_update(in);
         if (benching) {
@@ -359,7 +370,10 @@ int main() {
                                                                static_cast<int>(render::TexFilter::Count)));
             LOGI("filter -> %s", render::tex_filter_name(textures.filter()));
         }
-        if ((in.released & SCE_CTRL_SELECT) && !(in.held & SCE_CTRL_START)) full_overlay = !full_overlay;
+        if ((in.released & SCE_CTRL_SELECT) && !(in.held & SCE_CTRL_START)) {
+            if (!select_chord) full_overlay = !full_overlay;
+            select_chord = false;
+        }
         if (in.pressed & SCE_CTRL_DOWN) {  // TEXTURED, TEXTURED without fog, MATERIAL, NORMALS, CHUNKS
             bool& fog = world.tweaks().fog;
             if (shade == render::ShadeMode::Textured && fog) fog = false;
@@ -381,14 +395,37 @@ int main() {
         if (in.pressed & SCE_CTRL_TRIANGLE) {
             walk = !walk;
             if (walk) {  // drop in where the camera is
-                const float feet[3] = {cam.pos.x, cam.pos.y, cam.pos.z - mp.eye_height};
-                move::spawn(player, feet, collision, mp);
+                const float feet[3] = {cam.pos.x, cam.pos.y, cam.pos.z - player::eye_height(pl)};
+                move::spawn(pl.mv, feet, collision, pl.mp);  // keeps health
+                pl.yaw = cam.yaw_deg;
+                pl.pitch = cam.pitch_deg;
             }
             LOGI("mode -> %s", walk ? "walk" : "fly");
         }
-        if (walk && (in.pressed & SCE_CTRL_LTRIGGER)) {
+        // L: a test hit from an infected in front (until infected deal damage, task 19);
+        // SELECT+L toggles player clips.
+        if (walk && (in.pressed & SCE_CTRL_LTRIGGER) && !(in.held & SCE_CTRL_SELECT)) {
+            dmg::Info d;
+            d.amount = 10.f;  // [Ours] debug hit size
+            d.type = dmg::kSlash | dmg::kClub;
+            d.attacker = dmg::Attacker::Infected;
+            d.has_from = true;
+            const float yr = pl.yaw * 3.14159265f / 180.f;
+            d.from[0] = pl.mv.pos[0] + 40.f * cosf(yr);
+            d.from[1] = pl.mv.pos[1] + 40.f * sinf(yr);
+            d.from[2] = pl.mv.pos[2];
+            const player::Life before = pl.life;
+            const player::Result r = player::take_damage(pl, d);
+            if (pl.life == player::Life::Alive)
+                LOGI("test hit: %.0f taken, health %.0f+%.0f, incaps %d", r.taken, pl.health, pl.temp_health, pl.incap_count);
+            else
+                LOGI("test hit: %.0f taken, incapacitated health %.0f, incaps %d", r.taken, pl.incap_health, pl.incap_count);
+            if (pl.life != before) LOGI("player: %s -> %s (hit)", player::life_name(before), player::life_name(pl.life));
+        }
+        if (walk && (in.pressed & SCE_CTRL_LTRIGGER) && (in.held & SCE_CTRL_SELECT)) {
+            select_chord = true;
             clips = !clips;
-            mp.mask = clips ? vmapfmt::MASK_PLAYERSOLID : (vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP);
+            pl.mp.mask = clips ? vmapfmt::MASK_PLAYERSOLID : (vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP);
             LOGI("player clips -> %s", clips ? "on" : "off");
         }
         if (in.pressed & SCE_CTRL_UP) {
@@ -406,25 +443,32 @@ int main() {
         fi.look_x = in.rx;
         fi.look_y = in.ry;
         if (walk) {
-            rcam::fly_update(cam, fi, dt);  // look only (no movement fields set)
-            move::Input mi;
-            mi.forward = -in.ly;
-            mi.right = in.lx;
-            mi.yaw_deg = cam.yaw_deg;
-            mi.jump = (in.pressed & SCE_CTRL_CROSS) != 0;
+            player::Input pin;
+            pin.forward = -in.ly;
+            pin.right = in.lx;
+            pin.look_x = in.rx;
+            pin.look_y = in.ry;
+            pin.jump = (in.pressed & SCE_CTRL_CROSS) != 0;
+            const player::Life before = pl.life;
             const uint64_t tm = plat::now_us();
-            move::update(player, mi, dt, collision, mp);
+            player::update(pl, pin, dt, collision);
             move_ms = (plat::now_us() - tm) / 1000.f;
+            if (pl.life != before) LOGI("player: %s -> %s", player::life_name(before), player::life_name(pl.life));
             if (map.ok && player.pos[2] < map.view.header->bounds_min[2] - 1024.f) {
                 LOGI("fell out of the region at (%.0f %.0f %.0f): respawn", player.pos[0], player.pos[1], player.pos[2]);
                 respawn();
             }
-            cam.pos = {player.pos[0], player.pos[1], player.pos[2] + mp.eye_height};
+            // Camera from the survivor's eye, with the hit kick and the incapacitated roll.
+            cam.pos = {player.pos[0], player.pos[1], player.pos[2] + player::eye_height(pl)};
+            cam.yaw_deg = pl.yaw + pl.punch[1];
+            cam.pitch_deg = pl.pitch + pl.punch[0];
+            cam.roll_deg = player::view_roll(pl);
         } else {
             fi.move_x = in.lx;
             fi.move_y = in.ly;
             fi.rise = ((in.held & SCE_CTRL_RTRIGGER) ? 1.f : 0.f) - ((in.held & SCE_CTRL_LTRIGGER) ? 1.f : 0.f);
             fi.fast = (in.held & SCE_CTRL_SQUARE) != 0;
+            cam.roll_deg = 0;
             rcam::fly_update(cam, fi, dt);
             move_ms = 0;
         }
@@ -447,7 +491,8 @@ int main() {
         // Task 14c: infected (behaviour and posing on the CPU, skinning on the GPU).
         cs = render::CharacterDrawStats();
         if (chars.active() && map.ok) {
-            chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, mp.eye_height);
+            chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, player::eye_height(pl),
+                             pl.life != player::Life::Alive);
             const uint64_t tch = plat::now_us();
             const vmapfmt::Fog& wf = world.fog();
             float fogp[3];
@@ -460,6 +505,9 @@ int main() {
         if (!overlay_off) {
             render::debug_begin(kScreenW, kScreenH);
             using render::rgba;
+            // Damage flash ([Bin] z_damage_screen_fade_alpha / _duration; the colour is [Ours]).
+            if (walk && player::flash_alpha(pl) > 0)
+                render::debug_rect(0, 0, kScreenW, kScreenH, rgba(255, 0, 0, static_cast<uint8_t>(player::flash_alpha(pl) * 255.f)));
             const float s = 2, lh = 7 * s;
             float y = 8;
             render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS", stats.fps(),
@@ -470,6 +518,19 @@ int main() {
                                 render::shade_mode_name(shade), world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), walk ? "WALK" : "FLY",
                                 walk ? (player.on_ground ? " GROUND" : " AIR") : "", walk && clips ? " CLIPS" : "", walk ? hs : 0.f);
             y += lh;
+            if (walk) {
+                const bool down = pl.life != player::Life::Alive;
+                render::debug_textf(8, y, s,
+                                    pl.life == player::Life::Dead ? rgba(255, 80, 80)
+                                    : down                         ? rgba(255, 160, 80)
+                                    : player::last_life(pl)        ? rgba(230, 230, 230)
+                                                                   : rgba(140, 220, 255),
+                                    "HEALTH %.0f +%.0f TEMP  %s%s%s  DOWNED %d/%d  %s%s", down ? pl.incap_health : pl.health, pl.temp_health,
+                                    player::life_name(pl.life), player::limping(pl) ? " LIMP" : "", player::last_life(pl) ? " LAST LIFE" : "",
+                                    pl.incap_count, pl.tune.max_incapacitated_count, tune::difficulty_name(pl.difficulty),
+                                    pl.life == player::Life::Dead ? "  O RESPAWN" : "");
+                y += lh;
+            }
             {
                 const demo::CrowdStats& st = chars.stats();
                 render::debug_textf(8, y, s, rgba(255, 200, 160),
@@ -477,6 +538,26 @@ int main() {
                                     st.agents, chars.calm(), st.by_state[1], chars.chasing(), st.by_state[7], st.by_state[8], st.behaviour_ms,
                                     st.pose_ms, chars_ms, map.nav.area_count());
                 y += lh;
+            }
+            // Health, large at the bottom left until the HUD (task 20), so it reads while hits
+            // kick the view.
+            if (walk) {
+                const float hsz = 5, font_adv = 4;  // 3x5 font, 4 pixels per character
+                const float hy = kScreenH - (full_overlay ? 3 * lh + 12 : 0) - 7 * hsz - 10;
+                const bool down = pl.life != player::Life::Alive;
+                const uint32_t col = pl.life == player::Life::Dead ? rgba(255, 80, 80)
+                                     : down                         ? rgba(255, 160, 80)
+                                     : player::limping(pl)          ? rgba(255, 230, 90)
+                                                                    : rgba(140, 255, 140);
+                render::debug_rect(4, hy - 6, 16 + 15 * font_adv * hsz, 5 * hsz + 12, rgba(0, 0, 0, 140));  // fits "DEAD  O RESPAWN"
+                if (pl.life == player::Life::Dead)
+                    render::debug_text(12, hy, hsz, col, "DEAD  O RESPAWN");
+                else if (down)
+                    render::debug_textf(12, hy, hsz, col, "DOWN %.0f", pl.incap_health);
+                else if (pl.temp_health >= 0.5f)
+                    render::debug_textf(12, hy, hsz, col, "HP %.0f +%.0f", pl.health, pl.temp_health);
+                else
+                    render::debug_textf(12, hy, hsz, col, "HP %.0f", pl.health);
             }
             if (full_overlay) {
                 render::debug_textf(8, y, s, rgba(220, 220, 220), "EYE %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
@@ -491,8 +572,8 @@ int main() {
                                     map.tex.ms, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), ds.texture_binds);
                 y += lh;
                 render::debug_text(8, kScreenH - 3 * lh - 4, s, rgba(255, 220, 120),
-                                   "LSTICK MOVE  RSTICK LOOK  X JUMP  L CLIPS  TRIANGLE WALK/FLY  O SPAWN  R/L UP/DOWN  SQUARE FAST\n"
-                                   "WALK: SQUARE SPAWN 4 INFECTED  R REMOVE ALL\n"
+                                   "LSTICK MOVE  RSTICK LOOK  X JUMP  TRIANGLE WALK/FLY  O RESPAWN  FLY: R/L UP/DOWN  SQUARE FAST\n"
+                                   "WALK: SQUARE SPAWN 4 INFECTED  R REMOVE ALL  L TEST HIT  SELECT+L CLIPS\n"
                                    "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
             }
             render::debug_end();

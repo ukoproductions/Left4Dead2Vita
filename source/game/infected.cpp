@@ -21,12 +21,18 @@ const char* const kReactSit[] = {"ACT_TERROR_SIT_TO_STAND_ALERT", nullptr};
 const char* const kReactLie[] = {"ACT_TERROR_LIE_TO_STAND_ALERT", nullptr};
 const char* const kChase[] = {"ACT_TERROR_RUN_INTENSE", "ACT_RUN", nullptr};
 const char* const kAttack[] = {"ACT_TERROR_ATTACK_CONTINUOUSLY", nullptr};  // punching, full body
+// [Data] Punching a survivor on the ground: anim_common's AttackIncap_01/_03 carry this activity
+// ([Bin] the server registers it next to z_attack_incapacitated_damage).
+const char* const kAttackLow[] = {"ACT_TERROR_ATTACK_LOW_CONTINUOUSLY", "ACT_TERROR_ATTACK_CONTINUOUSLY", nullptr};
 // The swipe while running, and the hunter's claw: gesture wrappers (all-zero bone weights, the
 // motion in their layers), played in the animator's gesture slot over the base activity.
 const char* const kSwipe = "ACT_TERROR_ATTACK";
 const char* const kLostStart[] = {"ACT_TERROR_UNABLE_TO_REACH_TARGET", nullptr};
 const char* const kLost[] = {"ACT_TERROR_IDLE_ALERT", "ACT_IDLE", nullptr};
 const char* const kLandHard[] = {"ACT_TERROR_JUMP_LANDING_HARD", "ACT_TERROR_JUMP_LANDING", nullptr};
+
+// A full-body punch clip (commons), as opposed to the hunter's claw gesture over an idle.
+bool punching(const Agent* a) { return strcmp(a->activity, kAttack[0]) == 0 || strcmp(a->activity, kAttackLow[0]) == 0; }
 
 float frand(uint32_t* rng) { return static_cast<float>(anim::next_random(rng) >> 8) / 16777216.f; }
 
@@ -121,7 +127,7 @@ void enter(Agent* a, State s, const Tuning& t) {
         case State::Attack:
             // Commons punch with a looping full-body clip; the hunter has none and claws with its
             // gesture over an alert idle.
-            if (!play_first(a, kAttack) && !play_first(a, kLost)) return enter(a, State::Chase, t);
+            if (!play_first(a, a->victim_down ? kAttackLow : kAttack) && !play_first(a, kLost)) return enter(a, State::Chase, t);
             clear_path(a);
             break;
         case State::Lost:
@@ -537,6 +543,7 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
 
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     if (!a->rig || !ctx.world) return;
+    a->victim_down = ctx.player && ctx.player_down;
     // Perception (calm agents only; once alerted they keep after the player).
     if (ctx.player && calm(a->state) && (a->perceive_in -= dt) <= 0) {
         a->perceive_in += t.perception_period;
@@ -683,8 +690,14 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 enter(a, State::Chase, t);
                 break;
             }
+            // The survivor went down or got up: switch between the standing and the low punch.
+            if (punching(a) && (strcmp(a->activity, kAttackLow[0]) == 0) != a->victim_down &&
+                anim::count_activity(*a->rig, kAttackLow[0]) > 0) {
+                enter(a, State::Attack, t);
+                break;
+            }
             // No full-body punch (the hunter): claw with the gesture, back to back.
-            if (strcmp(a->activity, kAttack[0]) != 0 && !a->anim.gesture_active()) {
+            if (!punching(a) && !a->anim.gesture_active()) {
                 const anim::SeqRef g = anim::select_weighted(*a->rig, kSwipe, &a->rng);
                 if (g.valid()) a->anim.play_gesture(g);
             }

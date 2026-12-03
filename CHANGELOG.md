@@ -910,3 +910,91 @@
 - Host: all 18 tests pass.
 - Not run on the Vita: the converted regions match the previous ones, but this build was not
   deployed.
+
+## Task 17: the player, health and damage (version 0.19.0)
+
+### Added
+- `source/game/player.*`: the survivor the player controls. It holds:
+  - movement and view angles;
+  - permanent and temporary health, incapacitation and death, with the game's own rules ([Bin]
+    `server.dll` defaults, `source/game/tuning.h`);
+  - the view effects of a hit.
+- `source/game/damage.h`: a damage event (amount, Source's damage type bits, attacker,
+  direction).
+- `source/game/tuning.h`, with all values [Bin] unless noted:
+  - incapacitated health 300, draining 3/s; the third time down kills;
+  - limping under 40 at 85 speed; survivor speed 210;
+  - hits from behind do half; hits while down scale by difficulty;
+  - a fall over 200 kills outright;
+  - temporary health drains 0.27/s;
+  - a hit slows you by 0.25 (duration [Ours] 0.5 s);
+  - damage flash alpha 30 for 0.5 s;
+  - claw kick ranges ±20.
+- Movement uses `sv_accelerate` 5 and `sv_stopspeed` 75 ([Bin]) for the survivor.
+- The camera has roll (the incapacitated view leans 20°, `survivor_incapacitated_roll`) and
+  follows the survivor's eye (24 units while down).
+- App, in walk mode:
+  - L deals a test hit from an infected in front;
+  - SELECT+L toggles player clips;
+  - a health line in the overlay (health, temporary health, state, limp, last life, times
+    downed, difficulty);
+  - a red damage flash.
+- `player_test`, 8 cases:
+  - speed;
+  - from-behind;
+  - temporary health first, and its decay;
+  - limp and slow-down;
+  - going down, draining and dying, with the incap factor by difficulty;
+  - the third time down;
+  - hard falls;
+  - flash and kick settling (peak 4°).
+- `docs/SPEC_player.md` and the vertical-slice section in ROADMAP (tasks 17–23).
+
+### Changed after the first Vita try (version 0.19.1)
+- Infected punch a downed survivor low: `ACT_TERROR_ATTACK_LOW_CONTINUOUSLY` ([Data]
+  `anim_common` sequences `AttackIncap_01` and `_03`; [Bin] the server registers the activity).
+  They switch between the standing and low punch as the survivor goes down or gets up.
+  `infected::Context::player_down`, set by the app from the player's state.
+- Health is shown large at the bottom left in walk mode (HP, DOWN with incapacitated health,
+  DEAD), on a dark box, in either overlay mode. The small overlay line stays.
+- The log: test hits while down print incapacitated health, and a life change caused by a hit
+  is logged ("player: ALIVE -> INCAPACITATED (hit)"). Before, only changes inside the update
+  step were logged.
+- `infected_test`: `commons_punch_low_at_a_downed_survivor`.
+
+### Fixed (version 0.19.2)
+- The overlay, health readout and damage flash disappeared whenever infected were on screen.
+  The infected renderer left its shader program and vertex/index buffers bound. The overlay
+  draws fixed-function from client memory, so it read garbage and drew nothing. This has been
+  there since characters were added. `CharacterRenderer::end()` now unbinds them, and
+  `debug_begin()` resets them too.
+
+### Fixed (version 0.19.3)
+- Lag on the Vita: frames of 300–1,600 ms whenever a line was logged. In the 0.19.2 run each
+  spawned infected, each test hit and each 5-second perf line stalled the game, and every stall
+  lined up with a log line. The log wrote each line synchronously from the game thread. Lines are
+  now queued and written by a low-priority background thread every 100 ms. A crash loses at
+  most the last ~0.1 s of log.
+- The perf report adds "log io" (the slowest debug-console print and memory-card write since the
+  last report, and any lines dropped), and every frame over 100 ms is logged as a "hitch".
+  The perf line itself only covers its last half second.
+
+### Verified
+- On PS Vita 1000 (0.19.3, user's try): no stalls from logging. The slowest memory-card write
+  was 9 ms (now off the game thread), debug-console prints 0.4 ms at most, nothing dropped. The
+  only hitches were map loads (1.0 s at startup, 3.2 s switching to the 150-chunk map).
+  Test hits, going down, hits while down and bleeding out to DEAD all worked. Frame rate:
+  60 fps with up to 12 infected, 45–58 with 16–24, 35–45 with 32. Posing takes 15–20 ms with
+  32, a little above the 11–17 ms in the 0.18.0 run (more of them chasing at once); pose
+  performance is task 14d.
+- Vita3K: 0.19.3 runs and the background writer works; the log arrives complete and in order,
+  with nothing dropped.
+- On PS Vita 1000 (0.19.2, user's try): the overlay, health and flash were back, but the game
+  stalled at each infected spawn, hit and perf line.
+- On PS Vita 1000 (0.19.1, user's try): the low punch log and hit logging worked. The overlay
+  vanished with infected spawned (SQUARE) and came back when they were cleared (O). There was no
+  red flash with infected present. Fixed in 0.19.2.
+- On PS Vita 1000 (0.19.0, user's try): test hits took health 100 to 0 in steps of 10, then down
+  at 0, hits while down, respawns. Two problems were reported: health hard to read while being
+  hit, and no downed-attack animations. Both are addressed in 0.19.1.
+- Host: all 19 tests pass, including `bsp_realdata_test`.

@@ -11,6 +11,7 @@ struct Camera {
     rmath::Vec3 pos;
     float yaw_deg = 0;
     float pitch_deg = 0;
+    float roll_deg = 0;  // positive rolls the view clockwise (Source roll; incapacitated view)
 };
 
 struct Basis {
@@ -29,7 +30,14 @@ inline Basis basis(const Camera& c) {
 }
 
 inline rmath::Mat4 view_matrix(const Camera& c) {
-    const Basis b = basis(c);
+    Basis b = basis(c);
+    if (c.roll_deg != 0) {
+        const float r = c.roll_deg * 3.14159265f / 180.f, cr = cosf(r), sr = sinf(r);
+        const rmath::Vec3 right = rmath::add(rmath::scale(b.right, cr), rmath::scale(b.up, -sr));
+        const rmath::Vec3 up = rmath::add(rmath::scale(b.up, cr), rmath::scale(b.right, sr));
+        b.right = right;
+        b.up = up;
+    }
     return rmath::view_from_basis(b.right, b.up, b.fwd, c.pos);
 }
 

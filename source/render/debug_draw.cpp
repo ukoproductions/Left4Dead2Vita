@@ -83,6 +83,10 @@ void debug_begin(int screen_w, int screen_h) {
     if (!g_atlas) build_atlas();
     g_count = 0;
     g_dropped = 0;
+    // Fixed function from client arrays, whatever the renderers before left bound.
+    glUseProgram(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);

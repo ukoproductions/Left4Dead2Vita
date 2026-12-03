@@ -49,6 +49,7 @@ add_executable(l4d2vita
   app/infected_crowd.cpp
   game/collision.cpp
   game/movement.cpp
+  game/player.cpp
 )
 target_include_directories(l4d2vita PRIVATE ${VITA_PREFIX}/include ${CMAKE_CURRENT_SOURCE_DIR}/shared ${CMAKE_CURRENT_SOURCE_DIR}/anim ${CMAKE_CURRENT_SOURCE_DIR}/game)
 target_link_directories(l4d2vita PRIVATE ${VITA_PREFIX}/lib)

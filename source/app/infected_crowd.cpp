@@ -117,12 +117,13 @@ void InfectedCrowd::remove(int i) {
 void InfectedCrowd::clear() { agent_count_ = 0; }
 
 void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3],
-                           float player_eye_height) {
+                           float player_eye_height, bool player_down) {
     infected::Context ctx;
     ctx.world = &world;
     ctx.nav = nav;
     ctx.player = player_feet;
     ctx.player_eye_height = player_eye_height;
+    ctx.player_down = player_down;
     // The player's velocity from its movement between frames (teleports read as standing).
     for (int k = 0; k < 3; ++k) player_vel_[k] = 0;
     if (have_last_player_ && dt > 0) {

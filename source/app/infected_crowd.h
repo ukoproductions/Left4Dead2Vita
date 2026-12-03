@@ -29,7 +29,8 @@ public:
     int spawn_group(const coll::World& world, const float feet[3], float yaw_deg, int n);
     void clear();
     // Behaviour, animation and skinning matrices for every agent. `nav` may be null.
-    void update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3], float player_eye_height);
+    void update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3], float player_eye_height,
+                bool player_down = false);
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats);
     const CrowdStats& stats() const { return stats_; }
     int count() const { return agent_count_; }

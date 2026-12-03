@@ -647,6 +647,35 @@ TEST(hearing_and_alert_time_follow_the_game_tuning) {
     CHECK(far_t > 1.56f * 0.75f - 0.05f && far_t < 1.56f * 1.25f + 0.05f);
 }
 
+TEST(commons_punch_low_at_a_downed_survivor) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-200, 0, 0}, player[3] = {-170, 0, 0};  // in punching range
+    CHECK(infected::spawn(&a, &c.rig, start, 90.f, 11, t));
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    for (int i = 0; i < 30 * 6; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    CHECK(a.state == infected::State::Attack);
+    CHECK(std::strcmp(a.activity, "ACT_TERROR_ATTACK_CONTINUOUSLY") == 0);
+    // The survivor goes down: the low punch (AttackIncap_*); back up: the standing punch.
+    ctx.player_down = true;
+    for (int i = 0; i < 30; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    CHECK(a.state == infected::State::Attack);
+    CHECK(std::strcmp(a.activity, "ACT_TERROR_ATTACK_LOW_CONTINUOUSLY") == 0);
+    const anim::SeqRef s1 = anim::find_sequence(c.rig, "AttackIncap_01"), s3 = anim::find_sequence(c.rig, "AttackIncap_03");
+    CHECK(s1.valid() && s3.valid());
+    CHECK(a.anim.current() == s1 || a.anim.current() == s3);
+    ctx.player_down = false;
+    for (int i = 0; i < 30; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    CHECK(std::strcmp(a.activity, "ACT_TERROR_ATTACK_CONTINUOUSLY") == 0);
+}
+
 TEST(hunter_claws_with_its_gesture_over_the_idle) {
     if (!have_game()) return;
     TestWorld& w = pen();

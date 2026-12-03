@@ -271,6 +271,12 @@ void CharacterRenderer::draw(const CharacterModel& m, const float* skin, uint32_
 void CharacterRenderer::end() {
     for (int i = 0; i < 5; ++i) glDisableVertexAttribArray(static_cast<GLuint>(i));
     glDisable(GL_CULL_FACE);
+    // Leave no buffer or program bound: the overlay draws fixed-function from client memory,
+    // and with a buffer still bound its pointers read as offsets into it (nothing drawn).
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
 }
 
 }  // namespace render

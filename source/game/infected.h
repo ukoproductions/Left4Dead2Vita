@@ -77,6 +77,7 @@ struct Context {
     const float* player = nullptr;  // feet
     const float* player_vel = nullptr;  // units/s (null: standing still)
     float player_eye_height = 64.f;
+    bool player_down = false;  // incapacitated (or dead): punched low
 };
 
 struct Agent : anim::EventSink {
@@ -96,6 +97,7 @@ struct Agent : anim::EventSink {
     float repath_in = 0;
     float no_path_for = 0;
     float attack_in = 0;       // seconds to the next swipe allowed
+    bool victim_down = false;  // the survivor is down: the low punch (ctx.player_down)
     bool blocked = false;      // the last move went less than a quarter of the way, even with a detour
     float detour_yaw = 0, detour_for = 0;  // steering around an obstacle: heading and time left
     int8_t detour_side = 1;    // the side the last detour went (tried first next time)

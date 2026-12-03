@@ -46,3 +46,15 @@ Every rule names the game's own mechanism ([Data] / [SDK] / [Bin]); [Ours] rules
 - [ ] 16d. NextBot core per [SDK]/[Bin]: locomotion (nb_acceleration, friction, gravity), PathFollower (look-ahead, feeler avoidance nb_avoid, climbing, gap jumping), vision; replaces our avoidance and climb trigger
 - [ ] 16e. Common infected actions per [Bin] (InfectedWander/Alert/Attack/SitDown/LieDown/LeanOnWall/ChangePosture/...), retiring the remaining [Ours] rules
 - then 14d, 15b, 15c+ as above, each citing its mechanism; later: director, VScript (Squirrel, needs approval), sound, particles, UI
+
+## Vertical slice (set by the user 2026-12-03; numbering continues after 16)
+
+Conversion grows with the slice: each step converts the files it needs through the converter.
+Health and damage replace the earlier "abilities affect the player, no health" decision.
+- [x] 17. Player entity and health: health rules from [Bin] (incap 300, decay 3/s, limp under 40, third time down kills, from-behind and incap factors), damage interface, view punch, damage flash, incapacitated view (docs/SPEC_player.md)
+- [ ] 18. First-person weapon framework: pistol, shooting, traces, ammunition, reload, weapon rendering
+- [ ] 19. Common infected combat: damage, reactions, attacks, death, player interaction
+- [ ] 20. HUD: health, ammo, weapon, damage feedback, game state
+- [ ] 21. Survivor third-person rendering: model, animation, camera transitions
+- [ ] 22. Special infected: Smoker, Hunter, Jockey, Charger, then the rest
+- [ ] 23. Vertical slice integration: one complete encounter on one map, profiled at 333 MHz (needs 16b-2 whole maps)
