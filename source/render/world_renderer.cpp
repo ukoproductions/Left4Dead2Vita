@@ -316,6 +316,7 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
         chunks_[i].first_vertex = c.first_vertex;
         chunks_[i].first_draw = c.first_draw;
         chunks_[i].draw_count = c.draw_count;
+        chunks_[i].vis = c;
         glGenBuffers(1, &chunks_[i].vbo);
         glBindBuffer(GL_ARRAY_BUFFER, chunks_[i].vbo);
         glBufferData(GL_ARRAY_BUFFER, c.vertex_count * sizeof(vmapfmt::Vertex), v.vertices + c.first_vertex, GL_STATIC_DRAW);
@@ -342,6 +343,30 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
         if (m.flags & vmapfmt::MAT_ALPHATEST) ++n_alpha;
         if ((m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone) ++n_blend;
     }
+    // Visibility: one block holding the nodes, leaves, PVS bytes, chunk clusters and a row.
+    vis_ = vmapfmt::VmapView();
+    pvs_cluster_ = -2;
+    if (v.vis_nodes) {
+        vis_hdr_ = h;
+        const size_t n_nodes = h.vis_nodes.count * sizeof(vmapfmt::VisNode), n_leaves = h.vis_leaves.count * sizeof(int16_t);
+        const size_t n_pvs = h.pvs.count, n_cc = h.chunk_clusters.count * sizeof(uint16_t), n_row = (h.cluster_count + 7) / 8;
+        auto up4 = [](size_t x) { return (x + 3) & ~size_t(3); };
+        vis_mem_ = malloc(up4(n_nodes) + up4(n_leaves) + up4(n_pvs) + up4(n_cc) + up4(n_row));
+        if (vis_mem_) {
+            uint8_t* p = static_cast<uint8_t*>(vis_mem_);
+            vis_.header = &vis_hdr_;
+            memcpy(p, v.vis_nodes, n_nodes); vis_.vis_nodes = reinterpret_cast<const vmapfmt::VisNode*>(p); p += up4(n_nodes);
+            memcpy(p, v.vis_leaves, n_leaves); vis_.vis_leaves = reinterpret_cast<const int16_t*>(p); p += up4(n_leaves);
+            memcpy(p, v.pvs, n_pvs); vis_.pvs = p; p += up4(n_pvs);
+            if (n_cc) memcpy(p, v.chunk_clusters, n_cc);
+            vis_.chunk_clusters = reinterpret_cast<const uint16_t*>(p); p += up4(n_cc);
+            pvs_bits_ = p;
+        }
+        LOGI("visibility: %u clusters, %u nodes, %u leaves, PVS %u KB, %u chunk cluster entries%s", h.cluster_count, h.vis_nodes.count,
+             h.vis_leaves.count, static_cast<unsigned>(n_pvs / 1024), h.chunk_clusters.count, vis_mem_ ? "" : " (out of memory: off)");
+    } else {
+        LOGI("visibility: none in this map (every chunk drawn)");
+    }
     LOGI("world loaded: %u verts (%u KB), %u indices (%u KB), %u chunks, %u draws (%u lightmapped), %u materials (%u alphatest, "
          "%u translucent, %u blended)",
          h.vertices.count, static_cast<unsigned>(h.vertices.count * sizeof(vmapfmt::Vertex) / 1024), h.indices.count,
@@ -355,6 +380,9 @@ void WorldRenderer::unload() {
     if (ibo_) glDeleteBuffers(1, &ibo_);
     vbo_ = ibo_ = 0;
     free(chunks_); chunks_ = nullptr; chunk_count_ = 0;
+    free(vis_mem_); vis_mem_ = nullptr; pvs_bits_ = nullptr;
+    vis_ = vmapfmt::VmapView();
+    pvs_cluster_ = -2;
     free(visible_); visible_ = nullptr;
     free(visible_dist_); visible_dist_ = nullptr;
     visible_count_ = 0;
@@ -461,9 +489,20 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     // nearest point of each chunk's box (translucent draws walk the list backwards).
     visible_count_ = 0;
     const float far = far_z(0.f);
+    // PVS: the camera's cluster and its row (decompressed only when the cluster changes). No
+    // cluster (outside the world or in solid): everything is potentially visible, as in the
+    // engine.
+    const uint8_t* pvs = nullptr;
+    if (tweaks_.pvs && vis_.vis_nodes && pvs_bits_) {
+        const int cl = vmapfmt::vis_cluster(vis_, eye);
+        s.view_cluster = cl;
+        if (cl != pvs_cluster_) pvs_cluster_ = vmapfmt::vis_pvs_row(vis_, cl, pvs_bits_) ? cl : -1;
+        if (pvs_cluster_ >= 0) pvs = pvs_bits_;
+    }
     for (uint32_t c = 0; c < chunk_count_; ++c) {
         const ChunkInfo& ch = chunks_[c];
         if (rmath::aabb_outside(fr, ch.mn, ch.mx)) continue;
+        if (!vmapfmt::vis_chunk_visible(vis_, ch.vis, pvs)) { ++s.chunks_pvs_culled; continue; }
         float d2 = 0;
         for (int a = 0; a < 3; ++a) {
             const float v = eye[a] < ch.mn[a] ? ch.mn[a] - eye[a] : (eye[a] > ch.mx[a] ? eye[a] - ch.mx[a] : 0.f);

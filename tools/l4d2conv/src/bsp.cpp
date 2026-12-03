@@ -147,7 +147,13 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
     m.leaf_first_brush.resize(nleafs);
     m.leaf_num_brushes.resize(nleafs);
     m.leaf_bounds.resize(nleafs);
+    m.leaf_cluster.resize(nleafs);
+    m.leaf_first_face.resize(nleafs);
+    m.leaf_num_faces.resize(nleafs);
     for (size_t i = 0; i < nleafs; ++i) {
+        m.leaf_cluster[i] = rd<int16_t>(&leafs[i * 32 + 4]);
+        m.leaf_first_face[i] = rd<uint16_t>(&leafs[i * 32 + 20]);
+        m.leaf_num_faces[i] = rd<uint16_t>(&leafs[i * 32 + 22]);
         m.leaf_first_brush[i] = rd<uint16_t>(&leafs[i * 32 + 24]);
         m.leaf_num_brushes[i] = rd<uint16_t>(&leafs[i * 32 + 26]);
         for (int k = 0; k < 6; ++k) m.leaf_bounds[i][static_cast<size_t>(k)] = rd<int16_t>(&leafs[i * 32 + 8 + static_cast<size_t>(k) * 2]);
@@ -284,7 +290,9 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
                     names.push_back(s);
                 }
                 const int32_t nleaf = take32();
-                if (nleaf < 0) break;
+                if (nleaf < 0 || p + static_cast<size_t>(nleaf) * 2 > d.size()) break;
+                m.static_prop_leaves.resize(static_cast<size_t>(nleaf));
+                for (int32_t k = 0; k < nleaf; ++k) m.static_prop_leaves[static_cast<size_t>(k)] = rd<uint16_t>(&d[p + static_cast<size_t>(k) * 2]);
                 p += static_cast<size_t>(nleaf) * 2;
                 const int32_t nprops = take32();
                 if (nprops <= 0 || p > d.size()) break;
@@ -298,6 +306,8 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
                     sp.angles = {rd<float>(r + 12), rd<float>(r + 16), rd<float>(r + 20)};
                     const uint16_t type = rd<uint16_t>(r + 24);
                     if (type < names.size()) sp.model = names[type];
+                    sp.first_leaf = rd<uint16_t>(r + 26);  // [SDK] StaticPropLump_t: FirstLeaf, LeafCount
+                    sp.leaf_count = rd<uint16_t>(r + 28);
                     sp.solid = r[30];
                     sp.flags = r[31];
                     sp.skin = rd<int32_t>(r + 32);
@@ -316,6 +326,12 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
                 }
             }
         }
+    }
+    {
+        auto lf = read_lump(LUMP_LEAFFACES, 2, "LEAFFACES");
+        m.leaffaces.resize(lf.size() / 2);
+        if (!lf.empty()) std::memcpy(m.leaffaces.data(), lf.data(), m.leaffaces.size() * 2);
+        m.visibility = read_lump(LUMP_VISIBILITY, 0, "VISIBILITY");
     }
     auto dinfo = read_lump(LUMP_DISPINFO, 176, "DISPINFO");
     m.disp_start.resize(dinfo.size() / 176);
@@ -414,6 +430,83 @@ int find_leaf(const Map& m, const vmf::Vec3& p) {
         node = m.node_children[static_cast<size_t>(node)][d >= 0 ? 0 : 1];
     }
     return node < 0 ? -node - 1 : -1;
+}
+
+std::vector<int> leaves_in_box(const Map& m, const vmf::Bounds& b) {
+    std::vector<int> out;
+    if (m.models.empty()) return out;
+    std::vector<int> stack = {m.models[0].head_node};
+    while (!stack.empty()) {
+        const int node = stack.back();
+        stack.pop_back();
+        if (node < 0) {
+            out.push_back(-node - 1);
+            continue;
+        }
+        if (static_cast<size_t>(node) >= m.node_children.size()) continue;
+        const int pi = m.node_plane[static_cast<size_t>(node)];
+        if (pi < 0 || static_cast<size_t>(pi) >= m.planes.size()) continue;
+        const Plane& pl = m.planes[static_cast<size_t>(pi)];
+        // Box extent along the plane normal.
+        const vmf::Vec3 c = (b.lo + b.hi) * 0.5, h = (b.hi - b.lo) * 0.5;
+        const double dist = pl.n.x * c.x + pl.n.y * c.y + pl.n.z * c.z - pl.d;
+        const double r = std::fabs(pl.n.x) * h.x + std::fabs(pl.n.y) * h.y + std::fabs(pl.n.z) * h.z;
+        const auto& ch = m.node_children[static_cast<size_t>(node)];
+        if (dist >= -r) stack.push_back(ch[0]);
+        if (dist < r) stack.push_back(ch[1]);
+    }
+    return out;
+}
+
+std::vector<uint16_t> leaf_clusters(const Map& m, const std::vector<int>& leaves) {
+    std::vector<uint16_t> out;
+    for (int l : leaves)
+        if (l >= 0 && static_cast<size_t>(l) < m.leaf_cluster.size() && m.leaf_cluster[static_cast<size_t>(l)] >= 0)
+            out.push_back(static_cast<uint16_t>(m.leaf_cluster[static_cast<size_t>(l)]));
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+int cluster_count(const Map& m) {
+    if (m.visibility.size() < 4) return 0;
+    const int32_t n = rd<int32_t>(m.visibility.data());
+    return n > 0 && 4 + static_cast<size_t>(n) * 8 <= m.visibility.size() ? n : 0;
+}
+
+bool pvs_row(const Map& m, int c, std::vector<uint8_t>& out) {
+    const int n = cluster_count(m);
+    if (c < 0 || c >= n) return false;
+    out.assign(static_cast<size_t>(n), 0);
+    size_t p = static_cast<size_t>(rd<int32_t>(&m.visibility[4 + static_cast<size_t>(c) * 8]));
+    int k = 0;
+    while (k < n && p < m.visibility.size()) {
+        const uint8_t b = m.visibility[p++];
+        if (b == 0) {
+            if (p >= m.visibility.size()) break;
+            k += 8 * m.visibility[p++];
+            continue;
+        }
+        for (int bit = 0; bit < 8 && k < n; ++bit, ++k)
+            if (b & (1u << bit)) out[static_cast<size_t>(k)] = 1;
+    }
+    return true;
+}
+
+std::vector<std::vector<uint16_t>> face_clusters(const Map& m) {
+    std::vector<std::vector<uint16_t>> out(m.faces.size());
+    for (size_t l = 0; l < m.leaf_cluster.size(); ++l) {
+        const int c = m.leaf_cluster[l];
+        if (c < 0) continue;
+        for (uint32_t k = 0; k < m.leaf_num_faces[l]; ++k) {
+            const size_t i = static_cast<size_t>(m.leaf_first_face[l]) + k;
+            if (i >= m.leaffaces.size() || m.leaffaces[i] >= out.size()) continue;
+            std::vector<uint16_t>& v = out[m.leaffaces[i]];
+            if (std::find(v.begin(), v.end(), static_cast<uint16_t>(c)) == v.end()) v.push_back(static_cast<uint16_t>(c));
+        }
+    }
+    for (auto& v : out) std::sort(v.begin(), v.end());
+    return out;
 }
 
 bool ambient_cube(const Map& m, const vmf::Vec3& p, float cube[6][3]) {
@@ -517,7 +610,8 @@ vmf::Map entity_map(const Map& m) {
         return std::string(b);
     };
     auto vec = [&](const vmf::Vec3& v) { return num(v.x) + " " + num(v.y) + " " + num(v.z); };
-    for (const Map::StaticProp& sp : m.static_props) {
+    for (size_t spi = 0; spi < m.static_props.size(); ++spi) {
+        const Map::StaticProp& sp = m.static_props[spi];
         vmf::Entity e;
         e.classname = "prop_static";
         e.origin = sp.origin;
@@ -536,7 +630,8 @@ vmf::Map entity_map(const Map& m) {
                   {"mingpulevel", std::to_string(sp.min_gpu)},
                   {"maxgpulevel", std::to_string(sp.max_gpu)},
                   {"rendercolor", std::to_string(sp.diffuse & 0xFF) + " " + std::to_string((sp.diffuse >> 8) & 0xFF) + " " +
-                                      std::to_string((sp.diffuse >> 16) & 0xFF)}};
+                                      std::to_string((sp.diffuse >> 16) & 0xFF)},
+                  {"_sprp_index", std::to_string(spi)}};
         out.entities.push_back(std::move(e));
     }
     return out;

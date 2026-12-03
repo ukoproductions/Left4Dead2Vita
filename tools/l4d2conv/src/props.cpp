@@ -139,6 +139,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                                             bspmesh::tonemap(q[2] * opt.exposure), 255});
             }
         }
+        const int32_t cl_set = opt.clusters ? out.cluster_set_index(opt.clusters(e, wb)) : -1;
         size_t mesh_i = 0;
         std::vector<uint32_t> vidx(c.model.verts.size());
         for (size_t i = 0; i < c.model.verts.size(); ++i) vidx[i] = out.add_vertex(o + rotate(m, c.model.verts[i].pos));
@@ -158,6 +159,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 mesh::Face f;
                 f.material = mi;
                 f.kind = mesh::FaceKind::Prop;
+                f.cluster_set = cl_set;
                 if (mc) f.lightmap = mesh::Face::kVertexLit;
                 for (int k = 0; k < 3; ++k) {
                     const mdl::Vertex& v = c.model.verts[me.tris[t + static_cast<size_t>(k)]];

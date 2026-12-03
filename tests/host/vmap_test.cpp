@@ -290,6 +290,68 @@ TEST(reader_rejects_corruption) {
     }
 }
 
+// Task 16b-2: the PVS row decoder on a hand-made lump of 20 clusters (3 bytes per row).
+// Row 0: bytes 0x05, then a zero run of 2 bytes. Row 1: one zero run of 3 (sees nothing),
+// for a truncated-run check row 2 points at the last byte (a lone zero).
+TEST(pvs_rows_decode_zero_runs) {
+    std::vector<uint8_t> pvs(4 + 20 * 8, 0);
+    auto put = [&](size_t at, int32_t x) { std::memcpy(pvs.data() + at, &x, 4); };
+    put(0, 20);
+    const int32_t row0 = static_cast<int32_t>(pvs.size());
+    pvs.insert(pvs.end(), {0x05, 0x00, 0x02});
+    const int32_t row1 = static_cast<int32_t>(pvs.size());
+    pvs.insert(pvs.end(), {0x00, 0x03});
+    const int32_t row2 = static_cast<int32_t>(pvs.size());
+    pvs.push_back(0x00);
+    for (int c = 0; c < 20; ++c) put(4 + size_t(c) * 8, c == 0 ? row0 : c == 1 ? row1 : row2);
+    VmapHeader h{};
+    h.cluster_count = 20;
+    h.pvs.count = static_cast<uint32_t>(pvs.size());
+    VmapView v;
+    v.header = &h;
+    v.pvs = pvs.data();
+    uint8_t bits[3] = {9, 9, 9};
+    CHECK(vis_pvs_row(v, 0, bits));
+    CHECK(bits[0] == 0x05 && bits[1] == 0 && bits[2] == 0);
+    CHECK(vis_pvs_row(v, 1, bits));
+    CHECK(bits[0] == 0 && bits[1] == 0 && bits[2] == 0);
+    bits[0] = 7;
+    CHECK(vis_pvs_row(v, 2, bits));
+    CHECK(bits[0] == 0 && bits[1] == 0 && bits[2] == 0);
+    CHECK(!vis_pvs_row(v, 20, bits));
+    CHECK(!vis_pvs_row(v, -1, bits));
+    // Chunk test: clusters 0 and 2 are visible in row 0, cluster 1 is not.
+    CHECK(vis_pvs_row(v, 0, bits));
+    const uint16_t cc[3] = {1, 2, 19};
+    v.chunk_clusters = cc;
+    Chunk ch{};
+    ch.first_cluster = 0;
+    ch.cluster_count = 1;
+    CHECK(!vis_chunk_visible(v, ch, bits));
+    ch.cluster_count = 2;
+    CHECK(vis_chunk_visible(v, ch, bits));
+    ch.first_cluster = 2;
+    ch.cluster_count = 1;
+    CHECK(!vis_chunk_visible(v, ch, bits));
+    ch.cluster_count = 0;  // always drawn
+    CHECK(vis_chunk_visible(v, ch, bits));
+    ch.cluster_count = 1;
+    CHECK(vis_chunk_visible(v, ch, nullptr));  // no PVS: everything
+}
+
+// A file without a BSP has no visibility, and every chunk is drawn.
+TEST(no_bsp_means_no_visibility) {
+    const Built b = build_fixture();
+    std::vector<uint32_t> a = aligned(b.bytes);
+    VmapView v;
+    CHECK(parse_vmap(a.data(), b.bytes.size(), &v, nullptr));
+    CHECK(v.vis_nodes == nullptr);
+    CHECK_EQ(v.header->cluster_count, 0u);
+    const float p[3] = {0, 0, 0};
+    CHECK_EQ(vis_cluster(v, p), -1);
+    for (uint32_t c = 0; c < v.header->chunks.count; ++c) CHECK_EQ(v.chunks[c].cluster_count, 0u);
+}
+
 TEST(vtex_from_dxt1_keeps_blocks_and_mip_order) {
     vtf::Texture t;
     std::string e;
@@ -377,7 +439,7 @@ TEST(fog_is_written_to_the_header) {
         std::vector<uint32_t> a = aligned(b.bytes);
         VmapView v;
         CHECK(parse_vmap(a.data(), b.bytes.size(), &v, nullptr));
-        CHECK_EQ(v.header->version, uint32_t(7));
+        CHECK_EQ(v.header->version, kVmapVersion);
         CHECK_EQ(v.header->fog.enabled, uint32_t(0));
         CHECK_EQ(v.header->fog.far_z, 0.f);
     }

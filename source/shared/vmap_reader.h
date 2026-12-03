@@ -23,6 +23,11 @@ struct VmapView {
     const Plane* coll_planes = nullptr;
     const char* strings = nullptr;
     uint32_t strings_size = 0;
+    // v8 visibility (all null when the map has none)
+    const VisNode* vis_nodes = nullptr;
+    const int16_t* vis_leaves = nullptr;
+    const uint8_t* pvs = nullptr;
+    const uint16_t* chunk_clusters = nullptr;
 
     // Returns "" for invalid offsets (validated at parse time for all stored offsets).
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
@@ -146,7 +151,109 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
             return false;
         }
     }
+    // ---- visibility (v8) ----
+    if (!section(base, size, h->vis_nodes, &v->vis_nodes, err, "vis nodes out of range")) return false;
+    if (h->vis_leaves.count) {  // int16 elements: 2-byte aligned is enough
+        if (h->vis_leaves.offset % 2 || uint64_t(h->vis_leaves.offset) + uint64_t(h->vis_leaves.count) * 2 > size) {
+            *err = "vis leaves out of range";
+            return false;
+        }
+        v->vis_leaves = reinterpret_cast<const int16_t*>(base + h->vis_leaves.offset);
+    }
+    if (h->pvs.count) {
+        if (uint64_t(h->pvs.offset) + h->pvs.count > size) { *err = "pvs out of range"; return false; }
+        v->pvs = base + h->pvs.offset;
+    }
+    if (h->chunk_clusters.count) {
+        if (h->chunk_clusters.offset % 2 || uint64_t(h->chunk_clusters.offset) + uint64_t(h->chunk_clusters.count) * 2 > size) {
+            *err = "chunk clusters out of range";
+            return false;
+        }
+        v->chunk_clusters = reinterpret_cast<const uint16_t*>(base + h->chunk_clusters.offset);
+    }
+    const bool has_vis = h->vis_nodes.count != 0;
+    if (has_vis) {
+        if (!h->vis_leaves.count || h->pvs.count < 4 || h->cluster_count == 0) { *err = "incomplete visibility"; return false; }
+        int32_t nc;
+        memcpy(&nc, v->pvs, 4);
+        if (nc < 0 || uint32_t(nc) != h->cluster_count || 4 + uint64_t(h->cluster_count) * 8 > h->pvs.count) {
+            *err = "pvs cluster count mismatch";
+            return false;
+        }
+        for (uint32_t c = 0; c < h->cluster_count; ++c) {
+            int32_t off;
+            memcpy(&off, v->pvs + 4 + c * 8, 4);
+            if (off < 0 || uint32_t(off) >= h->pvs.count) { *err = "pvs row out of range"; return false; }
+        }
+        auto child_ok = [&](int32_t c) {
+            return c >= 0 ? uint32_t(c) < h->vis_nodes.count : uint64_t(-(int64_t)c - 1) < h->vis_leaves.count;
+        };
+        if (!child_ok(h->vis_root)) { *err = "vis root out of range"; return false; }
+        for (uint32_t i = 0; i < h->vis_nodes.count; ++i)
+            if (!child_ok(v->vis_nodes[i].child[0]) || !child_ok(v->vis_nodes[i].child[1])) { *err = "vis node child out of range"; return false; }
+        for (uint32_t i = 0; i < h->vis_leaves.count; ++i)
+            if (v->vis_leaves[i] >= int32_t(h->cluster_count)) { *err = "leaf cluster out of range"; return false; }
+        for (uint32_t i = 0; i < h->chunk_clusters.count; ++i)
+            if (v->chunk_clusters[i] >= h->cluster_count) { *err = "chunk cluster out of range"; return false; }
+    }
+    for (uint32_t c = 0; c < h->chunks.count; ++c) {
+        const Chunk& ch = v->chunks[c];
+        if (ch.cluster_count && (!has_vis || uint64_t(ch.first_cluster) + ch.cluster_count > h->chunk_clusters.count)) {
+            *err = "chunk cluster list out of range";
+            return false;
+        }
+    }
     return true;
+}
+
+// ---- visibility queries over a parsed .vmap (v8) ----
+
+// The leaf holding point p, or -1 (no visibility). Walks at most vis_nodes.count + 1 steps,
+// so a cyclic tree cannot hang.
+inline int vis_find_leaf(const VmapView& v, const float p[3]) {
+    if (!v.vis_nodes) return -1;
+    int32_t node = v.header->vis_root;
+    for (uint32_t guard = 0; node >= 0 && guard <= v.header->vis_nodes.count; ++guard) {
+        const VisNode& n = v.vis_nodes[node];
+        const float d = n.n[0] * p[0] + n.n[1] * p[1] + n.n[2] * p[2] - n.d;
+        node = n.child[d >= 0.f ? 0 : 1];
+    }
+    return node < 0 ? int(-(int64_t)node - 1) : -1;
+}
+
+// The cluster of point p, or -1 (no visibility, or p in solid / outside the world).
+inline int vis_cluster(const VmapView& v, const float p[3]) {
+    const int leaf = vis_find_leaf(v, p);
+    return leaf >= 0 ? v.vis_leaves[leaf] : -1;
+}
+
+// Decompresses cluster c's PVS row into `bits` ((cluster_count + 7) / 8 bytes, bit k set =
+// cluster k visible). False (bits untouched) if c is not a cluster. [SDK] the zero-run
+// encoding of public/bspfile.h: a zero byte is followed by the number of zero bytes it stands for.
+inline bool vis_pvs_row(const VmapView& v, int c, uint8_t* bits) {
+    if (!v.pvs || c < 0 || uint32_t(c) >= v.header->cluster_count) return false;
+    const uint32_t row = (v.header->cluster_count + 7) / 8, size = v.header->pvs.count;
+    int32_t off;
+    memcpy(&off, v.pvs + 4 + uint32_t(c) * 8, 4);
+    uint32_t p = uint32_t(off), k = 0;
+    while (k < row && p < size) {
+        const uint8_t b = v.pvs[p++];
+        if (b) { bits[k++] = b; continue; }
+        if (p >= size) break;
+        uint32_t run = v.pvs[p++];
+        while (run-- && k < row) bits[k++] = 0;
+    }
+    while (k < row) bits[k++] = 0;
+    return true;
+}
+
+// True if chunk c is drawn under the PVS row `bits` (nullptr = everything visible).
+inline bool vis_chunk_visible(const VmapView& v, const Chunk& c, const uint8_t* bits) {
+    if (!bits || c.cluster_count == 0) return true;
+    const uint16_t* cl = v.chunk_clusters + c.first_cluster;
+    for (uint32_t i = 0; i < c.cluster_count; ++i)
+        if (bits[cl[i] >> 3] & (1u << (cl[i] & 7))) return true;
+    return false;
 }
 
 inline bool parse_vtex(const void* data, size_t size, VtexView* v, const char** err) {

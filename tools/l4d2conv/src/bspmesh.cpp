@@ -72,10 +72,25 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             models.push_back(r);
             ++st.brush_models;
         }
+    // Task 16b-2: the clusters of the leaves holding each face ([SDK] LUMP_LEAFFACES).
+    const std::vector<std::vector<uint16_t>> face_cl = bsp::face_clusters(bm);
     constexpr int32_t kSkipFlags = bsp::SURF_NODRAW | bsp::SURF_SKY | bsp::SURF_SKY2D | bsp::SURF_HINT | bsp::SURF_SKIP | bsp::SURF_TRIGGER;
 
     for (const BrushModelRef& mr : models) {
         const bsp::Model& md = bm.models[static_cast<size_t>(mr.model)];
+        // Brush entities (model > 0) are in no leaf's face list: the engine links an entity to
+        // the leaves its bounds touch. Their faces take the clusters of those leaves. [SDK]
+        int32_t model_set = -1;
+        if (mr.model != 0) {
+            vmf::Bounds mb;
+            for (int fi = md.first_face; fi < md.first_face + md.num_faces; ++fi)
+                for (const vmf::Vec3& p : bsp::face_polygon(bm, bm.faces[static_cast<size_t>(fi)])) mb.add(p + mr.origin);
+            if (mb.valid()) {
+                mb.lo = mb.lo - vmf::Vec3{1, 1, 1};
+                mb.hi = mb.hi + vmf::Vec3{1, 1, 1};
+                model_set = out.cluster_set_index(bsp::leaf_clusters(bm, bsp::leaves_in_box(bm, mb)));
+            }
+        }
         for (int fi = md.first_face; fi < md.first_face + md.num_faces; ++fi) {
             const bsp::Face& f = bm.faces[static_cast<size_t>(fi)];
             if (f.texinfo < 0) { ++st.skipped_flags; continue; }
@@ -110,6 +125,8 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             mf.kind = mesh::FaceKind::Brush;
             mf.material = out.material_index(mat);
             mf.solid_id = -fi - 1;  // compiled face (negative: not a VMF solid id)
+            if (static_cast<size_t>(fi) < face_cl.size()) mf.cluster_set = out.cluster_set_index(face_cl[static_cast<size_t>(fi)]);
+            if (mf.cluster_set < 0) mf.cluster_set = model_set;
             mf.side_id = f.hammer_face;
             mf.normal = geom::normalize(n);
             // Texture projection: u = (dot(P, tex[0].xyz) + tex[0].w) / width (texels), as Hammer.
@@ -156,6 +173,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
                 mf.uaxis.offset -= geom::dot(mf.uaxis.axis, mr.origin);
                 mf.vaxis.offset -= geom::dot(mf.vaxis.axis, mr.origin);
             }
+            if (mf.cluster_set < 0) ++(mr.model == 0 ? st.no_cluster_world : st.no_cluster_entity);
             out.faces.push_back(std::move(mf));
             ++st.faces;
         }
@@ -233,6 +251,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             }
 
             const uint32_t mi = out.material_index(mat);
+            int32_t disp_set = -2;  // the whole displacement's clusters, for triangles in none (lazy)
             std::vector<uint32_t> vidx(dm.pos.size());
             for (size_t k = 0; k < dm.pos.size(); ++k) vidx[k] = out.add_vertex(dm.pos[k]);
             for (size_t t = 0; t + 2 < dm.tris.size(); t += 3) {
@@ -244,6 +263,24 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
                 mf.kind = mesh::FaceKind::Displacement;
                 mf.material = mi;
                 mf.solid_id = -static_cast<int64_t>(d.map_face) - 1;
+                // Visibility: a displacement's base face is in no leaf, so each triangle takes
+                // the clusters of the leaves its bounds (grown by 1 unit, so a triangle lying on
+                // a splitting plane counts on both sides) touch. Conservative. [Ours]
+                {
+                    vmf::Bounds tb;
+                    for (uint32_t g : {a, b, c2}) tb.add(dm.pos[g]);
+                    tb.lo = tb.lo - vmf::Vec3{1, 1, 1};
+                    tb.hi = tb.hi + vmf::Vec3{1, 1, 1};
+                    mf.cluster_set = out.cluster_set_index(bsp::leaf_clusters(bm, bsp::leaves_in_box(bm, tb)));
+                    if (mf.cluster_set < 0) {  // wholly in solid: as the rest of its displacement
+                        if (disp_set == -2) {
+                            vmf::Bounds db;
+                            for (const vmf::Vec3& p : dm.pos) db.add(p);
+                            disp_set = out.cluster_set_index(bsp::leaf_clusters(bm, bsp::leaves_in_box(bm, db)));
+                        }
+                        mf.cluster_set = disp_set;
+                    }
+                }
                 mf.side_id = f.hammer_face;
                 mf.normal = geom::normalize(fn);
                 mf.uaxis = {{ti.tex[0][0], ti.tex[0][1], ti.tex[0][2]}, ti.tex[0][3], 1.0};
@@ -257,6 +294,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
                     mf.corner_normals.push_back(dm.normal[g]);
                     mf.blend.push_back(dm.alpha[g] / 255.f);
                 }
+                if (mf.cluster_set < 0) ++st.no_cluster_disp;
                 out.faces.push_back(std::move(mf));
             }
             ++st.disp_surfaces;

@@ -46,6 +46,9 @@ struct Options {
     // with lightmap = kVertexLit), scaled by `exposure` and tone-mapped like the lightmaps.
     proplight::Lighting* lighting = nullptr;
     double exposure = 1.0;
+    // Visibility (task 16b-2): the BSP clusters a placed prop is in, from its entity and world
+    // bounds (sorted, unique; empty = always drawn). Unset: no cluster information.
+    std::function<std::vector<uint16_t>(const vmf::Entity& e, const vmf::Bounds& world_bounds)> clusters;
 };
 
 // One convex collision piece of a placed prop, in world space: outward planes (faces plus

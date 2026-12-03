@@ -195,12 +195,15 @@ unsigned upload_vtex(const vmapfmt::VtexView& v, const char* name, TexFilter fil
 
 }  // namespace
 
-unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes) {
+unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes, float* read_ms) {
     char path[256];
     snprintf(path, sizeof path, "%s/textures/%s.vtex", data_dir, name);
     plat::FileData f;
     int code = 0;
-    if (!plat::read_file(path, &f, &code)) {
+    const uint64_t tr0 = plat::now_us();
+    const bool read_ok = plat::read_file(path, &f, &code);
+    if (read_ms) *read_ms = (plat::now_us() - tr0) / 1000.f;
+    if (!read_ok) {
         LOGI("texture %s: read failed 0x%08X", name, static_cast<unsigned>(code));
         return 0;
     }
@@ -244,7 +247,10 @@ void TextureCache::load(const vmapfmt::VmapView& v, const char* data_dir, Textur
         const char* name = v.str(v.textures[i].name);
         LOGI("texture %u/%u: %s", i + 1, count_, name);
         uint32_t bytes = 0;
-        tex_[i] = load_vtex_file(data_dir, name, filter_, &bytes);
+        float rms = 0;
+        tex_[i] = load_vtex_file(data_dir, name, filter_, &bytes, &rms);
+        st.read_ms += rms;
+        if (rms > st.read_max_ms) st.read_max_ms = rms;
         if (tex_[i]) {
             ++st.loaded;
             st.bytes += bytes;
@@ -253,7 +259,8 @@ void TextureCache::load(const vmapfmt::VmapView& v, const char* data_dir, Textur
         }
     }
     st.ms = (plat::now_us() - t0) / 1000.f;
-    LOGI("textures: %u/%u loaded (%u failed), %u KB, %.1f ms", st.loaded, st.requested, st.failed, st.bytes / 1024, st.ms);
+    LOGI("textures: %u/%u loaded (%u failed), %u KB, %.1f ms (file reads %.1f ms, slowest %.1f ms)", st.loaded, st.requested, st.failed,
+         st.bytes / 1024, st.ms, st.read_ms, st.read_max_ms);
     if (stats) *stats = st;
 }
 

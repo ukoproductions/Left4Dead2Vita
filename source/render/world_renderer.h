@@ -24,6 +24,8 @@ const char* shade_mode_name(ShadeMode m);
 
 struct DrawStats {
     uint32_t chunks_total = 0, chunks_drawn = 0;
+    uint32_t chunks_pvs_culled = 0;  // in the frustum but outside the PVS (task 16b-2)
+    int view_cluster = -1;           // the camera's cluster, -1 = none (everything visible)
     uint32_t draws = 0, triangles = 0, texture_binds = 0, program_switches = 0;
 };
 
@@ -38,6 +40,8 @@ struct RenderTweaks {
     bool far_clip = true;
     // Task 14d GPU breakdown: draws to leave out (SKIP_* bits). Diagnostic only; 0 in play.
     uint32_t skip = 0;
+    // Task 16b-2: skip chunks outside the camera cluster's PVS, as the engine does. [SDK]
+    bool pvs = true;
 };
 enum : uint32_t {
     SKIP_WORLD = 1u << 0,        // the whole map
@@ -66,6 +70,7 @@ private:
     struct ChunkInfo {
         float mn[3], mx[3];
         uint32_t first_vertex, first_draw, draw_count;
+        vmapfmt::Chunk vis;  // first_cluster / cluster_count used (visibility)
         unsigned vbo;  // this chunk's vertices (see load() for why not one shared VBO)
     };
     struct DrawInfo {
@@ -109,6 +114,13 @@ private:
     bool any_translucent_ = false;
     vmapfmt::Fog fog_{};
     uint32_t lit_draws_ = 0;
+    // Visibility (task 16b-2): copies of the map's tree, leaves, PVS and chunk clusters, and a
+    // view over them for the vmap_reader queries.
+    vmapfmt::VmapHeader vis_hdr_{};
+    vmapfmt::VmapView vis_;
+    void* vis_mem_ = nullptr;
+    uint8_t* pvs_bits_ = nullptr;  // the current cluster's row
+    int pvs_cluster_ = -2;         // cluster pvs_bits_ holds (-2 = none yet)
 };
 
 }  // namespace render

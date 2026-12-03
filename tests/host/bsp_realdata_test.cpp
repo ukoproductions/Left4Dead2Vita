@@ -264,6 +264,63 @@ TEST(region_a_mesh_materials_and_vmap) {
             CHECK(v.materials[i].texture2 != vmapfmt::kNone);
         }
     CHECK(saw_blend);
+
+    // Task 16b-2: visibility. The file's tree, leaves and PVS are the map's; every chunk lists
+    // clusters (world faces all sit in leaves), and the spawn point's cluster sees itself.
+    std::printf("  visibility: %zu clusters, %zu nodes, %zu chunk cluster entries, %zu of %zu chunks always drawn\n", vs.clusters,
+                vs.vis_nodes, vs.chunk_clusters, vs.chunks_always, vs.chunks);
+    CHECK_EQ(v.header->cluster_count, uint32_t(bsp::cluster_count(l.bm)));
+    CHECK_EQ(v.header->vis_nodes.count, uint32_t(l.bm.node_children.size()));
+    CHECK_EQ(vs.chunks_always, size_t(0));
+    const float sp[3] = {v.header->spawn_origin[0], v.header->spawn_origin[1], v.header->spawn_origin[2]};
+    const int cl = vmapfmt::vis_cluster(v, sp);
+    CHECK_EQ(vmapfmt::vis_find_leaf(v, sp), bsp::find_leaf(l.bm, {sp[0], sp[1], sp[2]}));
+    CHECK(cl >= 0);
+    std::vector<uint8_t> bits((v.header->cluster_count + 7) / 8), row;
+    CHECK(vmapfmt::vis_pvs_row(v, cl, bits.data()));
+    CHECK(bsp::pvs_row(l.bm, cl, row));
+    for (uint32_t c = 0; c < v.header->cluster_count; ++c) CHECK_EQ(int(row[c]), int((bits[c >> 3] >> (c & 7)) & 1));
+    CHECK(row[static_cast<size_t>(cl)]);
+    size_t seen = 0;
+    for (uint32_t c = 0; c < v.header->chunks.count; ++c) seen += vmapfmt::vis_chunk_visible(v, v.chunks[c], bits.data());
+    std::printf("  from the spawn: %zu of %u chunks in the PVS\n", seen, v.header->chunks.count);
+    CHECK(seen > 0);
+}
+
+// Task 16b-2: [SDK] PVS facts of c1m1_hotel (measured on the host, docs/SPEC_maps.md): every
+// cluster sees itself, rows are symmetric for these two leaves' clusters (vvis), and each
+// face's clusters are those of the leaves listing it.
+TEST(c1m1_visibility) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    Loaded l;
+    CHECK(load_map("c1m1_hotel", &l));
+    const int n = bsp::cluster_count(l.bm);
+    CHECK_EQ(n, 1812);
+    std::vector<uint8_t> row;
+    size_t total = 0;
+    for (int c = 0; c < n; ++c) {
+        CHECK(bsp::pvs_row(l.bm, c, row));
+        CHECK(row[static_cast<size_t>(c)]);
+        for (uint8_t b : row) total += b;
+    }
+    std::printf("  %d clusters, average PVS %.0f clusters (%.1f%%)\n", n, double(total) / n, 100.0 * double(total) / n / n);
+    CHECK(!bsp::pvs_row(l.bm, n, row));
+    const auto fc = bsp::face_clusters(l.bm);
+    CHECK_EQ(fc.size(), l.bm.faces.size());
+    size_t with = 0;
+    for (const auto& v : fc) with += !v.empty();
+    std::printf("  %zu of %zu faces in at least one cluster\n", with, fc.size());
+    CHECK(with > fc.size() / 2);
+    // Static props: their compiled leaf list gives clusters; leaves_in_box agrees on the leaf
+    // holding the prop's origin.
+    size_t sp_with = 0;
+    for (const auto& sp : l.bm.static_props) sp_with += sp.leaf_count > 0;
+    std::printf("  %zu of %zu static props list leaves\n", sp_with, l.bm.static_props.size());
+    CHECK(sp_with > l.bm.static_props.size() / 2);
+    vmf::Bounds b = box(100, 5600, 2900, 101, 5601, 2901);
+    const auto lv = bsp::leaves_in_box(l.bm, b);
+    const int fl = bsp::find_leaf(l.bm, {100.5, 5600.5, 2900.5});
+    CHECK(std::find(lv.begin(), lv.end(), fl) != lv.end());
 }
 
 // Task 11c, now on compiled faces: the c1m4 saferoom's hallway floor (one face from x -3936

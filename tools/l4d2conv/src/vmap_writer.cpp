@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 
@@ -237,6 +238,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     std::vector<uint16_t> indices;
     std::vector<Draw> draws;
     std::vector<Chunk> chunks;
+    std::vector<uint16_t> chunk_clusters;
     for (auto& [cell, faces] : cells) {
         // Sort faces by (draw class, material) so each material is one contiguous draw.
         std::stable_sort(faces.begin(), faces.end(), [&](size_t a, size_t b) {
@@ -256,10 +258,18 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             std::unordered_map<VKey, uint16_t, VKeyHash> vmap;
             uint32_t cur_mat = kNone, cur_lm = kNone;
             bool first_draw = true;
+            // Visibility: the union of the faces' clusters; one face drawn always (no cluster
+            // information) makes the whole chunk drawn always.
+            std::set<uint16_t> ch_clusters;
+            bool always = false;
             for (; k < faces.size(); ++k) {
                 const mesh::Face& f = m.faces[faces[k]];
                 if (vmap.size() + f.idx.size() > std::min<size_t>(opt.max_chunk_vertices, 65536)) break;
                 const uint32_t lm_tex = face_page(f);
+                if (f.cluster_set < 0 || static_cast<size_t>(f.cluster_set) >= m.cluster_sets.size())
+                    always = true;
+                else
+                    ch_clusters.insert(m.cluster_sets[static_cast<size_t>(f.cluster_set)].begin(), m.cluster_sets[static_cast<size_t>(f.cluster_set)].end());
                 if (first_draw || f.material != cur_mat || lm_tex != cur_lm) {
                     draws.push_back({f.material, lm_tex, static_cast<uint32_t>(indices.size()), 0});
                     cur_mat = f.material;
@@ -313,6 +323,11 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             for (int a = 0; a < 3; ++a) {
                 ch.bounds_min[a] = static_cast<float>(a == 0 ? cb.lo.x : a == 1 ? cb.lo.y : cb.lo.z);
                 ch.bounds_max[a] = static_cast<float>(a == 0 ? cb.hi.x : a == 1 ? cb.hi.y : cb.hi.z);
+            }
+            if (!always && in.bsp && !ch_clusters.empty()) {
+                ch.first_cluster = static_cast<uint32_t>(chunk_clusters.size());
+                ch.cluster_count = static_cast<uint32_t>(ch_clusters.size());
+                chunk_clusters.insert(chunk_clusters.end(), ch_clusters.begin(), ch_clusters.end());
             }
             if (ch.vertex_count) chunks.push_back(ch);
         }
@@ -553,6 +568,47 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         }
     }
     if (in.fog) h.fog = *in.fog;
+
+    // ---- visibility (v8) -----------------------------------------------------------
+    std::vector<VisNode> vis_nodes;
+    std::vector<int16_t> vis_leaves;
+    std::vector<uint8_t> pvs;
+    if (in.bsp && bsp::cluster_count(*in.bsp) > 0 && !in.bsp->models.empty()) {
+        const bsp::Map& bm = *in.bsp;
+        vis_nodes.reserve(bm.node_children.size());
+        bool ok = true;
+        for (size_t k = 0; k < bm.node_children.size(); ++k) {
+            const int pi = bm.node_plane[k];
+            if (pi < 0 || static_cast<size_t>(pi) >= bm.planes.size()) { ok = false; break; }
+            const bsp::Plane& pl = bm.planes[static_cast<size_t>(pi)];
+            VisNode vn{};
+            vn.n[0] = static_cast<float>(pl.n.x);
+            vn.n[1] = static_cast<float>(pl.n.y);
+            vn.n[2] = static_cast<float>(pl.n.z);
+            vn.d = pl.d;
+            vn.child[0] = bm.node_children[k][0];
+            vn.child[1] = bm.node_children[k][1];
+            vis_nodes.push_back(vn);
+        }
+        if (ok) {
+            vis_leaves = bm.leaf_cluster;
+            pvs = bm.visibility;
+            h.vis_root = bm.models[0].head_node;
+            h.cluster_count = static_cast<uint32_t>(bsp::cluster_count(bm));
+        } else {
+            vis_nodes.clear();
+        }
+    }
+    if (vis_nodes.empty()) {  // no visibility: every chunk drawn
+        for (Chunk& c : chunks) c.first_cluster = c.cluster_count = 0;
+        chunk_clusters.clear();
+    }
+    st.vis_nodes = vis_nodes.size();
+    st.vis_leaves = vis_leaves.size();
+    st.clusters = h.cluster_count;
+    st.chunk_clusters = chunk_clusters.size();
+    for (const Chunk& c : chunks) st.chunks_always += c.cluster_count == 0;
+
     if (strings.data.empty()) strings.data.push_back(0);
 
     Out o;
@@ -566,6 +622,10 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     h.coll_brushes = o.put(cbrushes);
     h.coll_planes = o.put(cplanes);
     h.strings = o.put(strings.data);
+    h.vis_nodes = o.put(vis_nodes);
+    h.vis_leaves = o.put(vis_leaves);
+    h.pvs = o.put(pvs);
+    h.chunk_clusters = o.put(chunk_clusters);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());
     std::memcpy(o.b.data(), &h, sizeof h);

@@ -13,6 +13,7 @@
 //   CIRCLE          respawn at the map's spawn point
 //   D-pad L/R       previous / next map  D-pad UP        vsync on/off
 //   D-pad DOWN      shading mode (textured / material / normals / chunks)
+//   SELECT + DOWN   PVS culling on / off (task 16b-2)
 //   START (tap)     texture filtering    SELECT (tap)    full / compact overlay
 //   START + SELECT  exit
 // Task 14c (walk mode): SQUARE spawns 4 infected ahead, R removes them all.
@@ -59,7 +60,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.22.0 (task 14d clock readout)";
+constexpr const char* kVersion = "0.23.2 (phase A, texture read timing)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -399,10 +400,11 @@ int main() {
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
             const Clocks clk = Clocks::now();
-            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks, %u draws, %u tris, "
+            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks (pvs %s: %u culled, cluster %d), %u draws, %u tris, "
                  "%u binds, %u prog | gpu %.2f ms avg, %.2f max (%d samples) | clocks %d/%d/%d/%d | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f (%d in view, %d threads) draw %.2f, "
                  "events %u footsteps %u | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
+                 world.tweaks().pvs ? "on" : "off", ds.chunks_pvs_culled, ds.view_cluster,
                  ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, gpu_n ? gpu_sum / gpu_n : 0.f, gpu_max, gpu_n, clk.cpu, clk.bus, clk.gpu, clk.xbar, chars.stats().agents, chars.calm(), chars.stats().by_state[1],
                  chars.chasing(), chars.stats().by_state[7], chars.stats().by_state[8], cs.triangles, chars.stats().behaviour_ms,
                  chars.stats().pose_ms, chars.stats().posed, chars.stats().pose_threads, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
@@ -458,7 +460,11 @@ int main() {
             if (!select_chord) full_overlay = !full_overlay;
             select_chord = false;
         }
-        if (in.pressed & SCE_CTRL_DOWN) {  // TEXTURED, TEXTURED without fog, MATERIAL, NORMALS, CHUNKS
+        if ((in.pressed & SCE_CTRL_DOWN) && (in.held & SCE_CTRL_SELECT)) {  // task 16b-2: PVS on/off (A/B)
+            select_chord = true;
+            world.tweaks().pvs = !world.tweaks().pvs;
+            LOGI("pvs -> %s", world.tweaks().pvs ? "on" : "off");
+        } else if (in.pressed & SCE_CTRL_DOWN) {  // TEXTURED, TEXTURED without fog, MATERIAL, NORMALS, CHUNKS
             bool& fog = world.tweaks().fog;
             if (shade == render::ShadeMode::Textured && fog) fog = false;
             else {
@@ -605,8 +611,8 @@ int main() {
             float y = 8;
             static Clocks overlay_clk = Clocks::now();  // CPU / GPU, refreshed twice a second
             if (frames % 30 == 0) overlay_clk = Clocks::now();
-            render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %u DRAWS %u TRIS  %d/%d MHZ", stats.fps(),
-                                stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, ds.draws, ds.triangles, overlay_clk.cpu,
+            render::debug_textf(8, y, s, rgba(140, 255, 140), "%.1f FPS %.2f MS  CPU %.2f MS  %u/%u CHUNKS %s%u DRAWS %u TRIS  %d/%d MHZ", stats.fps(),
+                                stats.avg_ms(), cpu_ms, ds.chunks_drawn, ds.chunks_total, world.tweaks().pvs ? "" : "NOPVS ", ds.draws, ds.triangles, overlay_clk.cpu,
                                 overlay_clk.gpu);
             y += lh;
             const float hs = sqrtf(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
@@ -670,7 +676,7 @@ int main() {
                 render::debug_text(8, kScreenH - 3 * lh - 4, s, rgba(255, 220, 120),
                                    "LSTICK MOVE  RSTICK LOOK  X JUMP  TRIANGLE WALK/FLY  O RESPAWN  FLY: R/L UP/DOWN  SQUARE FAST\n"
                                    "WALK: SQUARE SPAWN 4 INFECTED  R REMOVE ALL  L TEST HIT  SELECT+L CLIPS  SELECT+R GPU BREAKDOWN\n"
-                                   "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
+                                   "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  SELECT+DOWN PVS  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
             }
             render::debug_end();
         }

@@ -59,6 +59,9 @@ struct Stats {
     size_t coll_bevel_planes = 0;
     size_t coll_disp_tris = 0, coll_disp_skipped = 0;
     size_t coll_prop_hulls = 0;
+    // Visibility (v8): BSP nodes and leaves stored, clusters, chunk cluster entries, and
+    // chunks drawn always (no cluster information).
+    size_t vis_nodes = 0, vis_leaves = 0, clusters = 0, chunk_clusters = 0, chunks_always = 0;
     // Lightmap atlas pages (RGBA8, page_size x page_size), already in the texture table as
     // "lightmaps/<source_name>_<i>"; the caller writes them as .vtex files.
     struct LightmapPage {

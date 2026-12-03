@@ -44,6 +44,9 @@ struct Stats {
     size_t disp_surfaces = 0;   // displacements added
     size_t disp_lit = 0;        // of which with a lightmap
     size_t disp_unmatched = 0;  // displacements that failed to build
+    // Task 16b-2: added faces with no cluster (always drawn): world (model 0) faces, brush
+    // entity faces, displacement triangles.
+    size_t no_cluster_world = 0, no_cluster_entity = 0, no_cluster_disp = 0;
     double exposure = 1;        // scale actually used
     double p90 = 0;             // region's 90th-percentile linear luxel value
 };

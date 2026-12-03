@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "vmf.h"
+#include "vmf_stats.h"
 
 namespace bsp {
 
@@ -38,7 +39,7 @@ enum Contents : uint32_t {
 constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_PLAYERCLIP | CONTENTS_MOVEABLE;
 
 enum Lump : int {
-    LUMP_ENTITIES = 0, LUMP_PLANES = 1, LUMP_TEXDATA = 2, LUMP_VERTEXES = 3, LUMP_NODES = 5, LUMP_TEXINFO = 6,
+    LUMP_ENTITIES = 0, LUMP_PLANES = 1, LUMP_VISIBILITY = 4, LUMP_LEAFFACES = 16, LUMP_TEXDATA = 2, LUMP_VERTEXES = 3, LUMP_NODES = 5, LUMP_TEXINFO = 6,
     LUMP_FACES = 7, LUMP_LIGHTING = 8, LUMP_LEAFS = 10, LUMP_FACEIDS = 11, LUMP_EDGES = 12, LUMP_SURFEDGES = 13, LUMP_DISPINFO = 26, LUMP_GAME_LUMP = 35, LUMP_LEAF_AMBIENT_INDEX_HDR = 51, LUMP_LEAF_AMBIENT_INDEX = 52,
     LUMP_LEAF_AMBIENT_LIGHTING_HDR = 55, LUMP_LEAF_AMBIENT_LIGHTING = 56,
     LUMP_MODELS = 14, LUMP_LEAFBRUSHES = 17, LUMP_BRUSHES = 18, LUMP_BRUSHSIDES = 19, LUMP_PAKFILE = 40,
@@ -122,6 +123,13 @@ struct Map {
     std::vector<std::array<uint16_t, 2>> leaf_ambient;
     std::vector<AmbientSample> ambient_samples;
     std::vector<uint16_t> leaf_first_brush, leaf_num_brushes;
+    // Visibility (task 16b-2): each leaf's cluster (-1: solid or outside, never visible), its
+    // faces (LUMP_LEAFFACES), and LUMP_VISIBILITY byte for byte ([SDK] dvis_t: numclusters,
+    // then {pvs, pas} byte offsets per cluster, then run-length compressed rows).
+    std::vector<int16_t> leaf_cluster;
+    std::vector<uint16_t> leaf_first_face, leaf_num_faces;
+    std::vector<uint16_t> leaffaces;
+    std::vector<uint8_t> visibility;
     std::vector<uint16_t> leafbrushes;
     std::vector<std::string> texinfo_material;  // per texinfo, lower-cased material name
     std::vector<TexInfo> texinfo;
@@ -169,7 +177,9 @@ struct Map {
         float fade_scale = 1;
         int min_cpu = 0, max_cpu = 0, min_gpu = 0, max_gpu = 0;
         uint32_t diffuse = 0xFFFFFFFF;  // RGBA modulation
+        int first_leaf = 0, leaf_count = 0;  // into static_prop_leaves: the leaves it touches
     };
+    std::vector<uint16_t> static_prop_leaves;  // sprp leaf list
     std::vector<StaticProp> static_props;
     int static_prop_version = 0;
     std::string entities;                       // raw entity lump text
@@ -201,13 +211,28 @@ Map load_memory(const std::vector<uint8_t>& bytes, const std::string& path, cons
 std::vector<vmf::Entity> parse_entities(std::string_view text);
 
 // The map's entities as a vmf::Map with no brushes: worldspawn's keys, every other entity of
-// the entity lump, and one prop_static per static prop record (keys model, origin, angles,
+// the entity lump, and one prop_static per static prop record (with an internal key
+// "_sprp_index", its index in Map::static_props) (keys model, origin, angles,
 // skin, solid, fademindist, fademaxdist, disableshadows, ...), so code that reads entities
 // works the same on the compiled map.
 vmf::Map entity_map(const Map& m);
 
 // Leaf containing point p (walks model 0's node tree), or -1.
 int find_leaf(const Map& m, const vmf::Vec3& p);
+
+// Leaves of model 0's tree that a box touches (as vbsp places static props in leaves).
+std::vector<int> leaves_in_box(const Map& m, const vmf::Bounds& box);
+// Sorted unique clusters (>= 0) of the given leaves.
+std::vector<uint16_t> leaf_clusters(const Map& m, const std::vector<int>& leaves);
+
+// Number of visibility clusters (0 if the map has no visibility data).
+int cluster_count(const Map& m);
+// Decompresses cluster `c`'s PVS row ([SDK] run-length zeros: a 0 byte is followed by a count
+// of zero bytes). out[k] = 1 if cluster k may be visible from c. False if out of range.
+bool pvs_row(const Map& m, int c, std::vector<uint8_t>& out);
+// Per map face, the clusters of the leaves that hold it (ascending, unique; empty if none:
+// faces of brush entities other than the world are in no leaf).
+std::vector<std::vector<uint16_t>> face_clusters(const Map& m);
 // Ambient light cube at p: the leaf's sample nearest to p. False if the leaf has none.
 bool ambient_cube(const Map& m, const vmf::Vec3& p, float cube[6][3]);
 

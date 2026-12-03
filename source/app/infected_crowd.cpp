@@ -103,10 +103,29 @@ void bench_pose(const anim::Rig& rig, const vchrfmt::VchrView& body, plat::Jobs&
         }
     const float one_ms = (plat::now_us() - t0) / 1000.f / kReps;
     BenchJob bj = {an, &body, scratch, tpose, skin};
-    t0 = plat::now_us();
-    for (int r = 0; r < kReps; ++r) jobs.parallel_for(kN, bench_job, &bj);
-    const float all_ms = (plat::now_us() - t0) / 1000.f / kReps;
-    LOGI("posebench: pose + skin for %d: %.2f ms on one core, %.2f ms on %d threads", kN, one_ms, all_ms, jobs.workers());
+    // Every thread count from 2 to all, average and worst of kParReps runs each (task 14d: does
+    // the core-3 worker help, and does it ever hold a frame up?).
+    constexpr int kParReps = 60;
+    float avg[plat::Jobs::kMaxWorkers + 1] = {}, worst[plat::Jobs::kMaxWorkers + 1] = {};
+    for (int w = 2; w <= jobs.workers(); ++w) {
+        jobs.set_active(w);
+        jobs.parallel_for(kN, bench_job, &bj);  // warm up
+        for (int r = 0; r < kParReps; ++r) {
+            const uint64_t tr = plat::now_us();
+            jobs.parallel_for(kN, bench_job, &bj);
+            const float ms = (plat::now_us() - tr) / 1000.f;
+            avg[w] += ms / kParReps;
+            if (ms > worst[w]) worst[w] = ms;
+        }
+        LOGI("posebench: pose + skin for %d on %d threads%s: %.2f ms average, %.2f ms worst of %d", kN, w,
+             w == 4 && jobs.has_system_core() ? " (incl. core 3)" : "", avg[w], worst[w], kParReps);
+    }
+    // Use the core-3 worker only if it is clearly faster on average and no worse at its worst. [Ours]
+    int use = jobs.workers();
+    if (jobs.has_system_core() && jobs.workers() == 4 && !(avg[4] < avg[3] * 0.95f && worst[4] <= worst[3] * 1.1f)) use = 3;
+    jobs.set_active(use);
+    const float all_ms = avg[use];
+    LOGI("posebench: pose + skin for %d: %.2f ms on one core, %.2f ms on %d threads (used in play)", kN, one_ms, all_ms, use);
     LOGI("posebench: %d running commons (%s, %u library bones): pose %.2f ms, with flush-to-zero %.2f ms, skin %.2f ms | "
          "per frame: %u sequences, %u frame decodes (%.2f ms alone), %u copied, %u slerped, %u additive bones (trig alone %.2f ms) | fpscr %08x",
          kN, lib.str(lib.sequences[s.seq].label), lib.bone_count(), pose_ms, pose_fz_ms, skin_ms, pc.sequences / kReps, decodes, decode_ms,
@@ -303,7 +322,7 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     }
     jobs_.parallel_for(n, pose_job, this);
     s.posed = n;
-    s.pose_threads = jobs_.workers();
+    s.pose_threads = jobs_.active();
     s.agents = agent_count_;
     s.behaviour_ms = (t1 - t0) / 1000.f;
     s.pose_ms = (plat::now_us() - t1) / 1000.f;

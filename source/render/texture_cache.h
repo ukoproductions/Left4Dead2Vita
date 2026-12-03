@@ -22,11 +22,14 @@ struct TextureLoadStats {
     uint32_t requested = 0, loaded = 0, failed = 0;
     uint32_t bytes = 0;  // .vtex payload uploaded
     float ms = 0;        // read + validate + upload, all textures
+    float read_ms = 0;   // of which reading the files from the memory card
+    float read_max_ms = 0;  // the slowest single file read
 };
 
 // Loads "<data_dir>/textures/<name>.vtex" as a GL texture (0 on failure, logged).
 // *bytes (optional): GPU payload size.
-unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes = nullptr);
+// *read_ms (optional): time spent reading the file.
+unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes = nullptr, float* read_ms = nullptr);
 void set_texture_filter(unsigned tex, TexFilter f);
 
 class TextureCache {

@@ -1254,3 +1254,124 @@ their own tool (up to 500 MHz CPU), so the game only reads them.
     at default clocks in a similar view. Infected 4.9 ms; props 5.4 ms.
   - With vsync off and no infected: 188–271 fps.
   - One dip to 57.9 fps (one 47 ms frame) while spawning; hitches only at map loads.
+
+## Fourth-core test (version 0.22.1)
+
+Asked for by the user on 2026-12-03 ("try utilizing all 4 cores of the vita if possible and
+beneficial").
+
+### Changed
+- `plat::Jobs` can start a third worker on core 3 (`SCE_KERNEL_CPU_MASK_SYSTEM`, which the SDK
+  calls system-reserved), and `set_active(n)` limits how many workers a loop uses.
+- The start-up posebench times 32 poses on 2, 3 and (if started) 4 threads: average and worst of
+  60 runs each. Play uses the core-3 worker only if it is at least 5% faster on average and no
+  more than 10% slower at its worst. [Ours]
+- Commit 83819a4 holds task 14d.
+- `docs/DESIGN_whole_maps.md`: the design for task 16b-2, for approval.
+
+### Verified
+- Vita3K: no thread starts on core 3; posing uses 3 threads. Hardware not yet tried.
+
+## Task 16b-2 phase A: whole maps and PVS culling (version 0.23.0)
+
+The design in `docs/DESIGN_whole_maps.md` was approved on 2026-12-03 ("Approve, start phase A").
+This build also carries the fourth-core test above.
+
+### Added
+- `.vmap` version 8 carries visibility, each item from the compiled map [SDK]:
+  - the BSP nodes (`VisNode`: plane and two children), for finding the camera's leaf;
+  - one cluster per leaf;
+  - the `LUMP_VISIBILITY` bytes, unchanged;
+  - each chunk's cluster list (`Chunk::first_cluster`, `cluster_count`; 0 = always drawn).
+
+  Version 7 files are rejected: reconvert.
+- `vmap_reader.h` validates the visibility data (tree children, leaf clusters, PVS row
+  offsets, chunk lists). It also has the queries `vis_find_leaf`, `vis_cluster`,
+  `vis_pvs_row` (zero-run decoding) and `vis_chunk_visible`.
+- Converter: `bsp` parses `LUMP_VISIBILITY`, `LUMP_LEAFFACES`, the leaves' clusters and face
+  lists, and the static props' leaf lists. New functions: `pvs_row`, `face_clusters`,
+  `leaves_in_box`, `leaf_clusters`.
+- Each drawn face gets a cluster set. A chunk's list is the union of its faces' sets.
+  - World faces: the clusters of the leaves listing them [SDK].
+  - Brush entities: the leaves their model's bounds touch, as the engine links entities [SDK].
+  - Static props: their compiled leaf list [SDK]. Other props: the leaves their bounds touch.
+  - Displacement triangles: the leaves their bounds touch, grown by 1 unit. A displacement's
+    base face is in no leaf, so this rule is ours and conservative. [Ours]
+- `mapconv` prints the clusters, the faces left without one, and the chunks drawn always.
+- `WorldRenderer` skips chunks outside the camera cluster's PVS. The row is decoded only when
+  the cluster changes. A camera in no cluster sees everything, as in the engine.
+  - SELECT+DOWN turns PVS culling off and on, for comparison.
+  - The perf line and overlay show the chunks culled, the camera's cluster, and `NOPVS`.
+- Whole-map conversions (`mapconv c1m1_hotel --no-props`, `mapconv c2m1_highway --no-props`).
+  Props come in phase B.
+- Tests:
+  - `vmap_test`: `pvs_rows_decode_zero_runs` and `no_bsp_means_no_visibility`.
+  - `bsp_realdata_test`: `c1m1_visibility`, plus visibility checks in the c1m1 region round
+    trip (tree and row identical to the map's; every chunk has clusters).
+
+### Measured on the host
+| | c1m1_hotel whole | c2m1_highway whole |
+|---|---|---|
+| `.vmap` | 3.0 MB | 5.5 MB |
+| Textures | 22.3 MB | 17.0 MB |
+| World triangles | 28.5 k | 30.8 k |
+| Chunks | 175 (1 always drawn: 2 faces of an entity outside the world) | 596 |
+| In the PVS, averaged over every cluster with geometry | 27.7% of chunks, 32.5% of triangles | 23.2% of chunks, 32.5% of triangles |
+
+For the existing regions, the PVS keeps 82% (c1m1 rooftop), 90% (c1m4 saferoom) and 94%
+(c2m1 highway start) of triangles, averaged the same way.
+
+### Verified
+- Host: all 19 suites pass (ctest).
+- Vita3K (version 0.23.0):
+  - the rooftop loads with its visibility (1,812 clusters, PVS 508 KB);
+  - whole c1m1 loads (175 chunks, 1,993 draws, 96 textures, 22.9 MB) and runs. At the spawn,
+    4 of 175 chunks are drawn and the camera is in cluster 1295.
+  - Map switching and the PVS toggle were not exercised in Vita3K.
+- Hardware: deployed, not yet tried.
+
+## Fourth core removed (version 0.23.1)
+
+### Observed on PS Vita 1000 (0.23.0, `build/hwlog/log_16b2_1.txt`)
+- The core-3 worker started. Posing 32 took:
+
+  | Threads | Average | Worst |
+  |---|---|---|
+  | 3 | 3.89 ms | 4.02 ms |
+  | 4 (incl. core 3) | 3.15 ms | 5.05 ms |
+
+  The rule kept 3 threads for play.
+- About 2 s after that test, still during texture loading and before any frame was drawn,
+  the whole system slowed:
+  - texture loading took 21.9 s (2.5 s in 0.22.0);
+  - frames took 400–1,000 ms of main-thread time;
+  - log writes took up to 1.5 s.
+- This lasted about 4 minutes, at 333/222/111/111 MHz. It ended when the user's
+  500/222/222/166 MHz overclock took effect.
+- From then on: 59.9 fps on the saferoom and across whole c2m1 (PVS on and off), with CPU at
+  1.3–3.7 ms.
+
+### Changed
+- `plat::Jobs` no longer starts a worker on core 3; workers run on cores 1 and 2 as in 0.22.0.
+  Nothing has shown the core-3 worker caused the slowdown. It is the only runtime change
+  that runs before textures load, so it goes first. [Obs]
+
+### Verified on PS Vita 1000 (0.23.1, `build/hwlog/log_16b2_2.txt`)
+- Posing used 3 threads.
+- No slowdown in 400 s, at 500/222/222/166 MHz and at 333/222/111/111 MHz (from 77 s to
+  330 s). At the default clocks:
+  - whole c1m1 held 59.9 fps, with CPU at 5–9 ms and PVS culling up to 84 chunks;
+  - the c2m1 highway start (with props) ran at 50–60 fps with 32 infected.
+- Overclocked, whole c2m1 with 32 infected held 59.9 fps, with CPU at 5.5–9.3 ms.
+- Texture loads took 1.6–3.4 s, except one. Loading whole c2m1 at 359–385 s took 25.9 s, and
+  log writes reached 507 ms during it. The log is written by its own thread, so the memory
+  card itself was slow then. The cause is unknown.
+
+## Texture read timing (version 0.23.2)
+
+### Changed
+- The texture summary line also gives the time spent reading files and the slowest single
+  read, so a slow load shows whether the memory card is the cause.
+
+### Verified
+- Builds (Vita and host). Hardware: deployed, not yet tried.

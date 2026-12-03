@@ -27,8 +27,10 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // v5: baked lighting. Vertex gains lightmap coordinates, Draw a lightmap texture (atlas page).
 // v6: Draw::lightmap may be kVertexColor (props: Vertex::lm holds an RGBA8 colour).
 // v7 (task 13a): VmapHeader::fog, the region's env_fog_controller settings.
+// v8 (task 16b-2): visibility. The compiled map's BSP tree (VisNode[], one int16 cluster per
+// leaf), its compressed PVS lump unchanged, and each chunk's list of clusters.
 // Older files are rejected (reconvert with vmfconv).
-constexpr uint32_t kVmapVersion  = 7;
+constexpr uint32_t kVmapVersion  = 8;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 // Draw::lightmap value: per-vertex baked colour. The 4 bytes of Vertex::lm are R G B A (half
@@ -77,6 +79,28 @@ struct VmapHeader {
     uint32_t sky_texture;
     uint32_t reserved[2];
     Fog      fog;  // v7
+    // v8: visibility, all empty when the map has none (every chunk is then drawn). [SDK]
+    // public/bspfile.h: the engine finds the camera's leaf by walking the nodes, takes its
+    // cluster, decompresses that cluster's row of the PVS, and draws only what is in a set
+    // cluster. A camera in no cluster (outside the world, or in solid) sees everything.
+    Section  vis_nodes;       // VisNode[]
+    Section  vis_leaves;      // int16_t[]: each leaf's cluster, -1 = none (solid)
+    Section  pvs;             // uint8_t[]: the LUMP_VISIBILITY bytes, unchanged: int32
+                              // numclusters, then {pvs, pas} int32 byte offsets (from the start
+                              // of this section) per cluster, then rows of bits where a zero
+                              // byte is followed by a count of zero bytes
+    Section  chunk_clusters;  // uint16_t[] (Chunk::first_cluster, cluster_count)
+    int32_t  vis_root;        // root node (model 0's head node); negative = -(leaf + 1)
+    uint32_t cluster_count;   // = the PVS's numclusters
+    uint32_t reserved2[6];
+};
+
+// A BSP node: point p is in front when dot(n, p) - d >= 0 (child[0]), else behind (child[1]).
+// A negative child is a leaf: -(leaf + 1).
+struct VisNode {
+    float   n[3];
+    float   d;
+    int32_t child[2];
 };
 
 constexpr uint32_t kSkyFaces = 6;
@@ -103,6 +127,10 @@ struct Chunk {
     uint32_t vertex_count;  // <= 65536
     uint32_t first_draw;
     uint32_t draw_count;
+    // v8: the clusters this chunk's faces are in (chunk_clusters[first_cluster ..]); drawn
+    // when any is visible. cluster_count 0: always drawn.
+    uint32_t first_cluster;
+    uint32_t cluster_count;
 };
 
 enum MaterialFlags : uint32_t {
@@ -205,10 +233,11 @@ inline uint32_t tex_mip_size(uint32_t format, uint32_t w, uint32_t h) {
 
 static_assert(sizeof(Section) == 8, "layout");
 static_assert(sizeof(Fog) == 32, "layout");
-static_assert(sizeof(VmapHeader) == 176, "layout");
+static_assert(sizeof(VmapHeader) == 240, "layout");
+static_assert(sizeof(VisNode) == 24, "layout");
 static_assert(sizeof(Vertex) == 28, "layout");
 static_assert(sizeof(Draw) == 16, "layout");
-static_assert(sizeof(Chunk) == 40, "layout");
+static_assert(sizeof(Chunk) == 48, "layout");
 static_assert(sizeof(Material) == 20, "layout");
 static_assert(sizeof(TextureRef) == 8, "layout");
 static_assert(sizeof(CollisionBrush) == 36, "layout");

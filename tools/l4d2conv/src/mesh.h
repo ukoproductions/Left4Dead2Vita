@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -45,6 +46,9 @@ struct Face {
     int lightmap = kFakeLit;
     vmf::TexAxis lm_s, lm_t;
     std::vector<std::array<uint8_t, 4>> corner_rgba;  // kVertexLit: tone-mapped colour per corner (half brightness)
+    // Visibility (task 16b-2): index into Mesh::cluster_sets, the BSP clusters this face is in;
+    // -1 = unknown (always drawn).
+    int32_t cluster_set = -1;
 };
 
 // One face's lightmap from the compiled map: (w x h) samples, tone-mapped to 8-bit RGBA and
@@ -59,9 +63,12 @@ struct Mesh {
     std::vector<std::string> materials;  // lower-cased material paths
     std::vector<Face> faces;
     std::vector<Lightmap> lightmaps;
+    std::vector<std::vector<uint16_t>> cluster_sets;  // distinct sorted cluster lists (Face::cluster_set)
 
     uint32_t add_vertex(const Vec3& v);          // welds within 1/256 unit
     uint32_t material_index(const std::string& m);
+    // Index of `clusters` (sorted, unique) in cluster_sets, added if new; -1 if empty.
+    int32_t cluster_set_index(const std::vector<uint16_t>& clusters);
 
 private:
     struct WeldKey {
@@ -78,6 +85,7 @@ private:
     };
     std::unordered_map<WeldKey, uint32_t, WeldHash> weld_;
     std::unordered_map<std::string, uint32_t> mat_index_;
+    std::map<std::vector<uint16_t>, int32_t> cluster_index_;
 };
 
 struct BuildOptions {

@@ -237,6 +237,8 @@ int main(int argc, char** argv) {
         std::printf("faces           %zu (%zu lit, %zu fullbright; %zu luxels; %zu brush entity models), skipped %zu flags, %zu tools, %zu outside\n",
                     ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.brush_models, ls.skipped_flags, ls.skipped_tool, ls.outside);
         std::printf("displacements   %zu (%zu lit, %zu failed)\n", ls.disp_surfaces, ls.disp_lit, ls.disp_unmatched);
+        std::printf("no cluster      %zu world faces, %zu brush entity faces, %zu displacement triangles (always drawn)\n",
+                    ls.no_cluster_world, ls.no_cluster_entity, ls.no_cluster_disp);
         if (lightmaps) std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
         lm_exposure = ls.exposure;
         if (lightmaps && textures && gfs_ok) prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
@@ -247,6 +249,24 @@ int main(int argc, char** argv) {
         po.bbox = bopt.bbox;
         po.lighting = prop_lighting.get();
         po.exposure = lm_exposure;
+        // Visibility (task 16b-2): static props use their compiled leaf list (sprp), other
+        // props the leaves their world bounds touch.
+        po.clusters = [&bmap](const vmf::Entity& e, const vmf::Bounds& wb) {
+            for (const auto& kv : e.keys)
+                if (kv.key == "_sprp_index") {
+                    const size_t i = static_cast<size_t>(std::strtoul(kv.value.c_str(), nullptr, 10));
+                    if (i < bmap.static_props.size()) {
+                        const bsp::Map::StaticProp& sp = bmap.static_props[i];
+                        std::vector<int> leaves;
+                        for (int k = 0; k < sp.leaf_count; ++k) {
+                            const size_t li = static_cast<size_t>(sp.first_leaf + k);
+                            if (li < bmap.static_prop_leaves.size()) leaves.push_back(bmap.static_prop_leaves[li]);
+                        }
+                        return bsp::leaf_clusters(bmap, leaves);
+                    }
+                }
+            return wb.valid() ? bsp::leaf_clusters(bmap, bsp::leaves_in_box(bmap, wb)) : std::vector<uint16_t>{};
+        };
         // Settling physics props needs the world's solid surfaces: compiled brushes (exact).
         struct GroundBrush { vmf::Bounds bb; std::vector<phy::Plane> planes; };
         std::vector<GroundBrush> ground;
@@ -481,6 +501,8 @@ int main(int argc, char** argv) {
 
     std::printf("render          %zu vertices, %zu indices (%zu triangles), %zu draws, %zu chunks\n", vst.vertices, vst.indices,
                 vst.indices / 3, vst.draws, vst.chunks);
+    std::printf("visibility      %zu clusters, %zu nodes, %zu leaves; %zu chunk cluster entries, %zu of %zu chunks drawn always\n",
+                vst.clusters, vst.vis_nodes, vst.vis_leaves, vst.chunk_clusters, vst.chunks_always, vst.chunks);
     std::printf("collision       %zu brushes, %zu planes incl. %zu bevel (source: %s; %zu non-solid/invalid skipped)\n", vst.coll_brushes,
                 vst.coll_planes, vst.coll_bevel_planes, vst.coll_source.c_str(), vst.coll_skipped);
     std::printf("                + %zu displacement triangles as prisms (%zu displacements without hull collision)\n", vst.coll_disp_tris,

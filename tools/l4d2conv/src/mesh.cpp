@@ -18,6 +18,16 @@ uint32_t Mesh::add_vertex(const Vec3& v) {
     return i;
 }
 
+int32_t Mesh::cluster_set_index(const std::vector<uint16_t>& clusters) {
+    if (clusters.empty()) return -1;
+    auto it = cluster_index_.find(clusters);
+    if (it != cluster_index_.end()) return it->second;
+    const int32_t i = static_cast<int32_t>(cluster_sets.size());
+    cluster_sets.push_back(clusters);
+    cluster_index_.emplace(clusters, i);
+    return i;
+}
+
 uint32_t Mesh::material_index(const std::string& m) {
     auto it = mat_index_.find(m);
     if (it != mat_index_.end()) return it->second;
