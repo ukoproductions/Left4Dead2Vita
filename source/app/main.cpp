@@ -54,7 +54,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.16.1 (task 14e game tuning, gesture slot)";
+constexpr const char* kVersion = "0.17.1 (task 15a climbing, obstacle avoidance)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {

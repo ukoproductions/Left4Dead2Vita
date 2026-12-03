@@ -127,7 +127,10 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     for (int k = 0; k < 3; ++k) player_vel_[k] = 0;
     if (have_last_player_ && dt > 0) {
         float v[3], v2 = 0;
-        for (int k = 0; k < 3; ++k) v2 += (v[k] = (player_feet[k] - last_player_[k]) / dt) * v[k];
+        for (int k = 0; k < 3; ++k) {
+            v[k] = (player_feet[k] - last_player_[k]) / dt;
+            v2 += v[k] * v[k];
+        }
         if (v2 < 1000.f * 1000.f)
             for (int k = 0; k < 3; ++k) player_vel_[k] = v[k];
     }
@@ -139,7 +142,8 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     for (int i = 0; i < agent_count_;) {
         infected::Agent& a = agents_[i];
         const float dx = a.pos[0] - player_feet[0], dy = a.pos[1] - player_feet[1];
-        if (dx * dx + dy * dy > 3000.f * 3000.f) {  // far behind: despawn
+        if (dx * dx + dy * dy > 3000.f * 3000.f ||                  // far behind: despawn
+            (!a.on_ground && a.fall_from - a.pos[2] > 2048.f)) {     // fell out of the world
             remove(i);
             continue;
         }

@@ -1,6 +1,7 @@
 #include "infected.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace infected {
@@ -131,6 +132,8 @@ void enter(Agent* a, State s, const Tuning& t) {
         case State::Land:
             if (!play_first(a, kLandHard)) return;  // no clip: just carry on
             break;
+        case State::Climb:
+            return;  // only through start_climb
         case State::kCount:
             return;
     }
@@ -143,7 +146,8 @@ void turn_toward(Agent* a, float target_deg, float rate, float dt) {
 }
 
 // Horizontal move by (dx, dy) with the hull (bottom raised by the step height), sliding along
-// what it hits once. Returns the fraction of the wanted distance actually moved.
+// what it hits once. Returns the fraction of the wanted distance actually moved, or -1 if the
+// hull starts inside something.
 float move_flat(Agent* a, float dx, float dy, const coll::World& w, const Tuning& t) {
     const float mins[3] = {-t.hull_radius, -t.hull_radius, t.step_height}, maxs[3] = {t.hull_radius, t.hull_radius, t.hull_height};
     const float want = sqrtf(dx * dx + dy * dy);
@@ -153,7 +157,7 @@ float move_flat(Agent* a, float dx, float dy, const coll::World& w, const Tuning
         const float to[3] = {a->pos[0] + dx, a->pos[1] + dy, a->pos[2]};
         coll::Trace tr;
         w.trace(a->pos, to, mins, maxs, kMaskNpcSolid, &tr);
-        if (tr.start_solid) return moved / want;
+        if (tr.start_solid) return pass == 0 ? -1.f : moved / want;
         a->pos[0] = tr.end[0];
         a->pos[1] = tr.end[1];
         moved += sqrtf(dx * dx + dy * dy) * tr.fraction;
@@ -215,6 +219,72 @@ float move_speed(Agent* a, const Tuning& t) {
     return g;
 }
 
+// [Ours] Getting round what is in front. NextBot steers around obstacles with side feelers
+// ([SDK], nb_allow_avoiding); this is our simpler version:
+//  1. a sidestep of a few units square to the heading, repeated each frame until the way
+//     ahead is clear. It keeps to one side while that side is free (so it slides round an
+//     obstacle rather than jittering), and turns back once after 1.5 s without getting
+//     forward. This also centres an agent in a gap narrower than the nav mesh thinks.
+//  2. failing that, headings 35, 70 and 100 degrees either side, the first that gets 60% of
+//     the way being kept for a moment.
+bool sidestep(Agent* a, float yaw_deg, float dt, const coll::World& w, const Tuning& t) {
+    const float step = 4.f;
+    if ((a->sidestep_for += dt) > 1.5f) {
+        a->sidestep_for = 0;
+        a->detour_side = static_cast<int8_t>(-a->detour_side);
+    }
+    for (int side = 0; side < 2; ++side) {
+        const float sgn = side == 0 ? a->detour_side : -a->detour_side;
+        const float hr = (yaw_deg + sgn * 90.f) * kPi / 180.f;
+        float saved[3];
+        memcpy(saved, a->pos, 12);
+        if (move_flat(a, cosf(hr) * step, sinf(hr) * step, w, t) >= 0.5f) {
+            if (sgn != a->detour_side) a->sidestep_for = 0;
+            a->detour_side = static_cast<int8_t>(sgn);
+            return true;
+        }
+        memcpy(a->pos, saved, 12);
+    }
+    return false;
+}
+
+bool detour(Agent* a, float yaw_deg, float dist, const coll::World& w, const Tuning& t) {
+    static const float kAngles[] = {35.f, 70.f, 100.f};
+    for (float ang : kAngles)
+        for (int side = 0; side < 2; ++side) {
+            const float sgn = side == 0 ? a->detour_side : -a->detour_side;
+            const float h = yaw_deg + sgn * ang, hr = h * kPi / 180.f;
+            float saved[3];
+            memcpy(saved, a->pos, 12);
+            if (move_flat(a, cosf(hr) * dist, sinf(hr) * dist, w, t) >= 0.6f) {
+                a->detour_side = static_cast<int8_t>(sgn);
+                a->detour_yaw = h;
+                a->detour_for = t.detour_time;
+                return true;
+            }
+            memcpy(a->pos, saved, 12);
+        }
+    return false;
+}
+
+// [Ours] The hull overlaps the world (e.g. after dropping beside something): moves to the
+// nearest free spot within 32 units (rings of 16 directions), if any.
+bool unstick(Agent* a, const coll::World& w, const Tuning& t) {
+    const float r = t.hull_radius, mins[3] = {-r, -r, t.step_height}, maxs[3] = {r, r, t.hull_height};
+    for (float d = 2.f; d <= 32.f; d += 2.f)
+        for (int k = 0; k < 16; ++k) {
+            const float ang = k * (2.f * kPi / 16.f);
+            const float p[3] = {a->pos[0] + cosf(ang) * d, a->pos[1] + sinf(ang) * d, a->pos[2]};
+            coll::Trace tr;
+            w.trace(p, p, mins, maxs, kMaskNpcSolid, &tr);
+            if (!tr.start_solid) {
+                memcpy(a->pos, p, 12);
+                return true;
+            }
+        }
+    return false;
+}
+
 // Follows the path at the animation's ground speed. Returns false when the path is used up.
 bool follow(Agent* a, float dt, float turn_rate, const Context& ctx, const Tuning& t) {
     while (a->path_next < a->path.count && dist2d(a->pos, a->path.pts[a->path_next]) < t.waypoint_reached &&
@@ -222,26 +292,139 @@ bool follow(Agent* a, float dt, float turn_rate, const Context& ctx, const Tunin
         ++a->path_next;
     if (a->path_next >= a->path.count) return false;
     const float* wp = a->path.pts[a->path_next];
-    turn_toward(a, yaw_to(a->pos, wp), turn_rate, dt);
+    const bool detouring = a->detour_for > 0;
+    if (detouring) a->detour_for -= dt;
+    const float heading = detouring ? a->detour_yaw : yaw_to(a->pos, wp);
+    turn_toward(a, heading, turn_rate, dt);
     const float speed = move_speed(a, t);
     // Moves along the facing (the run and walk clips cannot strafe); slower while turning hard.
-    const float err = fabsf(wrap180(yaw_to(a->pos, wp) - a->yaw_deg));
+    const float err = fabsf(wrap180(heading - a->yaw_deg));
     const float k = err > 90.f ? 0.f : cosf(err * kPi / 180.f);
     float d = speed * dt * k;
     const float left = dist2d(a->pos, wp);
-    if (a->path_next + 1 == a->path.count && d > left) d = left;
+    if (!detouring && a->path_next + 1 == a->path.count && d > left) d = left;
     const float yr = a->yaw_deg * kPi / 180.f;
-    if (d > 0) move_flat(a, cosf(yr) * d, sinf(yr) * d, *ctx.world, t);
+    a->blocked = false;
+    if (d > 0) {
+        const float got = move_flat(a, cosf(yr) * d, sinf(yr) * d, *ctx.world, t);
+        if (got < 0) {
+            a->blocked = !unstick(a, *ctx.world, t);
+        } else if (got < 0.25f) {
+            // Head-on into something: step round it; blocked only if nothing gets anywhere.
+            const float want = yaw_to(a->pos, wp);
+            a->detour_for = 0;
+            a->blocked = !sidestep(a, want, dt, *ctx.world, t) && !detour(a, want, speed * dt, *ctx.world, t);
+        } else {
+            a->sidestep_for = 0;
+        }
+    }
     return !(a->path_next + 1 == a->path.count && dist2d(a->pos, wp) < 4.f);
 }
 
-// Plans to `goal` (feet); with no navigation mesh, a straight line.
-bool plan(Agent* a, const float goal[3], const Context& ctx, const Tuning& t) {
+// Plans to `goal` (feet); with no navigation mesh, a straight line. `climbing`: connections up
+// to max_climb may be used (chasing), and when the mesh has no way there at all but the goal is
+// near, a straight line is tried (the goal may be on something the mesh does not cover).
+bool plan(Agent* a, const float goal[3], const Context& ctx, const Tuning& t, bool climbing = false) {
     clear_path(a);
-    if (ctx.nav && ctx.nav->ok()) return ctx.nav->find_path(a->pos, goal, t.step_height, t.hull_radius, &a->path);
+    if (ctx.nav && ctx.nav->ok()) {
+        if (ctx.nav->find_path(a->pos, goal, t.step_height, t.hull_radius, &a->path, climbing ? t.max_climb : 0.f)) return true;
+        if (!climbing || dist2d(a->pos, goal) > 600.f) return false;  // [Ours]
+    }
     memcpy(a->path.pts[0], goal, 12);
+    a->path.climb[0] = 0;
     a->path.count = 1;
     return true;
+}
+
+// [Ours] A ledge ahead along `yaw_deg`: an obstacle within climb_look_ahead whose top, just past
+// its face, is more than a step and at most max_climb above the feet, with room for the hull on
+// top and headroom to rise. `top` gets the standing spot on it.
+bool find_ledge(const Agent* a, float yaw_deg, const coll::World& w, const Tuning& t, float top[3]) {
+    const float r = t.hull_radius, yr = yaw_deg * kPi / 180.f, dx = cosf(yr), dy = sinf(yr);
+    const float mins[3] = {-r, -r, t.step_height}, maxs[3] = {r, r, t.hull_height}, zero[3] = {0, 0, 0};
+    const float ahead[3] = {a->pos[0] + dx * t.climb_look_ahead, a->pos[1] + dy * t.climb_look_ahead, a->pos[2]};
+    coll::Trace face;
+    w.trace(a->pos, ahead, mins, maxs, kMaskNpcSolid, &face);
+    if (face.start_solid || face.fraction >= 1.f) return false;  // nothing in the way
+    const float d = t.climb_look_ahead * face.fraction + 2.f * r + 2.f;
+    const float hi[3] = {a->pos[0] + dx * d, a->pos[1] + dy * d, a->pos[2] + t.max_climb + 2.f};
+    const float lo[3] = {hi[0], hi[1], a->pos[2] + t.step_height};
+    coll::Trace down;
+    w.trace(hi, lo, zero, zero, kMaskNpcSolid, &down);
+    if (down.start_solid || down.fraction >= 1.f || down.normal[2] < 0.7f) return false;
+    const float h = down.end[2] - a->pos[2];
+    if (h <= t.step_height || h > t.max_climb) return false;
+    const float room_min[3] = {-r, -r, 1.f};
+    coll::Trace room;
+    w.trace(down.end, down.end, room_min, maxs, kMaskNpcSolid, &room);
+    if (room.start_solid) return false;
+    const float up[3] = {a->pos[0], a->pos[1], a->pos[2] + h + 2.f};
+    coll::Trace rise;
+    w.trace(a->pos, up, mins, maxs, kMaskNpcSolid, &rise);
+    if (rise.start_solid || rise.fraction < 1.f) return false;
+    memcpy(top, down.end, 12);
+    return true;
+}
+
+// Starts climbing onto `top`. [Data] The clip is the model's ACT_TERROR_CLIMB_<h>_FROM_STAND for
+// the smallest h (in 12s, 24..168) at or above the ledge. Its root motion (rise, then forward)
+// is followed, scaled to the real height and distance. Without clips (the hunter) a jump with
+// a made-up path ([Ours]).
+bool start_climb(Agent* a, const float top[3]) {
+    const float h = top[2] - a->pos[2];
+    int clip = static_cast<int>(ceilf(h / 12.f)) * 12;
+    if (clip < 24) clip = 24;
+    anim::SeqRef s;
+    for (; clip <= 168 && !s.valid(); clip += 12) {
+        char name[48];
+        snprintf(name, sizeof name, "ACT_TERROR_CLIMB_%d_FROM_STAND", clip);
+        s = anim::select_weighted(*a->rig, name, &a->rng);
+        if (s.valid()) a->activity = "ACT_TERROR_CLIMB";
+    }
+    memcpy(a->climb_from, a->pos, 12);
+    memcpy(a->climb_to, top, 12);
+    a->yaw_deg = yaw_to(a->pos, top);
+    a->climb_yaw = a->yaw_deg;
+    a->climb_t = 0;
+    a->anim.set_rate(1.f);
+    a->anim.stop_gesture();
+    float now[3], end[3];
+    if (s.valid() && anim::root_motion(*a->rig, s, 0.f, now, end) && end[2] > 1.f) {
+        a->anim.play(s);
+        a->climb_synthetic = false;
+        a->climb_scale_v = h / end[2];
+        const float l = sqrtf(end[0] * end[0] + end[1] * end[1]), dist = dist2d(a->pos, top);
+        float k = l > 1.f ? dist / l : 1.f;
+        a->climb_scale_h = k < 0.3f ? 0.3f : k > 2.f ? 2.f : k;
+    } else {
+        static const char* const kJump[] = {"ACT_JUMP", "ACT_RUN", nullptr};
+        if (!play_first(a, kJump)) return false;
+        a->climb_synthetic = true;
+        a->climb_len = 0.35f + h / 400.f;
+    }
+    a->state = State::Climb;
+    a->on_ground = false;
+    a->vz = 0;
+    return true;
+}
+
+// Places a climbing agent along its climb; true when it is done.
+bool climb_step(Agent* a, float dt) {
+    if (a->climb_synthetic) {
+        a->climb_t += dt;
+        const float f = a->climb_t / a->climb_len, h = a->climb_to[2] - a->climb_from[2];
+        const float rise = f / 0.6f > 1.f ? 1.f : f / 0.6f, along = f < 0.4f ? 0.f : (f - 0.4f) / 0.6f > 1.f ? 1.f : (f - 0.4f) / 0.6f;
+        for (int k = 0; k < 2; ++k) a->pos[k] = a->climb_from[k] + (a->climb_to[k] - a->climb_from[k]) * along;
+        a->pos[2] = a->climb_from[2] + (h + 4.f) * rise * (2.f - rise) - 4.f * along;
+        return f >= 1.f;
+    }
+    float m[3];
+    anim::root_motion(*a->rig, a->anim.current(), a->anim.cycle(), m);
+    const float yr = a->climb_yaw * kPi / 180.f, c = cosf(yr), s = sinf(yr);
+    a->pos[0] = a->climb_from[0] + (c * m[0] - s * m[1]) * a->climb_scale_h;
+    a->pos[1] = a->climb_from[1] + (s * m[0] + c * m[1]) * a->climb_scale_h;
+    a->pos[2] = a->climb_from[2] + m[2] * a->climb_scale_v;
+    return a->anim.finished();
 }
 
 float attention(const Agent* a, const Tuning& t) {
@@ -310,6 +493,7 @@ const char* state_name(State s) {
         case State::Attack: return "attack";
         case State::Lost: return "lost";
         case State::Land: return "land";
+        case State::Climb: return "climb";
         case State::kCount: break;
     }
     return "?";
@@ -429,7 +613,7 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             }
             if ((a->repath_in -= dt) <= 0 || a->path_next >= a->path.count) {
                 a->repath_in = t.repath_period;
-                if (plan(a, ctx.player, ctx, t)) a->no_path_for = 0;
+                if (plan(a, ctx.player, ctx, t, true)) a->no_path_for = 0;
             }
             if (a->path.count == 0) {
                 a->no_path_for += dt;
@@ -441,6 +625,50 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 break;
             }
             follow(a, dt, t.yaw_rate, ctx, t);
+            // [Ours] Progress watchdog: getting no closer to the waypoint (an obstacle the nav mesh
+            // does not know about, or a waypoint under a prop) counts as stuck.
+            bool no_progress = false;
+            if (a->path_next < a->path.count) {
+                const float dw = dist2d(a->pos, a->path.pts[a->path_next]);
+                if (a->path_next != a->progress_wp || dw < a->progress_best - 16.f) {
+                    a->progress_wp = a->path_next;
+                    a->progress_best = dw;
+                    a->progress_for = 0;
+                } else if ((a->progress_for += dt) > 1.f) {
+                    no_progress = true;
+                }
+                if (a->progress_for > 3.f) {  // re-plan from here; nothing better: Lost
+                    a->progress_for = 0;
+                    a->progress_wp = -1;
+                    if (!plan(a, ctx.player, ctx, t, true) || a->path.count <= 1) {
+                        enter(a, State::Lost, t);
+                        break;
+                    }
+                }
+            }
+            // Up onto what is in the way, when blocked or when the next waypoint is a climb above
+            // us close by ([SDK] NextBot climbs to ledges on its path; the probe is ours).
+            if (a->path_next < a->path.count) {
+                const float* wp = a->path.pts[a->path_next];
+                const bool above = wp[2] - a->pos[2] > t.step_height && dist2d(a->pos, wp) < t.climb_look_ahead + 2.f * t.hull_radius + 16.f;
+                if (a->blocked || above || no_progress) {
+                    float top[3];
+                    if ((find_ledge(a, a->yaw_deg, *ctx.world, t, top) || find_ledge(a, yaw_to(a->pos, wp), *ctx.world, t, top)) &&
+                        start_climb(a, top)) {
+                        a->blocked_for = 0;
+                        a->progress_wp = -1;
+                        break;
+                    }
+                }
+            }
+            if (a->blocked) {
+                if ((a->blocked_for += dt) > t.blocked_give_up) {
+                    a->blocked_for = 0;
+                    enter(a, State::Lost, t);
+                }
+            } else {
+                a->blocked_for = 0;
+            }
             break;
         }
         case State::Attack:
@@ -465,7 +693,8 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             if (ctx.player && (a->repath_in -= dt) <= 0) {
                 a->repath_in = 1.f;
                 navm::Path p;
-                if (!ctx.nav || !ctx.nav->ok() || ctx.nav->find_path(a->pos, ctx.player, t.step_height, t.hull_radius, &p)) {
+                if (!ctx.nav || !ctx.nav->ok() || ctx.nav->find_path(a->pos, ctx.player, t.step_height, t.hull_radius, &p, t.max_climb) ||
+                    dist2d(a->pos, ctx.player) < 600.f) {  // near: try straight at them (and climb) again
                     enter(a, State::Chase, t);
                     break;
                 }
@@ -473,11 +702,21 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             if ((a->timer -= dt) <= 0) enter(a, State::Idle, t);
             break;
         case State::Land:
+        case State::Climb:
         case State::kCount:
             break;
     }
-    settle(a, dt, *ctx.world, t);
+    if (a->state != State::Climb) settle(a, dt, *ctx.world, t);
     a->anim.advance(dt, a);
+    if (a->state == State::Climb) {
+        if (climb_step(a, dt)) {
+            memcpy(a->pos, a->climb_to, 12);
+            a->on_ground = true;
+            a->vz = 0;
+            enter(a, State::Chase, t);
+        }
+        return;
+    }
     if (a->anim.finished()) {
         // One-shot clips: most idles and walks are re-picked; reactions and landings move on.
         switch (a->state) {
@@ -496,6 +735,7 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 break;
             case State::Sit: play_first(a, kSit); break;
             case State::Lie: play_first(a, kLie); break;
+            case State::Climb:
             case State::kCount: break;
         }
     }
@@ -520,6 +760,7 @@ void separate(Agent* agents, int n, const coll::World& w, const Tuning& t) {
             }
             const float push = 0.5f * (t.separation - d);
             // Seated and lying agents do not get pushed.
+            if (a.state == State::Climb || b.state == State::Climb) continue;  // on their way up
             const bool fa = a.state == State::Sit || a.state == State::Lie, fb = b.state == State::Sit || b.state == State::Lie;
             if (!fa) move_flat(&a, -dx * push * (fb ? 2.f : 1.f), -dy * push * (fb ? 2.f : 1.f), w, t);
             if (!fb) move_flat(&b, dx * push * (fa ? 2.f : 1.f), dy * push * (fa ? 2.f : 1.f), w, t);

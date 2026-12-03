@@ -29,6 +29,19 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
   - [x] 14a. Host conversion: skeleton, weights, animation decoding, materials, `.vchr`/`.vanm` (host tests and previews; not yet on the Vita)
   - [x] 14b. Vita GPU-skinned rendering of one character in a map, full sequence composition (verified on PS Vita 1000)
   - [x] 14c. Animation runtime: playback, cross-fades, activities, root motion, events, spawn/despawn
-  - [ ] 14e. Clean-room infected AI (docs/SPEC_infected_behaviour.md): wander, notice, chase on the game's .nav meshes, attack animations, no damage
-  - [ ] 14d. Spawner benchmark on PS Vita 1000 at 333 MHz, with report (after 14e)
+  - [x] 14e. Clean-room infected AI (docs/SPEC_infected_behaviour.md): wander, notice, chase on the game's .nav meshes, attack animations, no damage; tuning from server.dll facts (verified on PS Vita 1000)
+  - [x] 15a. Infected climbing: ledges and boxes up to 168 units with the models' CLIMB clips, so infected reach a player who jumps up on something; obstacle sidestep and progress watchdog (host-verified; on the Vita as 0.17.1, not yet checked)
+  - [ ] 14d. Posing performance and spawner benchmark on PS Vita 1000 at 333 MHz, with report (32 infected currently drop to 37-41 fps)
+  - [ ] 15b. Every common and uncommon infected model, mixed per nav place by the game's scripts/population.txt
+  - [ ] 15c+. Special infected, one per task, with their abilities acting on the player (pulled, pinned, ridden, knocked back, vomit, acid) but no health or death: smoker, boomer/boomette, jockey, charger, spitter, hunter pounce, tank, witch / witch bride
 - [ ] Later: overlays/decals (requested 2026-12-02, deferred behind task 14), larger regions
+
+## Faithful port and mod support (docs/PLAN_faithful_port.md, approved 2026-12-02)
+
+Every rule names the game's own mechanism ([Data] / [SDK] / [Bin]); [Ours] rules are debt.
+- [ ] 16a. Filesystem: gameinfo search paths, VPK v1/v2 mounting, add-ons (addoninfo.txt, addonlist.txt) on the PC side; one converter command over the user's install that writes a mirrored, Vita-ready tree (`game/<search path>/...`, `addons/<addon>/...`), text and scripts copied byte for byte
+- [ ] 16b. Maps from the user's own `.bsp` (v21: geometry, displacements, lightmaps, static props, entities, PVS); remove the decompiled-map submodule
+- [ ] 16c. Vita runtime virtual filesystem: search-path order, add-on overrides, addonlist.txt
+- [ ] 16d. NextBot core per [SDK]/[Bin]: locomotion (nb_acceleration, friction, gravity), PathFollower (look-ahead, feeler avoidance nb_avoid, climbing, gap jumping), vision; replaces our avoidance and climb trigger
+- [ ] 16e. Common infected actions per [Bin] (InfectedWander/Alert/Attack/SitDown/LieDown/LeanOnWall/ChangePosture/...), retiring the remaining [Ours] rules
+- then 14d, 15b, 15c+ as above, each citing its mechanism; later: director, VScript (Squirrel, needs approval), sound, particles, UI

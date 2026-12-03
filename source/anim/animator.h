@@ -48,6 +48,11 @@ SeqRef select_weighted(const Rig& rig, const char* activity, uint32_t* rng);
 // Sequence by label (first library that has it).
 SeqRef find_sequence(const Rig& rig, const char* label);
 
+// Root motion of a single-animation sequence at `cycle` (model space, units; +X forward): the
+// animation's movement pieces, each interpolated with its start and end speeds (the engine's
+// Studio_AnimPosition). `end` (optional) gets the position at cycle 1. False if it has none.
+bool root_motion(const Rig& rig, SeqRef s, float cycle, float out[3], float end[3] = nullptr);
+
 // Ground speed (units/s) of a sequence at the given pose parameters: the grid cells' total
 // planar movement over their duration, blended with the grid weights. 0 for in-place sequences.
 float ground_speed(const Rig& rig, SeqRef s, const float* params);

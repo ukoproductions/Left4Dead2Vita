@@ -92,6 +92,41 @@ float ground_speed(const Rig& rig, SeqRef s, const float* params) {
     return sqrtf(d[0] * d[0] + d[1] * d[1]) * cycle_rate(v, s.seq, params);
 }
 
+namespace {
+void motion_at(const vchrfmt::VanmView& v, const vchrfmt::VanmAnim& a, float frame, float out[3]) {
+    float prev_frame = 0, prev[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < a.movement_count; ++i) {
+        const vchrfmt::VanmMovement& m = v.movements[a.movement_first + i];
+        const float end = static_cast<float>(m.end_frame);
+        if (frame <= end || i + 1 == a.movement_count) {
+            float f = end > prev_frame ? (frame - prev_frame) / (end - prev_frame) : 1.f;
+            f = f < 0 ? 0 : f > 1 ? 1 : f;
+            // Distance covered with the speed going linearly from v0 to v1, as a fraction.
+            const float avg = 0.5f * (m.v0 + m.v1);
+            const float s = avg > 1e-4f ? (m.v0 * f + 0.5f * (m.v1 - m.v0) * f * f) / avg : f;
+            for (int k = 0; k < 3; ++k) out[k] = prev[k] + (m.position[k] - prev[k]) * s;
+            return;
+        }
+        prev_frame = end;
+        for (int k = 0; k < 3; ++k) prev[k] = m.position[k];
+    }
+    out[0] = out[1] = out[2] = 0;
+}
+}  // namespace
+
+bool root_motion(const Rig& rig, SeqRef s, float cycle, float out[3], float end[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (end) end[0] = end[1] = end[2] = 0;
+    if (!s.valid()) return false;
+    const vchrfmt::VanmView& v = *rig.lib[s.lib];
+    const vchrfmt::VanmAnim& a = v.anims[v.grid(v.sequences[s.seq])[0]];
+    if (a.movement_count == 0 || a.frames < 2) return false;
+    const float last = static_cast<float>(a.frames - 1);
+    motion_at(v, a, cycle * last, out);
+    if (end) motion_at(v, a, last, end);
+    return true;
+}
+
 void Animator::reset(const Rig* rig) {
     rig_ = rig;
     cur_ = prev_ = gest_ = Slot();

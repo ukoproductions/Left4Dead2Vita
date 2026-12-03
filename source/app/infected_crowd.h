@@ -33,9 +33,9 @@ public:
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats);
     const CrowdStats& stats() const { return stats_; }
     int count() const { return agent_count_; }
-    // Idle, shamble, sit, lie / react, chase, landing.
+    // Idle, shamble, sit, lie / react, chase, landing, climbing.
     int calm() const { return stats_.by_state[0] + stats_.by_state[2] + stats_.by_state[3] + stats_.by_state[4]; }
-    int chasing() const { return stats_.by_state[5] + stats_.by_state[6] + stats_.by_state[9]; }
+    int chasing() const { return stats_.by_state[5] + stats_.by_state[6] + stats_.by_state[9] + stats_.by_state[10]; }
 
 private:
     int lib_index(const char* name);

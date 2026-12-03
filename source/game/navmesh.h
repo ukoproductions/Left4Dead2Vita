@@ -15,6 +15,7 @@ constexpr int kMaxPathPoints = 48;
 
 struct Path {
     float pts[kMaxPathPoints][3];  // waypoints, the last one the goal
+    uint8_t climb[kMaxPathPoints] = {};  // 1: reaching this waypoint needs a climb up
     int count = 0;
     int goal_area = -1;
 };
@@ -38,9 +39,11 @@ public:
     // `radius` units of graph distance. `rng` is xorshift32 state.
     int random_reachable(int from, float radius, uint32_t* rng) const;
 
-    // A* from `from` (feet) to `to`. Connections whose step up is more than `max_step` are not
-    // used. Returns false if unreachable or the path is longer than kMaxPathPoints areas.
-    bool find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out) const;
+    // A* from `from` (feet) to `to`. Connections whose step up is more than `max_step` are climbs:
+    // used up to `max_climb` (costing extra), and their waypoints are flagged. Returns false if
+    // unreachable or the path is longer than kMaxPathPoints areas.
+    bool find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out,
+                   float max_climb = 0.f) const;
 
     // Stats of the last find_path (for the overlay / tests).
     uint32_t last_expanded() const { return last_expanded_; }

@@ -164,8 +164,10 @@ int NavMesh::random_reachable(int from, float radius, uint32_t* rng) const {
     return cur;
 }
 
-bool NavMesh::find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out) const {
+bool NavMesh::find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out,
+                        float max_climb) const {
     out->count = 0;
+    memset(out->climb, 0, sizeof out->climb);
     out->goal_area = -1;
     last_expanded_ = 0;
     const int start = find_area(from), goal = find_area(to);
@@ -217,11 +219,13 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
             float p0[3], p1[3];
             portal(cur, nb, c.dir, p0, p1);
             const float mx = 0.5f * (p0[0] + p1[0]), my = 0.5f * (p0[1] + p1[1]);
-            if (height(nb, mx, my) - height(cur, mx, my) > max_step) continue;  // a climb
+            const float up = height(nb, mx, my) - height(cur, mx, my);
+            if (up > max_step && up > max_climb) continue;  // too high to climb
             float cb[2];
             center(view_.areas[nb], cb);
             const float step = sqrtf((ca[0] - mx) * (ca[0] - mx) + (ca[1] - my) * (ca[1] - my)) +
-                               sqrtf((cb[0] - mx) * (cb[0] - mx) + (cb[1] - my) * (cb[1] - my));
+                               sqrtf((cb[0] - mx) * (cb[0] - mx) + (cb[1] - my) * (cb[1] - my)) +
+                               (up > max_step ? 2.f * up : 0.f);  // [Ours] a climb costs its height twice
             const float ng = g_[cur] + step;
             if (stamp_[nb] == search_ && ng >= g_[nb]) continue;
             stamp_[nb] = search_;
@@ -267,10 +271,12 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
         float t = fabsf(d) > 1e-3f ? (fixed - prev[fx]) / d : 0.5f;
         t = clampf(t, 0, 1);
         float along = clampf(prev[ax] + (target[ax] - prev[ax]) * t, lo, hi);
-        float* w = out->pts[out->count++];
+        const int wi = out->count++;
+        float* w = out->pts[wi];
         w[ax] = along;
         w[fx] = fixed;
         w[2] = height(chain[k + 1], w[0], w[1]);
+        out->climb[wi] = w[2] - height(chain[k], w[0], w[1]) > max_step ? 1 : 0;
         memcpy(prev, w, 12);
     }
     memcpy(out->pts[out->count++], to, 12);

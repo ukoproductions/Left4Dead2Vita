@@ -17,7 +17,7 @@
 
 namespace infected {
 
-enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, kCount };
+enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, Climb, kCount };
 const char* state_name(State s);
 
 // Tuning. Values tagged [Bin] are the game's own defaults, read from its server binary as data
@@ -51,6 +51,10 @@ struct Tuning {
     float gravity = 1000.f;             // [Bin] nb_gravity
     float land_speed = 200.f;           // [Bin] z_falling_land_hard_speed: landing clip above
     float step_height = 18.f;           // [SDK] StepHeight
+    float max_climb = 168.f;            // [Data] the highest ACT_TERROR_CLIMB_<h>_FROM_STAND clip
+    float climb_look_ahead = 32.f;      // [Ours] how far ahead a blocked chaser looks for a ledge
+    float blocked_give_up = 3.f;        // [Ours] blocked with no ledge this long -> Lost
+    float detour_time = 0.25f;          // [Ours] how long a detour heading is kept
     float hull_radius = 13.f, hull_height = 64.f, eye_height = 62.f;  // [Ours]
     float ambient_chance = 0.25f;       // [Ours] spawns that sit or lie, if the model can
     float wander_radius = 600.f;        // [Ours]
@@ -92,6 +96,19 @@ struct Agent : anim::EventSink {
     float repath_in = 0;
     float no_path_for = 0;
     float attack_in = 0;       // seconds to the next swipe allowed
+    bool blocked = false;      // the last move went less than a quarter of the way, even with a detour
+    float detour_yaw = 0, detour_for = 0;  // steering around an obstacle: heading and time left
+    int8_t detour_side = 1;    // the side the last detour went (tried first next time)
+    float sidestep_for = 0;    // seconds of sidestepping without getting forward
+    float progress_best = 0;   // closest to the current waypoint so far
+    float progress_for = 0;    // seconds without getting 16 units closer to it
+    int progress_wp = -1;
+    float blocked_for = 0;
+    // Climbing: start, facing, the ledge top, and the clip's root motion scaled onto it.
+    float climb_from[3] = {0, 0, 0}, climb_to[3] = {0, 0, 0};
+    float climb_yaw = 0, climb_scale_h = 1.f, climb_scale_v = 1.f;
+    bool climb_synthetic = false;  // no climb clip (the hunter): a jump with a made-up path
+    float climb_t = 0, climb_len = 0;
     float speed_scale = 1.f;   // this agent's run-speed factor (0.9..1.1)
     navm::Path path;
     int path_next = 0;

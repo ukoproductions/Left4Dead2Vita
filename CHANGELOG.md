@@ -761,3 +761,57 @@
   - Known gap: when the player climbs onto something the nav mesh cannot reach without
     climbing, every infected goes to Lost and stays there (31–32 of 32 in the log). Infected
     climbing is not implemented yet.
+
+## Task 15a: infected climbing
+
+### Added
+- `anim::root_motion`: a sequence's movement at a cycle, from its movement pieces (start and end
+  speeds, as in the engine's Studio_AnimPosition).
+- `navm::NavMesh::find_path` can use climbs: connections stepping up to `max_climb`, at extra
+  cost. Their waypoints are flagged in `Path::climb`.
+- `infected`: a Climb state.
+  - A blocked chaser probes for a ledge ahead (18–168 units, room on top, headroom to rise).
+  - It climbs with the model's `ACT_TERROR_CLIMB_<h>_FROM_STAND` clip, its position following
+    the clip's root motion scaled to the ledge.
+  - The hunter jumps up with `ACT_JUMP` instead.
+- Chasers head straight at a player within 600 units when the mesh has no way there. Blocked for
+  3 s with no ledge → Lost; while Lost they retry with climbs.
+- Tests: `infected_test` grows to 16 cases:
+  - the climb clips' root motion rises first, then ends on top: 24, 72 and 168 units;
+  - a common and the hunter climb the 64-unit crate the player stands on and attack (3.7 s and
+    2.5 s).
+
+### Fixed
+- The user's report: "The zombies don't know what to do if I jump up on anything." In
+  `log_task14e_2` all 32 went Lost.
+
+### Verified
+- Host: all 17 test suites pass.
+- Not yet run on the Vita.
+
+## Task 15a, second build: getting round obstacles
+
+### Fixed
+- The user's report: "the zombies are getting stuck on the ac units a lot as well as the chair
+  in the middle of the level."
+  - The cause, measured on the converted c1m1_rooftop: the nav mesh routes through gaps narrower
+    than its waypoints assume. A 13-unit hull clears the gap between the two AC units only at
+    x 572–580, but the waypoint is at x 588. Agents hit the AC units head-on, and sliding along
+    the wall cannot help with a head-on hit.
+  - In one case a waypoint lies under an AC unit's body.
+- `infected` path following:
+  - a sidestep square to the heading that keeps to one side, then angled detours;
+  - an unstick when the hull starts inside the world;
+  - a progress watchdog that tries a climb after 1 s and re-plans after 3 s.
+  - Infected that fall out of the world are removed.
+- Rooftop simulation (a scratch harness, not in the repository): chases from 3 points in each of
+  the 46 nav areas to 5 player positions.
+  - Before: 18 of 138 chases stuck at the AC units and chair, for one player position.
+  - After: none stuck at any of the 5 positions. The only non-arrivals are 6 spawns on nav areas
+    below the region's geometry, which fall out of the world (now removed).
+- Tests: `infected_test` grows to 17 cases. A common squeezes through a 36-unit gap whose
+  straight line clips a block's corner (attacking after 2.2 s).
+
+### Verified
+- Host: all 17 test suites pass.
+- Not yet run on the Vita.

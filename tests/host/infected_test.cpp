@@ -699,4 +699,89 @@ TEST(hunter_claws_with_its_gesture_over_the_idle) {
     CHECK(bones > 30.f);
 }
 
+TEST(climb_clips_carry_their_rise_in_the_root_motion) {
+    if (!have_game() || !commons().ok) return;
+    const anim::Rig& rig = commons().rig;
+    for (int h : {24, 72, 168}) {
+        char name[48];
+        std::snprintf(name, sizeof name, "ACT_TERROR_CLIMB_%d_FROM_STAND", h);
+        uint32_t rng = 3;
+        const anim::SeqRef s = anim::select_weighted(rig, name, &rng);
+        CHECK(s.valid());
+        float mid[3], end[3];
+        CHECK(anim::root_motion(rig, s, 0.4f, mid, end));
+        std::printf("    %s: ends at (%.0f %.0f %.0f), at 40%% (%.0f %.0f %.0f)\n", name, end[0], end[1], end[2], mid[0], mid[1], mid[2]);
+        CHECK(std::fabs(end[2] - h) < 0.5f);       // on top of the ledge
+        CHECK(end[0] > 30.f);                      // and onto it
+        CHECK(mid[2] > 0.5f * h);                  // rising first
+    }
+}
+
+TEST(infected_climb_onto_the_crate_the_player_stands_on) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    for (Character* c : {&commons(), &hunter()}) {
+        if (!c->ok) continue;
+        infected::Tuning t;
+        t.ambient_chance = 0;
+        infected::Agent a;
+        const float start[3] = {300, 0, 0};
+        CHECK(infected::spawn(&a, &c->rig, start, -90.f, 21, t));
+        const float player[3] = {300, -300, 64};  // on the 64-unit crate (200..400, -400..-200)
+        infected::Context ctx;
+        ctx.world = &w.world;
+        ctx.player = player;
+        bool climbed = false, attacked = false;
+        float when = -1;
+        for (int i = 0; i < 30 * 20 && !attacked; ++i) {
+            infected::update(&a, 1.f / 30.f, ctx, t);
+            climbed = climbed || a.state == infected::State::Climb;
+            if (a.state == infected::State::Attack) {
+                attacked = true;
+                when = i / 30.f;
+            }
+        }
+        std::printf("    %s: climbed %d, attacking after %.1f s at (%.0f %.0f %.0f)\n", c == &hunter() ? "hunter" : "common", climbed,
+                    when, a.pos[0], a.pos[1], a.pos[2]);
+        CHECK(climbed && attacked);
+        CHECK(std::fabs(a.pos[2] - 64.f) < 1.f);
+    }
+}
+
+TEST(infected_squeeze_through_a_gap_narrower_than_their_line) {
+    if (!have_game() || !commons().ok) return;
+    // Two 200-unit blocks (too tall to climb) leave a 36-unit gap at x = 0; the player stands
+    // beyond it, off-centre, so the straight line clips the right-hand block's corner.
+    static TestWorld tw;
+    static bool built = [] {
+        std::string s = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+        s += box(2, -512, -512, -64, 512, 512, 0);
+        s += box(3, -300, -20, 0, -18, 20, 200);
+        s += box(4, 18, -20, 0, 300, 20, 200);
+        s += "}\n";
+        return build_world(s, tw);
+    }();
+    CHECK(built);
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {12, -150, 0}, player[3] = {16, 150, 0};
+    CHECK(infected::spawn(&a, &commons().rig, start, 90.f, 4, t));
+    infected::Context ctx;
+    ctx.world = &tw.world;
+    ctx.player = player;
+    bool attacked = false;
+    float when = -1;
+    for (int i = 0; i < 30 * 12 && !attacked; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        if (a.state == infected::State::Attack) {
+            attacked = true;
+            when = i / 30.f;
+        }
+        CHECK(!(std::fabs(a.pos[1]) < 20.f + t.hull_radius - 0.5f && std::fabs(a.pos[0]) > 18.f - t.hull_radius + 0.5f));
+    }
+    std::printf("    through the gap and attacking after %.1f s, at (%.0f %.0f)\n", when, a.pos[0], a.pos[1]);
+    CHECK(attacked && a.pos[1] > 20.f);
+}
+
 TEST_MAIN()

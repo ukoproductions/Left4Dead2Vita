@@ -62,8 +62,40 @@ mesh and play their real attack animations in reach. **No damage, health, weapon
   - Heuristic: straight-line distance.
 - **[Ours]** A connection is usable if the step up across its portal is at most 18 units, the
   step height. Drops of any height are allowed, and the agent falls under gravity.
-- **[Ours]** Climbing is planned: the data has `ACT_TERROR_CLIMB_<24..168>_FROM_STAND` in 12-unit
-  steps with root motion. Until then, a connection that needs a climb is not traversable.
+- Climbing (task 15a):
+  - **[Ours]** While chasing, connections that step up by more than 18 units can be used if the
+    step is at most 168 units. Each costs twice its height extra, and its waypoint is flagged
+    as a climb.
+  - **[Ours]** When the mesh has no way to a player within 600 units (e.g. the player is on a
+    crate the mesh does not cover), the chaser heads straight at them.
+  - **[SDK]** NextBot climbs onto ledges along its path. **[Ours]** Our trigger and probe:
+    - the trigger: the chaser is blocked (its move went less than a quarter of the way), or
+      the next waypoint is above it and close;
+    - the probe: an obstacle within 32 units ahead whose top, just past its face, is 18–168
+      units above the feet, with room for the hull on top and headroom to rise.
+  - **[Data]** The clip is `ACT_TERROR_CLIMB_<h>_FROM_STAND`, for the smallest h at or above the
+    ledge (12-unit steps, 24–168). These clips are "InPlace": the climb's motion was taken out of
+    the bones and stored as two movement pieces, a rise to h + 4 and then forward onto the
+    ledge.
+  - **[SDK]** The agent follows that root motion, each piece interpolated with its start and end
+    speeds (Studio_AnimPosition). **[Ours]** Scaled to the real ledge height and distance.
+  - **[Ours]** The hunter has no climb clips. It plays `ACT_JUMP` along a made-up path: a rise
+    over the first 60%, forward over the last 60%.
+- Getting round obstacles (task 15a, second build). **[SDK]** NextBot steers around obstacles
+  with side feelers (`nb_allow_avoiding`). **[Ours]** Our version, measured on c1m1_rooftop: the
+  nav mesh routes through a gap between two AC units that a 13-unit hull clears only at
+  x 572–580, while the waypoint is at x 588.
+  - When a move goes less than a quarter of the way, the agent sidesteps 4 units square to its
+    heading, each frame, until the way ahead is clear. It keeps to one side while that side is
+    free, and turns back once after 1.5 s.
+  - Failing that, it tries headings 35°, 70° and 100° either side, keeping the first that gets
+    60% of the way for 0.25 s.
+  - If the hull starts inside the world, it moves to the nearest free spot within 32 units.
+  - Progress watchdog: if the agent gets no 16 units closer to its waypoint in 1 s, it tries a
+    climb. After 3 s it re-plans, and Lost if that finds nothing.
+  - An agent falling more than 2048 units is removed (spawned outside the region's geometry).
+  - **[Ours]** Blocked for 3 s with no ledge to climb → Lost. While Lost, any path (climbs
+    allowed), or the player within 600 units, sends it back to Chase.
 - **[Ours]** Waypoints are each portal's point closest to the straight line to the next one, kept
   1.5 hull radii inside the edge. The agent steers to the next waypoint, and moves on once it
   is within 24 units.
