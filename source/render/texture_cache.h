@@ -24,6 +24,11 @@ struct TextureLoadStats {
     float ms = 0;        // read + validate + upload, all textures
 };
 
+// Loads "<data_dir>/textures/<name>.vtex" as a GL texture (0 on failure, logged).
+// *bytes (optional): GPU payload size.
+unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes = nullptr);
+void set_texture_filter(unsigned tex, TexFilter f);
+
 class TextureCache {
 public:
     // Creates the 1x1 white fallback. Call after vitaGL init.

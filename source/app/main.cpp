@@ -15,6 +15,7 @@
 //   D-pad DOWN      shading mode (textured / material / normals / chunks)
 //   START (tap)     texture filtering    SELECT (tap)    full / compact overlay
 //   START + SELECT  exit
+// Task 14b (walk mode): SQUARE next character sequence, R next colour variant / model.
 #include <psp2/ctrl.h>
 #include <psp2/io/dirent.h>
 #include <psp2/kernel/processmgr.h>
@@ -27,6 +28,8 @@
 #include <psp2/io/stat.h>
 
 #include "bench.h"
+#include "character_demo.h"
+#include "../render/fog_math.h"
 #include "../platform/file.h"
 #include "../platform/input.h"
 #include "../platform/log.h"
@@ -49,7 +52,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.13.3 (task 13a fog in vColor.a, no-fog set, far clip)";
+constexpr const char* kVersion = "0.14.3 (task 14b layers after base pose)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -168,6 +171,17 @@ int main() {
     if (!sky.init()) LOGI("sky renderer unavailable (clear colour only)");
     LOGI("world shader compile %s in %.0f ms", shaders_ok ? "OK" : "FAILED", (plat::now_us() - t_sh) / 1000.0);
 
+    static demo::CharacterDemo chars;
+    if (shaders_ok) {
+        const uint64_t tc = plat::now_us();
+        const size_t vram0 = vglMemFree(VGL_MEM_VRAM);
+        chars.init(kDataDir, render::TexFilter::Bilinear);
+        LOGI("characters %s in %.0f ms, VRAM %ld KB consumed", chars.active() ? "ready" : "unavailable", (plat::now_us() - tc) / 1000.0,
+             static_cast<long>((static_cast<long long>(vram0) - static_cast<long long>(vglMemFree(VGL_MEM_VRAM))) / 1024));
+    }
+    float pose_ms = 0, chars_ms = 0;
+    render::CharacterDrawStats cs;
+
     MapList maps;
     scan_maps(maps);
     int map_idx = 0;
@@ -188,6 +202,7 @@ int main() {
         cam = map.spawn;
         const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - mp.eye_height};
         move::spawn(player, feet, collision, mp);
+        if (chars.active()) chars.place(collision, player.pos, map.spawn.yaw_deg);
         LOGI("spawn at (%.0f %.0f %.0f), on ground %d, stuck %d", player.pos[0], player.pos[1], player.pos[2], player.on_ground,
              player.stuck);
     };
@@ -276,9 +291,9 @@ int main() {
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
             LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks, %u draws, %u tris, "
-                 "%u binds, %u prog | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
+                 "%u binds, %u prog | chars %u tris pose %.2f draw %.2f | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
-                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
+                 ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, cs.triangles, pose_ms, chars_ms, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
                  cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
                  world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
         }
@@ -329,6 +344,8 @@ int main() {
             LOGI("shade -> %s%s", render::shade_mode_name(shade), shade == render::ShadeMode::Textured && !fog ? " (no fog)" : "");
         }
         if (in.pressed & SCE_CTRL_CIRCLE) respawn();
+        if (walk && (in.pressed & SCE_CTRL_SQUARE)) chars.next_sequence();
+        if (walk && (in.pressed & SCE_CTRL_RTRIGGER)) chars.next_variant_or_model();
         if (in.pressed & SCE_CTRL_TRIANGLE) {
             walk = !walk;
             if (walk) {  // drop in where the camera is
@@ -395,6 +412,18 @@ int main() {
         world.draw(vp, eye, shade, textures, &ds);
         world_ms = (plat::now_us() - tw) / 1000.f;
 
+        // Task 14b: the skinned character (posed on the CPU, skinned on the GPU).
+        cs = render::CharacterDrawStats();
+        if (chars.active() && map.ok) {
+            pose_ms = chars.update(dt);
+            const uint64_t tch = plat::now_us();
+            const vmapfmt::Fog& wf = world.fog();
+            float fogp[3];
+            rmath::fog_params(wf.enabled && world.tweaks().fog && shade == render::ShadeMode::Textured, wf.start, wf.end, wf.max_density, fogp);
+            chars.draw(vp, fogp, wf.color, &cs);
+            chars_ms = (plat::now_us() - tch) / 1000.f;
+        }
+
         const uint64_t to = plat::now_us();
         if (!overlay_off) {
             render::debug_begin(kScreenW, kScreenH);
@@ -409,6 +438,12 @@ int main() {
                                 render::shade_mode_name(shade), world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), walk ? "WALK" : "FLY",
                                 walk ? (player.on_ground ? " GROUND" : " AIR") : "", walk && clips ? " CLIPS" : "", walk ? hs : 0.f);
             y += lh;
+            {
+                char cdesc[160];
+                chars.describe(cdesc, sizeof cdesc);
+                render::debug_textf(8, y, s, rgba(255, 200, 160), "%s  POSE %.2f MS DRAW %.2f MS %u TRIS", cdesc, pose_ms, chars_ms, cs.triangles);
+                y += lh;
+            }
             if (full_overlay) {
                 render::debug_textf(8, y, s, rgba(220, 220, 220), "EYE %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
                                     cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg, vsync ? "ON" : "OFF");
@@ -421,8 +456,9 @@ int main() {
                 render::debug_textf(8, y, s, rgba(220, 220, 220), "TEXTURES %u KB IN %.0f MS  FREE VRAM %u KB  BINDS %u", map.tex.bytes / 1024,
                                     map.tex.ms, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), ds.texture_binds);
                 y += lh;
-                render::debug_text(8, kScreenH - 2 * lh - 4, s, rgba(255, 220, 120),
+                render::debug_text(8, kScreenH - 3 * lh - 4, s, rgba(255, 220, 120),
                                    "LSTICK MOVE  RSTICK LOOK  X JUMP  L CLIPS  TRIANGLE WALK/FLY  O SPAWN  R/L UP/DOWN  SQUARE FAST\n"
+                                   "WALK: SQUARE NEXT SEQUENCE  R NEXT VARIANT/MODEL\n"
                                    "DPAD L/R MAP  UP VSYNC  DOWN SHADE/FOG  START FILTER  SELECT OVERLAY  START+SELECT EXIT");
             }
             render::debug_end();

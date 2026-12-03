@@ -1,0 +1,71 @@
+// Character posing (task 14b): samples .vanm animations onto a .vchr body skeleton and builds
+// the skinning matrices the GPU uses. Platform-independent (no GL, no allocation): used by
+// the Vita runtime and unit-tested on the host against the converter's own decoding.
+//
+// Conventions: quaternions x y z w; 3x4 row-major matrices (rotation | translation), Source
+// units, Z-up. A body binds to an animation library by bone name, as the engine's virtual
+// model does; body bones the library does not animate keep their bind transform.
+#pragma once
+
+#include <stdint.h>
+
+#include "vchr_reader.h"
+
+namespace anim {
+
+constexpr uint32_t kMaxBones = 128;  // body or library skeleton
+
+// map[body_bone] = library bone or -1. Returns the number of bound bones.
+uint32_t bind(const vchrfmt::VchrView& body, const vchrfmt::VanmView& lib, int16_t* map);
+
+// Local pose of the body: rot (4 floats per bone) and pos (3 per bone).
+struct Pose {
+    float rot[kMaxBones * 4];
+    float pos[kMaxBones * 3];
+};
+
+// The body's bind pose.
+void bind_pose(const vchrfmt::VchrView& body, Pose* out);
+
+// Overwrites the bound bones of `out` with animation `a` at `cycle` (0..1 over the animation;
+// looping animations wrap, others clamp), interpolating between the two nearest frames
+// (normalised quaternion lerp, linear translation), as the engine does for one animation.
+void sample(const vchrfmt::VanmView& lib, const vchrfmt::VanmAnim& a, float cycle, bool loop, const int16_t* map,
+            uint32_t body_bones, Pose* out);
+
+// ---- Sequence composition (task 14b fix; the engine's CBoneSetup::AccumulatePose) ----
+//
+// A sequence is more than one animation: a blend grid of animations indexed by up to two pose
+// parameters, per-bone weights, and auto layers (other sequences played on top, weighted by
+// the cycle or by a pose parameter, e.g. the hunter's crouch idles, whose own animation is
+// empty and whose motion is entirely in layers). Additive (STUDIO_DELTA) sequences are
+// applied onto what is already accumulated (STUDIO_POST: in the bone's local frame).
+
+constexpr uint32_t kMaxPoseParams = 32;
+
+// A library's pose parameters, in the parameter's own units (e.g. degrees, -1..1).
+// Defaults: 0 clamped into each parameter's range.
+void default_params(const vchrfmt::VanmView& lib, float* values);
+// Sets a parameter by name; false if the library has none of that name.
+bool set_param(const vchrfmt::VanmView& lib, float* values, const char* name, float value);
+
+// Cycles per second of sequence `seq` at these pose parameters (the grid cells' rates
+// fps / (frames - 1), weighted as the grid blend weights them; single-frame cells add 0).
+float cycle_rate(const vchrfmt::VanmView& lib, int seq, const float* params);
+
+// Blends sequence `seq` at `cycle` with `weight` (0..1) into `pose`, including its layers.
+// Start each frame from bind_pose(). Bones the library does not animate are left alone.
+void accumulate(const vchrfmt::VanmView& lib, int seq, float cycle, float weight, const float* params, const int16_t* map,
+                uint32_t body_bones, Pose* pose);
+
+// World-space skinning matrices: model (3x4: the character's placement) * forward
+// kinematics of `pose` * the bone's poseToBone. out: 12 floats per body bone.
+void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out);
+
+// Helpers (exposed for tests).
+void quat_to_matrix(const float q[4], const float t[3], float out[12]);
+void mul34(const float a[12], const float b[12], float out[12]);  // a * b
+void nlerp(const float a[4], const float b[4], float s, float out[4]);
+void slerp(const float a[4], const float b[4], float s, float out[4]);
+
+}  // namespace anim

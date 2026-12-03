@@ -540,6 +540,8 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& an
         const int nlayers = h.i32(o + 148);
         const int32_t layer_index = h.i32(o + 152);
         const int32_t weight_index = h.i32(o + 156);
+        const int32_t posekey_index = h.i32(o + 160);
+        S.cycle_pose = (S.flags & 0x80) ? h.i32(o + 180) : -1;
         if (!h.ok) return fail("sequence out of range");
         if (S.group[0] < 1 || S.group[1] < 1 || S.group[0] * S.group[1] > 1024) return fail("bad blend grid in " + S.label);
         for (int k = 0; k < S.group[0] * S.group[1]; ++k) {
@@ -580,6 +582,19 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& an
             L.end = h.f32(lo + 20);
             S.layers.push_back(L);
         }
+        for (int k = 0; k < 2; ++k)
+            for (int j = 0; j < S.group[k]; ++j) {
+                float key = S.param_start[k];
+                if (posekey_index != 0) {
+                    size_t ko;
+                    const long long at = posekey_index + 4LL * ((k ? S.group[0] : 0) + j);
+                    if (!rel(o, at, size, &ko) || !h.has(ko, 4)) return fail("pose keys out of range in " + S.label);
+                    key = h.f32(ko);
+                } else if (S.group[k] > 1) {
+                    key += (S.param_end[k] - S.param_start[k]) * float(j) / float(S.group[k] - 1);
+                }
+                S.pose_keys.push_back(key);
+            }
         if (weight_index != 0) {
             size_t wo;
             if (!rel(o, weight_index, size, &wo) || !h.has(wo, 4 * nb)) return fail("bone weight list out of range");

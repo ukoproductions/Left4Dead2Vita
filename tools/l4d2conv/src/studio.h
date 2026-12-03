@@ -71,6 +71,10 @@ struct Sequence {
     std::vector<int> anims;       // group[0] * group[1] indices into Library::anims (x fastest)
     std::vector<Event> events;
     std::vector<float> bone_weights;  // per bone of Library::bones (empty = all 1)
+    int cycle_pose = -1;          // STUDIO_CYCLEPOSE: pose parameter driving the cycle
+    // Pose parameter value of each grid column (group[0]) then row (group[1]): the model's
+    // posekeys when it has them, else uniform from param_start to param_end.
+    std::vector<float> pose_keys;
     // Auto layers (e.g. aim matrices played on top): sequence index and flags.
     struct Layer {
         int sequence = -1;

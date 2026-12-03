@@ -101,7 +101,7 @@ struct VchrAttachment {
 // .vanm
 // ---------------------------------------------------------------------------------------
 constexpr char     kVanmMagic[4] = {'V', 'A', 'N', 'M'};
-constexpr uint32_t kVanmVersion  = 1;
+constexpr uint32_t kVanmVersion  = 2;  // 2: VanmSequence.cycle_pose, pose_keys
 
 struct VanmHeader {
     char     magic[4];        // "VANM"
@@ -167,6 +167,16 @@ enum VanmSequenceFlags : uint32_t {
     VANMS_DELTA    = 0x4,     // STUDIO_DELTA (a layer, applied additively)
     VANMS_AUTOPLAY = 0x8,
     VANMS_POST     = 0x10,
+    VANMS_CYCLEPOSE = 0x80,   // cycle comes from pose parameter cycle_pose, not time
+};
+
+// VanmLayer.flags (studio autolayer flags).
+enum VanmLayerFlags : uint32_t {
+    VANML_SPLINE  = 0x40,     // ease the weight ramp
+    VANML_XFADE   = 0x80,     // cross-fade on the tail
+    VANML_NOBLEND = 0x200,    // weight is the ramp alone
+    VANML_LOCAL   = 0x1000,   // applied after the sequence, only for STUDIO_LOCAL sequences
+    VANML_POSE    = 0x4000,   // ramp index is pose parameter `pose`, not the cycle
 };
 
 struct VanmSequence {
@@ -182,7 +192,10 @@ struct VanmSequence {
     uint32_t event_first, event_count;
     uint32_t layer_first, layer_count;
     uint32_t bone_weights;    // blob offset of bone_count floats, or kNone (all 1)
-    uint32_t reserved[2];
+    int32_t  cycle_pose;      // STUDIO_CYCLEPOSE: pose parameter that sets the cycle (-1 = none)
+    uint32_t pose_keys;       // blob offset: group[0] + group[1] floats, the pose parameter value
+                              // of each grid column then row (uniform from param_start..param_end
+                              // unless the model gives explicit keys)
 };
 
 struct VanmPoseParam {

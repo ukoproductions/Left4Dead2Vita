@@ -40,11 +40,14 @@ add_executable(l4d2vita
   render/world_renderer.cpp
   render/texture_cache.cpp
   render/sky_renderer.cpp
+  render/character_renderer.cpp
+  anim/pose.cpp
   app/bench.cpp
+  app/character_demo.cpp
   game/collision.cpp
   game/movement.cpp
 )
-target_include_directories(l4d2vita PRIVATE ${VITA_PREFIX}/include ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+target_include_directories(l4d2vita PRIVATE ${VITA_PREFIX}/include ${CMAKE_CURRENT_SOURCE_DIR}/shared ${CMAKE_CURRENT_SOURCE_DIR}/anim)
 target_link_directories(l4d2vita PRIVATE ${VITA_PREFIX}/lib)
 target_compile_options(l4d2vita PRIVATE -Wall -Wextra -O2 -mtune=cortex-a9 -mfpu=neon
   $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>)

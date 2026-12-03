@@ -584,3 +584,48 @@
   - ragdoll-baked death animations and the spitter's `neck_expand` bones change bone length in the
     shipped data
   - `anim_witch` `a_WalkZero` closes its loop to 2.7 degrees, not exactly
+
+### Added (task 14b: GPU-skinned infected on the Vita)
+- `source/render/character_renderer`: `.vchr` models on static GPU buffers, `.vanm` libraries in
+  RAM, and a CG skinning program (3 bone weights per vertex, up to 80 bones as uniform rows,
+  half-Lambert lighting, map fog).
+- `source/anim/pose`: binds a body to a library by bone name, samples animations, and composes
+  whole sequences the way the engine's bone setup does (`accumulate`):
+  - blend grids at the pose parameters, with the model's own grid spacing (pose keys)
+  - per-bone weights
+  - auto layers, weighted by the cycle or by a pose parameter (ramp, spline, cross-fade)
+  - additive (`STUDIO_DELTA`) layers, in the bone's local frame for `STUDIO_POST`
+  - `STUDIO_CYCLEPOSE` sequences, whose cycle comes from a pose parameter
+  - layers are applied after the sequence's own pose
+- `source/app/character_demo`: one converted character stands in front of the spawn on the
+  ground, starts on an idle, and in walk mode SQUARE plays the next looping sequence and R
+  switches colour variant / model. Pose parameters are neutral, except `move_x = 1`.
+- `.vanm` version 2: per-sequence pose keys and cycle-pose parameter. `chrconv` reads both.
+- `texture_cache`: `load_vtex_file` for textures outside the map's set.
+- `deploy_vita.sh --chars`: uploads only the characters, their textures and the eboot.
+- Tests:
+  - `chr_test` (8 cases) adds three:
+    - the runtime pose matches the converter's skinning
+    - every looping hunter sequence composes to a full-size skeleton
+    - layers go on top of the base pose (common `Sitting01` breathes)
+
+### Fixed (task 14b)
+- Character shaders are created as CG (`GL_CG_VERTEX_SHADER_EXT`); with the GLSL types the
+  program failed to link on hardware.
+- The hunter's `lunge_nav_idle_01` and `pounce_idle_01` collapsed into a blob at the floor. Their
+  own animation is empty, with every bone weight 0, and their pose is entirely in layers. They are
+  now composed: two in-flight leap poses, nearly identical in the data.
+- Sitting, lying and leaning commons were frozen. Each is one held pose plus an additive
+  "Idlenoise" layer, which the base pose was overwriting. They now breathe and sway (about 9–19
+  degrees on the spine, neck and clavicles). `Crouch_Idle_Upper_KNIFE` is still in the data
+  itself: no animated channel.
+
+### Verified (task 14b, PS Vita 1000)
+- 0.14.1: `common_male_tshirt_cargos`, `common_female_tshirt_skirt` and `hunter` render skinned
+  and textured in the map.
+  - 59.9 fps
+  - pose 0.11–0.19 ms per frame, draw about 0.05 ms
+  - 1.5 MB of VRAM for the characters
+- 0.14.2: the hunter's lunge/pounce idles were confirmed on hardware.
+- 0.14.3 (layers after the base pose) is checked on the host only: host tests and probes. It has
+  not yet been deployed.

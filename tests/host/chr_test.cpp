@@ -8,6 +8,7 @@
 #include <string>
 
 #include "chr_writer.h"
+#include "pose.h"
 #include "infected_material.h"
 #include "mdl.h"
 #include "studio.h"
@@ -178,6 +179,215 @@ TEST(vchr_round_trip_keeps_mesh_skeleton_and_weights) {
         CHECK_EQ(std::string(v.str(v.bones[b].name)), m.bones[b].name);
         CHECK_EQ(v.bones[b].parent, m.bones[b].parent);
     }
+}
+
+TEST(runtime_pose_matches_converter_skinning) {
+    if (!have_game()) return;
+    // Body and library through the runtime formats; pose with source/anim; compare the
+    // skinning matrices with studio's (host) forward kinematics of the decoded frame.
+    mdl::Model m;
+    std::string err;
+    CHECK(mdl::load(gfs(), "models/infected/common_male_tshirt_cargos.mdl", &m, &err));
+    studio::Library L;
+    CHECK(studio::load(gfs(), "models/infected/anim_common.mdl", &L, &err));
+    chrw::CharacterInput in;
+    in.name = "body";
+    in.model = &m;
+    in.materials = {{"a", "ta", 0}};
+    in.mesh_material.assign(m.meshes.size(), 0);
+    std::vector<uint8_t> vb, ab;
+    CHECK(chrw::build_vchr(in, vb, &err));
+    CHECK(chrw::build_vanm(L, ab, &err));
+    vchrfmt::VchrView body;
+    vchrfmt::VanmView lib;
+    const char* perr = nullptr;
+    CHECK(vchrfmt::parse_vchr(vb.data(), vb.size(), &body, &perr));
+    CHECK(vchrfmt::parse_vanm(ab.data(), ab.size(), &lib, &perr));
+    if (!body.header || !lib.header) return;
+    int16_t map[anim::kMaxBones];
+    CHECK_EQ(anim::bind(body, lib, map), uint32_t(29));
+    size_t ai = 0;
+    for (size_t i = 0; i < L.anims.size(); ++i)
+        if (L.anims[i].name == "@Walk_Neutral_01") ai = i;
+    const studio::Animation& A = L.anims[ai];
+    const float ident[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    static anim::Pose pose;
+    std::vector<float> skin(m.bones.size() * 12);
+    float worst = 0;
+    for (int f : {0, 7, 100, A.frames - 1}) {
+        anim::bind_pose(body, &pose);
+        anim::sample(lib, lib.anims[ai], float(f) / float(A.frames - 1), false, map, body.header->bones.count, &pose);
+        anim::skin_matrices(body, pose, ident, skin.data());
+        // Reference: studio FK with the decoded frame on the body skeleton.
+        std::vector<studio::Quat> rot;
+        std::vector<mdl::Vec3> pos;
+        for (const mdl::Bone& b : m.bones) {
+            int k = -1;
+            for (size_t j = 0; j < L.bones.size(); ++j)
+                if (L.bones[j].name == b.name) k = int(j);
+            if (k >= 0) {
+                rot.push_back(A.rot[size_t(f) * L.bones.size() + size_t(k)]);
+                pos.push_back(A.pos[size_t(f) * L.bones.size() + size_t(k)]);
+            } else {
+                rot.push_back({b.quat[0], b.quat[1], b.quat[2], b.quat[3]});
+                pos.push_back(b.pos);
+            }
+        }
+        std::vector<studio::Mat34> model;
+        studio::pose_to_model(m.bones, rot.data(), pos.data(), &model);
+        for (size_t b = 0; b < m.bones.size(); ++b) {
+            const studio::Mat34 s = studio::skin_matrix(model[b], m.bones[b]);
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c) {
+                    const float tol = c == 3 ? 0.05f : 2e-3f;  // translation in inches
+                    worst = std::max(worst, std::fabs(s.m[r][c] - skin[b * 12 + size_t(r) * 4 + size_t(c)]) / tol);
+                }
+        }
+    }
+    std::printf("    worst skin-matrix deviation / tolerance: %.3f\n", worst);
+    CHECK(worst < 1.0f);
+}
+
+// Height span (max - min z) of the posed bone origins.
+static float bone_span(const vchrfmt::VchrView& body, const anim::Pose& pose) {
+    static float skin[anim::kMaxBones * 12];
+    const float ident[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    anim::skin_matrices(body, pose, ident, skin);
+    float lo = 1e9f, hi = -1e9f;
+    for (uint32_t b = 0; b < body.header->bones.count; ++b) {
+        const float* m = body.bones[b].pose_to_bone;  // bone origin in bind = -R^T t
+        float bp[3];
+        for (int c = 0; c < 3; ++c) bp[c] = -(m[c] * m[3] + m[4 + c] * m[7] + m[8 + c] * m[11]);
+        const float* S = skin + b * 12;
+        const float z = S[8] * bp[0] + S[9] * bp[1] + S[10] * bp[2] + S[11];
+        lo = std::min(lo, z);
+        hi = std::max(hi, z);
+    }
+    return hi - lo;
+}
+
+TEST(layered_sequences_compose_like_the_engine) {
+    if (!have_game()) return;
+    // The hunter's lunge/pounce idles have all-zero bone weights over an empty animation; their
+    // pose is entirely in pose-parameter-weighted, cycle-pose-driven auto layers. Sampling only
+    // the sequence's own animation collapses every bone to the origin (seen on hardware).
+    mdl::Model m;
+    std::string err;
+    CHECK(mdl::load(gfs(), "models/infected/hunter.mdl", &m, &err));
+    studio::Library L;
+    CHECK(studio::load(gfs(), "models/infected/anim_hunter.mdl", &L, &err));
+    chrw::CharacterInput in;
+    in.name = "hunter";
+    in.model = &m;
+    in.materials = {{"a", "ta", 0}};
+    in.mesh_material.assign(m.meshes.size(), 0);
+    std::vector<uint8_t> vb, ab;
+    CHECK(chrw::build_vchr(in, vb, &err));
+    CHECK(chrw::build_vanm(L, ab, &err));
+    vchrfmt::VchrView body;
+    vchrfmt::VanmView lib;
+    const char* perr = nullptr;
+    CHECK(vchrfmt::parse_vchr(vb.data(), vb.size(), &body, &perr));
+    CHECK(vchrfmt::parse_vanm(ab.data(), ab.size(), &lib, &perr));
+    if (!body.header || !lib.header) return;
+    int16_t map[anim::kMaxBones];
+    CHECK_EQ(anim::bind(body, lib, map), body.header->bones.count);
+    float params[anim::kMaxPoseParams];
+    anim::default_params(lib, params);
+    const uint32_t nb = body.header->bones.count;
+    static anim::Pose a, b;
+    int layered = 0, plain = 0;
+    for (uint32_t s = 0; s < lib.header->sequences.count; ++s) {
+        const vchrfmt::VanmSequence& q = lib.sequences[s];
+        if (!(q.flags & vchrfmt::VANMS_LOOPING) || (q.flags & vchrfmt::VANMS_DELTA)) continue;
+        const vchrfmt::VanmAnim& an = lib.anims[lib.grid(q)[0]];
+        // Every looping sequence keeps a standing-size skeleton when composed.
+        anim::bind_pose(body, &a);
+        anim::accumulate(lib, int(s), 0.3f, 1.f, params, map, nb, &a);
+        const float span = bone_span(body, a);
+        if (span < 15.f) std::printf("    %s collapses: bone height span %.1f\n", lib.str(q.label), span);
+        CHECK(span >= 15.f);  // the crouch walk is ~23
+        if (q.layer_count) ++layered;
+        // Without layers, a single-cell, unweighted sequence is exactly its animation.
+        bool unweighted = true;
+        if (const float* w = lib.bone_weights(q))
+            for (uint32_t k = 0; k < lib.bone_count(); ++k) unweighted = unweighted && w[k] == 1.f;
+        if (q.layer_count == 0 && q.group[0] * q.group[1] == 1 && unweighted) {
+            anim::bind_pose(body, &b);
+            anim::sample(lib, an, 0.3f, true, map, nb, &b);
+            for (uint32_t k = 0; k < nb * 4; ++k) CHECK(std::fabs(a.rot[k] - b.rot[k]) < 1e-5f);
+            for (uint32_t k = 0; k < nb * 3; ++k) CHECK(std::fabs(a.pos[k] - b.pos[k]) < 1e-4f);
+            ++plain;
+        }
+    }
+    // The broken case on hardware, explicitly: the wrapper alone collapses, composed it does not.
+    for (const char* label : {"lunge_nav_idle_01", "pounce_idle_01"}) {
+        int s = -1;
+        for (uint32_t i = 0; i < lib.header->sequences.count; ++i)
+            if (std::strcmp(lib.str(lib.sequences[i].label), label) == 0) s = int(i);
+        CHECK(s >= 0);
+        if (s < 0) continue;
+        CHECK(lib.sequences[s].cycle_pose == -1 && lib.sequences[s].layer_count == 4);
+        anim::bind_pose(body, &b);
+        anim::sample(lib, lib.anims[lib.grid(lib.sequences[s])[0]], 0.3f, true, map, nb, &b);
+        CHECK(bone_span(body, b) < 1.f);
+        const vchrfmt::VanmLayer& L0 = lib.layers[lib.sequences[s].layer_first];
+        CHECK(lib.sequences[L0.sequence].cycle_pose >= 0);  // vert_vel drives the leap cycle
+    }
+    std::printf("    %d layered and %d plain looping sequences checked\n", layered, plain);
+    CHECK(layered > 0 && plain > 0);
+}
+
+TEST(layers_apply_on_top_of_the_base_pose) {
+    if (!have_game()) return;
+    // Common Sitting01 is one held pose (no animated channel) at full bone weight; its motion
+    // is the additive SittingIdlenoise layer. Layers must go after the base pose, or the base
+    // overwrites them and the zombie sits perfectly still (seen on hardware, 0.14.2).
+    mdl::Model m;
+    std::string err;
+    CHECK(mdl::load(gfs(), "models/infected/common_male_tshirt_cargos.mdl", &m, &err));
+    studio::Library L;
+    CHECK(studio::load(gfs(), "models/infected/anim_common.mdl", &L, &err));
+    chrw::CharacterInput in;
+    in.name = "body";
+    in.model = &m;
+    in.materials = {{"a", "ta", 0}};
+    in.mesh_material.assign(m.meshes.size(), 0);
+    std::vector<uint8_t> vb, ab;
+    CHECK(chrw::build_vchr(in, vb, &err));
+    CHECK(chrw::build_vanm(L, ab, &err));
+    vchrfmt::VchrView body;
+    vchrfmt::VanmView lib;
+    const char* perr = nullptr;
+    CHECK(vchrfmt::parse_vchr(vb.data(), vb.size(), &body, &perr));
+    CHECK(vchrfmt::parse_vanm(ab.data(), ab.size(), &lib, &perr));
+    if (!body.header || !lib.header) return;
+    int16_t map[anim::kMaxBones];
+    anim::bind(body, lib, map);
+    float params[anim::kMaxPoseParams];
+    anim::default_params(lib, params);
+    int seq = -1;
+    for (uint32_t i = 0; i < lib.header->sequences.count; ++i)
+        if (std::strcmp(lib.str(lib.sequences[i].label), "Sitting01") == 0) seq = int(i);
+    CHECK(seq >= 0);
+    if (seq < 0) return;
+    const uint32_t nb = body.header->bones.count;
+    static anim::Pose a, b;
+    anim::bind_pose(body, &a);
+    anim::accumulate(lib, seq, 0.f, 1.f, params, map, nb, &a);
+    float most = 0;
+    for (int k = 1; k < 12; ++k) {
+        anim::bind_pose(body, &b);
+        anim::accumulate(lib, seq, float(k) / 12.f, 1.f, params, map, nb, &b);
+        for (uint32_t i = 0; i < nb; ++i) {
+            const float* p = a.rot + i * 4;
+            const float* q = b.rot + i * 4;
+            const float d = std::fabs(p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3]);
+            most = std::max(most, 2.f * std::acos(std::min(1.f, d)) * 57.29578f);
+        }
+    }
+    std::printf("    Sitting01: largest bone rotation over the cycle %.1f deg\n", most);
+    CHECK(most > 3.f);
 }
 
 TEST_MAIN()

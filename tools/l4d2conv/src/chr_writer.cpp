@@ -299,6 +299,11 @@ bool build_vanm(const studio::Library& lib, std::vector<uint8_t>& out, std::stri
         o.flags = s.flags;
         o.fade_in = s.fade_in;
         o.fade_out = s.fade_out;
+        o.cycle_pose = s.cycle_pose;
+        if (s.pose_keys.size() != static_cast<size_t>(s.group[0] + s.group[1])) return fail("pose key count mismatch in " + s.label);
+        blob_align(4);
+        o.pose_keys = static_cast<uint32_t>(blob.size());
+        blob_put(s.pose_keys.data(), s.pose_keys.size() * 4);
         for (int k = 0; k < 2; ++k) {
             o.group[k] = static_cast<uint32_t>(s.group[k]);
             o.param[k] = s.param[k];

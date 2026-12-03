@@ -44,6 +44,7 @@ struct VanmView {
     const uint8_t* constants(const VanmAnim& a) const { return blob + a.constants; }
     const uint8_t* frame(const VanmAnim& a, uint32_t f) const { return blob + a.frame_data + f * a.frame_stride; }
     const uint16_t* grid(const VanmSequence& s) const { return reinterpret_cast<const uint16_t*>(blob + s.grid); }
+    const float* pose_keys(const VanmSequence& s) const { return reinterpret_cast<const float*>(blob + s.pose_keys); }
     const float* bone_weights(const VanmSequence& s) const {
         return s.bone_weights == kNone ? nullptr : reinterpret_cast<const float*>(blob + s.bone_weights);
     }
@@ -184,12 +185,17 @@ inline bool parse_vanm(const void* data, size_t size, VanmView* v, const char** 
             return (*err = "vanm: bad event/layer range", false);
         if (s.bone_weights != kNone && (s.bone_weights % 4 != 0 || !detail::blob_ok(s.bone_weights, uint64_t(nb) * 4, bs)))
             return (*err = "vanm: bone weights out of range", false);
+        if (s.pose_keys % 4 != 0 || !detail::blob_ok(s.pose_keys, uint64_t(s.group[0] + s.group[1]) * 4, bs))
+            return (*err = "vanm: pose keys out of range", false);
+        if (s.cycle_pose < -1 || s.cycle_pose >= int32_t(h->pose_params.count)) return (*err = "vanm: bad cycle pose parameter", false);
     }
     for (uint32_t i = 0; i < h->events.count; ++i)
         if (!detail::str_ok(v->events[i].name, ss, sp) || !detail::str_ok(v->events[i].options, ss, sp))
             return (*err = "vanm: bad event", false);
     for (uint32_t i = 0; i < h->layers.count; ++i)
-        if (v->layers[i].sequence < -1 || v->layers[i].sequence >= int32_t(h->sequences.count)) return (*err = "vanm: bad layer", false);
+        if (v->layers[i].sequence < -1 || v->layers[i].sequence >= int32_t(h->sequences.count) || v->layers[i].pose < -1 ||
+            v->layers[i].pose >= int32_t(h->pose_params.count))
+            return (*err = "vanm: bad layer", false);
     for (uint32_t i = 0; i < h->pose_params.count; ++i)
         if (!detail::str_ok(v->pose_params[i].name, ss, sp)) return (*err = "vanm: bad pose parameter name", false);
     return true;

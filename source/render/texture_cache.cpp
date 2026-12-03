@@ -195,6 +195,35 @@ unsigned upload_vtex(const vmapfmt::VtexView& v, const char* name, TexFilter fil
 
 }  // namespace
 
+unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/textures/%s.vtex", data_dir, name);
+    plat::FileData f;
+    int code = 0;
+    if (!plat::read_file(path, &f, &code)) {
+        LOGI("texture %s: read failed 0x%08X", name, static_cast<unsigned>(code));
+        return 0;
+    }
+    vmapfmt::VtexView tv;
+    const char* err = nullptr;
+    if (!vmapfmt::parse_vtex(f.data, f.size, &tv, &err)) {
+        LOGI("texture %s: invalid: %s", name, err);
+        f.release();
+        return 0;
+    }
+    const uint64_t tu0 = plat::now_us();
+    const bool bc = tv.header->format != vmapfmt::TEX_RGBA8;
+    const bool fast = is_po2(tv.header->width) && is_po2(tv.header->height);
+    const unsigned t = !fast ? upload_vtex(tv, name, filter) : bc ? upload_vtex_swizzled(tv, name, filter) : upload_vtex_linear_rgba8(tv, name, filter);
+    LOGI("texture %s: %ux%u, %u mips, %s path, %u bytes, %.1f ms", name, tv.header->width, tv.header->height, tv.header->mip_count,
+         !fast ? "per-level" : bc ? "swizzled" : "linear", static_cast<unsigned>(f.size), (plat::now_us() - tu0) / 1000.0);
+    if (t && bytes) *bytes = tv.header->data_size;
+    f.release();  // vitaGL keeps its own (swizzled) copy in GPU memory
+    return t;
+}
+
+void set_texture_filter(unsigned tex, TexFilter f) { apply_filter(tex, f); }
+
 void TextureCache::init() {
     const uint8_t px[4] = {255, 255, 255, 255};
     glGenTextures(1, &white_);
@@ -213,38 +242,15 @@ void TextureCache::load(const vmapfmt::VmapView& v, const char* data_dir, Textur
     tex_ = static_cast<unsigned*>(calloc(count_ ? count_ : 1, sizeof(unsigned)));
     for (uint32_t i = 0; i < count_; ++i) {
         const char* name = v.str(v.textures[i].name);
-        char path[256];
-        snprintf(path, sizeof path, "%s/textures/%s.vtex", data_dir, name);
-        plat::FileData f;
-        int code = 0;
-        if (!plat::read_file(path, &f, &code)) {
-            LOGI("texture %s: read failed 0x%08X", name, static_cast<unsigned>(code));
-            ++st.failed;
-            continue;
-        }
-        vmapfmt::VtexView tv;
-        const char* err = nullptr;
-        if (!vmapfmt::parse_vtex(f.data, f.size, &tv, &err)) {
-            LOGI("texture %s: invalid: %s", name, err);
-            ++st.failed;
-            f.release();
-            continue;
-        }
-        LOGI("texture %u/%u: %s (%u bytes)", i + 1, count_, name, static_cast<unsigned>(f.size));
-        const uint64_t tu0 = plat::now_us();
-        const bool bc = tv.header->format != vmapfmt::TEX_RGBA8;
-        const bool fast = is_po2(tv.header->width) && is_po2(tv.header->height);
-        tex_[i] = !fast ? upload_vtex(tv, name, filter_)
-                        : bc ? upload_vtex_swizzled(tv, name, filter_) : upload_vtex_linear_rgba8(tv, name, filter_);
-        LOGI("texture %s: %ux%u, %u mips, %s path, %.1f ms", name, tv.header->width, tv.header->height, tv.header->mip_count,
-             !fast ? "per-level" : bc ? "swizzled" : "linear", (plat::now_us() - tu0) / 1000.0);
+        LOGI("texture %u/%u: %s", i + 1, count_, name);
+        uint32_t bytes = 0;
+        tex_[i] = load_vtex_file(data_dir, name, filter_, &bytes);
         if (tex_[i]) {
             ++st.loaded;
-            st.bytes += tv.header->data_size;
+            st.bytes += bytes;
         } else {
             ++st.failed;
         }
-        f.release();  // vitaGL keeps its own (swizzled) copy in GPU memory
     }
     st.ms = (plat::now_us() - t0) / 1000.f;
     LOGI("textures: %u/%u loaded (%u failed), %u KB, %.1f ms", st.loaded, st.requested, st.failed, st.bytes / 1024, st.ms);
