@@ -68,6 +68,11 @@ target_compile_options(vmfconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(vmfconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
 
+# Task 16a: the one command users run over their install (docs/SPEC_filesystem.md).
+add_executable(l4d2vita-convert src/convert_main.cpp)
+target_link_libraries(l4d2vita-convert PRIVATE l4d2conv_core)
+target_compile_options(l4d2vita-convert PRIVATE -Wall -Wextra)
+
 add_executable(vmapinfo src/vmapinfo_main.cpp)
 target_link_libraries(vmapinfo PRIVATE l4d2conv_core)
 target_compile_options(vmapinfo PRIVATE -Wall -Wextra -Wpedantic)
@@ -177,6 +182,14 @@ if(L4D2CONV_TESTS)
   else()
     message(STATUS "arm-vita-eabi-g++ not found: skipping shared_headers_vita_compile")
   endif()
+
+  # Converter end to end on the synthetic install that assets_test writes
+  # (gamefs_addons_order_and_listing).
+  set_tests_properties(assets_test PROPERTIES FIXTURES_SETUP addon_game)
+  add_test(NAME convert_cli_addons
+    COMMAND l4d2vita-convert --game ${CMAKE_CURRENT_BINARY_DIR}/addon_game --out ${CMAKE_CURRENT_BINARY_DIR}/convert_out)
+  set_tests_properties(convert_cli_addons PROPERTIES FIXTURES_REQUIRED addon_game
+    PASS_REGULAR_EXPRESSION "mounts: 6 \\(3 add-ons enabled\\)\ncopy +14 files\npending +1 files\nexcluded +1 files\nunhandled +0 files")
 
   # CLI smoke test: must run and exit 0 on the fixture.
   add_test(NAME vmfinfo_cli_fixture

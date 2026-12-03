@@ -1,6 +1,8 @@
 #include "gamefs.h"
 
 #include <filesystem>
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 
 #include "kv.h"
@@ -20,6 +22,7 @@ std::string basename_of(const std::string& p) {
 // (DrvFs, /mnt/<drive>) are case-insensitive, so this finds mixed-case loose files there.
 // A case-sensitive Linux copy of the game would need its loose files lower-cased.
 bool find_loose(const std::string& root, const std::string& rel, std::string& out) {
+    if (root.empty()) return false;
     std::error_code ec;
     fs::path direct = fs::path(root) / rel;
     if (!fs::is_regular_file(direct, ec)) return false;
@@ -35,6 +38,7 @@ bool GameFS::add_search_path(const std::string& dir, std::string* error) {
     Mount m;
     m.dir = dir;
     m.label = basename_of(dir);
+    m.out = "game/" + m.label;
     const std::string vpk_path = dir + "/pak01_dir.vpk";
     if (fs::is_regular_file(vpk_path, ec)) {
         auto a = std::make_unique<vpk::Archive>();
@@ -134,6 +138,7 @@ bool GameFS::read(std::string_view path, std::vector<uint8_t>& out, std::string*
         return true;
     }
     for (const Mount& m : mounts_) {
+        if (!m.enabled) continue;
         std::string loose;
         if (find_loose(m.dir, p, loose)) {
             std::ifstream f(loose, std::ios::binary);
@@ -145,7 +150,7 @@ bool GameFS::read(std::string_view path, std::vector<uint8_t>& out, std::string*
             if (const vpk::Entry* e = m.vpk->find(p)) {
                 std::string err;
                 if (!m.vpk->read(*e, out, &err)) return false;
-                if (source) *source = m.label + "/pak01_dir.vpk";
+                if (source) *source = m.addon ? "addon " + m.label : m.label + "/pak01_dir.vpk";
                 return true;
             }
         }
@@ -158,6 +163,7 @@ bool GameFS::exists(std::string_view path) const {
     for (const Pak& k : paks_)
         if (k.files.count(p)) return true;
     for (const Mount& m : mounts_) {
+        if (!m.enabled) continue;
         std::string loose;
         if (find_loose(m.dir, p, loose)) return true;
         if (m.vpk && m.vpk->find(p)) return true;
@@ -167,8 +173,162 @@ bool GameFS::exists(std::string_view path) const {
 
 std::vector<GameFS::MountInfo> GameFS::mounts() const {
     std::vector<MountInfo> r;
-    for (const Mount& m : mounts_) r.push_back({m.dir, m.vpk != nullptr, m.vpk ? m.vpk->size() : 0});
+    for (const Mount& m : mounts_) {
+        MountInfo i;
+        i.dir = m.dir;
+        i.has_vpk = m.vpk != nullptr;
+        i.vpk_entries = m.vpk ? m.vpk->size() : 0;
+        i.addon = m.addon;
+        i.label = m.label;
+        i.out = m.out;
+        i.title = m.title;
+        i.enabled = m.enabled;
+        r.push_back(std::move(i));
+    }
     return r;
+}
+
+namespace {
+
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// addoninfo.txt's title, if the text parses.
+std::string addon_title(const std::vector<uint8_t>& text) {
+    try {
+        kv::Document d = kv::parse(std::string(text.begin(), text.end()));
+        const kv::Node* info = d.root.find("AddonInfo");
+        if (info) return std::string(info->get("addontitle"));
+    } catch (const std::exception&) {
+    }
+    return {};
+}
+
+}  // namespace
+
+bool GameFS::mount_addons(const std::string& game_root, const std::string& mod, int* count, std::string* error) {
+    if (count) *count = 0;
+    const std::string root = game_root + "/" + mod + "/addons";
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return true;
+    // Candidates, keyed as addonlist.txt names them: "x.vpk", "workshop\123.vpk", "folder".
+    struct Cand {
+        std::string key, path, label;
+        bool vpk;
+    };
+    std::vector<Cand> found;
+    for (const auto& e : fs::directory_iterator(root, ec)) {
+        const std::string name = e.path().filename().string();
+        if (e.is_regular_file(ec) && lower(e.path().extension().string()) == ".vpk") {
+            found.push_back({lower(name), e.path().string(), lower(e.path().stem().string()), true});
+        } else if (e.is_directory(ec) && lower(name) != "workshop" && fs::is_regular_file(e.path() / "addoninfo.txt", ec)) {
+            found.push_back({lower(name), e.path().string(), lower(name), false});
+        }
+    }
+    if (fs::is_directory(root + "/workshop", ec))
+        for (const auto& e : fs::directory_iterator(root + "/workshop", ec))
+            if (e.is_regular_file(ec) && lower(e.path().extension().string()) == ".vpk")
+                found.push_back({"workshop\\" + lower(e.path().filename().string()), e.path().string(),
+                                 "workshop/" + lower(e.path().stem().string()), true});
+    // addonlist.txt: order and enabled state ([Pending] the exact priority rule, spec 2).
+    std::vector<std::pair<std::string, bool>> listed;
+    try {
+        kv::Document d = kv::parse_file(game_root + "/" + mod + "/addonlist.txt");
+        if (const kv::Node* al = d.root.find("AddonList"))
+            for (const kv::Node& c : al->children)
+                if (!c.is_block) listed.push_back({lower(std::string(c.key)), c.value != "0"});
+    } catch (const std::exception&) {
+    }
+    auto norm_key = [](std::string k) {
+        for (char& c : k)
+            if (c == '/') c = '\\';
+        return k;
+    };
+    std::vector<Mount> order;
+    std::vector<bool> used(found.size(), false);
+    auto mount_one = [&](size_t i, bool enabled) -> bool {
+        used[i] = true;
+        Mount m;
+        m.addon = true;
+        m.label = found[i].label;
+        m.out = "addons/" + found[i].label;
+        m.enabled = enabled;
+        if (found[i].vpk) {
+            auto a = std::make_unique<vpk::Archive>();
+            if (!a->open(found[i].path, error)) return false;
+            m.vpk = std::move(a);
+            std::vector<uint8_t> info;
+            std::string err;
+            if (m.vpk->read("addoninfo.txt", info, &err)) m.title = addon_title(info);
+        } else {
+            m.dir = found[i].path;
+            std::ifstream f(m.dir + "/addoninfo.txt", std::ios::binary);
+            m.title = addon_title(std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {}));
+        }
+        order.push_back(std::move(m));
+        return true;
+    };
+    for (const auto& [key, enabled] : listed)
+        for (size_t i = 0; i < found.size(); ++i)
+            if (!used[i] && norm_key(found[i].key) == norm_key(key) && !mount_one(i, enabled)) return false;
+    std::vector<size_t> rest;
+    for (size_t i = 0; i < found.size(); ++i)
+        if (!used[i]) rest.push_back(i);
+    std::sort(rest.begin(), rest.end(), [&](size_t a, size_t b) { return found[a].key < found[b].key; });
+    for (size_t i : rest)
+        if (!mount_one(i, true)) return false;  // not listed: enabled ([Obs])
+    // In front of every base path; disabled ones are kept (listed) but never searched.
+    int n = 0;
+    for (const Mount& m : order) n += m.enabled ? 1 : 0;
+    mounts_.insert(mounts_.begin(), std::make_move_iterator(order.begin()), std::make_move_iterator(order.end()));
+    if (count) *count = n;
+    return true;
+}
+
+void GameFS::list(size_t mi, std::vector<std::string>* paths, std::vector<bool>* in_vpk) const {
+    paths->clear();
+    if (in_vpk) in_vpk->clear();
+    if (mi >= mounts_.size()) return;
+    const Mount& m = mounts_[mi];
+    if (m.vpk)
+        m.vpk->for_each([&](const std::string& p, const vpk::Entry&) {
+            paths->push_back(p);
+            if (in_vpk) in_vpk->push_back(true);
+        });
+    if (m.dir.empty()) return;
+    std::error_code ec;
+    const fs::path root(m.dir);
+    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        const fs::path rel = fs::relative(it->path(), root, ec);
+        const std::string r = vpk::normalize_path(rel.generic_string());
+        if (it->is_directory(ec)) {
+            if (!m.addon && it.depth() == 0 && (r == "addons" || r == "downloads" || r == "bin")) it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        if (!m.addon && it.depth() == 0 && r.size() > 8 && r.compare(r.size() - 4, 4, ".vpk") == 0) continue;  // the VPK set itself
+        paths->push_back(r);
+        if (in_vpk) in_vpk->push_back(false);
+    }
+}
+
+bool GameFS::read_from(size_t mi, std::string_view path, bool from_vpk, std::vector<uint8_t>& out) const {
+    if (mi >= mounts_.size()) return false;
+    const Mount& m = mounts_[mi];
+    const std::string p = vpk::normalize_path(path);
+    if (from_vpk) {
+        std::string err;
+        return m.vpk && m.vpk->read(p, out, &err);
+    }
+    std::string loose;
+    if (!find_loose(m.dir, p, loose)) return false;
+    std::ifstream f(loose, std::ios::binary);
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return true;
 }
 
 }  // namespace gamefs

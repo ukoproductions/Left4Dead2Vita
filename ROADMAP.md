@@ -39,7 +39,7 @@ The detailed plan is in `docs/AUDIT_001_environment.md` section 9.
 ## Faithful port and mod support (docs/PLAN_faithful_port.md, approved 2026-12-02)
 
 Every rule names the game's own mechanism ([Data] / [SDK] / [Bin]); [Ours] rules are debt.
-- [ ] 16a. Filesystem: gameinfo search paths, VPK v1/v2 mounting, add-ons (addoninfo.txt, addonlist.txt) on the PC side; one converter command over the user's install that writes a mirrored, Vita-ready tree (`game/<search path>/...`, `addons/<addon>/...`), text and scripts copied byte for byte
+- [x] 16a. Filesystem: gameinfo search paths, VPK v1/v2 mounting, add-ons (addoninfo.txt, addonlist.txt) on the PC side; one converter command over the user's install that writes a mirrored, Vita-ready tree (`game/<search path>/...`, `addons/<addon>/...`), text and scripts copied byte for byte
 - [ ] 16b. Maps from the user's own `.bsp` (v21: geometry, displacements, lightmaps, static props, entities, PVS); remove the decompiled-map submodule
 - [ ] 16c. Vita runtime virtual filesystem: search-path order, add-on overrides, addonlist.txt
 - [ ] 16d. NextBot core per [SDK]/[Bin]: locomotion (nb_acceleration, friction, gravity), PathFollower (look-ahead, feeler avoidance nb_avoid, climbing, gap jumping), vision; replaces our avoidance and climb trigger

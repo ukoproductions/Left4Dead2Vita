@@ -42,12 +42,20 @@ bool read_file_range(const std::string& path, uint64_t offset, uint32_t len, std
 
 bool Archive::open(const std::string& dir_path, std::string* error) {
     dir_path_ = dir_path;
-    const std::string suffix = "_dir.vpk";
-    if (dir_path.size() < suffix.size() || dir_path.compare(dir_path.size() - suffix.size(), suffix.size(), suffix) != 0) {
-        if (error) *error = "not a _dir.vpk path: " + dir_path;
+    // A multi-part set is opened by its "<base>_dir.vpk"; data lives in "<base>_NNN.vpk". A
+    // single-file VPK (how add-ons ship, e.g. addons/workshop/<id>.vpk) holds everything after
+    // its tree (archive index 0x7FFF); it has no numbered archives, so base_ stays empty.
+    auto ends_with = [&](const std::string& s) {
+        return dir_path.size() >= s.size() && dir_path.compare(dir_path.size() - s.size(), s.size(), s) == 0;
+    };
+    if (ends_with("_dir.vpk")) {
+        base_ = dir_path.substr(0, dir_path.size() - 8);
+    } else if (ends_with(".vpk")) {
+        base_.clear();
+    } else {
+        if (error) *error = "not a .vpk path: " + dir_path;
         return false;
     }
-    base_ = dir_path.substr(0, dir_path.size() - suffix.size());
 
     std::ifstream f(dir_path, std::ios::binary);
     if (!f) { if (error) *error = "cannot open " + dir_path; return false; }
@@ -125,6 +133,10 @@ bool Archive::read(const Entry& e, std::vector<uint8_t>& out, std::string* error
     out.insert(out.end(), tree_.begin() + e.preload_offset, tree_.begin() + e.preload_offset + e.preload_length);
     if (e.length == 0) return true;
     if (e.archive == 0x7FFF) return read_file_range(dir_path_, uint64_t(data_offset_) + e.offset, e.length, out, error);
+    if (base_.empty()) {
+        if (error) *error = "single-file VPK entry points at archive " + std::to_string(e.archive) + ": " + dir_path_;
+        return false;
+    }
     char num[16];
     std::snprintf(num, sizeof num, "_%03u.vpk", static_cast<unsigned>(e.archive));
     return read_file_range(base_ + num, e.offset, e.length, out, error);

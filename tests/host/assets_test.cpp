@@ -143,6 +143,97 @@ TEST(vpk_inline_external_and_preload) {
     CHECK(!bad.open((dir / "pak01_000.vpk").string(), &err));
 }
 
+namespace {
+std::vector<uint8_t> bytes(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
+// A single-file VPK, as add-ons ship: everything inline after the tree.
+void build_single_vpk(const fs::path& file, const std::vector<VpkFile>& files) {
+    const fs::path base = file.parent_path() / (file.stem().string() + "_tmp");
+    build_vpk(base.string(), files);
+    fs::rename(base.string() + "_dir.vpk", file);
+    fs::remove(base.string() + "_000.vpk");
+}
+}  // namespace
+
+// Also the fixture for the l4d2vita-convert CLI test (tools/l4d2conv/CMakeLists.txt).
+TEST(gamefs_addons_order_and_listing) {
+    const fs::path root = fs::path(TEST_TMP_DIR) / "addon_game";
+    fs::remove_all(root);
+    const fs::path mod = root / "left4dead2";
+    write_text(mod / "gameinfo.txt",
+               "\"GameInfo\"\n{\n  FileSystem\n  {\n    SearchPaths\n    {\n      Game update\n"
+               "      Game |gameinfo_path|.\n    }\n  }\n}\n");
+    build_vpk((mod / "pak01").string(), {
+        {"txt", "scripts", "x", bytes("base"), 0x7FFF, 0},
+        {"txt", "scripts", "only_base", bytes("b"), 0, 0},
+        {"nuc", "scripts/vscripts", "secret", bytes("enc"), 0x7FFF, 0},
+    });
+    write_text(mod / "cfg" / "loose.cfg", "echo hi\n");
+    write_text(mod / "downloads" / "cache.txt", "never walked");
+    write_text(root / "update" / "scripts" / "only_update.txt", "u");
+    const std::string info = "\"AddonInfo\"\n{\n  addontitle \"Alpha Mod\"\n}\n";
+    build_single_vpk(mod / "addons" / "alpha.vpk", {
+        {"txt", " ", "addoninfo", bytes(info), 0x7FFF, 0},
+        {"txt", "scripts", "x", bytes("alpha"), 0x7FFF, 0},
+        {"vtf", "materials/a", "t", bytes("VTF"), 0x7FFF, 0},
+    });
+    build_single_vpk(mod / "addons" / "workshop" / "123.vpk", {
+        {"txt", "scripts", "x", bytes("ws"), 0x7FFF, 0},
+        {"txt", "missions", "m", bytes("\"mission\" {}"), 0x7FFF, 0},
+    });
+    build_single_vpk(mod / "addons" / "off.vpk", {{"txt", "scripts", "off_only", bytes("off"), 0x7FFF, 0}});
+    write_text(mod / "addons" / "zfolder" / "addoninfo.txt", "\"AddonInfo\" { \"addontitle\" \"Folder\" }");
+    write_text(mod / "addons" / "zfolder" / "scripts" / "folder_only.txt", "f");
+    write_text(mod / "addons" / "zfolder" / "scripts" / "x.txt", "folder");
+    write_text(mod / "addons" / "notanaddon" / "readme.txt", "no addoninfo.txt");
+    write_text(mod / "addonlist.txt",
+               "\"AddonList\"\n{\n  \"workshop\\123.vpk\" \"1\"\n  \"alpha.vpk\" \"1\"\n  \"off.vpk\" \"0\"\n}\n");
+
+    gamefs::GameFS gfs;
+    std::string err;
+    CHECK(gfs.mount_gameinfo(root.string(), "left4dead2", &err));
+    int n = -1;
+    CHECK(gfs.mount_addons(root.string(), "left4dead2", &n, &err));
+    if (!err.empty()) std::printf("  %s\n", err.c_str());
+    CHECK_EQ(n, 3);  // workshop/123, alpha, zfolder; off is listed "0"
+    const auto m = gfs.mounts();
+    CHECK_EQ(m.size(), size_t(6));
+    if (m.size() != 6) return;
+    // addonlist.txt order first, then unlisted by name, then the base search paths.
+    CHECK_EQ(m[0].label, std::string("workshop/123"));
+    CHECK_EQ(m[0].out, std::string("addons/workshop/123"));
+    CHECK_EQ(m[1].label, std::string("alpha"));
+    CHECK_EQ(m[1].title, std::string("Alpha Mod"));
+    CHECK_EQ(m[2].label, std::string("off"));
+    CHECK(!m[2].enabled);
+    CHECK_EQ(m[3].label, std::string("zfolder"));
+    CHECK_EQ(m[3].title, std::string("Folder"));
+    CHECK(m[3].enabled);
+    CHECK_EQ(m[4].out, std::string("game/update"));
+    CHECK_EQ(m[5].out, std::string("game/left4dead2"));
+
+    std::vector<uint8_t> out;
+    CHECK(gfs.read("scripts/x.txt", out));
+    CHECK_EQ(std::string(out.begin(), out.end()), std::string("ws"));  // the first add-on wins
+    CHECK(gfs.read("scripts/folder_only.txt", out));
+    CHECK(gfs.read("scripts/only_base.txt", out));
+    CHECK(!gfs.exists("scripts/off_only.txt"));  // disabled add-on is never searched
+
+    std::vector<std::string> paths;
+    std::vector<bool> in_vpk;
+    gfs.list(5, &paths, &in_vpk);  // base left4dead2: VPK entries + loose, minus addons/ downloads/ and pak01*
+    std::sort(paths.begin(), paths.end());
+    const std::vector<std::string> want = {"addonlist.txt", "cfg/loose.cfg", "gameinfo.txt", "scripts/only_base.txt",
+                                           "scripts/vscripts/secret.nuc", "scripts/x.txt"};
+    CHECK(paths == want);
+    gfs.list(1, &paths, &in_vpk);
+    CHECK_EQ(paths.size(), size_t(3));
+    CHECK(gfs.read_from(1, "scripts/x.txt", true, out));
+    CHECK_EQ(std::string(out.begin(), out.end()), std::string("alpha"));
+    CHECK(gfs.read_from(3, "scripts/x.txt", false, out));
+    CHECK_EQ(std::string(out.begin(), out.end()), std::string("folder"));
+}
+
 TEST(gamefs_search_order_vmt_patch_and_library) {
     const fs::path root = fs::path(TEST_TMP_DIR) / "game_test";
     fs::remove_all(root);

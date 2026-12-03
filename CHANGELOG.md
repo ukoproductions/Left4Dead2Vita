@@ -815,3 +815,41 @@
 ### Verified
 - Host: all 17 test suites pass.
 - Not yet run on the Vita.
+
+## Task 16a: the game's filesystem and the one-step converter
+
+### Added
+- `docs/SPEC_filesystem.md`: the game's search paths, add-on mounting and `addonlist.txt`, the
+  converter's output tree and what it does with each file type.
+- `gamefs`:
+  - add-ons mounted as the engine looks for them ([Bin] `engine.dll`): `addons/*.vpk`,
+    `addons/workshop/*.vpk`, and folders with an `addoninfo.txt`;
+  - order and enabled state from `addonlist.txt`; unlisted add-ons follow, by name, enabled;
+  - add-ons go in front of every base search path, and disabled ones are never searched;
+  - each mount records its label, output folder and `addontitle`;
+  - `list()` and `read_from()` walk and read one mount, VPK entries and loose files.
+- `vpk`: single-file VPKs (how add-ons ship), with all data inline after the tree.
+- `l4d2vita-convert --game <install> --out <dir> [--no-addons] [--list]`: writes
+  `l4d2vita/` to copy to `ux0:data/`:
+  - `gameinfo.txt` and `addonlist.txt`, byte for byte;
+  - `game/<search path>/...` and `addons/<add-on>/...`, keeping the game's paths;
+  - text, script and data files copied byte for byte; heavy binaries listed as pending for the
+    task that converts them; `.nuc`, program code and compiled D3D shaders excluded;
+  - `convert_manifest.txt`: the mounts, then every file with its action.
+  - Disabled add-ons are converted too, so they can be switched on without converting again.
+- Tests:
+  - `assets_test` gains `gamefs_addons_order_and_listing` (a synthetic install with base VPK,
+    loose files, a VPK add-on, a workshop add-on, a disabled add-on and a folder add-on);
+  - `convert_cli_addons` runs the converter end to end on that install.
+
+### Verified
+- Host: all 18 tests pass.
+- On the user's install with its 168 workshop add-ons: 174 mounts, all add-ons enabled per
+  `addonlist.txt`. 43,378 files copied (575.5 MB), 62,261 pending, 706 excluded, 265 unhandled
+  (images, editor files, caches), 0 failures; 7 minutes, mostly reading from the G: drive.
+  - Spot checks byte for byte: `gameinfo.txt`, `addonlist.txt`, a loose `.vcd`.
+  - One VPK/loose conflict: `cfg/moddefaults_mac.txt` in `left4dead2`.
+- The game's `path` command on the user's PC confirms the search-path order (spec section 1).
+- Still [Pending]: the order between add-ons (`show_addon_load_order` listed none at the main
+  menu), and VPK versus loose within one search path (not shown by either command).
+- Nothing runs on the Vita yet: the Vita reads this tree in task 16c.
