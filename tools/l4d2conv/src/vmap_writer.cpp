@@ -1,6 +1,7 @@
 #include "vmap_writer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -10,6 +11,7 @@
 
 #include "disp.h"
 #include "geom.h"
+#include "vertex_cache.h"
 #include "vmap_format.h"
 
 namespace vmapw {
@@ -603,10 +605,96 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         for (Chunk& c : chunks) c.first_cluster = c.cluster_count = 0;
         chunk_clusters.clear();
     }
+
+    // ---- instanced props (v9) ------------------------------------------------------
+    std::vector<PropVertex> pverts;
+    std::vector<uint16_t> pindices;
+    std::vector<Draw> pdraws;
+    std::vector<PropModel> pmodels;
+    std::vector<PropInstance> pinst;
+    std::vector<std::array<uint8_t, 4>> pcolors;  // one 4-byte entry per vertex per instance
+    if (in.instances) {
+        const props::Instances& I = *in.instances;
+        std::vector<uint32_t> model_flags(I.models.size(), 0);
+        for (size_t mi = 0; mi < I.models.size(); ++mi) {
+            const props::InstModel& im = I.models[mi];
+            PropModel pm{};
+            pm.first_vertex = static_cast<uint32_t>(pverts.size());
+            pm.vertex_count = static_cast<uint32_t>(im.pos.size());
+            pm.first_draw = static_cast<uint32_t>(pdraws.size());
+            for (size_t v = 0; v < im.pos.size(); ++v) {
+                PropVertex pv{};
+                pv.pos[0] = static_cast<float>(im.pos[v].x);
+                pv.pos[1] = static_cast<float>(im.pos[v].y);
+                pv.pos[2] = static_cast<float>(im.pos[v].z);
+                pv.uv[0] = im.uv[v][0];
+                pv.uv[1] = im.uv[v][1];
+                pverts.push_back(pv);
+            }
+            if (im.bounds.valid())
+                for (int a = 0; a < 3; ++a) {
+                    pm.bounds_min[a] = static_cast<float>(a == 0 ? im.bounds.lo.x : a == 1 ? im.bounds.lo.y : im.bounds.lo.z);
+                    pm.bounds_max[a] = static_cast<float>(a == 0 ? im.bounds.hi.x : a == 1 ? im.bounds.hi.y : im.bounds.hi.z);
+                }
+            // One draw per part (merging parts of the same material), triangles in vertex-cache
+            // order (task 14d: the GPU is geometry-bound; same triangles, same winding).
+            std::map<uint32_t, std::vector<uint16_t>> by_mat;
+            for (const props::InstModel::Part& part : im.parts)
+                for (uint32_t i : part.idx) by_mat[part.material].push_back(static_cast<uint16_t>(i));
+            for (auto& [mat, idx] : by_mat) {
+                if (idx.empty()) continue;
+                std::vector<uint16_t> opt_idx(idx.size());
+                if (!vcache::optimize(idx.data(), static_cast<uint32_t>(idx.size()), pm.vertex_count, opt_idx.data())) opt_idx = idx;
+                pdraws.push_back({mat, kVertexColor, static_cast<uint32_t>(pindices.size()), static_cast<uint32_t>(opt_idx.size())});
+                pindices.insert(pindices.end(), opt_idx.begin(), opt_idx.end());
+                if (mat < materials.size() && (materials[mat].flags & MAT_TRANSLUCENT)) model_flags[mi] |= PROP_TRANSLUCENT;
+            }
+            pm.draw_count = static_cast<uint32_t>(pdraws.size()) - pm.first_draw;
+            pmodels.push_back(pm);
+        }
+        for (const props::Instance& pi : I.list) {
+            if (pi.model >= pmodels.size()) continue;
+            const PropModel& pm = pmodels[pi.model];
+            PropInstance o{};
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) o.xform[r * 4 + c] = static_cast<float>(pi.rot[r][c]);
+                o.xform[r * 4 + 3] = static_cast<float>(r == 0 ? pi.origin.x : r == 1 ? pi.origin.y : pi.origin.z);
+            }
+            o.bounds_min[0] = static_cast<float>(pi.bounds.lo.x); o.bounds_min[1] = static_cast<float>(pi.bounds.lo.y); o.bounds_min[2] = static_cast<float>(pi.bounds.lo.z);
+            o.bounds_max[0] = static_cast<float>(pi.bounds.hi.x); o.bounds_max[1] = static_cast<float>(pi.bounds.hi.y); o.bounds_max[2] = static_cast<float>(pi.bounds.hi.z);
+            o.model = pi.model;
+            o.first_color = static_cast<uint32_t>(pcolors.size());
+            for (uint32_t v = 0; v < pm.vertex_count; ++v)
+                pcolors.push_back(v < pi.colors.size() ? pi.colors[v] : std::array<uint8_t, 4>{128, 128, 128, 255});
+            if (!vis_nodes.empty() && !pi.clusters.empty()) {
+                o.first_cluster = static_cast<uint32_t>(chunk_clusters.size());
+                o.cluster_count = static_cast<uint32_t>(pi.clusters.size());
+                chunk_clusters.insert(chunk_clusters.end(), pi.clusters.begin(), pi.clusters.end());
+            } else {
+                ++st.prop_instances_always;
+            }
+            o.fade_min = pi.fade_min;
+            o.fade_max = pi.fade_max;
+            o.fade_scale = pi.fade_scale;
+            o.flags = model_flags[pi.model];
+            for (uint32_t d = 0; d < pm.draw_count; ++d) st.prop_triangles += pdraws[pm.first_draw + d].index_count / 3;
+            pinst.push_back(o);
+            all.add(pi.bounds.lo);
+            all.add(pi.bounds.hi);
+        }
+        st.prop_models = pmodels.size();
+        st.prop_instances = pinst.size();
+        st.prop_vertices = pverts.size();
+        st.prop_colors = pcolors.size();
+    }
+    st.chunk_clusters = chunk_clusters.size();
+    if (all.valid()) {  // again: instanced props widen the bounds
+        h.bounds_min[0] = static_cast<float>(all.lo.x); h.bounds_min[1] = static_cast<float>(all.lo.y); h.bounds_min[2] = static_cast<float>(all.lo.z);
+        h.bounds_max[0] = static_cast<float>(all.hi.x); h.bounds_max[1] = static_cast<float>(all.hi.y); h.bounds_max[2] = static_cast<float>(all.hi.z);
+    }
     st.vis_nodes = vis_nodes.size();
     st.vis_leaves = vis_leaves.size();
     st.clusters = h.cluster_count;
-    st.chunk_clusters = chunk_clusters.size();
     for (const Chunk& c : chunks) st.chunks_always += c.cluster_count == 0;
 
     if (strings.data.empty()) strings.data.push_back(0);
@@ -626,6 +714,12 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     h.vis_leaves = o.put(vis_leaves);
     h.pvs = o.put(pvs);
     h.chunk_clusters = o.put(chunk_clusters);
+    h.prop_vertices = o.put(pverts);
+    h.prop_indices = o.put(pindices);
+    h.prop_draws = o.put(pdraws);
+    h.prop_models = o.put(pmodels);
+    h.prop_instances = o.put(pinst);
+    h.prop_colors = o.put(pcolors);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());
     std::memcpy(o.b.data(), &h, sizeof h);

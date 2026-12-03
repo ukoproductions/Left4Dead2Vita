@@ -28,6 +28,13 @@ struct VmapView {
     const int16_t* vis_leaves = nullptr;
     const uint8_t* pvs = nullptr;
     const uint16_t* chunk_clusters = nullptr;
+    // v9 instanced props (null when the map has none)
+    const PropVertex* prop_vertices = nullptr;
+    const uint16_t* prop_indices = nullptr;
+    const Draw* prop_draws = nullptr;
+    const PropModel* prop_models = nullptr;
+    const PropInstance* prop_instances = nullptr;
+    const uint8_t* prop_colors = nullptr;  // 4 bytes per entry
 
     // Returns "" for invalid offsets (validated at parse time for all stored offsets).
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
@@ -196,6 +203,56 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
         for (uint32_t i = 0; i < h->chunk_clusters.count; ++i)
             if (v->chunk_clusters[i] >= h->cluster_count) { *err = "chunk cluster out of range"; return false; }
     }
+    // ---- instanced props (v9) ----
+    if (!section(base, size, h->prop_vertices, &v->prop_vertices, err, "prop vertices out of range")) return false;
+    if (h->prop_indices.count) {
+        if (h->prop_indices.offset % 2 || uint64_t(h->prop_indices.offset) + uint64_t(h->prop_indices.count) * 2 > size) {
+            *err = "prop indices out of range";
+            return false;
+        }
+        v->prop_indices = reinterpret_cast<const uint16_t*>(base + h->prop_indices.offset);
+    }
+    if (!section(base, size, h->prop_draws, &v->prop_draws, err, "prop draws out of range")) return false;
+    if (!section(base, size, h->prop_models, &v->prop_models, err, "prop models out of range")) return false;
+    if (!section(base, size, h->prop_instances, &v->prop_instances, err, "prop instances out of range")) return false;
+    if (h->prop_colors.count) {
+        if (uint64_t(h->prop_colors.offset) + uint64_t(h->prop_colors.count) * 4 > size) { *err = "prop colours out of range"; return false; }
+        v->prop_colors = base + h->prop_colors.offset;
+    }
+    for (uint32_t i = 0; i < h->prop_draws.count; ++i) {
+        const Draw& d = v->prop_draws[i];
+        if (d.material >= h->materials.count) { *err = "prop draw material out of range"; return false; }
+        if (d.lightmap != kVertexColor) { *err = "prop draw not vertex-coloured"; return false; }
+        if (d.index_count % 3 != 0 || uint64_t(d.first_index) + d.index_count > h->prop_indices.count) {
+            *err = "prop draw indices out of range";
+            return false;
+        }
+    }
+    for (uint32_t m = 0; m < h->prop_models.count; ++m) {
+        const PropModel& pm = v->prop_models[m];
+        if (uint64_t(pm.first_vertex) + pm.vertex_count > h->prop_vertices.count || pm.vertex_count > 65536) {
+            *err = "prop model vertices out of range";
+            return false;
+        }
+        if (uint64_t(pm.first_draw) + pm.draw_count > h->prop_draws.count) { *err = "prop model draws out of range"; return false; }
+        for (uint32_t k = 0; k < pm.draw_count; ++k) {
+            const Draw& d = v->prop_draws[pm.first_draw + k];
+            for (uint32_t i = 0; i < d.index_count; ++i)
+                if (v->prop_indices[d.first_index + i] >= pm.vertex_count) { *err = "prop index outside its model"; return false; }
+        }
+    }
+    for (uint32_t i = 0; i < h->prop_instances.count; ++i) {
+        const PropInstance& pi = v->prop_instances[i];
+        if (pi.model >= h->prop_models.count) { *err = "prop instance model out of range"; return false; }
+        if (uint64_t(pi.first_color) + v->prop_models[pi.model].vertex_count > h->prop_colors.count) {
+            *err = "prop instance colours out of range";
+            return false;
+        }
+        if (pi.cluster_count && (!has_vis || uint64_t(pi.first_cluster) + pi.cluster_count > h->chunk_clusters.count)) {
+            *err = "prop instance cluster list out of range";
+            return false;
+        }
+    }
     for (uint32_t c = 0; c < h->chunks.count; ++c) {
         const Chunk& ch = v->chunks[c];
         if (ch.cluster_count && (!has_vis || uint64_t(ch.first_cluster) + ch.cluster_count > h->chunk_clusters.count)) {
@@ -247,13 +304,17 @@ inline bool vis_pvs_row(const VmapView& v, int c, uint8_t* bits) {
     return true;
 }
 
-// True if chunk c is drawn under the PVS row `bits` (nullptr = everything visible).
-inline bool vis_chunk_visible(const VmapView& v, const Chunk& c, const uint8_t* bits) {
-    if (!bits || c.cluster_count == 0) return true;
-    const uint16_t* cl = v.chunk_clusters + c.first_cluster;
-    for (uint32_t i = 0; i < c.cluster_count; ++i)
+// True if any of the clusters chunk_clusters[first .. first + count) is set in the PVS row
+// `bits` (nullptr = everything visible; count 0 = always drawn).
+inline bool vis_clusters_visible(const VmapView& v, uint32_t first, uint32_t count, const uint8_t* bits) {
+    if (!bits || count == 0) return true;
+    const uint16_t* cl = v.chunk_clusters + first;
+    for (uint32_t i = 0; i < count; ++i)
         if (bits[cl[i] >> 3] & (1u << (cl[i] & 7))) return true;
     return false;
+}
+inline bool vis_chunk_visible(const VmapView& v, const Chunk& c, const uint8_t* bits) {
+    return vis_clusters_visible(v, c.first_cluster, c.cluster_count, bits);
 }
 
 inline bool parse_vtex(const void* data, size_t size, VtexView* v, const char** err) {

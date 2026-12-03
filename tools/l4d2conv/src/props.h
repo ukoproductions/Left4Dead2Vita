@@ -4,6 +4,7 @@
 // are shown where the map puts them, without animation or physics.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -20,6 +21,8 @@
 #include "vmf.h"
 
 namespace props {
+
+struct Instances;
 
 struct Options {
     // Keep a prop if its world-space bounds overlap this box (all props if unset).
@@ -49,6 +52,39 @@ struct Options {
     // Visibility (task 16b-2): the BSP clusters a placed prop is in, from its entity and world
     // bounds (sorted, unique; empty = always drawn). Unset: no cluster information.
     std::function<std::vector<uint16_t>(const vmf::Entity& e, const vmf::Bounds& world_bounds)> clusters;
+    // Phase B: when set, props go here as instances instead of into the mesh as faces (their
+    // materials are still added to the mesh's material list). Models with more than 65536
+    // vertices are still baked as faces.
+    Instances* instances = nullptr;
+};
+
+// Instanced props (task 16b-2 phase B): each model (with its skin) stored once in model space,
+// placed by instances that carry their own transform, colours and clusters.
+struct InstModel {
+    std::string key;  // "<model>#<skin>"
+    std::vector<vmf::Vec3> pos;
+    std::vector<std::array<float, 2>> uv;
+    struct Part {
+        uint32_t material = 0;  // index into the mesh's materials
+        std::vector<uint32_t> idx;  // triangles, model vertex indices
+    };
+    std::vector<Part> parts;
+    vmf::Bounds bounds;  // model space
+};
+struct Instance {
+    uint32_t model = 0;
+    double rot[3][3] = {};  // columns = forward, left, up
+    vmf::Vec3 origin;
+    vmf::Bounds bounds;  // world space
+    std::vector<std::array<uint8_t, 4>> colors;  // per model vertex, RGBA8 at half brightness
+    std::vector<uint16_t> clusters;  // sorted; empty = always drawn
+    float fade_min = -1, fade_max = 0, fade_scale = 1;
+};
+struct Instances {
+    std::vector<InstModel> models;
+    std::map<std::string, uint32_t> index;
+    std::vector<Instance> list;
+    size_t color_conflicts = 0;  // corners of one vertex with different baked colours
 };
 
 // One convex collision piece of a placed prop, in world space: outward planes (faces plus
@@ -59,7 +95,8 @@ struct CollisionHull {
 };
 
 struct Stats {
-    size_t placed = 0;            // props baked into the mesh
+    size_t placed = 0;            // props placed (baked into the mesh or instanced)
+    size_t instanced = 0;         // of which as instances
     size_t outside = 0;           // outside the region
     size_t disabled = 0;          // StartDisabled 1 (hidden until map logic shows them)
     size_t failed = 0;            // model could not be loaded

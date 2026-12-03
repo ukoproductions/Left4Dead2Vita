@@ -2,6 +2,7 @@
 // checks live in vmf_realdata_test).
 #include <algorithm>
 #include <cstring>
+#include <set>
 #include <tuple>
 
 #include "mesh.h"
@@ -337,6 +338,90 @@ TEST(pvs_rows_decode_zero_runs) {
     CHECK(vis_chunk_visible(v, ch, bits));
     ch.cluster_count = 1;
     CHECK(vis_chunk_visible(v, ch, nullptr));  // no PVS: everything
+}
+
+// Task 16b-2 phase B: instanced props round-trip. One model (a quad, two parts of the same
+// material merged into one draw) placed twice with different transforms and colours.
+TEST(instanced_props_roundtrip) {
+    Built b = build_fixture();
+    props::Instances I;
+    props::InstModel im;
+    im.key = "models/test/quad.mdl#0";
+    im.pos = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+    im.uv = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    for (const auto& p : im.pos) im.bounds.add(p);
+    const uint32_t mat = b.mesh.material_index("models/test/quad");
+    im.parts.push_back({mat, {0, 1, 2}});
+    im.parts.push_back({mat, {0, 2, 3}});
+    I.models.push_back(im);
+    for (int k = 0; k < 2; ++k) {
+        props::Instance in;
+        in.model = 0;
+        for (int a = 0; a < 3; ++a) in.rot[a][a] = 1;
+        in.origin = {100.0 * k, 50, 25};
+        in.bounds.add(in.origin);
+        in.bounds.add(in.origin + vmf::Vec3{10, 10, 0});
+        in.colors.assign(4, {uint8_t(10 + k), 20, 30, 255});
+        in.fade_min = 500;
+        in.fade_max = 1000 + k;
+        I.list.push_back(in);
+    }
+    vmapw::Input in;
+    in.mesh = &b.mesh;
+    in.map = &b.map;
+    in.source_name = "cube";
+    in.instances = &I;
+    std::vector<uint8_t> bytes;
+    vmapw::Stats st;
+    std::string err;
+    CHECK(vmapw::build_vmap(in, {}, bytes, &st, &err));
+    std::vector<uint32_t> a = aligned(bytes);
+    VmapView v;
+    const char* perr = nullptr;
+    CHECK(parse_vmap(a.data(), bytes.size(), &v, &perr));
+    if (perr) std::printf("  %s\n", perr);
+    CHECK_EQ(v.header->prop_models.count, 1u);
+    CHECK_EQ(v.header->prop_instances.count, 2u);
+    CHECK_EQ(v.header->prop_vertices.count, 4u);
+    CHECK_EQ(v.header->prop_draws.count, 1u);  // two parts, one material
+    CHECK_EQ(v.prop_draws[0].index_count, 6u);
+    CHECK_EQ(v.prop_draws[0].lightmap, kVertexColor);
+    CHECK_EQ(v.header->prop_colors.count, 8u);
+    CHECK_EQ(st.prop_triangles, size_t(4));
+    // Same triangles (as sets of corner positions) after the vertex-cache reorder.
+    std::multiset<std::vector<uint16_t>> tri;
+    for (uint32_t i = 0; i < 6; i += 3) {
+        std::vector<uint16_t> t = {v.prop_indices[i], v.prop_indices[i + 1], v.prop_indices[i + 2]};
+        while (t[0] != std::min({t[0], t[1], t[2]})) std::rotate(t.begin(), t.begin() + 1, t.end());  // keep winding
+        tri.insert(t);
+    }
+    CHECK(tri.count({0, 1, 2}) == 1 && tri.count({0, 2, 3}) == 1);
+    const PropInstance& p1 = v.prop_instances[1];
+    CHECK_EQ(p1.xform[3], 100.f);
+    CHECK_EQ(p1.xform[7], 50.f);
+    CHECK_EQ(p1.xform[11], 25.f);
+    CHECK_EQ(p1.xform[0], 1.f);
+    CHECK_EQ(p1.fade_max, 1001.f);
+    CHECK_EQ(v.prop_colors[size_t(p1.first_color) * 4], 11);
+    CHECK_EQ(p1.cluster_count, 0u);  // no BSP: always drawn
+    CHECK(v.header->bounds_max[0] >= 110.f);
+    // Corruption: an index past the model's vertices, a colour range past the end.
+    {
+        std::vector<uint32_t> x = aligned(bytes);
+        reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(x.data()) + v.header->prop_indices.offset)[2] = 4;
+        CHECK(!parse_vmap(x.data(), bytes.size(), &v, &perr));
+        CHECK_EQ(std::string(perr), std::string("prop index outside its model"));
+    }
+    {
+        std::vector<uint32_t> x = aligned(bytes);
+        VmapView v2;
+        CHECK(parse_vmap(x.data(), bytes.size(), &v2, &perr));
+        const uint32_t off = v2.header->prop_instances.offset + sizeof(PropInstance) + offsetof(PropInstance, first_color);
+        const uint32_t bad = 5;
+        std::memcpy(reinterpret_cast<uint8_t*>(x.data()) + off, &bad, 4);
+        CHECK(!parse_vmap(x.data(), bytes.size(), &v2, &perr));
+        CHECK_EQ(std::string(perr), std::string("prop instance colours out of range"));
+    }
 }
 
 // A file without a BSP has no visibility, and every chunk is drawn.

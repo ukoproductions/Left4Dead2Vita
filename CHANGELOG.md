@@ -1375,3 +1375,69 @@ For the existing regions, the PVS keeps 82% (c1m1 rooftop), 90% (c1m4 saferoom) 
 
 ### Verified
 - Builds (Vita and host). Hardware: deployed, not yet tried.
+
+## Task 16b-2 phase B: instanced props (version 0.24.0)
+
+The user asked for this on 2026-12-03 ("Commit, then phase B").
+
+### Added
+- `.vmap` version 9 stores props once per model and skin, as `PropModel`, `PropVertex`
+  (model-space position and UV, 20 bytes), prop indices and prop draws. Each placement is a
+  `PropInstance` holding:
+  - a 3×4 transform and world bounds;
+  - its own baked colours (`prop_colors`, one RGBA8 per model vertex);
+  - its clusters;
+  - its fade keys unchanged ([SDK] `fademindist`, `fademaxdist`, `fadescale`; used in
+    phase C);
+  - a translucency flag.
+- The reader validates every prop range and index, and `vis_clusters_visible` serves both
+  chunks and instances.
+- Converter:
+  - `props::Options::instances` collects models and instances in place of baked faces.
+    Models over 65,536 vertices would still be baked; none were found.
+  - Each model's triangles are merged per material and put in vertex-cache order (same
+    triangles and winding).
+  - Instances are the default in `mapconv`; `--baked-props` keeps the old path for
+    comparison.
+- `WorldRenderer` draws instances in the opaque, alpha-tested and translucent passes.
+  - Instances are culled by frustum, far clip and PVS, then sorted by model.
+  - Translucent ones are drawn far to near.
+  - Each model has one vertex buffer and each instance one colour buffer. Each instance sets
+    `uMVP` = view-projection × its model matrix.
+  - Props draw in the textured and material views only (they have no normals).
+- The perf line shows props drawn, props culled by PVS, prop draws and prop triangles. Free
+  memory is logged after every map load.
+- Tests:
+  - `vmap_test`: `instanced_props_roundtrip` (merged parts, transform, colours, fade, bounds,
+    and two kinds of corruption rejected).
+  - `bsp_realdata_test`: `instanced_props_match_baked`. Of the c1m1 rooftop's 148,227
+    instanced triangles in world space, 148,077 match a baked triangle exactly and 62 more
+    within 0.25 units. Baking drops the rest when welded vertices collapse them.
+
+### Measured on the host
+| | c1m1 rooftop | c1m4 saferoom | c2m1 highway start | c1m1 whole | c2m1 whole |
+|---|---|---|---|---|---|
+| `.vmap` baked | 6.4 MB | 2.4 MB | 15.7 MB | about 78 MB (est.) | about 150 MB (est.) |
+| `.vmap` instanced | 3.8 MB | 1.2 MB | 6.8 MB | 23.6 MB | 42.8 MB |
+| Placed props (models) | 165 (61) | 44 (26) | 126 (44) | 2,115 (238) | 2,393 (262) |
+| Prop colours | 0.6 MB | 0.3 MB | 1.6 MB | 8.6 MB | 16.5 MB |
+
+### Verified
+- Host: all 19 suites pass.
+- Vita3K (0.24.0):
+  - the rooftop runs, drawing 31 of 165 props at the spawn (35.6 k triangles; the baked
+    file drew 107 k there);
+  - whole c2m1 loads: 2,393 instances, 259 textures totalling 49.8 MB.
+  - The picture could not be looked at in Vita3K this time.
+- PS Vita 1000 at 500/222/222/166 MHz (`build/hwlog/log_16b2_3.txt`):
+  - all five maps load and hold 59.9 fps;
+  - on whole c1m1 and c2m1, CPU is 2–12 ms; PVS culls up to 976 props at a time;
+  - the user: "works great".
+  - Load times: whole c1m1 about 10 s and whole c2m1 about 13 s, two-thirds of it texture
+    reads.
+  - Memory is nearly full:
+
+    | | Textures | Video memory left |
+    |---|---|---|
+    | Whole c1m1 | 260 (50.9 MB) | 818 KB |
+    | Whole c2m1 | 259 (49.8 MB) | 72 KB; it spilled into system RAM (43.6 MB left) |

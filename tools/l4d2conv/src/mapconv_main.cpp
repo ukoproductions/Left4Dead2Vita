@@ -68,6 +68,8 @@ void usage() {
                  "  --no-fog                  omit distance fog and far clip (env_fog_controller)\n"
                  "  --no-lightmaps            no baked lighting\n"
                  "  --no-props                omit studio-model props (prop_static, prop_dynamic, ...)\n"
+                 "  --baked-props             bake props into the world mesh (before task 16b-2 phase B)\n"
+                 "                            instead of storing each model once with placed instances\n"
                  "  --no-lump-files           ignore maps/<name>_l_<n>.lmp\n"
                  "  --chunk-verts N           max vertices per render chunk (default 65536)\n");
 }
@@ -103,6 +105,7 @@ int main(int argc, char** argv) {
     bool sky = true;
     bool fog = true;
     bool with_props = true;
+    bool baked_props = false;
     bool lightmaps = true;
     bool use_nav = true;
     bool addons = false;
@@ -135,6 +138,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-fog") fog = false;
         else if (a == "--no-lightmaps") lightmaps = false;
         else if (a == "--no-props") with_props = false;
+        else if (a == "--baked-props") baked_props = true;
         else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--no-collision") vopt.collision = false;
         else if (a == "--addons") addons = true;
@@ -244,6 +248,7 @@ int main(int argc, char** argv) {
         if (lightmaps && textures && gfs_ok) prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
     }
     std::vector<props::CollisionHull> prop_hulls;
+    props::Instances prop_instances;
     if (with_props && textures && gfs_ok) {
         props::Options po;
         po.bbox = bopt.bbox;
@@ -312,11 +317,15 @@ int main(int argc, char** argv) {
         };
         props::Stats pst;
         const size_t faces_before = m.faces.size();
+        if (!baked_props) po.instances = &prop_instances;
         props::add_props(map, gfs, po, m, pst, &prop_hulls);
         std::printf("prop collision  %zu hulls from %zu props (%zu without .phy, %zu doors/non-solid/ragdolls, %zu small debris, %zu bad hulls)\n",
                     pst.coll_hulls, pst.coll_props, pst.coll_no_phy, pst.coll_not_solid, pst.coll_debris, pst.coll_bad_hulls);
         std::printf("props           %zu placed (%zu triangles), %zu outside region, %zu start disabled, %zu failed, %zu meshes untextured\n",
                     pst.placed, pst.triangles, pst.outside, pst.disabled, pst.failed, pst.unresolved_materials);
+        if (!baked_props)
+            std::printf("                %zu instanced (%zu models), %zu baked (over 65536 vertices); %zu vertex colour conflicts\n", pst.instanced,
+                        prop_instances.models.size(), pst.placed - pst.instanced, prop_instances.color_conflicts);
         std::vector<std::pair<size_t, std::string>> heavy;
         for (const auto& [mdl_name, n] : pst.tris_by_model) heavy.push_back({n, mdl_name});
         std::sort(heavy.rbegin(), heavy.rend());
@@ -399,6 +408,7 @@ int main(int argc, char** argv) {
 
     vin.mesh = &m;
     vin.prop_hulls = &prop_hulls;
+    if (!prop_instances.list.empty()) vin.instances = &prop_instances;
     vin.map = &map;
     vin.bsp = &bmap;
     vin.bbox = bopt.bbox;
@@ -503,6 +513,10 @@ int main(int argc, char** argv) {
                 vst.indices / 3, vst.draws, vst.chunks);
     std::printf("visibility      %zu clusters, %zu nodes, %zu leaves; %zu chunk cluster entries, %zu of %zu chunks drawn always\n",
                 vst.clusters, vst.vis_nodes, vst.vis_leaves, vst.chunk_clusters, vst.chunks_always, vst.chunks);
+    if (vst.prop_instances)
+        std::printf("props (v9)      %zu models (%zu vertices), %zu instances (%zu triangles, %zu always drawn), %zu colours (%.1f MB)\n",
+                    vst.prop_models, vst.prop_vertices, vst.prop_instances, vst.prop_triangles, vst.prop_instances_always, vst.prop_colors,
+                    vst.prop_colors * 4 / 1048576.0);
     std::printf("collision       %zu brushes, %zu planes incl. %zu bevel (source: %s; %zu non-solid/invalid skipped)\n", vst.coll_brushes,
                 vst.coll_planes, vst.coll_bevel_planes, vst.coll_source.c_str(), vst.coll_skipped);
     std::printf("                + %zu displacement triangles as prisms (%zu displacements without hull collision)\n", vst.coll_disp_tris,

@@ -367,6 +367,57 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     } else {
         LOGI("visibility: none in this map (every chunk drawn)");
     }
+    // Instanced props (phase B).
+    if (h.prop_instances.count && h.prop_instances.count <= 65535) {
+        pmodel_count_ = h.prop_models.count;
+        pmodels_ = static_cast<PropModelInfo*>(calloc(pmodel_count_, sizeof(PropModelInfo)));
+        pdraw_count_ = h.prop_draws.count;
+        pdraws_ = static_cast<DrawInfo*>(malloc(sizeof(DrawInfo) * (pdraw_count_ ? pdraw_count_ : 1)));
+        pinst_count_ = h.prop_instances.count;
+        pinst_ = static_cast<PropInstInfo*>(calloc(pinst_count_, sizeof(PropInstInfo)));
+        pvis_ = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * pinst_count_));
+        ptrans_ = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * pinst_count_));
+        ptrans_dist_ = static_cast<float*>(malloc(sizeof(float) * pinst_count_));
+        for (uint32_t i = 0; i < pdraw_count_; ++i)
+            pdraws_[i] = {v.prop_draws[i].material, v.prop_draws[i].lightmap, v.prop_draws[i].first_index, v.prop_draws[i].index_count};
+        glGenBuffers(1, &prop_ibo_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, h.prop_indices.count * sizeof(uint16_t), v.prop_indices, GL_STATIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        for (uint32_t m = 0; m < pmodel_count_; ++m) {
+            const vmapfmt::PropModel& pm = v.prop_models[m];
+            pmodels_[m].first_draw = pm.first_draw;
+            pmodels_[m].draw_count = pm.draw_count;
+            glGenBuffers(1, &pmodels_[m].vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, pmodels_[m].vbo);
+            glBufferData(GL_ARRAY_BUFFER, pm.vertex_count * sizeof(vmapfmt::PropVertex), v.prop_vertices + pm.first_vertex, GL_STATIC_DRAW);
+        }
+        any_prop_translucent_ = false;
+        for (uint32_t i = 0; i < pinst_count_; ++i) {
+            const vmapfmt::PropInstance& pi = v.prop_instances[i];
+            PropInstInfo& o = pinst_[i];
+            rmath::Mat4 mm = rmath::identity();
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c) mm.at(r, c) = pi.xform[r * 4 + c];
+            memcpy(o.model, mm.m, sizeof o.model);
+            memcpy(o.mn, pi.bounds_min, sizeof o.mn);
+            memcpy(o.mx, pi.bounds_max, sizeof o.mx);
+            o.model_index = pi.model;
+            o.first_cluster = pi.first_cluster;
+            o.cluster_count = pi.cluster_count;
+            o.flags = pi.flags;
+            if (pi.flags & vmapfmt::PROP_TRANSLUCENT) any_prop_translucent_ = true;
+            glGenBuffers(1, &o.color_vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, o.color_vbo);
+            glBufferData(GL_ARRAY_BUFFER, v.prop_models[pi.model].vertex_count * 4u, v.prop_colors + size_t(pi.first_color) * 4, GL_STATIC_DRAW);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        LOGI("props: %u models (%u verts, %u KB), %u indices (%u KB), %u instances (colours %u KB)", pmodel_count_, h.prop_vertices.count,
+             static_cast<unsigned>(h.prop_vertices.count * sizeof(vmapfmt::PropVertex) / 1024), h.prop_indices.count,
+             static_cast<unsigned>(h.prop_indices.count * 2 / 1024), pinst_count_, static_cast<unsigned>(h.prop_colors.count * 4 / 1024));
+    } else if (h.prop_instances.count) {
+        LOGI("props: %u instances is more than this renderer indexes (65535): not drawn", h.prop_instances.count);
+    }
     LOGI("world loaded: %u verts (%u KB), %u indices (%u KB), %u chunks, %u draws (%u lightmapped), %u materials (%u alphatest, "
          "%u translucent, %u blended)",
          h.vertices.count, static_cast<unsigned>(h.vertices.count * sizeof(vmapfmt::Vertex) / 1024), h.indices.count,
@@ -381,6 +432,19 @@ void WorldRenderer::unload() {
     vbo_ = ibo_ = 0;
     free(chunks_); chunks_ = nullptr; chunk_count_ = 0;
     free(vis_mem_); vis_mem_ = nullptr; pvs_bits_ = nullptr;
+    for (uint32_t i = 0; i < pmodel_count_; ++i)
+        if (pmodels_[i].vbo) glDeleteBuffers(1, &pmodels_[i].vbo);
+    for (uint32_t i = 0; i < pinst_count_; ++i)
+        if (pinst_[i].color_vbo) glDeleteBuffers(1, &pinst_[i].color_vbo);
+    if (prop_ibo_) glDeleteBuffers(1, &prop_ibo_);
+    prop_ibo_ = 0;
+    free(pmodels_); pmodels_ = nullptr; pmodel_count_ = 0;
+    free(pdraws_); pdraws_ = nullptr; pdraw_count_ = 0;
+    free(pinst_); pinst_ = nullptr; pinst_count_ = 0;
+    free(pvis_); pvis_ = nullptr; pvis_count_ = 0;
+    free(ptrans_); ptrans_ = nullptr;
+    free(ptrans_dist_); ptrans_dist_ = nullptr; ptrans_count_ = 0;
+    any_prop_translucent_ = false;
     vis_ = vmapfmt::VmapView();
     pvs_cluster_ = -2;
     free(visible_); visible_ = nullptr;
@@ -479,6 +543,90 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
     }
 }
 
+// Instanced props: the vertex-colour programs only (props have no normals or lightmap pages),
+// so they are drawn in the textured and material views and left out of the normals and chunk
+// views. Each instance sets its own uMVP (view-projection x model matrix).
+void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s) {
+    if (!pinst_count_ || (tweaks_.skip & SKIP_PROPS)) return;
+    if (mode != ShadeMode::Textured && mode != ShadeMode::MaterialLit) return;
+    const bool textured = mode == ShadeMode::Textured;
+    const uint32_t* list = pass == Pass::Translucent ? ptrans_ : pvis_;
+    const uint32_t n = pass == Pass::Translucent ? ptrans_count_ : pvis_count_;
+    if (!n) return;
+    const float white[4] = {1, 1, 1, 1};
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
+    unsigned bound = 0;
+    const Program* cur = nullptr;
+    uint32_t bound_model = 0xFFFFFFFFu;
+    for (uint32_t k = 0; k < n; ++k) {
+        const PropInstInfo& in = pinst_[list[k]];
+        const PropModelInfo& pm = pmodels_[in.model_index];
+        bool inst_ready = false;
+        rmath::Mat4 mvp;
+        const Program* mvp_for = nullptr;
+        for (uint32_t d = 0; d < pm.draw_count; ++d) {
+            const DrawInfo& dr = pdraws_[pm.first_draw + d];
+            const MatInfo& m = mats_[dr.material];
+            const bool is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
+            const bool is_alpha = textured && !is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
+            switch (pass) {
+                case Pass::Opaque: if (is_trans || is_alpha) continue; break;
+                case Pass::AlphaTest: if (!is_alpha) continue; break;
+                case Pass::Translucent: if (!is_trans) continue; break;
+            }
+            if (!inst_ready) {
+                if (in.model_index != bound_model) {
+                    glBindBuffer(GL_ARRAY_BUFFER, pm.vbo);
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::PropVertex),
+                                          reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, pos)));
+                    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::PropVertex),
+                                          reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, uv)));
+                    bound_model = in.model_index;
+                }
+                glBindBuffer(GL_ARRAY_BUFFER, in.color_vbo);
+                glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
+                rmath::Mat4 model;
+                memcpy(model.m, in.model, sizeof model.m);
+                mvp = rmath::mul(vp, model);
+                inst_ready = true;
+            }
+            const Program& p = prog_[set_][is_alpha ? kVcolBaseAlpha : kVcolBase];
+            if (&p != cur) {
+                glUseProgram(p.id);
+                cur = &p;
+                ++s.program_switches;
+            }
+            if (mvp_for != cur) {
+                glUniformMatrix4fv(p.mvp, 1, GL_FALSE, mvp.m);
+                mvp_for = cur;
+            }
+            const unsigned t = textured ? tex.get(m.texture) : tex.white();
+            if (t != bound) {
+                glBindTexture(GL_TEXTURE_2D, t);
+                bound = t;
+                ++s.texture_binds;
+            }
+            glUniform4fv(p.color, 1, textured ? white : m.color);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
+                           reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
+            ++s.draws;
+            ++s.prop_draws;
+            s.triangles += dr.index_count / 3;
+            s.prop_triangles += dr.index_count / 3;
+        }
+    }
+    // Back to the world's state: its index buffer, all five attributes, and the shared uMVP.
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+    glEnableVertexAttribArray(2);
+    glEnableVertexAttribArray(3);
+    for (int pi : {kVcolBase, kVcolBaseAlpha}) {
+        glUseProgram(prog_[set_][pi].id);
+        glUniformMatrix4fv(prog_[set_][pi].mvp, 1, GL_FALSE, vp.m);
+    }
+}
+
 void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* st) {
     DrawStats s;
     s.chunks_total = chunk_count_;
@@ -526,6 +674,46 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         }
     s.chunks_drawn = visible_count_;
 
+    // Visible prop instances: frustum, far clip, PVS. Sorted by model so each model's vertex
+    // buffer is bound once; the translucent ones also far to near.
+    s.props_total = pinst_count_;
+    pvis_count_ = ptrans_count_ = 0;
+    for (uint32_t i = 0; i < pinst_count_; ++i) {
+        const PropInstInfo& in = pinst_[i];
+        if (rmath::aabb_outside(fr, in.mn, in.mx)) continue;
+        float d2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float v = eye[a] < in.mn[a] ? in.mn[a] - eye[a] : (eye[a] > in.mx[a] ? eye[a] - in.mx[a] : 0.f);
+            d2 += v * v;
+        }
+        if (far > 0 && d2 > far * far) continue;
+        if (!vmapfmt::vis_clusters_visible(vis_, in.first_cluster, in.cluster_count, pvs)) { ++s.props_pvs_culled; continue; }
+        pvis_[pvis_count_++] = (in.model_index << 16) | i;
+        if (in.flags & vmapfmt::PROP_TRANSLUCENT) {
+            ptrans_dist_[ptrans_count_] = d2;
+            ptrans_[ptrans_count_++] = i;
+        }
+    }
+    if (pvis_count_) {
+        qsort(pvis_, pvis_count_, sizeof(uint32_t), [](const void* a, const void* b) {
+            const uint32_t x = *static_cast<const uint32_t*>(a), y = *static_cast<const uint32_t*>(b);
+            return x < y ? -1 : x > y ? 1 : 0;
+        });
+        for (uint32_t k = 0; k < pvis_count_; ++k) pvis_[k] &= 0xFFFFu;
+    }
+    for (uint32_t i = 1; i < ptrans_count_; ++i) {  // far to near (insertion sort: few)
+        const uint32_t c = ptrans_[i];
+        const float d = ptrans_dist_[i];
+        uint32_t j = i;
+        for (; j > 0 && ptrans_dist_[j - 1] < d; --j) {
+            ptrans_[j] = ptrans_[j - 1];
+            ptrans_dist_[j] = ptrans_dist_[j - 1];
+        }
+        ptrans_[j] = c;
+        ptrans_dist_[j] = d;
+    }
+    s.props_drawn = pvis_count_;
+
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
@@ -562,12 +750,17 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
 
     // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
     draw_pass(Pass::Opaque, mode, tex, s);
-    if (!(tweaks_.skip & SKIP_ALPHATEST)) draw_pass(Pass::AlphaTest, mode, tex, s);
-    if (any_translucent_ && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
+    draw_props(Pass::Opaque, mode, tex, vp, s);
+    if (!(tweaks_.skip & SKIP_ALPHATEST)) {
+        draw_pass(Pass::AlphaTest, mode, tex, s);
+        draw_props(Pass::AlphaTest, mode, tex, vp, s);
+    }
+    if ((any_translucent_ || any_prop_translucent_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
         draw_pass(Pass::Translucent, mode, tex, s);
+        draw_props(Pass::Translucent, mode, tex, vp, s);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
     }

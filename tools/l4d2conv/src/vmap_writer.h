@@ -42,6 +42,8 @@ struct Input {
     std::optional<vmapfmt::Fog> fog;
     // Extra convex collision hulls (props), world space; added as CONTENTS_SOLID brushes.
     const std::vector<props::CollisionHull>* prop_hulls = nullptr;
+    // Instanced props (v9, phase B), or none. Their materials are in mesh->materials.
+    const props::Instances* instances = nullptr;
 };
 
 struct Options {
@@ -62,6 +64,9 @@ struct Stats {
     // Visibility (v8): BSP nodes and leaves stored, clusters, chunk cluster entries, and
     // chunks drawn always (no cluster information).
     size_t vis_nodes = 0, vis_leaves = 0, clusters = 0, chunk_clusters = 0, chunks_always = 0;
+    // Instanced props (v9).
+    size_t prop_models = 0, prop_instances = 0, prop_vertices = 0, prop_triangles = 0, prop_colors = 0;
+    size_t prop_instances_always = 0;  // instances with no clusters (always drawn)
     // Lightmap atlas pages (RGBA8, page_size x page_size), already in the texture table as
     // "lightmaps/<source_name>_<i>"; the caller writes them as .vtex files.
     struct LightmapPage {

@@ -43,7 +43,7 @@ Every rule names the game's own mechanism ([Data] / [SDK] / [Bin]); [Ours] rules
 - [x] 16b. Maps from the user's own `.bsp` (v21: faces, displacements, lightmaps, collision, static props, entities, lump files); `mapconv` replaces `vmfconv`; decompiled-map submodule removed (docs/SPEC_maps.md)
 - [ ] 16b-2. Whole maps on the Vita: PVS (visibility lump) culling, prop fade distances and model LODs, maps through `l4d2vita-convert`; the region box stays for debugging  (docs/DESIGN_whole_maps.md)
   - [x] Phase A: whole maps without props, PVS culling of world chunks (`.vmap` v8)
-  - [ ] Phase B: prop instancing with PVS and frustum
+  - [x] Phase B: prop instancing with PVS and frustum (`.vmap` v9)
   - [ ] Phase C: prop fade per the confirmed [SDK] rule
   - [ ] Phase D: prop LODs; streaming only if phase B shows memory is short
 - [ ] 16c. Vita runtime virtual filesystem: search-path order, add-on overrides, addonlist.txt

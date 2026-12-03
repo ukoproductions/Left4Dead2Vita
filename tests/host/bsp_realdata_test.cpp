@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <map>
 
 #include "assets.h"
@@ -21,6 +22,7 @@
 #include "gamefs.h"
 #include "geom.h"
 #include "mesh.h"
+#include "props.h"
 #include "test.h"
 #include "vmap_reader.h"
 #include "vmap_writer.h"
@@ -321,6 +323,84 @@ TEST(c1m1_visibility) {
     const auto lv = bsp::leaves_in_box(l.bm, b);
     const int fl = bsp::find_leaf(l.bm, {100.5, 5600.5, 2900.5});
     CHECK(std::find(lv.begin(), lv.end(), fl) != lv.end());
+}
+
+// Task 16b-2 phase B: instanced props are the same triangles as baked ones. The rooftop's
+// props placed both ways; every instanced triangle, transformed to world space, matches a baked
+// triangle (corners rounded to 1/8 unit, winding kept).
+TEST(instanced_props_match_baked) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    Loaded l;
+    CHECK(load_map("c1m1_hotel", &l));
+    std::string err;
+    gamefs::GameFS gfs;
+    CHECK(gfs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err));
+    CHECK(gfs.add_pakfile(l.bm.pakfile, "c1m1_hotel.bsp pakfile", &err));
+    const vmf::Map em = bsp::entity_map(l.bm);
+    props::Options po;
+    po.bbox = kRegionA;
+    po.collision = false;
+    po.settle_physics = false;
+    mesh::Mesh baked, inst_mesh;
+    props::Stats sb, si;
+    props::add_props(em, gfs, po, baked, sb);
+    props::Instances I;
+    po.instances = &I;
+    props::add_props(em, gfs, po, inst_mesh, si);
+    std::printf("  baked %zu props (%zu tris); instanced %zu props of %zu models (%zu tris)\n", sb.placed, sb.triangles, si.instanced,
+                I.models.size(), si.triangles);
+    CHECK_EQ(sb.placed, si.placed);
+    CHECK_EQ(si.instanced, si.placed);
+    using Tri = std::array<long, 9>;
+    auto key = [](const vmf::Vec3 c[3]) {
+        std::array<long, 3> r[3];  // rounded corners, then rotated so the smallest leads (winding kept)
+        for (int k = 0; k < 3; ++k) r[k] = {std::lround(c[k].x * 8), std::lround(c[k].y * 8), std::lround(c[k].z * 8)};
+        int first = 0;
+        for (int k = 1; k < 3; ++k) if (r[k] < r[first]) first = k;
+        Tri t;
+        for (int k = 0; k < 3; ++k)
+            for (int a = 0; a < 3; ++a) t[k * 3 + a] = r[(first + k) % 3][a];
+        return t;
+    };
+    std::multiset<Tri> want;
+    for (const mesh::Face& f : baked.faces) {
+        if (f.kind != mesh::FaceKind::Prop || f.idx.size() != 3) continue;
+        const vmf::Vec3 c[3] = {baked.verts[f.idx[0]], baked.verts[f.idx[1]], baked.verts[f.idx[2]]};
+        want.insert(key(c));
+    }
+    size_t total = 0, found = 0;
+    std::vector<Tri> unmatched;
+    for (const props::Instance& in : I.list) {
+        const props::InstModel& im = I.models[in.model];
+        auto world = [&](uint32_t i) {
+            const vmf::Vec3& p = im.pos[i];
+            return vmf::Vec3{in.rot[0][0] * p.x + in.rot[0][1] * p.y + in.rot[0][2] * p.z + in.origin.x,
+                             in.rot[1][0] * p.x + in.rot[1][1] * p.y + in.rot[1][2] * p.z + in.origin.y,
+                             in.rot[2][0] * p.x + in.rot[2][1] * p.y + in.rot[2][2] * p.z + in.origin.z};
+        };
+        for (const props::InstModel::Part& part : im.parts)
+            for (size_t t = 0; t + 2 < part.idx.size(); t += 3) {
+                const vmf::Vec3 c[3] = {world(part.idx[t]), world(part.idx[t + 1]), world(part.idx[t + 2])};
+                ++total;
+                auto it = want.find(key(c));
+                if (it != want.end()) { ++found; want.erase(it); }
+                else unmatched.push_back(key(c));
+            }
+    }
+    // Second pass: corners within 0.25 units (the mesh welds nearby vertices when baking, so a
+    // corner can sit across a rounding boundary).
+    size_t near = 0;
+    for (const Tri& t : unmatched)
+        for (auto it = want.begin(); it != want.end(); ++it) {
+            bool close = true;
+            for (int k = 0; k < 9 && close; ++k) close = std::labs((*it)[k] - t[k]) <= 2;
+            if (close) { ++near; want.erase(it); break; }
+        }
+    std::printf("  %zu of %zu instanced triangles match a baked one exactly, %zu within 0.25 units; %zu baked left over\n", found, total,
+                near, want.size());
+    // Baking drops triangles that collapse when welded; allow that tiny difference.
+    CHECK(found + near >= total - total / 1000);
+    CHECK(want.size() <= sb.triangles / 1000 + 1);
 }
 
 // Task 11c, now on compiled faces: the c1m4 saferoom's hallway floor (one face from x -3936

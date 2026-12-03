@@ -26,6 +26,9 @@ struct DrawStats {
     uint32_t chunks_total = 0, chunks_drawn = 0;
     uint32_t chunks_pvs_culled = 0;  // in the frustum but outside the PVS (task 16b-2)
     int view_cluster = -1;           // the camera's cluster, -1 = none (everything visible)
+    // Instanced props (task 16b-2 phase B)
+    uint32_t props_total = 0, props_drawn = 0, props_pvs_culled = 0;
+    uint32_t prop_draws = 0, prop_triangles = 0;  // also counted in draws / triangles
     uint32_t draws = 0, triangles = 0, texture_binds = 0, program_switches = 0;
 };
 
@@ -96,6 +99,7 @@ private:
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
     void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, DrawStats& s);
+    void draw_props(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s);
 
     Program prog_[2][kProgramCount];  // [0] without fog, [1] with fog (task 13a)
     int set_ = 0;                     // program set used this frame
@@ -121,6 +125,33 @@ private:
     void* vis_mem_ = nullptr;
     uint8_t* pvs_bits_ = nullptr;  // the current cluster's row
     int pvs_cluster_ = -2;         // cluster pvs_bits_ holds (-2 = none yet)
+
+    // Instanced props (phase B): one vertex buffer per model, one index buffer for all models,
+    // one colour buffer per instance (its baked lighting).
+    struct PropModelInfo {
+        unsigned vbo;
+        uint32_t first_draw, draw_count;
+    };
+    struct PropInstInfo {
+        float model[16];  // column-major model matrix
+        float mn[3], mx[3];
+        uint32_t model_index;
+        unsigned color_vbo;
+        uint32_t first_cluster, cluster_count, flags;
+    };
+    PropModelInfo* pmodels_ = nullptr;
+    uint32_t pmodel_count_ = 0;
+    DrawInfo* pdraws_ = nullptr;
+    uint32_t pdraw_count_ = 0;
+    PropInstInfo* pinst_ = nullptr;
+    uint32_t pinst_count_ = 0;
+    unsigned prop_ibo_ = 0;
+    bool any_prop_translucent_ = false;
+    uint32_t* pvis_ = nullptr;   // visible instances, sorted by model
+    uint32_t pvis_count_ = 0;
+    uint32_t* ptrans_ = nullptr; // visible instances with translucent draws, far to near
+    float* ptrans_dist_ = nullptr;
+    uint32_t ptrans_count_ = 0;
 };
 
 }  // namespace render

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 
 #include "bspmesh.h"
@@ -139,13 +140,8 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                                             bspmesh::tonemap(q[2] * opt.exposure), 255});
             }
         }
-        const int32_t cl_set = opt.clusters ? out.cluster_set_index(opt.clusters(e, wb)) : -1;
-        size_t mesh_i = 0;
-        std::vector<uint32_t> vidx(c.model.verts.size());
-        for (size_t i = 0; i < c.model.verts.size(); ++i) vidx[i] = out.add_vertex(o + rotate(m, c.model.verts[i].pos));
-        for (const mdl::Mesh& me : c.model.meshes) {
-            const std::vector<std::array<uint8_t, 4>>* mc = mesh_i < vcol.size() && vcol[mesh_i].size() == me.tris.size() ? &vcol[mesh_i] : nullptr;
-            ++mesh_i;
+        const std::vector<uint16_t> clusters = opt.clusters ? opt.clusters(e, wb) : std::vector<uint16_t>{};
+        auto material_of = [&](const mdl::Mesh& me) {
             const int tex = c.model.texture_for(skin, me.material);
             auto it = c.materials.find(tex);
             if (it == c.materials.end()) it = c.materials.emplace(tex, mdl::resolve_material(fs, c.model, tex)).first;
@@ -154,7 +150,73 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 ++st.unresolved_materials;
                 mat = "models/unresolved/" + (tex >= 0 && static_cast<size_t>(tex) < c.model.textures.size() ? c.model.textures[static_cast<size_t>(tex)] : "?");
             }
-            const uint32_t mi = out.material_index(mat);
+            return out.material_index(mat);
+        };
+        if (opt.instances && c.model.verts.size() <= 65536) {
+            Instances& I = *opt.instances;
+            const std::string key = model + "#" + std::to_string(skin);
+            auto ki = I.index.find(key);
+            if (ki == I.index.end()) {
+                InstModel im;
+                im.key = key;
+                for (const mdl::Vertex& v : c.model.verts) {
+                    im.pos.push_back(v.pos);
+                    im.uv.push_back({v.u, v.v});
+                }
+                im.bounds = c.bounds;
+                for (const mdl::Mesh& me : c.model.meshes) {
+                    InstModel::Part part;
+                    part.material = material_of(me);
+                    for (size_t t = 0; t + 2 < me.tris.size(); t += 3) {
+                        const uint32_t a = me.tris[t], b = me.tris[t + 1], c2 = me.tris[t + 2];
+                        if (a == b || b == c2 || a == c2) continue;
+                        part.idx.insert(part.idx.end(), {a, b, c2});
+                    }
+                    im.parts.push_back(std::move(part));  // kept even if empty: parallel to meshes
+                }
+                ki = I.index.emplace(key, static_cast<uint32_t>(I.models.size())).first;
+                I.models.push_back(std::move(im));
+            }
+            Instance in;
+            in.model = ki->second;
+            std::memcpy(in.rot, m, sizeof m);
+            in.origin = o;
+            in.bounds = wb;
+            in.clusters = clusters;
+            // Colours per model vertex from the per-corner lighting (128 = 1.0 when unlit).
+            in.colors.assign(c.model.verts.size(), {128, 128, 128, 255});
+            std::vector<uint8_t> set(c.model.verts.size(), 0);
+            for (size_t mi2 = 0; mi2 < c.model.meshes.size() && mi2 < vcol.size(); ++mi2) {
+                const mdl::Mesh& me = c.model.meshes[mi2];
+                if (vcol[mi2].size() != me.tris.size()) continue;
+                for (size_t k = 0; k < me.tris.size(); ++k) {
+                    const uint32_t vi = me.tris[k];
+                    if (set[vi] && in.colors[vi] != vcol[mi2][k]) ++I.color_conflicts;
+                    if (!set[vi]) { in.colors[vi] = vcol[mi2][k]; set[vi] = 1; }
+                }
+            }
+            auto fkey = [&](const char* k, float def) {
+                const std::string_view v = e.get(k);
+                return v.empty() ? def : static_cast<float>(std::atof(std::string(v).c_str()));
+            };
+            in.fade_min = fkey("fademindist", -1.f);
+            in.fade_max = fkey("fademaxdist", 0.f);
+            in.fade_scale = fkey("fadescale", 1.f);
+            size_t tris = 0;
+            for (const InstModel::Part& part : I.models[in.model].parts) tris += part.idx.size() / 3;
+            st.triangles += tris;
+            st.tris_by_model[model] += tris;
+            I.list.push_back(std::move(in));
+            ++st.instanced;
+        } else {
+        const int32_t cl_set = out.cluster_set_index(clusters);
+        size_t mesh_i = 0;
+        std::vector<uint32_t> vidx(c.model.verts.size());
+        for (size_t i = 0; i < c.model.verts.size(); ++i) vidx[i] = out.add_vertex(o + rotate(m, c.model.verts[i].pos));
+        for (const mdl::Mesh& me : c.model.meshes) {
+            const std::vector<std::array<uint8_t, 4>>* mc = mesh_i < vcol.size() && vcol[mesh_i].size() == me.tris.size() ? &vcol[mesh_i] : nullptr;
+            ++mesh_i;
+            const uint32_t mi = material_of(me);
             for (size_t t = 0; t + 2 < me.tris.size(); t += 3) {
                 mesh::Face f;
                 f.material = mi;
@@ -179,6 +241,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 ++st.tris_by_model[model];
             }
         }
+        }  // baked
         ++st.placed;
         ++st.by_class[e.classname];
 

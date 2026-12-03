@@ -29,8 +29,10 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // v7 (task 13a): VmapHeader::fog, the region's env_fog_controller settings.
 // v8 (task 16b-2): visibility. The compiled map's BSP tree (VisNode[], one int16 cluster per
 // leaf), its compressed PVS lump unchanged, and each chunk's list of clusters.
-// Older files are rejected (reconvert with vmfconv).
-constexpr uint32_t kVmapVersion  = 8;
+// v9 (task 16b-2 phase B): props stored once per model and skin (PropModel, PropVertex, prop
+// indices and draws) and placed by PropInstance, each with its own baked colours.
+// Older files are rejected (reconvert with mapconv).
+constexpr uint32_t kVmapVersion  = 9;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 // Draw::lightmap value: per-vertex baked colour. The 4 bytes of Vertex::lm are R G B A (half
@@ -89,10 +91,53 @@ struct VmapHeader {
                               // numclusters, then {pvs, pas} int32 byte offsets (from the start
                               // of this section) per cluster, then rows of bits where a zero
                               // byte is followed by a count of zero bytes
-    Section  chunk_clusters;  // uint16_t[] (Chunk::first_cluster, cluster_count)
+    Section  chunk_clusters;  // uint16_t[] (Chunk and PropInstance first_cluster, cluster_count)
     int32_t  vis_root;        // root node (model 0's head node); negative = -(leaf + 1)
     uint32_t cluster_count;   // = the PVS's numclusters
+    // v9: instanced props. Each model's draws index its own vertices (prop_indices are relative
+    // to PropModel::first_vertex); every draw's lightmap is kVertexColor and its colours come
+    // from the instance (prop_colors[first_color + vertex]).
+    Section  prop_vertices;   // PropVertex[]
+    Section  prop_indices;    // uint16_t[]
+    Section  prop_draws;      // Draw[] (first_index into prop_indices)
+    Section  prop_models;     // PropModel[]
+    Section  prop_instances;  // PropInstance[]
+    Section  prop_colors;     // uint8_t[4][]: R G B A at half brightness (x2), as Vertex::lm
     uint32_t reserved2[6];
+};
+
+struct PropVertex {
+    float pos[3];  // model space
+    float uv[2];
+};
+
+struct PropModel {
+    float    bounds_min[3];  // model space
+    float    bounds_max[3];
+    uint32_t first_vertex;
+    uint32_t vertex_count;  // <= 65536
+    uint32_t first_draw;    // into prop_draws
+    uint32_t draw_count;
+};
+
+enum PropFlags : uint32_t {
+    PROP_TRANSLUCENT = 1u << 0,  // the model has a translucent draw (drawn back to front)
+};
+
+// A placed prop. World position = R * p + t with xform rows {R[0][0..2], t.x}, {R[1].., t.y},
+// {R[2].., t.z}.
+struct PropInstance {
+    float    xform[12];
+    float    bounds_min[3];  // world space
+    float    bounds_max[3];
+    uint32_t model;
+    uint32_t first_color;    // into prop_colors; the model's vertex_count entries
+    uint32_t first_cluster;  // into chunk_clusters; cluster_count 0 = always drawn
+    uint32_t cluster_count;
+    // [SDK] the entity's fade keys, unchanged (fademindist, fademaxdist, fadescale); applied in
+    // phase C.
+    float    fade_min, fade_max, fade_scale;
+    uint32_t flags;          // PropFlags
 };
 
 // A BSP node: point p is in front when dot(n, p) - d >= 0 (child[0]), else behind (child[1]).
@@ -233,7 +278,10 @@ inline uint32_t tex_mip_size(uint32_t format, uint32_t w, uint32_t h) {
 
 static_assert(sizeof(Section) == 8, "layout");
 static_assert(sizeof(Fog) == 32, "layout");
-static_assert(sizeof(VmapHeader) == 240, "layout");
+static_assert(sizeof(VmapHeader) == 288, "layout");
+static_assert(sizeof(PropVertex) == 20, "layout");
+static_assert(sizeof(PropModel) == 40, "layout");
+static_assert(sizeof(PropInstance) == 104, "layout");
 static_assert(sizeof(VisNode) == 24, "layout");
 static_assert(sizeof(Vertex) == 28, "layout");
 static_assert(sizeof(Draw) == 16, "layout");

@@ -60,7 +60,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.23.2 (phase A, texture read timing)";
+constexpr const char* kVersion = "0.24.0 (task 16b-2 phase B: instanced props)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -313,6 +313,8 @@ int main() {
         const uint64_t t0 = plat::now_us();
         collision.init(map.view);
         LOGI("collision: %u brushes, grid built in %.2f ms", collision.brush_count(), (plat::now_us() - t0) / 1000.0);
+        LOGI("map %s loaded: free VRAM %u KB, RAM %u KB", name, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
+             static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
         respawn();
     };
     if (maps.count && shaders_ok) enter_map(maps.names[map_idx]);
@@ -400,11 +402,12 @@ int main() {
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
             const Clocks clk = Clocks::now();
-            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks (pvs %s: %u culled, cluster %d), %u draws, %u tris, "
+            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks (pvs %s: %u culled, cluster %d), props %u/%u (%u pvs culled; %u draws, %u tris), %u draws, %u tris, "
                  "%u binds, %u prog | gpu %.2f ms avg, %.2f max (%d samples) | clocks %d/%d/%d/%d | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f (%d in view, %d threads) draw %.2f, "
                  "events %u footsteps %u | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
-                 world.tweaks().pvs ? "on" : "off", ds.chunks_pvs_culled, ds.view_cluster,
+                 world.tweaks().pvs ? "on" : "off", ds.chunks_pvs_culled, ds.view_cluster, ds.props_drawn, ds.props_total, ds.props_pvs_culled,
+                 ds.prop_draws, ds.prop_triangles,
                  ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, gpu_n ? gpu_sum / gpu_n : 0.f, gpu_max, gpu_n, clk.cpu, clk.bus, clk.gpu, clk.xbar, chars.stats().agents, chars.calm(), chars.stats().by_state[1],
                  chars.chasing(), chars.stats().by_state[7], chars.stats().by_state[8], cs.triangles, chars.stats().behaviour_ms,
                  chars.stats().pose_ms, chars.stats().posed, chars.stats().pose_threads, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
