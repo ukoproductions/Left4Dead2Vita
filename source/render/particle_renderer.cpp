@@ -178,6 +178,8 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         // [Bin] render_screen_velocity_rotate: the roll is the direction of the particle's motion
         // in view space (atan2 of its up and right parts) plus the forward angle.
         const vpcf::Op* rot_op = particles::screen_rotate_op(v, d);
+        const float rot_cos = rot_op ? cosf(rot_op->p[1] * 0.017453292f) : 1.f;
+        const float rot_sin = rot_op ? sinf(rot_op->p[1] * 0.017453292f) : 0.f;
         const bool trail = r->type == vpcf::RENDER_TRAIL;
 
         // Back to front when the system sorts.
@@ -234,9 +236,22 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                 }
             } else {
                 // Camera-facing, turned by the particle's roll.
-                float roll = p.rot;
-                if (rot_op) roll = atan2f(dot3(p.vel, pv.up), dot3(p.vel, pv.right)) + rot_op->p[1] * 0.017453292f;
-                const float cs = cosf(roll) * radius, sn = sinf(roll) * radius;
+                float cs, sn;
+                if (rot_op) {
+                    // atan2(vy, vx) + the forward angle, as its cosine and sine directly:
+                    // the same values without the trigonometry ([Ours] exact rewrite).
+                    const float vx = dot3(p.vel, pv.right), vy = dot3(p.vel, pv.up);
+                    const float len = sqrtf(vx * vx + vy * vy);
+                    const float cx = len > 0.f ? vx / len : 1.f, sy = len > 0.f ? vy / len : 0.f;
+                    cs = (cx * rot_cos - sy * rot_sin) * radius;
+                    sn = (sy * rot_cos + cx * rot_sin) * radius;
+                } else if (p.rot != 0.f) {
+                    cs = cosf(p.rot) * radius;
+                    sn = sinf(p.rot) * radius;
+                } else {
+                    cs = radius;
+                    sn = 0.f;
+                }
                 for (int k = 0; k < 3; ++k) {
                     c[0][k] = cs * pv.right[k] + sn * pv.up[k];   // the sprite's x
                     c[1][k] = -sn * pv.right[k] + cs * pv.up[k];  // the sprite's y

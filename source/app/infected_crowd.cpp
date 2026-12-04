@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../game/navmesh.h"
 #include "../platform/log.h"
 #include "../platform/timer.h"
 #include "vanm_sample.h"
@@ -233,35 +234,108 @@ bool InfectedCrowd::retire_corpse() {
     return true;
 }
 
+bool InfectedCrowd::add_agent(const float spot[3]) {
+    // [Bin] the ragdoll manager retires the oldest ragdoll when over its count; here the
+    // count is our agent slots.
+    if (agent_count_ == kMaxAgents && !retire_corpse()) return false;
+    const int mi = next_model_;
+    next_model_ = (next_model_ + 1) % model_count_;
+    infected::Agent& a = agents_[agent_count_];
+    a = infected::Agent();
+    rag_on_[agent_count_] = false;
+    const float face = static_cast<float>(anim::next_random(&seed_) % 360);  // facing anywhere: some see the player, some not
+    if (!infected::spawn(&a, &rigs_[mi], spot, face, anim::next_random(&seed_), tuning_)) return false;
+    a.model = mi;
+    a.variant = anim::next_random(&seed_) % (models_[mi].view.header->variant_count ? models_[mi].view.header->variant_count : 1);
+    visible_[agent_count_] = false;
+    ++agent_count_;
+    LOGI("infected spawn: %s V%u at (%.0f %.0f %.0f) %s %s", models_[mi].name, a.variant, spot[0], spot[1], spot[2],
+         infected::state_name(a.state), a.activity);
+    return true;
+}
+
+float InfectedCrowd::random01() { return static_cast<float>(anim::next_random(&seed_) >> 8) / 16777216.f; }
+
 int InfectedCrowd::spawn_group(const coll::World& world, const float feet[3], float yaw_deg, int n) {
     int made = 0;
     for (int k = 0; k < n && model_count_ > 0; ++k) {
-        // [Bin] the ragdoll manager retires the oldest ragdoll when over its count; here the
-        // count is our agent slots.
         if (agent_count_ == kMaxAgents && !retire_corpse()) break;
         float spot[3];
         bool ok = false;
         for (int tries = 0; tries < 8 && !ok; ++tries) {
-            const float r1 = static_cast<float>(anim::next_random(&seed_) >> 8) / 16777216.f;
-            const float r2 = static_cast<float>(anim::next_random(&seed_) >> 8) / 16777216.f;
+            const float r1 = random01(), r2 = random01();
             ok = infected::find_spot(world, feet, yaw_deg + (r1 - 0.5f) * 100.f, 150.f + 300.f * r2, tuning_, spot);
         }
-        if (!ok) continue;
-        const int mi = next_model_;
-        next_model_ = (next_model_ + 1) % model_count_;
-        infected::Agent& a = agents_[agent_count_];
-        a = infected::Agent();
-        rag_on_[agent_count_] = false;
-        const float face = static_cast<float>(anim::next_random(&seed_) % 360);  // facing anywhere: some see the player, some not
-        if (!infected::spawn(&a, &rigs_[mi], spot, face, anim::next_random(&seed_), tuning_)) continue;
-        a.model = mi;
-        a.variant = anim::next_random(&seed_) % (models_[mi].view.header->variant_count ? models_[mi].view.header->variant_count : 1);
-        ++agent_count_;
-        ++made;
-        LOGI("infected spawn: %s V%u at (%.0f %.0f %.0f) %s %s", models_[mi].name, a.variant, spot[0], spot[1], spot[2],
-             infected::state_name(a.state), a.activity);
+        if (ok && add_agent(spot)) ++made;
     }
     return made;
+}
+
+int InfectedCrowd::living() const {
+    int n = 0;
+    for (int i = 0; i < agent_count_; ++i)
+        if (infected::alive(&agents_[i])) ++n;
+    return n;
+}
+
+namespace {
+// True if the segment a-b is blocked by the world (sight: solid brushes only).
+bool blocked(const coll::World& w, const float a[3], const float b[3]) {
+    const float zero[3] = {0, 0, 0};
+    coll::Trace t;
+    w.trace(a, b, zero, zero, vmapfmt::CONTENTS_SOLID, &t);
+    return t.start_solid || t.fraction < 1.f;
+}
+}  // namespace
+
+int InfectedCrowd::spawn_away(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n,
+                              float min_dist, float max_dist) {
+    if (model_count_ == 0 || !nav.ok() || n <= 0) return 0;
+    const int start = nav.find_area(feet);
+    if (start < 0) return 0;
+    uint32_t rng = anim::next_random(&seed_) | 1u;
+    const float eye[3] = {feet[0], feet[1], feet[2] + eye_height};
+    for (int tries = 0; tries < 12; ++tries) {
+        // A walk along the mesh from the player's area: somewhere the infected could reach
+        // the player from.
+        const int ai = nav.random_reachable(start, max_dist * 1.5f, &rng);
+        if (ai < 0 || ai == start) continue;
+        const vnavfmt::VnavArea& a = nav.area(ai);
+        float c[3] = {a.x0 + (a.x1 - a.x0) * random01(), a.y0 + (a.y1 - a.y0) * random01(), 0};
+        c[2] = nav.height(ai, c[0], c[1]);
+        const float dx = c[0] - feet[0], dy = c[1] - feet[1], dz = c[2] - feet[2];
+        const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d < min_dist || d > max_dist) continue;
+        // Out of sight: neither the head nor the feet of a standing infected seen from the eye.
+        const float head[3] = {c[0], c[1], c[2] + 64.f}, knee[3] = {c[0], c[1], c[2] + 16.f};
+        if (!blocked(world, eye, head) || !blocked(world, eye, knee)) continue;
+        int made = 0;
+        for (int k = 0; k < n; ++k) {
+            float spot[3];
+            bool ok = false;
+            for (int t = 0; t < 6 && !ok; ++t) ok = infected::find_spot(world, c, random01() * 360.f, 64.f + 96.f * random01(), tuning_, spot);
+            if (!ok) memcpy(spot, c, sizeof spot), ok = k == 0;  // the area's own point for the first
+            if (ok && add_agent(spot)) ++made;
+        }
+        if (made) {
+            LOGI("infected: group of %d at nav area %d, %.0f units away, out of sight", made, ai, d);
+            return made;
+        }
+    }
+    return 0;
+}
+
+int InfectedCrowd::cull_far(const float feet[3], float dist) {
+    int removed = 0;
+    for (int i = agent_count_ - 1; i >= 0; --i) {
+        const infected::Agent& a = agents_[i];
+        if (visible_[i] || (infected::alive(&a) && a.state == infected::State::Chase)) continue;
+        const float dx = a.pos[0] - feet[0], dy = a.pos[1] - feet[1], dz = a.pos[2] - feet[2];
+        if (dx * dx + dy * dy + dz * dz < dist * dist) continue;
+        remove(i);
+        ++removed;
+    }
+    return removed;
 }
 
 void InfectedCrowd::remove(int i) {

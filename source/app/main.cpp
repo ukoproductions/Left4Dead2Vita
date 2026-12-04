@@ -73,7 +73,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.34.3 (Left 4 Dead 2 Vita: icon, LiveArea, loading screen)";
+constexpr const char* kVersion = "0.35.0 (automatic infected spawning, faster particles)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -1083,6 +1083,26 @@ int main() {
         // Task 14c: infected (behaviour and posing on the CPU, skinning on the GPU).
         cs = render::CharacterDrawStats();
         if (chars.active() && map.ok) {
+            // [Ours] automatic spawning until the director exists: every 2 s while walking,
+            // infected far behind are removed and, below 20 living, a group of 2-5 appears on a
+            // nav area 800-2000 units away along the mesh, out of sight (the 25-30 on screen
+            // target leaves room for the player's own SELECT+SQUARE groups).
+            static float spawn_timer = 0.f;
+            spawn_timer -= dt;
+            if (walk && map.nav.ok() && pl.life == player::Life::Alive && spawn_timer <= 0.f) {
+                spawn_timer = 2.f;
+                const int culled = chars.cull_far(player.pos, 3000.f);
+                if (culled) LOGI("infected: %d far away removed", culled);
+                const int living = chars.living();
+                if (living < 20) {
+                    static uint32_t group_rng = 0x9E3779B9u;
+                    group_rng ^= group_rng << 13; group_rng ^= group_rng >> 17; group_rng ^= group_rng << 5;
+                    const int n = 2 + static_cast<int>(group_rng % 4u);
+                    const int made = chars.spawn_away(collision, map.nav, player.pos, player::eye_height(pl),
+                                                      n < 20 - living ? n : 20 - living, 800.f, 2000.f);
+                    if (made) LOGI("infected: %d living, %d total", chars.living(), chars.count());
+                }
+            }
             chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, player::eye_height(pl),
                              pl.life != player::Life::Alive, &vp);
             if (chars.stats().ragdoll_ms > rag_ms_max) rag_ms_max = chars.stats().ragdoll_ms;

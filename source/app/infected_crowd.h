@@ -34,6 +34,15 @@ public:
     // models; returns how many found room.
     int spawn_group(const coll::World& world, const float feet[3], float yaw_deg, int n);
     void clear();
+    // [Ours] automatic spawning (no director yet): a group of up to `n` infected around a nav
+    // area reachable from the player, `min_dist`..`max_dist` away and out of sight of the eye.
+    // Returns how many were placed.
+    int spawn_away(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n,
+                   float min_dist, float max_dist);
+    // [Ours] removes infected (living but not chasing, or corpses) farther than `dist` from
+    // `feet` and out of view, so the population follows the player. Returns how many.
+    int cull_far(const float feet[3], float dist);
+    int living() const;
     // Behaviour and animation for every agent, then skinning matrices for those in view of
     // `vp` (all when null), posed across the CPU cores. `nav` may be null.
     void update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3], float player_eye_height,
@@ -110,6 +119,8 @@ private:
     ragdoll::Params rag_params_;
     void start_ragdoll(int i, const anim::Animator& before, float dt);
     bool retire_corpse();
+    bool add_agent(const float spot[3]);
+    float random01();
 };
 
 }  // namespace demo

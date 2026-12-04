@@ -5,6 +5,8 @@
 #include <math.h>
 #include <string.h>
 
+#include <vector>
+
 namespace particles {
 
 namespace {
@@ -238,6 +240,8 @@ void System::init_particle(Instance& in, Particle& p) {
     p.fade = 0.f;
     p.cull = rnd();
     p.osc_rate = p.osc_freq = 0.f;
+    p.osc_st = p.osc_en = 0.f;
+    p.osc_op = -1;
     p.fade_in = 0.f;
     p.seq = 0;
     const vpcf::Material* mat = s.material != vpcf::kNone ? &v_.materials[s.material] : nullptr;
@@ -446,6 +450,9 @@ void System::init_particle(Instance& in, Particle& p) {
         } else if (o.type == vpcf::OP_OSCILLATE) {
             p.osc_rate = rnd(q[1], q[2]);
             p.osc_freq = rnd(q[3], q[4]);
+            p.osc_st = lerpf(prand(p, i, 0), q[6], q[7]);
+            p.osc_en = lerpf(prand(p, i, 1), q[8], q[9]);
+            p.osc_op = static_cast<int32_t>(i);
         }
     }
     p.radius0 = p.radius;
@@ -615,7 +622,9 @@ void System::step(Instance& in, float h, bool lock) {
                 // multiplier + phase) x pi) per second, t the lifetime fraction ("proportional") or age.
                 const int field = static_cast<int>(q[0]);
                 for (Particle& p : in.p) {
-                    const float st = lerpf(prand(p, i, 0), q[6], q[7]), en = lerpf(prand(p, i, 1), q[8], q[9]);
+                    const bool cached = p.osc_op == static_cast<int32_t>(i);
+                    const float st = cached ? p.osc_st : lerpf(prand(p, i, 0), q[6], q[7]);
+                    const float en = cached ? p.osc_en : lerpf(prand(p, i, 1), q[8], q[9]);
                     const float tt = q[10] != 0.f ? life_frac(p) : p.age;
                     if (tt < st || tt > en) continue;
                     const float ph = q[5] != 0.f ? life_frac(p) : p.age;
@@ -792,7 +801,26 @@ float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, 
     float tt = cycle * s.total;
     uint32_t f = 0;
     float blend = 0.f;
-    if (s.total > 0.f) {
+    // Sequences whose frames all last as long (most sheets): the frame by division, the same
+    // answer the walk below gives. Checked once per sequence. [Ours]
+    static const vpcf::View* uniform_of = nullptr;
+    static std::vector<int8_t> uniform;  // -1 unknown, 0 no, 1 yes
+    if (uniform_of != &v || uniform.size() != v.header->sequences.count) {
+        uniform_of = &v;
+        uniform.assign(v.header->sequences.count, -1);
+    }
+    int8_t& uni = uniform[m.seq_first + sq];
+    if (uni < 0) {
+        uni = 1;
+        for (uint32_t k = 1; k < s.frame_count; ++k)
+            if (fr[k].duration != fr[0].duration) uni = 0;
+    }
+    if (s.total > 0.f && uni == 1 && fr[0].duration > 0.f) {
+        const float x = tt / fr[0].duration;
+        f = static_cast<uint32_t>(x);
+        if (f >= s.frame_count) f = s.frame_count - 1;
+        blend = clampf(tt - static_cast<float>(f) * fr[0].duration, 0.f, fr[0].duration) / fr[0].duration;
+    } else if (s.total > 0.f) {
         while (f + 1 < s.frame_count && tt >= fr[f].duration) {
             tt -= fr[f].duration;
             ++f;

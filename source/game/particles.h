@@ -35,6 +35,8 @@ struct Particle {
     float fade;                 // Alpha Fade Out Random: this particle's fade time
     float cull;                 // Cull Random: this particle's draw
     float osc_rate, osc_freq;   // Oscillate Scalar
+    float osc_st, osc_en;       // its random start and end times (cached at creation: the same
+    int32_t osc_op;             //   values the hash gives each step), for op osc_op; -1 none
     float fade_in;              // Alpha Fade In Random: this particle's fade-in time
     int32_t seq;
 };

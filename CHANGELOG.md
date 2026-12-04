@@ -2144,3 +2144,31 @@ They also asked for the fire to cost less.
 
 The new name, icon and LiveArea appear only after the VPK is installed. Uploading the eboot
 alone does not change them.
+
+## 0.35.0: automatic infected spawning and faster particles
+
+### Added
+- **Infected spawn on their own** while you walk. This is [Ours]: a stand-in until the
+  director exists.
+  - Every 2 s, if fewer than 20 infected are alive, a group of 2–5 appears.
+  - The group is placed on a nav area 800–2000 units from the player, reached by walking the nav
+    mesh from the player's area.
+  - The spot must be out of sight: the world blocks both the head and the knee of a standing
+    infected as seen from the player's eye.
+  - Infected more than 3000 units away and out of view are removed, unless they are chasing.
+    This lets the population follow the player through the map.
+  - SELECT+SQUARE still spawns a group in front of you, and SELECT+CROSS still clears them.
+  - The log reports each group (`infected: group of N at nav area A, D units away`) and each
+    removal.
+
+### Changed
+- **The particle step is faster.** It produces the same image.
+  - Each particle caches its oscillator's start and end times when it is created.
+  - The screen-velocity rotation uses no trigonometry; it is built from the velocity's
+    direction.
+  - When every frame of a sprite sequence has the same length, the frame is computed directly
+    instead of searched.
+
+### Verified
+- Host: the Vita build has no warnings, and the full host suite passes (23 tests).
+- The spawning and the particle speedups are not yet tested on the Vita.
