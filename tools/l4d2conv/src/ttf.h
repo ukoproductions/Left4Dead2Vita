@@ -28,10 +28,11 @@ struct Glyph {
 class Font {
 public:
     bool load(const std::vector<uint8_t>& ttf, std::string* err);
-    // Pixel scale for a cell height (ascender - descender) of `px` pixels.
+    // Pixel scale for a cell height of `px` pixels: the Windows cell (OS/2 usWinAscent +
+    // usWinDescent) when the font has one, else hhea ascender - descender.
     float scale_for_cell(float px) const;
-    float ascent(float scale) const { return ascender_ * scale; }
-    float descent(float scale) const { return -descender_ * scale; }  // positive
+    float ascent(float scale) const { return (win_ascent_ + win_descent_ > 0 ? win_ascent_ : ascender_) * scale; }
+    float descent(float scale) const { return (win_ascent_ + win_descent_ > 0 ? win_descent_ : -descender_) * scale; }  // positive
     int glyph_index(uint32_t codepoint) const;
     bool render(uint32_t codepoint, float scale, Glyph* out) const;
     // 'name' table entry (Windows Unicode or Mac Roman), e.g. 4 = full name; "" if none.
@@ -54,6 +55,7 @@ private:
     uint32_t glyf_len_ = 0, kern_len_ = 0;
     int units_per_em_ = 1000, loca_long_ = 0, num_glyphs_ = 0, num_hmetrics_ = 0;
     int ascender_ = 0, descender_ = 0;
+    int win_ascent_ = 0, win_descent_ = 0;  // OS/2
 };
 
 }  // namespace ttf

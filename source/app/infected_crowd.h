@@ -7,6 +7,7 @@
 
 #include "../game/collision.h"
 #include "../game/infected.h"
+#include "../game/ragdoll.h"
 #include "../render/character_renderer.h"
 #include "../platform/jobs.h"
 #include "../render/mat4.h"
@@ -19,6 +20,8 @@ struct CrowdStats {
     int agents = 0, by_state[static_cast<int>(infected::State::kCount)] = {};
     uint32_t events = 0, footsteps = 0;  // fired since spawn, all agents
     float behaviour_ms = 0, pose_ms = 0; // last update
+    float ragdoll_ms = 0;                // of behaviour_ms: stepping the awake ragdolls
+    int ragdolls = 0, ragdolls_awake = 0;
     int posed = 0;                       // agents in view, posed and drawn
     int pose_threads = 1;
 };
@@ -48,14 +51,21 @@ public:
     // set 0, posed with this frame's bones) the segment a->b crosses: its index, `frac` along
     // the segment and the hit group ([SDK] 1 = head); -1 if none. Only infected posed this
     // frame (in view) can be hit; the shots go forward from the eye, so those are the ones.
-    int trace(const float a[3], const float b[3], float* frac, int* group) const;
-    // Damages infected `i` (see infected::damage); true if it died.
-    bool damage(int i, float amount, bool headshot, const float from[3]);
+    // `skip`: agents to ignore (already hit by this bullet).
+    int trace(const float a[3], const float b[3], float* frac, int* group, const int* skip = nullptr, int nskip = 0) const;
+    // Damages infected `i` (see infected::damage; `group` the hitbox group hit); true if it died.
+    bool damage(int i, float amount, bool headshot, const float from[3], int group = 0);
+    // Task 19b: corpses simulating (awake ragdolls) and lying still.
+    int ragdolls_awake() const { return rag_awake_; }
+    int ragdolls() const { return rag_count_; }
     // Shoves every living infected within `range` of `eye` and inside the cone of `fwd`
     // (cosine `cone_cos`); returns how many.
     int shove(const float eye[3], const float fwd[3], float range, float cone_cos);
     const infected::Agent& agent(int i) const { return agents_[i]; }
     int kills() const { return kills_; }
+    // Task 26: "female" for the common_female models, else "male" ([Data] the model names;
+    // the game's "$gender" sound scripts).
+    const char* gender(int i) const { return female_[agents_[i].model] ? "female" : "male"; }
     // Idle, shamble, sit, lie / react, chase, landing, climbing.
     int calm() const { return stats_.by_state[0] + stats_.by_state[2] + stats_.by_state[3] + stats_.by_state[4]; }
     int chasing() const { return stats_.by_state[5] + stats_.by_state[6] + stats_.by_state[9] + stats_.by_state[10]; }
@@ -70,6 +80,7 @@ private:
     render::CharacterModel models_[kMaxModels];
     anim::Rig rigs_[kMaxModels];
     int model_count_ = 0;
+    bool female_[kMaxModels] = {};
     render::AnimLibrary libs_[kMaxLibs];
     int lib_count_ = 0;
     infected::Tuning tuning_;
@@ -88,6 +99,17 @@ private:
     float player_vel_[3] = {0, 0, 0};
     CrowdStats stats_;
     int kills_ = 0;
+    // Task 19b: ragdolls. Per model, the joints' reference rotations (its "ragdoll" pose).
+    float rag_ref_[kMaxModels][ragdoll::kMaxBodies][4] = {};
+    bool rag_ok_[kMaxModels] = {};
+    ragdoll::Ragdoll rag_[kMaxAgents];
+    bool rag_on_[kMaxAgents] = {};
+    uint32_t died_at_[kMaxAgents] = {};  // order of death (oldest corpse retired first)
+    uint32_t deaths_ = 0;
+    int rag_awake_ = 0, rag_count_ = 0;
+    ragdoll::Params rag_params_;
+    void start_ragdoll(int i, const anim::Animator& before, float dt);
+    bool retire_corpse();
 };
 
 }  // namespace demo

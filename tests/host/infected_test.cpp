@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -25,6 +26,8 @@
 #include "navmesh.h"
 #include "studio.h"
 #include "test.h"
+#include "phy.h"
+#include "ragdoll.h"
 #include "vchr_reader.h"
 #include "vmap_reader.h"
 #include "vmap_writer.h"
@@ -69,6 +72,18 @@ Character& load_character(const char* model, const char* library) {
     in.hitboxes = meta.hitboxes;
     in.materials = {{"a", "ta", 0}};
     in.mesh_material.assign(m.meshes.size(), 0);
+    // The ragdoll as chrconv takes it: the model's .phy, else the library's.
+    for (const char* pp : {model, library}) {
+        phy::Collision pc;
+        if (!phy::load(gfs(), pp, &pc, &err)) continue;
+        chrw::PhyInput pin;
+        pin.text = pc.text;
+        pin.solid_points.resize(static_cast<size_t>(pc.solid_count));
+        for (const phy::Hull& hl : pc.hulls)
+            for (const phy::Vec3& q : hl.points) pin.solid_points[static_cast<size_t>(hl.solid)].push_back({q.x, q.y, q.z});
+        if (!chrw::build_ragdoll(pin, m, in.ragdoll, &err)) std::printf("    ragdoll from %s: %s\n", pp, err.c_str());
+        break;
+    }
     if (!chrw::build_vchr(in, c.vb, &err) || !chrw::build_vanm(L, c.ab, &err)) return c;
     const char* perr = nullptr;
     if (!vchrfmt::parse_vchr(c.vb.data(), c.vb.size(), &c.body, &perr) || !vchrfmt::parse_vanm(c.ab.data(), c.ab.size(), &c.lib, &perr))
@@ -778,16 +793,18 @@ TEST(shots_find_the_head_and_body_hitboxes_and_kill) {
     CHECK(infected::damage(&b, 1.f, true, shooter, t));
     CHECK(!infected::alive(&b) && b.state == infected::State::Dead);
     std::printf("    death clip: %s\n", b.activity);
-    // The dead play their clip, then lie until the corpse time is up.
+    // The dead play their clip and stay dead (the ragdoll takes over in the crowd).
+    CHECK(b.death_clip);
+    CHECK(std::strcmp(b.death_tag, "AE_HIT_HEAD_FRONT") == 0);  // shot in the head from the front
     float t_dead = 0;
-    while (!infected::expired(&b, t) && t_dead < 60.f) {
+    while (!b.anim.finished() && t_dead < 10.f) {
         infected::update(&b, 1.f / 30.f, ctx, t);
         t_dead += 1.f / 30.f;
         CHECK(b.state == infected::State::Dead);
         if (b.state != infected::State::Dead) break;
     }
-    std::printf("    corpse removed after %.1f s\n", t_dead);
-    CHECK(t_dead > t.corpse_time && t_dead < t.corpse_time + 10.f);
+    std::printf("    death clip over after %.1f s\n", t_dead);
+    CHECK(b.anim.finished());
     CHECK(b.hits_on_player == 0);
 }
 
@@ -1051,6 +1068,205 @@ TEST(infected_squeeze_through_a_gap_narrower_than_their_line) {
     }
     std::printf("    through the gap and attacking after %.1f s, at (%.0f %.0f)\n", when, a.pos[0], a.pos[1]);
     CHECK(attacked && a.pos[1] > 20.f);
+}
+
+
+// Task 19b. [Data] the clips' AE_HIT_* tags choose the death clip for where a shot lands.
+TEST(death_clips_follow_the_hit_location) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    const float start[3] = {0, 0, 0};
+    const float front[3] = {200, 0, 0}, back[3] = {-200, 0, 0};
+    struct Case { int group; const float* from; const char* tag; } cases[] = {
+        {1, front, "AE_HIT_HEAD_FRONT"}, {1, back, "AE_HIT_HEAD_BACK"}, {2, front, "AE_HIT_CHEST"},
+        {3, back, "AE_HIT_BACK_LOWER"}, {6, front, "AE_HIT_LEG_LEFT_FRONT"}};
+    for (const Case& k : cases) {
+        infected::Agent a;
+        CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));  // facing +X
+        CHECK(infected::damage(&a, 500.f, k.group == 1, k.from, t, k.group));
+        const anim::SeqRef s = a.anim.current();
+        const vchrfmt::VanmView& v = *c.rig.lib[s.lib];
+        const vchrfmt::VanmSequence& q = v.sequences[s.seq];
+        bool tagged = false;
+        for (uint32_t e = 0; e < q.event_count; ++e) tagged |= std::strcmp(v.str(v.events[q.event_first + e].name), k.tag) == 0;
+        std::printf("    group %d from %s: %s (%s)\n", k.group, k.from == front ? "front" : "back", v.str(q.label), a.death_tag);
+        CHECK(tagged);
+        CHECK(std::strcmp(a.death_tag, k.tag) == 0);
+    }
+    (void)w;
+}
+
+// Task 19b: a dead common's ragdoll ([Data] anim_common.phy) falls from the end of its death
+// clip, lands on the floor, keeps its joints together and inside their limits, and sleeps.
+TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    const uint32_t nr = c.body.header->ragdoll.count;
+    std::printf("    %u ragdoll bodies\n", nr);
+    CHECK(nr == 16);
+    if (nr == 0) return;
+    // The joints' reference: the "ragdoll" sequence pose.
+    static anim::Pose pose;
+    static anim::PoseScratch scratch;
+    static float skin[anim::kMaxBones * 12], now[anim::kMaxBones * 12], prev[anim::kMaxBones * 12], next[anim::kMaxBones * 12];
+    float ref[ragdoll::kMaxBodies][4];
+    {
+        anim::Animator ra;
+        ra.reset(&c.rig);
+        const anim::SeqRef rs = anim::find_sequence(c.rig, "ragdoll");
+        CHECK(rs.valid());
+        ra.play(rs);
+        ra.pose(&pose, &scratch);
+        const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        anim::skin_matrices(c.body, pose, id, skin, &scratch);
+        CHECK(ragdoll::reference(c.body, scratch.world, ref));
+    }
+    // Kill one with a chest shot from the front and play its clip out, keeping the last two
+    // frames' bones.
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {0, 0, 0}, shooter[3] = {200, 0, 40}, far_player[3] = {3000, 3000, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 21, t));
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = far_player;
+    CHECK(infected::damage(&a, 500.f, false, shooter, t, 2));
+    const float dt = 1.f / 30.f;
+    const uint32_t nb = c.body.header->bones.count;
+    auto world_of = [&](float* out) {
+        float m[12];
+        a.model_matrix(m);
+        a.anim.pose(&pose, &scratch);
+        anim::skin_matrices(c.body, pose, m, skin, &scratch);
+        std::memcpy(out, scratch.world, nb * 12 * sizeof(float));
+    };
+    world_of(now);
+    for (int f = 0; f < 300 && !a.anim.finished(); ++f) {
+        std::memcpy(prev, now, sizeof now);
+        infected::update(&a, dt, ctx, t);
+        world_of(now);
+    }
+    CHECK(a.anim.finished());
+    for (uint32_t k = 0; k < nb * 12; ++k) next[k] = now[k] + (now[k] - prev[k]);
+    // Out-of-limit joints in the clip's last frame, against the ragdoll pose and the bind pose
+    // as the reference: the right reference leaves fewer.
+    static ragdoll::Ragdoll probe;
+    auto out_of_limits = [&](const ragdoll::Ragdoll& rd, const float (*rf)[4]) {
+        const ragdoll::Ragdoll& probe = rd;
+        int n = 0;
+        for (uint32_t i = 1; i < nr; ++i) {
+            const vchrfmt::VchrRagdollBody& rb = c.body.ragdoll[i];
+            const ragdoll::Body& C = probe.b[i];
+            const ragdoll::Body& P = probe.b[rb.parent];
+            // e = ref^-1 * P^-1 * C as a rotation vector (degrees)
+            auto mul = [](const float* x, const float* y, float* o) {
+                o[0] = x[3] * y[0] + x[0] * y[3] + x[1] * y[2] - x[2] * y[1];
+                o[1] = x[3] * y[1] - x[0] * y[2] + x[1] * y[3] + x[2] * y[0];
+                o[2] = x[3] * y[2] + x[0] * y[1] - x[1] * y[0] + x[2] * y[3];
+                o[3] = x[3] * y[3] - x[0] * y[0] - x[1] * y[1] - x[2] * y[2];
+            };
+            const float ip[4] = {-P.q[0], -P.q[1], -P.q[2], P.q[3]}, ir[4] = {-rf[i][0], -rf[i][1], -rf[i][2], rf[i][3]};
+            float r1[4], e[4];
+            mul(ip, C.q, r1);
+            mul(ir, r1, e);
+            if (e[3] < 0)
+                for (float& x : e) x = -x;
+            const float sn = std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+            const float ang = 2.f * std::atan2(sn, e[3]) * 57.29578f;
+            float vv[3];
+            for (int ax = 0; ax < 3; ++ax) {
+                const float v = sn > 1e-6f ? e[ax] / sn * ang : 0.f;
+                vv[ax] = v;
+                if (v < rb.limit_min[ax] - 5.f || v > rb.limit_max[ax] + 5.f) ++n;
+            }
+            if (std::getenv("RAGDOLL_DEBUG"))
+                std::printf("      body %2u (%s): %6.1f %6.1f %6.1f   limits x %4.0f..%-4.0f y %4.0f..%-4.0f z %4.0f..%-4.0f\n", i,
+                            c.body.str(c.body.bones[rb.bone].name), vv[0], vv[1], vv[2], rb.limit_min[0], rb.limit_max[0], rb.limit_min[1],
+                            rb.limit_max[1], rb.limit_min[2], rb.limit_max[2]);
+        }
+        return n;
+    };
+    float bind_ref[ragdoll::kMaxBodies][4];
+    {
+        anim::bind_pose(c.body, &pose);
+        const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        anim::skin_matrices(c.body, pose, id, skin, &scratch);
+        ragdoll::reference(c.body, scratch.world, bind_ref);
+    }
+    ragdoll::start(&probe, c.body, now, now, dt, ref);
+    const int off_ragdoll = out_of_limits(probe, ref), off_bind = out_of_limits(probe, bind_ref);
+    std::printf("    clip end: %d joint axes out of limits against the ragdoll pose, %d against the bind pose\n", off_ragdoll, off_bind);
+    CHECK(off_ragdoll <= off_bind);
+    // The ragdoll from there.
+    static ragdoll::Ragdoll r;
+    CHECK(ragdoll::start(&r, c.body, now, next, dt, ref));
+    ragdoll::Params p;
+    p.mask = vmapfmt::MASK_SOLID;
+    float lowest = 1e9f, worst_gap = 0;
+    double ms = 0;
+    int frames = 0;
+    for (; frames < 30 * 12 && !r.asleep; ++frames) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ragdoll::step(&r, c.body, dt, w.world, p);
+        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        for (int i = 0; i < r.count; ++i) {
+            const vchrfmt::VchrRagdollBody& rb = c.body.ragdoll[i];
+            const ragdoll::Body& B = r.b[i];
+            CHECK(std::isfinite(B.x[0]) && std::isfinite(B.x[2]) && std::isfinite(B.q[3]));
+            if (!std::isfinite(B.x[2])) return;
+            // Hull points' height (world).
+            for (uint32_t k = 0; k < rb.point_count; ++k) {
+                const float lp[3] = {rb.points[k][0] - B.com[0], rb.points[k][1] - B.com[1], rb.points[k][2] - B.com[2]};
+                const float x = B.q[0], y = B.q[1], z = B.q[2], ww = B.q[3];
+                const float rz = 2 * (x * z - ww * y) * lp[0] + 2 * (y * z + ww * x) * lp[1] + (1 - 2 * (x * x + y * y)) * lp[2];
+                if (frames > 5) lowest = std::min(lowest, B.x[2] + rz);
+            }
+        }
+        // Joint gaps: each child bone's origin against where its parent body holds it.
+        ragdoll::bones(r, c.body, skin);
+        for (int i = 1; i < r.count; ++i) {
+            const vchrfmt::VchrRagdollBody& rb = c.body.ragdoll[i];
+            const ragdoll::Body& P = r.b[rb.parent];
+            const float* M = skin + rb.bone * 12;
+            const float x = P.q[0], y = P.q[1], z = P.q[2], ww = P.q[3];
+            const float* an = r.b[i].anchor;
+            const float ax = (1 - 2 * (y * y + z * z)) * an[0] + 2 * (x * y - ww * z) * an[1] + 2 * (x * z + ww * y) * an[2] + P.x[0];
+            const float ay = 2 * (x * y + ww * z) * an[0] + (1 - 2 * (x * x + z * z)) * an[1] + 2 * (y * z - ww * x) * an[2] + P.x[1];
+            const float az = 2 * (x * z - ww * y) * an[0] + 2 * (y * z + ww * x) * an[1] + (1 - 2 * (x * x + y * y)) * an[2] + P.x[2];
+            const float g = std::sqrt((M[3] - ax) * (M[3] - ax) + (M[7] - ay) * (M[7] - ay) + (M[11] - az) * (M[11] - az));
+            worst_gap = std::max(worst_gap, g);
+            if (std::getenv("RAGDOLL_DEBUG") && g > 0.5f) std::printf("      frame %d joint %d gap %.2f\n", frames, i, g);
+        }
+        if (std::getenv("RAGDOLL_DEBUG") && frames % 15 == 0) {
+            float vm = 0, wm = 0;
+            int vi = 0, wi = 0;
+            for (int i = 0; i < r.count; ++i) {
+                const float v = std::sqrt(r.b[i].v[0] * r.b[i].v[0] + r.b[i].v[1] * r.b[i].v[1] + r.b[i].v[2] * r.b[i].v[2]);
+                const float ww = std::sqrt(r.b[i].w[0] * r.b[i].w[0] + r.b[i].w[1] * r.b[i].w[1] + r.b[i].w[2] * r.b[i].w[2]);
+                if (v > vm) vm = v, vi = i;
+                if (ww > wm) wm = ww, wi = i;
+            }
+            std::printf("      frame %d: fastest body %d %.2f u/s, spin body %d %.3f rad/s\n", frames, vi, vm, wi, wm);
+        }
+    }
+    float root[3];
+    ragdoll::root_origin(r, root);
+    std::printf("    asleep after %d frames (%.1f s); pelvis at z %.1f; lowest hull point %.2f; worst joint gap %.2f; %.3f ms a step\n",
+                frames, frames * dt, root[2], lowest, worst_gap, ms / std::max(frames, 1));
+    CHECK(r.asleep);
+    CHECK(lowest > -2.f);              // nothing sinks into the floor (top at z 0)
+    CHECK(root[2] > 0.f && root[2] < 20.f);  // lying down
+    CHECK(worst_gap < 1.f);
+    const int off_end = out_of_limits(r, ref);
+    std::printf("    at rest: %d joint axes out of limits (5 degrees slack)\n", off_end);
+    CHECK(off_end == 0);
 }
 
 TEST_MAIN()

@@ -573,9 +573,23 @@ float ray_hitboxes(const vchrfmt::VchrView& v, const float* skin, const float a[
 
 bool alive(const Agent* a) { return a->state != State::Dead; }
 
-bool expired(const Agent* a, const Tuning& t) { return a->state == State::Dead && a->dead_for > t.corpse_time; }
 
-bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t) {
+const char* hit_tag(int group, const float pos[3], float yaw_deg, const float from[3]) {
+    const float yr = yaw_deg * 3.14159265f / 180.f;
+    const bool front = (from[0] - pos[0]) * cosf(yr) + (from[1] - pos[1]) * sinf(yr) >= 0.f;
+    switch (group) {
+        case 1: return front ? "AE_HIT_HEAD_FRONT" : "AE_HIT_HEAD_BACK";
+        case 2: return front ? "AE_HIT_CHEST" : "AE_HIT_BACK_UPPER";
+        case 3: return front ? "AE_HIT_STOMACH" : "AE_HIT_BACK_LOWER";
+        case 4: return front ? "AE_HIT_SHOULDER_LEFT_FRONT" : "AE_HIT_SHOULDER_LEFT_BACK";
+        case 5: return front ? "AE_HIT_SHOULDER_RIGHT_FRONT" : "AE_HIT_SHOULDER_RIGHT_BACK";
+        case 6: return front ? "AE_HIT_LEG_LEFT_FRONT" : "AE_HIT_LEG_LEFT_BACK";
+        case 7: return front ? "AE_HIT_LEG_RIGHT_FRONT" : "AE_HIT_LEG_RIGHT_BACK";
+        default: return front ? "AE_HIT_FRONT" : "AE_HIT_BACK";
+    }
+}
+
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group) {
     if (a->state == State::Dead) return false;
     a->health -= amount;
     if (!headshot && a->health > 0.f) {
@@ -585,10 +599,23 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
     }
     const bool running = a->state == State::Chase && a->anim.ground_speed() > 50.f;
     a->anim.stop_gesture();
-    if (!play_first(a, running ? kDieRunning : kDieStand)) {
-        // No clip (e.g. the hunter): lie still in the current pose.
-    }
-    (void)from;
+    // A clip tagged for the hit (then for its side, then any); none (the hunter): the ragdoll
+    // takes over at once.
+    a->death_tag = "";
+    const char* tags[2] = {hit_tag(headshot ? 1 : group, a->pos, a->yaw_deg, from), hit_tag(0, a->pos, a->yaw_deg, from)};
+    const char* const* acts = running ? kDieRunning : kDieStand;
+    bool played = false;
+    for (int k = 0; k < 2 && !played; ++k)
+        for (int i = 0; acts[i] && !played; ++i) {
+            const anim::SeqRef s = anim::select_weighted_tagged(*a->rig, acts[i], tags[k], &a->rng);
+            if (!s.valid()) continue;
+            a->anim.play(s);
+            a->activity = acts[i];
+            a->death_tag = tags[k];
+            played = true;
+        }
+    if (!played) played = play_first(a, acts);
+    a->death_clip = played;
     a->state = State::Dead;
     a->dead_for = 0;
     a->pending_hits = a->hits_on_player = 0;

@@ -51,7 +51,7 @@ struct VchrHeader {
     Section  attachments;     // VchrAttachment
     Section  anim_libs;       // uint32_t string offsets: library names ("anim_common"), file order
     Section  hitboxes;        // VchrHitbox (task 18; empty in older files, where this was reserved)
-    uint32_t reserved[2];
+    Section  ragdoll;         // VchrRagdollBody (task 19b; empty in older files, where this was reserved)
 };
 
 struct VchrBone {
@@ -108,6 +108,25 @@ struct VchrHitbox {
     int32_t group;
     float   mins[3];
     float   maxs[3];
+};
+
+// Task 19b: the model's ragdoll, from its .phy ([Data]: the collision model's solids, one per
+// physics bone, and the key-value section after them: "solid" mass / damping / rotdamping /
+// inertia, "ragdollconstraint" limits, "collisionrules" pairs). Bodies in .phy order; a body's
+// joint ties it to its parent body at its bone's origin.
+constexpr uint32_t kRagdollMaxPoints = 24;
+struct VchrRagdollBody {
+    int32_t  bone;             // skeleton index
+    int32_t  parent;           // parent body, -1 for the root
+    float    mass;
+    float    damping, rotdamping;  // [Data] per second
+    float    inertia;          // [Data] scale on the computed inertia
+    float    limit_min[3];     // [Data] ragdollconstraint x/y/z min, degrees (child relative to parent)
+    float    limit_max[3];
+    float    friction[3];      // [Data] x/y/z friction
+    uint32_t collide;          // bit k: collides with body k ([Data] collisionpair)
+    uint32_t point_count;      // convex hull points, bone space (inches)
+    float    points[kRagdollMaxPoints][3];
 };
 
 // ---------------------------------------------------------------------------------------

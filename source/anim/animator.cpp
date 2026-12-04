@@ -58,6 +58,29 @@ SeqRef select_weighted(const Rig& rig, const char* activity, uint32_t* rng) {
     return pick;
 }
 
+SeqRef select_weighted_tagged(const Rig& rig, const char* activity, const char* tag, uint32_t* rng) {
+    SeqRef pick;
+    uint32_t total = 0;
+    for (int l = 0; l < rig.lib_count; ++l) {
+        const vchrfmt::VanmView& v = *rig.lib[l];
+        for (uint32_t s = 0; s < v.header->sequences.count; ++s) {
+            const vchrfmt::VanmSequence& q = v.sequences[s];
+            if (strcmp(v.str(q.activity), activity) != 0) continue;
+            const uint32_t w = static_cast<uint32_t>(q.activity_weight < 0 ? -q.activity_weight : q.activity_weight);
+            if (w == 0) continue;
+            bool tagged = false;
+            for (uint32_t e = 0; e < q.event_count && !tagged; ++e) tagged = strcmp(v.str(v.events[q.event_first + e].name), tag) == 0;
+            if (!tagged) continue;
+            total += w;
+            if (next_random(rng) % total < w) {
+                pick.lib = static_cast<int8_t>(l);
+                pick.seq = static_cast<int16_t>(s);
+            }
+        }
+    }
+    return pick;
+}
+
 SeqRef find_sequence(const Rig& rig, const char* label) {
     for (int l = 0; l < rig.lib_count; ++l) {
         const vchrfmt::VanmView& v = *rig.lib[l];

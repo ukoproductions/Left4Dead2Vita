@@ -20,6 +20,7 @@ namespace phy {
 using vmf::Vec3;
 
 struct Hull {
+    int solid = 0;                           // which solid (physics bone) it belongs to
     std::vector<Vec3> points;                // model space, inches (only points this hull uses)
     std::vector<std::array<int, 3>> tris;    // indices into points
 };
@@ -27,6 +28,7 @@ struct Hull {
 struct Collision {
     int solid_count = 0;
     std::vector<Hull> hulls;  // all convex pieces of all solids
+    std::string text;         // the key-value section after the solids (solid, ragdollconstraint, ...)
 };
 
 bool parse(const std::vector<uint8_t>& bytes, Collision* out, std::string* err);

@@ -68,7 +68,9 @@ struct Tuning {
     // clips run 2.6-5 s; the agent returns to the chase when this time is up (the clip
     // cross-fades out) or the clip ends, whichever comes first [Ours].
     float shove_stun = 1.25f;
-    float corpse_time = 20.f;           // [Ours] seconds a body stays after its death clip
+    // Corpses (task 19b) are kept until far ([Bin] z_ragdoll_discard_range 2000) or their slot
+    // is needed ([Bin] the ragdoll manager retires the oldest past sv_ragdoll_maxcount_generic 45).
+    float corpse_discard_range = 2000.f;
 };
 
 // What blocks infected: Source MASK_NPCSOLID without the runtime-only MONSTER bit.
@@ -131,6 +133,8 @@ struct Agent : anim::EventSink {
     float health = 50.f;       // set from Tuning::health at spawn
     float shove_dir[2] = {0, 0};  // Shoved: unit push direction (world), moved along by the clip
     float dead_for = 0;        // Dead: seconds since the death clip ended
+    bool death_clip = false;   // Dead: a death clip is playing (none: straight to the ragdoll)
+    const char* death_tag = "";  // Dead: the AE_HIT_* tag the death clip was chosen by ("" none)
     int model = 0;             // owner's bookkeeping
     uint32_t variant = 0;
 
@@ -147,7 +151,10 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
 // Task 19. Damage from a survivor's weapon at `from` (the shooter's position). [Bin] a headshot
 // is fatal for a common; otherwise health goes down by `amount` (the caller applies the
 // non-head factor). Returns true if this killed the agent.
-bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t);
+// `group`: the hitbox group hit ([SDK] 1 head, 2 chest, 3 stomach, 4/5 left/right arm, 6/7
+// left/right leg; 0 unknown): a death clip is chosen among those tagged for where the shot
+// landed and from which side ([Data] the clips' AE_HIT_* events).
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group = 0);
 // A shove from `from`: the stagger clip for the push direction relative to the agent's facing
 // (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead.
 void shove(Agent* a, const float from[3], const Tuning& t);
@@ -157,8 +164,9 @@ bool alive(const Agent* a);
 // pose_to_bone, as anim::skin_matrices makes them). Returns the nearest entry t and its hit
 // group (1 = head), or -1.
 float ray_hitboxes(const vchrfmt::VchrView& body, const float* skin, const float a[3], const float d[3], float tmax, int* group);
-// Dead and lying long enough to be removed.
-bool expired(const Agent* a, const Tuning& t);
+// The AE_HIT_* tag for a hit on `group` from `from` against an agent facing `yaw_deg` at
+// `pos` ([Ours] mapping by the tags' names: front or back by the side the shot came from).
+const char* hit_tag(int group, const float pos[3], float yaw_deg, const float from[3]);
 
 // Pushes overlapping agents apart (no agent-agent collision otherwise), respecting walls.
 void separate(Agent* agents, int count, const coll::World& world, const Tuning& t);

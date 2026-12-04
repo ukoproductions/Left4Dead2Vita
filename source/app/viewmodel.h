@@ -30,6 +30,10 @@ public:
     void draw(const rmath::Mat4& proj, const rmath::Mat4& view, const float eye[3], const float fwd[3], const float right[3],
               const float up[3], render::CharacterDrawStats* stats);
 
+    // The weapon's attachment `name` in world space as of the last draw(): position and axes
+    // (forward, left, up = the attachment matrix's columns). False if absent or not drawn yet.
+    bool attachment(const char* name, float pos[3], float axis[3][3]) const;
+
 private:
     render::CharacterRenderer renderer_;
     render::CharacterModel gun_, arms_;
@@ -40,9 +44,10 @@ private:
     int16_t arms_map_[render::kMaxSkinBones] = {};  // arms bone -> gun bone (-1: own bind pose)
     float gun_skin_[render::kMaxSkinBones * 12] = {};
     float arms_skin_[render::kMaxSkinBones * 12] = {};
+    float gun_world_[render::kMaxSkinBones * 12] = {};  // the weapon's bones in world space (last draw)
     anim::Pose pose_;
     anim::PoseScratch scratch_;
-    bool ok_ = false, arms_ok_ = false;
+    bool ok_ = false, arms_ok_ = false, posed_ = false;
 };
 
 }  // namespace demo

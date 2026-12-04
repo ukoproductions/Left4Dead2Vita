@@ -1699,3 +1699,448 @@ zombie damage and breakable glass, the health bar, fire).
   `.vchr` with hitboxes, `weapons/` (pistol and arms), `scripts/weapon_pistol.txt`, the HUD
   fonts and images. Not yet played: the viewmodel's placement, the arms binding and the panel
   have not been seen on screen.
+
+## Task 19b and the user's list: ragdolls, glass, penetration, the ammo display (version 0.30.0)
+
+From the user's report on 0.29.0 (2026-12-03): the old health overlay covered the new panel;
+glass did not break by shoving, walking or shooting; use the script's penetration values; add
+the muzzle flash, blood and an ammo display; stay with the game's own values; the dead froze in
+the air instead of ragdolling.
+
+### Added
+- **Ragdolls** (`game/ragdoll`, task 19b). The bodies are the model's own [Data]: the `.phy`'s
+  solids (one per physics bone, their convex hull points in bone space), masses, `damping` /
+  `rotdamping` / `inertia`, `ragdollconstraint` x/y/z limits and `collisionrules`. The common
+  infected have no `.phy` of their own; `chrconv` takes the model's, else its first include's
+  (`anim_common.phy`: 16 bodies; the hunter's own: 18), into a new `.vchr` section
+  (`VchrRagdollBody`, in the header's reserved slot). The motion is our own solver [Ours]:
+  rigid bodies with position-based dynamics, 8 substeps, ball joints at each child bone's
+  origin, angle limits about the child's axes from the model's "ragdoll" pose [SDK], the hull
+  points kept out of the world (a swept box per body, then a ray per point where it touches)
+  with friction, and sleep once still for 0.6 s. Gravity 386 ([Bin] client.dll
+  `cl_ragdoll_gravity`). Bones without a body follow their parent.
+- **Death clips by hit location** [Data]: the clips' `AE_HIT_*` tags (HeadshotFront for
+  `AE_HIT_HEAD_FRONT`, ...). The hit group and the side the shot came from choose the tag
+  [Ours], then any clip of the activity. When the clip ends the ragdoll takes over with the
+  bones' last motion.
+- **Corpses** stay until 2000 units away ([Bin] `z_ragdoll_discard_range`) or until a new
+  infected needs the slot (the oldest corpse first, as the game's ragdoll manager retires the
+  oldest past `sv_ragdoll_maxcount_generic` 45). The 20-second corpse time [Ours] is gone.
+- **Penetration** [Data]/[Bin]: `PenetrationNumLayers` (pistol 2), `PenetrationPower`,
+  `PenetrationMaxDistance`, `CharacterPenetrationMaxDistance` and `GainRange` from the script.
+  A bullet goes through everything along its line, nearest first: each infected or breakable
+  takes the full damage at its distance and uses a layer (an infected within
+  CharacterPenetrationMaxDistance does not); it stops when the layers run out or at the
+  world. Damage falls off as server.dll does: `Damage x RangeModifier^(d / 500)`, and past
+  GainRange towards 0 at Range.
+- **Spread** [Bin] (CTerrorGun::FireBullet): pitch and yaw each get a uniform random offset
+  within +-spread degrees (it was a cone [Ours]).
+- **Glass breaks from shoves and walking** [Bin]. The shove damages what it reaches
+  (`z_gun_damage` 10, DMG_CLUB). Walking into glass uses server.dll's "glass" impact table
+  (speed squared 625 -> 10 damage, 2500 -> 20, 10000 -> 50, 40000 -> 75, 250000 -> 100; under
+  64 nothing): props whose `prop_data` names `damage_table "glass"` [Data] are flagged in the
+  `.vmap` (`PROP_DAMAGE_GLASS`).
+- **The ammo display** [Data] (`scripts/hudlayout.res` HudWeaponSelection, r98 c-90): the
+  pistol's 53 x 24 box (`SelectionSelectedBoxBg` 0 0 0 190), its icon (`weapon_pistol.txt`
+  TextureData: `vgui/hud/icon_pistol`, the right half, IconSize 24 at IconXPos -55 / IconYPos
+  -5) and the clip count in HudAmmo (Trade Gothic Bold 18) at PrimaryAmmoXPos 22, in
+  SelectedItemColor 142 214 57. `hudconv` converts the icon and the font.
+- `render::hud_rect` (flat rectangles).
+- Tests: `infected_test` 22 -> 24 cases (death clips follow the hit location; a common's
+  ragdoll falls from the end of its clip, rests on the floor, keeps its joints together and
+  inside their limits, and sleeps); `entities_test` (every c1m1 pane is reachable by bullets;
+  walking into a pane at 220 u/s breaks it, creeping does not; a shove breaks one, facing away
+  does not).
+
+### Changed
+- **The health panel is at the bottom right**, where the game puts the local player's
+  (`CHudLocalPlayerDisplay`, xpos r160, ypos r91 [Data]); 0.29.0 put it at the teammates' place.
+- The large debug health readout at the bottom left is gone.
+
+### Fixed
+- **Glass could not be reached**: breakable props were static world solids, so 101 of 142
+  bullets through c1m1's pane centres stopped on the pane's own collision hull, walking
+  bumped into it, and a broken pane stayed solid. Breakable props now get entity hulls (like
+  doors) that go when they break; all 142 reach the glass.
+- The prop health lookup's root block (`"PropData.txt"`) is also used for `damage_table`.
+
+### Not done
+- **Muzzle flash and blood.** They are the game's particle systems: the pistol's
+  `weapon_muzzle_flash_pistol_FP` (`weapon_fx.pcf`) is three child systems (sparks with
+  trails, sprite-sheet smoke, a flash) using about 15 operator types; blood is
+  `blood_impact_red_01` (`blood_fx.pcf`). A binary DMX reader works in the scratchpad; the
+  converter, the simulation and the sprite renderer are task 25, next.
+- Wall penetration (the exit-trace rules found in server.dll are documented, not applied).
+
+### Verified
+- Host: all 21 suites pass. The common's ragdoll lands from its death clip and sleeps after
+  4.0 s, with no hull point under the floor (lowest -0.06), joints within 0.77 units and inside
+  their limits; 0.13 ms a step on the PC (not yet measured on the Vita: the log now prints
+  `ragdolls:` with the slowest frame). All 142 c1m1 pane centres are reachable by bullets.
+- Vita build: no warnings. Uploaded to the PS Vita 1000 before the ragdoll work: an eboot with
+  the glass, penetration, spread, panel position and ammo display, the reconverted
+  c1m1_hotel.vmap, `icon_pistol` and the HudAmmo font. The 0.30.0 eboot and the reconverted
+  infected `.vchr` files (ragdoll section) followed once the Vita's FTP server was back.
+  Nothing in this version has been seen on screen yet.
+
+## Task 25: particles, the muzzle flash and blood (version 0.31.0)
+
+From the user's list after 0.29.0: the muzzle flash and blood, both the game's own particle
+systems.
+
+### Added
+- **`pcfconv`** and `pcf_convert`: the game's `.pcf` files (binary DMX versions 2-5, `dmx`
+  reader), in `particles/particles_manifest.txt` order (the first definition of a name wins
+  [SDK]), to one `particles/effects.vpcf` (`shared/vpcf_format.h`) with the named systems and
+  all their children: every operator's parameters are the file's value, else the operator's
+  declared default [SDK]. The SpriteCard materials keep `$additive`, `$addself`,
+  `$overbrightfactor`, `$maxsize`, `$startfadesize`/`$endfadesize` and `$blendframes`; their
+  textures' sprite sheets (the VTF sheet resource) become sequences of frames. The textures go
+  to `textures/` (512 at most). By default it converts the pistol's
+  `weapon_muzzle_flash_pistol_FP` ([Data] `weapon_pistol.txt` MuzzleFlashEffect_1stPerson:
+  sparks with trails, smoke, the flash and its core) and `blood_impact_red_01` ([Bin]
+  client.dll; mist, goop and chunks): 9 systems, 112 operators, 8 materials.
+- **The simulation** (`game/particles`): emitters (instantaneous, continuous), 19
+  initializers and 10 operators, as the Source SDK's particle library defines them [SDK];
+  children start with their parent after their delay. Each system steps no longer than its
+  "maximum sim tick rate", and a system with "minimum rendered frames" advances at most one
+  step a frame until drawn that often, so the 25 ms flash is seen at 30 fps [SDK intent; the
+  exact rule is Ours]. Noise-driven initializers draw uniform random values in the same ranges
+  [Ours].
+- **The renderer** (`render/particle_renderer`): camera-facing sprites turned by their roll,
+  trails along the velocity (`render_sprite_trail`), the sheet frame for the particle's age
+  blended with the next when `$blendframes`, texture x colour x overbright, alpha / additive /
+  `$addself` blending, `$maxsize` and the size fade, depth tested without writing depth, fog as
+  the world's, back to front when the system sorts ("Sort particles").
+- **The muzzle flash** on each shot at the viewmodel's `muzzle_flash` attachment ([Data]
+  v_pistolA; [Bin] client.dll uses the name), following the weapon, drawn with the weapon's
+  field of view ("view model effect"). The effect's name comes from the weapon script.
+- **Blood** where a bullet hits an infected, facing back along the shot [Ours].
+- `ViewModel::attachment`; the weapon script's `MuzzleFlashEffect_1stPerson`.
+- `particles_test` (5 cases): the converted systems load; the flash has particles in its first
+  30 fps frame and ends within 2 s; blood sprays towards the shooter and ends by 1.3 s; every
+  sprite frame lies inside its texture; 40 effects at once end cleanly.
+- The perf log prints `particles:` (most alive, slowest update).
+
+### Verified
+- Host: all 22 suites pass (`particles_test` new). On the game's own systems the flash has 6
+  flash and 5 core particles in its first 30 fps frame and ends after 1.0 s; blood starts with
+  35 particles in 4 systems and ends after 1.13 s; 610 sprite frames all lie inside their
+  textures.
+- Vita build: no warnings. Uploaded to the PS Vita 1000: the eboot, `particles/effects.vpcf`
+  and the 8 particle textures (sizes match on the Vita). Nothing in this version has been seen
+  on screen yet.
+
+## 0.31.1: the particle shader
+
+### Fixed
+- **No particles were drawn on the Vita** (user report on 0.31.0). The log showed `particle
+  fragment shader compile failed` with no message, so the particle system turned itself off.
+  The single program (a float4 varying split into two texture coordinates, a branch on the
+  blend mode) is replaced by three programs in the world shaders' plain style (float2
+  coordinates, one program per blend mode, no branch).
+
+### Verified
+- Vita build: no warnings; the eboot is uploaded (size matches). Whether the new shaders
+  compile on the Vita is not yet known: the log's `particle programs ready` line will say.
+
+## 0.32.0: the game's own infected blood; the HUD's weapon column
+
+From the user's report on 0.31.1: the flash showed but only a little blood; use the game's
+own blood and flash; lay the HUD out as in the game's screenshot (`build/left-4-dead-2-hud.jpg`).
+
+### Changed
+- **Blood is the infected's own effect** [Bin]: server.dll's bullet hit on a common infected
+  dispatches `blood_impact_infected_01` (`_shotgun` for buckshot) at the trace's end, angles
+  VectorAngles(-shot direction), control point 1 at the infected's origin. 0.31 drew the
+  generic `blood_impact_red_01`: 35 particles a hit against 150 now (backspray, two goop
+  sprays, chunks, drops).
+- **Killing headshots** may add `blood_impact_headshot_01` [Bin]: at the damage position,
+  pointing straight down, when the damage reaches the health, a damage flag is set and a 0..10
+  roll is at most 4 (reading that flag as the headshot is ours).
+- **The HUD's weapon column** ([Data] hudlayout.res HudWeaponSelection, clientscheme.res;
+  checked against the screenshot, every row within 2 units [Obs]): rows from the top at
+  PrimaryWeaponsYPos 10 (the primary's 53 x 28 row, empty here), BoxGap 1, the pistol's
+  53 x 24 box, then the throwable, medkit and pills slots (24 square), all RightSideIndent 10
+  from the panel's right edge. The pistol's icon sits against the box's right edge, the clip
+  count ends at PrimaryAmmoXPos 22, and the weapon in hand has a green outline [Obs]. Empty
+  item slots show their dimmed icons (`icon_equip_molotov`, `_medkit`, `_pills`, [Data]
+  mod_textures.txt) in SelectionEmptyBoxBg. The local player's panel already matched.
+- `render_animated_sprites` "animation_fit_lifetime" (one pass of the sheet per lifetime).
+- "Velocity Set from Control Point" adds the control point's motion, none for these effects
+  (0.31 could set the velocity from control point 0's position).
+
+### Fixed
+- **The blood's axes were mirrored**: its left axis pointed right, which put its up axis
+  downwards, so the goop meant to arc up and out was thrown down.
+
+### Verified
+- Host: all 22 suites pass (`particles_test` 6 cases: the infected's blood starts with 150
+  particles, its goop goes towards the shooter and up, the headshot effect runs and ends).
+- Vita build: no warnings. Uploaded: the eboot, `particles/effects.vpcf` (18 systems) and the
+  two new textures (`particle/headshot/headshot`, `particle/blood_drop`); sizes match. Not yet
+  seen on screen.
+
+## 0.32.1: the HUD to the new screenshot
+
+From the user's report on 0.32.0: still not exact, the plus sign misplaced
+(`build/` screenshot of the game's HUD, 1200 x 750).
+
+### Fixed
+- **Fonts were too tall**: vgui sizes a Windows font by its cell, OS/2 usWinAscent +
+  usWinDescent, with the baseline at usWinAscent; we used the hhea metrics. `ttf` reads the
+  OS/2 table and hudconv regenerated the four HUD fonts (InstructorTitle, HUDHealth and
+  HudAmmo 20 px, L4D_Icons 18 px at 544 lines). The plus sign is an L4D_Icons glyph placed by
+  its baseline, so its height and position change with this; the instructor's text is smaller too.
+- **The weapon column, re-measured** [Obs] at k = height / 480: panel at W - 98k, H/2 - 90k;
+  the pistol's box at 40.1 (53 x 24), item slots 24 square every 26.24; every box with a
+  1-pixel white outline at 16 %; the weapon in hand outlined green 1.5 units wide across the
+  edge; carried weapons on black at 190, empty slots at 80; empty item icons white at 0x4A.
+
+### Verified
+- An overlay of the measured weapon column on both screenshots matched.
+- Uploaded to the Vita (eboot, four fonts and their atlases). Not yet seen on screen.
+
+## 0.33.0: fire (task 25): the map's info_particle_system effects
+
+The user asked for fire next, then sounds.
+
+### Added
+- **info_particle_system** ([SDK] CParticleSystem): `start_active` starts the effect with the
+  map, `Start` starts it once, `Stop` ends emission and lets the particles live out,
+  `DestroyImmediately` and `Kill` end it at once. `cpointN` names an entity whose position is
+  control point N; c1m1's fires spread between up to 9 such points.
+- **Several control points per effect**; `particles::System::stop`, `kill`, `set_dormant`.
+- **Operator strength** [Bin] client.dll: every operator runs only while its strength over the
+  system's time is above 0: rising over "operator start/end fadein", falling over "start/end
+  fadeout", the time taken modulo "operator fade oscillate" when set; the random time offset,
+  time scale and strength apply only when their seed is set. Emitters scale their rate by it,
+  oscillators their rate. This makes the emergency lights strobe (emission at 0.8..1.0 of each
+  second), the debris bursts and the molotov fire's 2 s rise and 11..15 s fall.
+- **Continuous emission scaled by control points** [Bin]: x ("scale emission to used control
+  points" x the highest control point) when that is not 0.
+- **Position Within Sphere Random** can pick a random control point up to the highest supplied,
+  growing over "randomly distribution growth time" [Bin].
+- Operators: Alpha Fade In Random, Velocity Random, Position Within Box Random, Remap Distance
+  to Control Point to Scalar, Oscillate Vector, `render_screen_velocity_rotate` (the sprite's
+  roll from its motion in view space plus `forward_angle`, [Bin]); fade out "ease in and out"
+  and "fade bias"; Radius Scale "ease_in_and_out"; remap "output is scalar of initial random
+  range" and "only active within specified input range". Field names and defaults are from
+  client.dll's tables [Bin].
+- `pcfconv --map NAME`: also converts every effect the map's info_particle_system entities
+  name (c1m1: 121 systems, 28 textures).
+- **Sleeping effects** [SDK]: a map effect whose entity is outside the camera cluster's PVS is
+  neither simulated nor drawn, as a dormant client entity's effects; this keeps c1m1's
+  permanent fires and lights off the CPU while out of sight.
+
+### Fixed
+- Operator names are matched without case (the files spell "Lifetime From Sequence" and
+  "Remap Initial Scalar" both ways), so those operators now run.
+- Oscillate Scalar read the wrong attribute names for its start and end times and ignored
+  "proportional"; it now reads the file's values ([Bin] the field table).
+- Alpha Fade Out Random wrote the initial alpha outside its fade, which undid a fade-in.
+- The renderer took the last renderer op as the one that draws; it is now the sprite or trail
+  renderer.
+
+### Format
+- `.vpcf` version 2 (each operator's strength fields); reconvert with pcfconv.
+
+### Verified
+- Host: all 22 suites pass. `particles_test` 9 cases: the strobe has no particles at 0.7 s and
+  some after 0.85 s; inferno_grow with six control points 100 units apart reaches x 28 after
+  0.2 s and 543 by 6 s (peak 214 particles) and ends 3.3 s after Stop; three c1m1 fires
+  together peak at 355 particles. `entities_test`: start_active, Start once, cpointN control
+  points (a gap takes point 0), Stop and DestroyImmediately.
+- Vita build: no warnings. Uploaded: the eboot, `particles/effects.vpcf` (121 systems) and its
+  28 textures. Not yet seen on screen; the fire's cost on the Vita is not measured.
+
+## 0.33.1: particle level of detail
+
+The fire cost too much on the Vita (about 9,000 particles at once in c1m1).
+
+### Added
+- **The systems' own level-of-detail settings** [Data]: "maximum draw distance", "time to sleep
+  when not drawn" and "minimum simulation time step" from each system in the `.pcf`. A system
+  outside the view frustum or past its draw distance is not drawn, and after its sleep time
+  unseen it is not simulated either. A minimum step makes a system simulate in larger steps
+  instead of every frame.
+- Materials that use the same texture now share one GL texture.
+
+## 0.34.0: sound and music (task 26)
+
+The user asked for the sounds after the fire, and then for the music too.
+
+### Added
+- **`sndconv`** (tools/l4d2conv) writes one bank, `sound/sounds.vsnd` (`source/shared/vsnd_format.h`):
+  - It reads the sound scripts from `scripts/game_sounds_manifest.txt` [Data]. The first
+    definition of a name wins, and scripts from a `preload_file` are marked to stay in memory.
+  - It decodes wave files to 16-bit PCM: PCM 8/16-bit and Microsoft ADPCM. A cue point or
+    sampler loop gives the loop start [SDK].
+  - It keeps each script's channel, volume, pitch and sound level ranges.
+  - `$gender` waves become two scripts, `name@male` and `name@female`.
+  - It follows `MusicAutoQueue` and `MusicFadeOut` from GameData [Data].
+  - By default it converts the pistol, the shove and 16 `Zombie.*` scripts.
+  - `--map NAME` adds every ambient_generic message in the map. It also adds the music named by
+    the worldspawn's `musicpostfix` (MissionStart, LeavingSafety, StartAtmosphere,
+    CheckPointIntro).
+  - With `--map c1m1_hotel` it converts 47 scripts and 418 waves (86.5 MB).
+- **Mixer** (`source/game/sound.{h,cpp}`):
+  - 32 voices mixed to 48 kHz stereo, with linear interpolation for the wave's rate and pitch.
+  - A script plays one of its waves at random, with volume, pitch and level in its ranges [SDK].
+  - A new sound on an owner's channel replaces the old one, except on CHAN_AUTO [SDK].
+  - Distance gain for the sound level, from memory of Source:
+    1 / (distance × 10^((60 − level) / 20) / 36), at most 1; level 0 is heard everywhere [SDK].
+  - The stereo pan from the listener's right axis is ours.
+  - Waves loop from their cue point. Stops can fade out.
+  - Music fades the old track by its `MusicFadeOut`, and the next `MusicAutoQueue` track follows
+    when one ends.
+- **Memory:**
+  - Preloaded waves stay in memory (3.2 MB for c1m1).
+  - Other waves load on demand into an 8 MB cache that drops the least recently used ones
+    [Ours]. A voice waits silently until its wave arrives.
+  - Waves over 512 KB (the music) stream from the card through a 2-second ring.
+- **Vita output** (`source/platform/audio.{h,cpp}`):
+  - A BGM SceAudio port, 512-frame grain, fed by its own thread.
+  - A loader thread reads waves from the card, so the game thread never waits on it.
+  - Links `SceAudio_stub`, which is part of the SDK.
+- **ambient_generic** [SDK] CAmbientGeneric:
+  - A looped sound without "start silent" plays from the start.
+  - Inputs: `PlaySound`, `StopSound`, `ToggleSound`, `Volume` (0–10), `FadeIn`, `FadeOut`, `Kill`.
+  - `health` / 10 is the volume.
+  - Spawnflag 1 means "everywhere"; `SourceEntityName` places the sound at that entity.
+  - For bare waves, the radius gives the level 40 + 20·log10(radius / 36) (from memory) and
+    `pitch` gives the pitch. Scripts keep their own level and pitch.
+  - In c1m1 this covers the fire loops, the elevator's squeaks and stops, the debris falls, the
+    explosions and the helicopter leaving.
+- **Music:** at map start the worldspawn's `musicpostfix` [Data] picks `Event.MissionStart_<postfix>`
+  ([Bin] client.dll reads `m_iszMusicPostFix` and plays "Event.MissionStart" with it). In c1m1
+  that is the two-minute Mall intro, then its base loop.
+- **Game sounds:**
+  - `Pistol.Fire` on each shot ([Data] the weapon script's single_shot) and `Weapon.Swing` on a
+    shove ([Bin] client.dll).
+  - `Zombie.BulletImpact` where a bullet hits an infected, and `Zombie.Shot` if the infected
+    survives.
+  - `Zombie.Punch` when a claw hits the player.
+  - Infected voices with the gender of their model:
+    - Die, Shoved, BecomeAlert and BecomeEnraged when the state changes;
+    - while a state lasts, Wander or Sleeping (calm), Alert, Rage (chasing) or RageAtVictim
+      (attacking), repeated after a pause.
+    - Which state plays which script, and the pauses, are ours.
+- The perf log has a `sound:` line: voices, voices waiting on a load, streams, cache, loads,
+  underruns and missing names.
+- Tests:
+  - `sound_test` (7 cases): attenuation; the bank and its gender scripts; a shot heard and
+    ended; pan and distance; channel replacement; a looped fire; the Mall intro streamed to its
+    end without underruns, then its loop queued.
+  - `entities_test`: an ambient_generic case.
+
+### Verified
+- Host: the Vita build has no warnings. The full host suite (23 tests) passes.
+- Not yet heard on the Vita.
+
+## 0.34.1: soundscapes, reload, door and landing sounds; particle draw cost
+
+The user heard 0.34.0 on the Vita. They reported that it sounded tinny, that there was no
+reload sound, no dialogue from Nick, no sound when the elevator opened, and no jump sounds.
+They also asked for the fire to cost less.
+
+### Added
+- **Soundscapes** (`game/soundscape.{h,cpp}`) [Data]: `sndconv --map` writes
+  `sound/soundscapes.txt` from the manifest's files, with the definitions the map's
+  env_soundscape entities name and the ones those include. c1m1 uses 21. Their waves go into
+  the bank.
+  - **Choosing the soundscape:** the nearest env_soundscape that is in range and can see the
+    listener wins, and the current one stays when none qualifies. This rule is from memory of
+    the Source SDK.
+  - **Looping beds** fade in and out over the definition's `fadetime`. A loop that the new
+    soundscape also plays carries over at its new volume.
+  - **Random one-shots** use the definition's time, volume and pitch ranges.
+  - **`playsoundscape`** includes another definition, with its volume scaled.
+  - `origin` and `positionN` place a sound in the world.
+  - Ours: `position random` plays without distance attenuation. A loop is centred; a one-shot
+    is panned to a random side.
+  - Not applied: the "dsp" room reverb.
+  - Without soundscapes the map had no ambient bed at all. That emptiness is likely much of
+    what sounded "tinny".
+- **Reload sounds** [Data]: the sounds are events of the survivor's own reload gesture, not of
+  the viewmodel.
+  - `anim_gambler.mdl` `Reload_Standing_Pistol` (66 frames at 30 fps) plays Pistol.ClipOut,
+    ClipIn, ClipLocked, Slideback and SlideForward at cycles 0.092, 0.446, 0.477, 0.631 and
+    0.692.
+  - They play at the gesture's own rate from the start of the reload.
+  - `Unholster_Standing_Pistol` plays `Survivor.Unholster_Pistol` when the pistol is drawn.
+- **Movers' and buttons' sounds** [SDK]: `startsound` / `stopsound` (func_movelinear;
+  func_elevator [Data]), `noise1` / `noise2` (func_door, func_door_rotating), and a button's
+  `sounds` / `locked_sound` as `Buttons.snd<N>`.
+  - c1m1's elevator doors play `Doors.Elevator.Open` and `Elevator.Stop`.
+  - The elevator plays `Doors.Move11` while it moves and `Doors.FullOpen4` when it stops.
+  - These sounds move with their entity.
+- **Landing:** `Player.JumpLand` [Data] plays when landing from a fall of at least 200 units/s
+  (PLAYER_MIN_BOUNCE_SPEED, from memory of the Source SDK).
+- `sndconv`: 127 scripts, 500 waves, 99.6 MB for c1m1. A bare wave's script name drops its
+  prefix characters.
+- The perf log's `particles:` line now also gives the most particles drawn in one frame, their
+  draw calls, and the slowest particle draw (CPU).
+
+### Changed
+- **Particles are drawn as indexed quads:** four corners per particle instead of six, written
+  straight into the buffer. That is a third less vertex data for the same image.
+
+### Notes from the 0.34.0 log
+- **Particle update cost:** at most 3.9 ms for up to 8,500 particles.
+- **2nd floor, 128–143 s:** 42–47 fps. The CPU frame was 20–34 ms, with 1,300–1,850 world and
+  prop draws; the GPU took about 8 ms.
+- **At 93 s:** the GPU took 18 ms, which may be the smoke's fill rate.
+- The particles' own draw cost was not logged, so the new line will show how much of this is
+  the fire.
+
+### Verified
+- Host: the Vita build has no warnings. The full host suite passes (23 tests); `sound_test` has a new soundscape case,
+  and `entities_test` passes.
+- Not yet heard on the Vita.
+
+## 0.34.2: sound streaming fix
+
+### Fixed
+- **The elevator doors made no sound.** `doors/urb_4b_elevator_open.wav` (597 KB) was over the
+  old 512 KB streaming limit. The four door entities starting together found no free stream
+  slot, because the music and two soundscape loops already used them. The log wrongly said "not in
+  sounds.vsnd". Changes:
+  - Only waves over 2 MB stream: the music and the longest one-shots.
+  - The on-demand cache is now 12 MB, up from 8 MB.
+  - 6 streams instead of 4, with 4 s rings instead of 2 s.
+  - Preloaded waves for c1m1 now take 6.7 MB, up from 3.7 MB.
+  - The log now says when a sound exists but found no free voice or stream.
+- **Underruns while loading:** 0.34.1's 411 underruns all came during the second map load,
+  while 12 s of texture reads held the card. The 4 s ring should cover most of that; this is
+  not measured yet.
+
+### Notes from the 0.34.1 log (the fire's cost)
+- **The heaviest fire view** (220 s, 34.8 fps): 8,490 particles alive and 3,024 drawn.
+  - The particle update took 5.3 ms and drawing them took 9.5 ms of CPU; the GPU took
+    19.8 ms.
+  - The fire costs CPU and GPU about equally.
+- **No cheaper versions in the data:** none of c1m1's fire systems has a "fallback replacement
+  definition" or "fallback max count" in the `.pcf`.
+- **Where the particles come from:** a host profile of 60 s of every c1m1 effect peaks at
+  11,260 particles. `inferno_grow_low` (25 copies) accounts for 2,900 of them, and the update
+  time is spread through the per-particle step loop.
+
+## 0.34.3: the app's name, icon, LiveArea and loading screen
+
+### Changed
+- **The app is now "Left 4 Dead 2 Vita"** (`VITA_APP_NAME`; it was "L4D2 Vita Viewer"). The
+  log's first line uses the new name.
+- **The user's three images:**
+  - the icon becomes `sce_sys/icon0.png` (128×128);
+  - the LiveArea art becomes `bg.png` (840×500) and the gate `startup.png` (280×158);
+  - the loading screen becomes the boot image `pic0.png` and the in-game loading screen.
+
+  `tools/app_images/make_app_images.py` makes all of them (needs Pillow). The Vita wants
+  8-bit palette PNGs; each image is scaled to cover its size and centre-cropped.
+- **The loading screen** (`app0:loading.rgb565`, 960×544) shows while the game starts and
+  while each map loads. Its texture is freed after each load, because VRAM is full in c1m1.
+- `sound_test` writes its temporary bank to the system temp folder, not the current folder.
+
+The new name, icon and LiveArea appear only after the VPK is installed. Uploading the eboot
+alone does not change them.

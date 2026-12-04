@@ -793,6 +793,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             o.fade_max = pi.fade_max;
             o.fade_scale = pi.fade_scale;
             o.flags = model_flags[pi.model] | (pi.start_disabled ? PROP_START_DISABLED : 0u) |
+                      (pi.damage_glass ? PROP_DAMAGE_GLASS : 0u) |
                       (static_cast<uint32_t>(pi.health < 0 ? 0 : pi.health > 65535 ? 65535 : pi.health) << PROP_HEALTH_SHIFT);
             o.entity = pi.entity >= 0 ? static_cast<uint32_t>(pi.entity) : kNone;
             st.prop_entities += pi.entity >= 0;

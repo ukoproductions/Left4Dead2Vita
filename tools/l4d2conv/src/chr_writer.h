@@ -9,6 +9,9 @@
 #include "infected_material.h"
 #include "mdl.h"
 #include "studio.h"
+#include "vchr_format.h"
+
+#include <array>
 
 namespace chrw {
 
@@ -26,7 +29,16 @@ struct CharacterInput {
     std::vector<studio::Hitbox> hitboxes;
     std::vector<std::string> anim_libs;  // library names, e.g. "anim_common"
     uint32_t variant_count = 1;
+    std::vector<vchrfmt::VchrRagdollBody> ragdoll;  // task 19b (empty: none)
 };
+
+// Task 19b: the ragdoll bodies of a .phy (its hulls per solid and its key-value text) bound to
+// `model`'s bones by name. Parents come before children (the .phy's order is checked).
+struct PhyInput {
+    std::string text;
+    std::vector<std::vector<std::array<double, 3>>> solid_points;  // per solid, bone space
+};
+bool build_ragdoll(const PhyInput& phy, const mdl::Model& model, std::vector<vchrfmt::VchrRagdollBody>& out, std::string* err);
 
 struct VchrStats {
     size_t bones = 0, vertices = 0, triangles = 0, meshes = 0, file_size = 0;

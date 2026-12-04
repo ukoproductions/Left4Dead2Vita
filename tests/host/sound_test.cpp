@@ -1,0 +1,244 @@
+// Task 26: the sound bank (tools/l4d2conv sound_convert) and the mixer (source/game/sound.cpp),
+// on the install's own scripts and waves.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+
+#include "gamefs.h"
+#include "sound.h"
+#include "soundscape.h"
+#include "sound_convert.h"
+#include "test.h"
+
+namespace {
+
+#ifndef L4D2_GAME_DIR
+#define L4D2_GAME_DIR ""
+#endif
+
+struct Fixture {
+    std::string path;
+    bool ok = false;
+};
+
+Fixture& fixture() {
+    static Fixture f;
+    static bool tried = false;
+    if (tried) return f;
+    tried = true;
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) {
+        std::printf("  (no game install: %s)\n", err.c_str());
+        return f;
+    }
+    sndc::Result r;
+    if (!sndc::convert(fs, {"Pistol.Fire", "Zombie.Rage", "Zombie.Die", "c1m1.Fireloop02", "Event.MissionStart_Mall",
+                                  "(ambient/fire/Interior_Fire02_stereo.wav", "ambient/Random_Amb_sounds/ThinWindGust_01.wav"}, &r, &err)) {
+        std::printf("  convert: %s\n", err.c_str());
+        return f;
+    }
+    for (const std::string& w : r.warnings) std::printf("  warning: %s\n", w.c_str());
+    f.path = (std::filesystem::temp_directory_path() / "l4d2vita_sound_test.vsnd").string();
+    FILE* o = std::fopen(f.path.c_str(), "wb");
+    if (!o) return f;
+    std::fwrite(r.vsnd.data(), 1, r.vsnd.size(), o);
+    std::fclose(o);
+    std::printf("  bank: %d scripts, %d waves, %zu KB of samples\n", r.scripts, r.waves, r.sample_bytes / 1024);
+    f.ok = true;
+    return f;
+}
+
+// Mixes `frames` stereo frames, servicing the loader before each block; returns the peak of
+// each side.
+void run(snd::Sounds& s, int frames, float* peak_l = nullptr, float* peak_r = nullptr) {
+    static int16_t buf[2 * 1024];
+    float pl = 0, pr = 0;
+    for (int done = 0; done < frames; done += 1024) {
+        while (s.service()) {
+        }
+        s.mix(buf, 1024);
+        for (int i = 0; i < 1024; ++i) {
+            pl = std::fmax(pl, std::fabs(float(buf[2 * i])));
+            pr = std::fmax(pr, std::fabs(float(buf[2 * i + 1])));
+        }
+    }
+    if (peak_l) *peak_l = pl;
+    if (peak_r) *peak_r = pr;
+}
+
+}  // namespace
+
+TEST(attenuation_follows_the_sound_level) {
+    CHECK(snd::distance_gain(0, 100000) == 1.f);          // everywhere
+    CHECK(snd::distance_gain(75, 10) == 1.f);             // close: full
+    const float a = snd::distance_gain(75, 1000), b = snd::distance_gain(75, 2000);
+    CHECK(a < 1.f && std::fabs(a / b - 2.f) < 1e-3f);     // inverse distance
+    CHECK(snd::distance_gain(90, 1000) > a);              // louder levels carry further
+}
+
+TEST(bank_opens_and_finds_gender_scripts) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    const char* err = nullptr;
+    CHECK(s.open(f.path.c_str(), &err));
+    if (!s.ready()) return;
+    CHECK(s.view().find("pistol.FIRE") >= 0);
+    CHECK(s.view().find("Zombie.Rage@female") >= 0);
+    CHECK(s.view().find("Zombie.Rage@male") >= 0);
+    CHECK(s.view().find("no.such.sound") < 0);
+    // Pistol.Fire is a preload_file script: in memory from the start.
+    CHECK(s.stats().resident_bytes > 0);
+}
+
+TEST(a_shot_is_heard_and_ends) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    snd::PlayParams p;
+    const int id = s.play("Pistol.Fire", p);
+    CHECK(id > 0);
+    float l = 0, r = 0;
+    run(s, 4096, &l, &r);
+    std::printf("  pistol peak %.0f / %.0f\n", l, r);
+    CHECK(l > 1000 && r > 1000);
+    CHECK(std::fabs(l - r) < 1.f);  // at the listener: centred
+    run(s, snd::kRate * 2);
+    CHECK(!s.playing(id));
+}
+
+TEST(placed_sounds_pan_and_fade_with_distance) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    const float lp[3] = {0, 0, 0}, right[3] = {0, -1, 0};
+    s.set_listener(lp, right);
+    const float near_right[3] = {0, -100, 0}, far_right[3] = {0, -3000, 0};
+    // Pistol.Fire has one wave, so the two plays differ only in where they are.
+    snd::PlayParams p;
+    p.pos = near_right;
+    CHECK(s.play("Pistol.Fire", p) > 0);
+    float l1 = 0, r1 = 0;
+    run(s, 8192, &l1, &r1);
+    std::printf("  near: %.0f / %.0f\n", l1, r1);
+    CHECK(r1 > l1 * 4.f);  // to the right
+    run(s, snd::kRate * 2);
+    p.pos = far_right;
+    CHECK(s.play("Pistol.Fire", p) > 0);
+    float l2 = 0, r2 = 0;
+    run(s, 8192, &l2, &r2);
+    std::printf("  far: %.0f / %.0f\n", l2, r2);
+    CHECK(r2 < r1 * 0.2f && r2 > 0);  // 80 dB at 3000 units: about 0.12
+}
+
+TEST(a_channel_takes_one_sound_per_owner) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    snd::PlayParams p;
+    p.entity = 7;
+    p.gender = "female";
+    const int a = s.play("Zombie.Rage", p);
+    const int b = s.play("Zombie.Die", p);  // CHAN_VOICE too: replaces it
+    CHECK(a > 0 && b > 0);
+    CHECK(!s.playing(a));
+    CHECK(s.playing(b));
+}
+
+TEST(looped_waves_keep_playing) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    const int id = s.play("c1m1.Fireloop02", snd::PlayParams());
+    CHECK(id > 0);
+    float l = 0;
+    run(s, snd::kRate * 10, nullptr, nullptr);  // longer than the wave
+    CHECK(s.playing(id));
+    run(s, 4096, &l);
+    CHECK(l > 0);
+    s.stop(id, 0.5f);  // fades out
+    CHECK(s.playing(id));
+    run(s, snd::kRate);
+    CHECK(!s.playing(id));
+}
+
+TEST(music_streams_then_queues_its_loop) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    s.music("Event.MissionStart_Mall");
+    float l = 0;
+    run(s, 8192, &l);
+    snd::Stats st = s.stats();
+    CHECK(st.streams == 1);
+    CHECK(l > 0);
+    // The whole track (about two minutes), then the auto-queued base loop.
+    for (int sec = 0; sec < 125; ++sec) {
+        run(s, snd::kRate);
+        s.update();
+    }
+    st = s.stats();
+    std::printf("  after the track: %d voices, %d streams, %u underruns\n", st.voices, st.streams, st.underruns);
+    CHECK(st.underruns == 0);
+    CHECK(st.voices == 1);  // the base loop
+    run(s, 8192, &l);
+    CHECK(l > 0);
+}
+
+// Soundscapes: the nearest visible env_soundscape in range picks the soundscape; its loop fades
+// in over the fadetime; its random sound plays within its time range; leaving for another
+// soundscape fades the loop out.
+TEST(soundscapes_fade_loops_and_play_randoms) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    const char* text =
+        "\"a\" { \"fadetime\" \"1\" \"playlooping\" { \"volume\" \".5\" \"wave\" \"(ambient/fire/Interior_Fire02_stereo.wav\" \"position\" \"random\" }\n"
+        "  \"playsoundscape\" { \"name\" \"gusts\" \"volume\" \".5\" } }\n"
+        "\"gusts\" { \"playrandom\" { \"time\" \"1,2\" \"volume\" \"1\" \"position\" \"random\" \"rndwave\" { \"wave\" \"ambient/Random_Amb_sounds/ThinWindGust_01.wav\" } } }\n"
+        "\"b\" { \"fadetime\" \"1\" }\n";
+    snd::Soundscapes ss;
+    CHECK(ss.load(text, std::strlen(text)));
+    std::vector<snd::Soundscapes::Emitter> ems(2);
+    ems[0].radius = 100;
+    ems[0].soundscape = "a";
+    ems[1].pos[0] = 1000;
+    ems[1].radius = 100;
+    ems[1].soundscape = "b";
+    ss.set_emitters(ems);
+    auto see = [](const float*, const float*) { return true; };
+    const float at_a[3] = {10, 0, 0}, at_b[3] = {990, 0, 0}, nowhere[3] = {500, 0, 0};
+    ss.update(0.1f, s, at_a, see);
+    CHECK(ss.current() == "a");
+    run(s, 2048);
+    CHECK_EQ(s.stats().voices, 1);  // the loop, still silent
+    float l = 0;
+    for (int i = 0; i < 25; ++i) {  // 2.5 s: faded in, and a gust or two
+        ss.update(0.1f, s, at_a, see);
+        run(s, snd::kRate / 10, &l);
+    }
+    CHECK(l > 0);
+    CHECK(s.stats().loads >= 2);  // the loop's and the gust's waves were loaded
+    ss.update(0.3f, s, nowhere, see);  // out of every radius: stays
+    CHECK(ss.current() == "a");
+    ss.update(0.3f, s, at_b, see);
+    CHECK(ss.current() == "b");
+    for (int i = 0; i < 20; ++i) {
+        ss.update(0.1f, s, at_b, see);
+        run(s, snd::kRate / 10);
+    }
+    run(s, snd::kRate * 12);  // gusts in flight end (the wave is 10.6 s)
+    CHECK_EQ(s.stats().voices, 0);
+}
+
+TEST_MAIN()

@@ -1,0 +1,508 @@
+// Task 26: see sound.h.
+#include "sound.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+namespace snd {
+
+namespace {
+
+constexpr uint32_t kStreamBytes = 2048u * 1024u;     // [Ours] longer waves stream (music, long one-shots)
+constexpr uint32_t kCacheBudget = 12u * 1024u * 1024u;  // [Ours] on-demand waves kept in memory
+constexpr int kMaxStreams = 6;
+constexpr uint32_t kChunk = 16384;                   // frames read per refill
+
+inline float clampf(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
+
+}  // namespace
+
+float distance_gain(float soundlevel, float dist) {
+    if (soundlevel <= 0.f) return 1.f;
+    const float mult = powf(10.f, (60.f - soundlevel) / 20.f) / 36.f;
+    const float rel = dist * mult;
+    const float g = rel > 0.1f ? 1.f / rel : 10.f;
+    return g > 1.f ? 1.f : g;
+}
+
+Sounds::~Sounds() {
+    for (Clip& c : clips_) free(c.data);
+    if (f_) fclose(f_);
+}
+
+bool Sounds::open(const char* path, const char** err) {
+    static const char* dummy;
+    if (!err) err = &dummy;
+    FILE* f = fopen(path, "rb");
+    if (!f) return (*err = "no file (run sndconv)", false);
+    vsnd::Header h;
+    if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, vsnd::kMagic, 4) != 0 || h.version != vsnd::kVersion) {
+        fclose(f);
+        return (*err = "not a vsnd bank of this version (reconvert with sndconv)", false);
+    }
+    // The tables are everything before the samples.
+    const uint32_t tables = h.samples.count ? h.samples.offset : h.file_size;
+    if (tables < sizeof h || tables > h.file_size) {
+        fclose(f);
+        return (*err = "bad layout", false);
+    }
+    table_.resize(tables);
+    fseek(f, 0, SEEK_SET);
+    if (fread(table_.data(), 1, tables, f) != tables) {
+        fclose(f);
+        return (*err = "short read", false);
+    }
+    const uint8_t* b = table_.data();
+    const vsnd::Header* hh = reinterpret_cast<const vsnd::Header*>(b);
+    v_ = vsnd::View();
+    if (!vsnd::detail::sec(b, tables, hh->strings, &v_.strings) || !vsnd::detail::sec(b, tables, hh->scripts, &v_.scripts) ||
+        !vsnd::detail::sec(b, tables, hh->waves, &v_.waves) || hh->strings.count == 0 || v_.strings[hh->strings.count - 1] != 0) {
+        fclose(f);
+        return (*err = "bad tables", false);
+    }
+    v_.strings_size = hh->strings.count;
+    for (uint32_t i = 0; i < hh->scripts.count; ++i) {
+        const vsnd::Script& s = v_.scripts[i];
+        if (s.name >= v_.strings_size || s.wave_first > hh->waves.count || s.wave_count > hh->waves.count - s.wave_first) {
+            fclose(f);
+            return (*err = "bad script", false);
+        }
+    }
+    for (uint32_t i = 0; i < hh->waves.count; ++i) {
+        const vsnd::Wave& w = v_.waves[i];
+        if (w.channels < 1 || w.channels > 2 || w.rate == 0 || w.first > hh->samples.count ||
+            uint64_t(w.frames) * w.channels > hh->samples.count - w.first || w.loop_start >= int32_t(w.frames)) {
+            fclose(f);
+            return (*err = "bad wave", false);
+        }
+    }
+    v_.header = hh;
+    samples_offset_ = h.samples.offset;
+    f_ = f;
+    clips_.assign(hh->waves.count, Clip());
+    streams_.assign(kMaxStreams, Stream());
+    // [Data] "preload_file" scripts: their (short) waves stay in memory.
+    for (uint32_t i = 0; i < hh->scripts.count; ++i) {
+        const vsnd::Script& s = v_.scripts[i];
+        if (!(s.flags & vsnd::SCRIPT_PRELOAD)) continue;
+        for (uint32_t k = 0; k < s.wave_count; ++k) {
+            const uint32_t wi = s.wave_first + k;
+            const vsnd::Wave& w = v_.waves[wi];
+            const uint32_t n = w.frames * w.channels;
+            Clip& c = clips_[wi];
+            if (c.ready || n * 2u > kStreamBytes) continue;
+            c.data = static_cast<int16_t*>(malloc(n * 2u));
+            if (!c.data || !read_wave(static_cast<int>(wi), 0, w.frames, c.data)) {
+                free(c.data);
+                c.data = nullptr;
+                continue;
+            }
+            c.samples = n;
+            c.ready = c.resident = true;
+            st_.resident_bytes += n * 2u;
+        }
+    }
+    return true;
+}
+
+bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) {
+    const vsnd::Wave& w = v_.waves[wave];
+    const long off = static_cast<long>(samples_offset_ + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u);
+    if (fseek(f_, off, SEEK_SET) != 0) return false;
+    return fread(out, 2, size_t(frames) * w.channels, f_) == size_t(frames) * w.channels;
+}
+
+void Sounds::gains(Voice& v) const {
+    if (!v.placed) {
+        v.tl = v.tr = v.volume;
+        return;
+    }
+    const float d[3] = {v.pos[0] - lpos_[0], v.pos[1] - lpos_[1], v.pos[2] - lpos_[2]};
+    const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    const float g = v.volume * distance_gain(v.soundlevel, dist);
+    // Pan [Ours]: centred both sides at the gain; to the side the far ear falls to 0.
+    const float dot = dist > 1e-3f ? (d[0] * lright_[0] + d[1] * lright_[1] + d[2] * lright_[2]) / dist : 0.f;
+    v.tl = g * clampf(1.f - dot, 0.f, 1.f);
+    v.tr = g * clampf(1.f + dot, 0.f, 1.f);
+}
+
+void Sounds::release(Voice& v) {
+    if (v.stream >= 0) streams_[v.stream] = Stream();
+    else if (v.wave >= 0 && clips_[v.wave].users > 0) --clips_[v.wave].users;
+    v = Voice();
+}
+
+int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, float lvl, float pitch) {
+    const vsnd::Script& s = v_.scripts[script];
+    const vsnd::Wave& w = v_.waves[wave];
+    const int chan = p.channel >= 0 ? p.channel : s.channel;
+    // [SDK] a sound on an entity's channel replaces the one playing there (not CHAN_AUTO).
+    if (p.entity >= 0 && chan != vsnd::CHAN_AUTO)
+        for (Voice& o : voices_)
+            if (o.id && o.entity == p.entity && o.channel == chan) release(o);
+    Voice* v = nullptr;
+    for (Voice& o : voices_)
+        if (!o.id) {
+            v = &o;
+            break;
+        }
+    if (!v) {
+        // Full: take the quietest voice that is not music [Ours].
+        float q = 1e9f;
+        for (Voice& o : voices_)
+            if (!o.music && (o.tl + o.tr) * o.fade < q) {
+                q = (o.tl + o.tr) * o.fade;
+                v = &o;
+            }
+        if (!v) return 0;
+        release(*v);
+    }
+    const bool stream = uint64_t(w.frames) * w.channels * 2u > kStreamBytes;
+    int si = -1;
+    if (stream) {
+        for (int k = 0; k < kMaxStreams; ++k)
+            if (streams_[k].cap == 0) {
+                si = k;
+                break;
+            }
+        if (si < 0) return 0;
+        Stream& st = streams_[si];
+        st.cap = w.rate * 4u;  // four seconds (rides out card stalls while a map loads)
+        st.ring.assign(size_t(st.cap) * w.channels, 0);
+    }
+    v->id = next_id_++;
+    if (next_id_ <= 0) next_id_ = 1;
+    v->script = script;
+    v->wave = wave;
+    v->entity = p.entity;
+    v->channel = chan;
+    v->placed = p.pos != nullptr;
+    if (p.pos) memcpy(v->pos, p.pos, sizeof v->pos);
+    v->volume = vol;
+    v->soundlevel = lvl;
+    v->step = double(w.rate) * pitch / 100.0 / kRate;
+    v->stream = si;
+    if (!stream) {
+        ++clips_[wave].users;
+        clips_[wave].last_use = ++tick_;
+    }
+    gains(*v);
+    v->gl = v->tl;
+    v->gr = v->tr;
+    return v->id;
+}
+
+int Sounds::play(const char* name, const PlayParams& p) {
+    if (!f_) return 0;
+    int si = -1;
+    if (p.gender) {
+        char g[192];
+        snprintf(g, sizeof g, "%s@%s", name, p.gender);
+        si = v_.find(g);
+    }
+    if (si < 0) si = v_.find(name);
+    if (si < 0) {
+        std::lock_guard<std::mutex> l(m_);
+        ++st_.missing;
+        return 0;
+    }
+    std::lock_guard<std::mutex> l(m_);
+    const vsnd::Script& s = v_.scripts[si];
+    auto rnd = [&]() {
+        rng_ ^= rng_ << 13;
+        rng_ ^= rng_ >> 17;
+        rng_ ^= rng_ << 5;
+        return float(rng_ >> 8) * (1.f / 16777216.f);
+    };
+    // [SDK] rndwave: one of the waves at random.
+    uint32_t k = s.wave_count > 1 ? uint32_t(rnd() * float(s.wave_count)) : 0;
+    if (k >= s.wave_count) k = s.wave_count - 1;
+    const float vol = (s.volume[0] + (s.volume[1] - s.volume[0]) * rnd()) * p.volume;
+    const float lvl = p.soundlevel >= 0.f ? p.soundlevel : s.soundlevel[0] + (s.soundlevel[1] - s.soundlevel[0]) * rnd();
+    const float pitch = p.pitch > 0.f ? p.pitch : s.pitch[0] + (s.pitch[1] - s.pitch[0]) * rnd();
+    return start_voice(si, int(s.wave_first + k), p, vol, lvl, pitch);
+}
+
+void Sounds::move(int id, const float pos[3]) {
+    std::lock_guard<std::mutex> l(m_);
+    for (Voice& v : voices_)
+        if (v.id == id && v.placed) {
+            memcpy(v.pos, pos, sizeof v.pos);
+            gains(v);
+        }
+}
+
+void Sounds::set_volume(int id, float volume) {
+    std::lock_guard<std::mutex> l(m_);
+    for (Voice& v : voices_)
+        if (v.id == id) {
+            v.volume = volume;
+            gains(v);
+        }
+}
+
+void Sounds::stop(int id, float fade) {
+    std::lock_guard<std::mutex> l(m_);
+    for (Voice& v : voices_)
+        if (v.id == id) {
+            if (fade > 0.f) v.fade_rate = 1.f / (fade * kRate);
+            else release(v);
+        }
+}
+
+bool Sounds::playing(int id) const {
+    std::lock_guard<std::mutex> l(m_);
+    for (const Voice& v : voices_)
+        if (v.id == id) return true;
+    return false;
+}
+
+void Sounds::set_listener(const float pos[3], const float right[3]) {
+    std::lock_guard<std::mutex> l(m_);
+    memcpy(lpos_, pos, sizeof lpos_);
+    memcpy(lright_, right, sizeof lright_);
+    for (Voice& v : voices_)
+        if (v.id && v.placed) gains(v);
+}
+
+void Sounds::music(const char* name) {
+    if (!f_) return;
+    const int si = v_.find(name);
+    int old = 0;
+    float fade = 0.f;
+    {
+        std::lock_guard<std::mutex> l(m_);
+        old = music_voice_;
+        if (music_script_ >= 0) fade = v_.scripts[music_script_].fade_out;
+        music_voice_ = 0;
+        music_script_ = -1;
+    }
+    if (old) stop(old, fade);
+    if (si < 0) return;
+    PlayParams p;
+    p.entity = -2;  // the music's own owner [Ours]
+    p.channel = vsnd::CHAN_STREAM;
+    const int id = play(name, p);
+    std::lock_guard<std::mutex> l(m_);
+    music_voice_ = id;
+    music_script_ = id ? si : -1;
+    for (Voice& v : voices_)
+        if (v.id == id) v.music = true;
+}
+
+void Sounds::update() {
+    int next = -1;
+    {
+        std::lock_guard<std::mutex> l(m_);
+        if (!music_voice_) return;
+        bool alive = false;
+        for (const Voice& v : voices_)
+            if (v.id == music_voice_) alive = true;
+        if (alive) return;
+        // [Data] MusicAutoQueue: the next track when this one ends.
+        if (music_script_ >= 0 && v_.scripts[music_script_].auto_queue != vsnd::kNone) next = int(v_.scripts[music_script_].auto_queue);
+        music_voice_ = 0;
+        music_script_ = -1;
+    }
+    if (next >= 0) music(v_.str(v_.scripts[next].name));
+}
+
+void Sounds::mix(int16_t* out, int frames) {
+    static float acc[2 * 2048];
+    if (frames > 2048) frames = 2048;
+    memset(acc, 0, sizeof(float) * 2 * size_t(frames));
+    {
+        std::lock_guard<std::mutex> l(m_);
+        int active = 0, waiting = 0, streams = 0;
+        for (Voice& v : voices_) {
+            if (!v.id) continue;
+            ++active;
+            const vsnd::Wave& w = v_.waves[v.wave];
+            const int ch = int(w.channels);
+            const int16_t* data = nullptr;
+            Stream* st = nullptr;
+            if (v.stream >= 0) {
+                st = &streams_[v.stream];
+                ++streams;
+                if (st->written == 0) {
+                    ++waiting;
+                    continue;
+                }
+            } else {
+                Clip& c = clips_[v.wave];
+                if (c.failed) {
+                    release(v);
+                    continue;
+                }
+                if (!c.ready) {
+                    ++waiting;
+                    continue;
+                }
+                data = c.data;
+                c.last_use = tick_;
+            }
+            const float dl = (v.tl - v.gl) / float(frames), dr = (v.tr - v.gr) / float(frames);
+            for (int i = 0; i < frames; ++i) {
+                const uint64_t i0 = uint64_t(v.t);
+                const float fr = float(v.t - double(i0));
+                float s0[2], s1[2];
+                if (data) {
+                    if (i0 + 1 >= w.frames) {
+                        if (w.loop_start >= 0 && i0 < w.frames) {
+                            v.t -= double(w.frames - uint32_t(w.loop_start));
+                            --i;
+                            continue;
+                        }
+                        v.done = true;
+                        break;
+                    }
+                    for (int c = 0; c < ch; ++c) {
+                        s0[c] = data[i0 * ch + c];
+                        s1[c] = data[(i0 + 1) * ch + c];
+                    }
+                } else {
+                    if (i0 + 1 >= st->end) {
+                        v.done = true;
+                        break;
+                    }
+                    if (i0 + 1 >= st->written) {
+                        ++st_.underruns;
+                        break;
+                    }
+                    const uint64_t a = (i0 % st->cap) * ch, b = ((i0 + 1) % st->cap) * ch;
+                    for (int c = 0; c < ch; ++c) {
+                        s0[c] = st->ring[a + c];
+                        s1[c] = st->ring[b + c];
+                    }
+                }
+                const float gl = v.gl * v.fade, gr = v.gr * v.fade;
+                if (ch == 1) {
+                    const float s = s0[0] + (s1[0] - s0[0]) * fr;
+                    acc[2 * i] += s * gl;
+                    acc[2 * i + 1] += s * gr;
+                } else {
+                    acc[2 * i] += (s0[0] + (s1[0] - s0[0]) * fr) * gl;
+                    acc[2 * i + 1] += (s0[1] + (s1[1] - s0[1]) * fr) * gr;
+                }
+                v.gl += dl;
+                v.gr += dr;
+                v.t += v.step;
+                if (v.fade_rate > 0.f) {
+                    v.fade -= v.fade_rate;
+                    if (v.fade <= 0.f) {
+                        v.done = true;
+                        break;
+                    }
+                }
+            }
+            v.gl = v.tl;
+            v.gr = v.tr;
+            if (v.done) release(v);
+        }
+        st_.voices = active;
+        st_.waiting = waiting;
+        st_.streams = streams;
+        ++tick_;
+    }
+    for (int i = 0; i < 2 * frames; ++i) {
+        const float s = acc[i];
+        out[i] = int16_t(s > 32767.f ? 32767.f : s < -32768.f ? -32768.f : s);
+    }
+}
+
+bool Sounds::service() {
+    if (!f_) return false;
+    bool did = false;
+    // Streams: refill the free part of each ring.
+    for (int k = 0; k < kMaxStreams; ++k) {
+        int wave = -1;
+        uint32_t src = 0, cap = 0;
+        uint64_t written = 0, consumed = 0;
+        {
+            std::lock_guard<std::mutex> l(m_);
+            Stream& st = streams_[k];
+            if (!st.cap || st.end != ~0ull) continue;
+            for (const Voice& v : voices_)
+                if (v.id && v.stream == k) {
+                    wave = v.wave;
+                    consumed = uint64_t(v.t);
+                }
+            if (wave < 0) continue;
+            src = st.src;
+            cap = st.cap;
+            written = st.written;
+        }
+        const vsnd::Wave& w = v_.waves[wave];
+        uint64_t room = cap - (written - (consumed < written ? consumed : written));
+        if (room < kChunk / 4) continue;
+        uint32_t n = uint32_t(room > kChunk ? kChunk : room);
+        bool ended = false;
+        if (src + n >= w.frames) n = w.frames - src;
+        std::vector<int16_t> tmp(size_t(n) * w.channels);
+        if (n && !read_wave(wave, src, n, tmp.data())) n = 0;
+        src += n;
+        if (src >= w.frames) {
+            if (w.loop_start >= 0) src = uint32_t(w.loop_start);
+            else ended = true;
+        }
+        std::lock_guard<std::mutex> l(m_);
+        Stream& st = streams_[k];
+        if (!st.cap || st.written != written) continue;  // released meanwhile
+        for (uint32_t i = 0; i < n; ++i)
+            for (uint32_t c = 0; c < w.channels; ++c) st.ring[((st.written + i) % st.cap) * w.channels + c] = tmp[size_t(i) * w.channels + c];
+        st.written += n;
+        st.src = src;
+        if (ended) st.end = st.written;
+        did = true;
+    }
+    // One waiting clip.
+    int want = -1;
+    {
+        std::lock_guard<std::mutex> l(m_);
+        for (size_t i = 0; i < clips_.size(); ++i)
+            if (clips_[i].users && !clips_[i].ready && !clips_[i].failed) {
+                want = int(i);
+                break;
+            }
+    }
+    if (want >= 0) {
+        const vsnd::Wave& w = v_.waves[want];
+        const uint32_t n = w.frames * w.channels;
+        int16_t* d = static_cast<int16_t*>(malloc(size_t(n) * 2));
+        const bool ok = d && read_wave(want, 0, w.frames, d);
+        std::lock_guard<std::mutex> l(m_);
+        Clip& c = clips_[want];
+        if (ok) {
+            c.data = d;
+            c.samples = n;
+            c.ready = true;
+            st_.cache_bytes += n * 2u;
+            ++st_.loads;
+        } else {
+            free(d);
+            c.failed = true;
+        }
+        // Over budget: drop the least recently used clips nobody plays.
+        while (st_.cache_bytes > kCacheBudget) {
+            int lru = -1;
+            for (size_t i = 0; i < clips_.size(); ++i) {
+                const Clip& o = clips_[i];
+                if (o.ready && !o.resident && !o.users && (lru < 0 || o.last_use < clips_[lru].last_use)) lru = int(i);
+            }
+            if (lru < 0) break;
+            free(clips_[lru].data);
+            st_.cache_bytes -= clips_[lru].samples * 2u;
+            clips_[lru] = Clip();
+        }
+        did = true;
+    }
+    return did;
+}
+
+Stats Sounds::stats() const {
+    std::lock_guard<std::mutex> l(m_);
+    return st_;
+}
+
+}  // namespace snd

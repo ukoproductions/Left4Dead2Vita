@@ -58,10 +58,12 @@ Health and damage replace the earlier "abilities affect the player, no health" d
 - [x] 17. Player entity and health: health rules from [Bin] (incap 300, decay 3/s, limp under 40, third time down kills, from-behind and incap factors), damage interface, view punch, damage flash, incapacitated view (docs/SPEC_player.md)
 - [x] 18. First-person weapon framework: pistol, shooting, traces, ammunition, reload, weapon rendering (0.29.0: the pistol and shove; no sounds or effects yet)
 - [x] 19. Common infected combat: damage, reactions, attacks, death, player interaction (0.28.0 claws and blocking, 0.29.0 hitboxes, headshots, death, shove, breakable glass)
-- [ ] 20. HUD: health, ammo, weapon, damage feedback, game state (0.29.0: the health panel)
+- [ ] 20. HUD: health, ammo, weapon, damage feedback, game state (0.29.0: the health panel; 0.30.0: at the bottom right as in the game, and the pistol's slot with its clip)
 - [ ] 21. Survivor third-person rendering: model, animation, camera transitions
 - [ ] 22. Special infected: Smoker, Hunter, Jockey, Charger, then the rest
 - [ ] 23. Vertical slice integration: one complete encounter on one map, profiled at 333 MHz (needs 16b-2 whole maps)
 - [x] 24. Map scripting: the map's entity lump on the Vita, with Source's input/output queue; logic, mover (button, movelinear, door, elevator), toggle and trigger classes; use key; parenting (docs/DESIGN_entity_io.md). Requested 2026-12-03 for c1m1's elevator; then, in the user's order: infected hurt the player and collide, 18 (pistol), 19 with breakable glass, 20, fire
-- [ ] 25. Particle systems (the game's `.pcf`): fire first (c1m1: inferno_grow, inferno_wall, env_fire_medium, fire_window_hotel); proposed, awaiting approval
+- [ ] 25. Particle systems (the game's `.pcf`): the pistol's muzzle flash and blood (requested 2026-12-03; done in 0.31.0), the game's own blood (0.32.0), fire: c1m1's info_particle_system effects (0.33.0; not yet seen on the Vita). Left: the operators listed in KNOWN_ISSUES, effects started by code (molotov, pipe bomb)
+- [ ] 26. Sound (requested 2026-12-03 "sounds done after the fire is"; music requested 2026-12-03): the game's sound scripts and waves in one bank, the mixer and Vita output, the pistol, shove, the infected's voices and hits, c1m1's ambient_generic sounds and the mission start music (0.34.0; not yet heard on the Vita). Left: footsteps (needs surface materials), reload sounds, the director's dynamic music, env_fire
+- [x] 19b. Ragdolls for dead infected from the model's `.phy`, death clips by hit location (0.30.0; requested 2026-12-03)
 - [x] 24b. Rotating doors with turning collision, prop glows, and the game instructor from the game's own lessons (0.26.0; requested 2026-12-03)

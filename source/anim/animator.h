@@ -45,6 +45,8 @@ uint32_t next_random(uint32_t* state);
 int count_activity(const Rig& rig, const char* activity);
 // Weighted random pick among them (invalid SeqRef if none).
 SeqRef select_weighted(const Rig& rig, const char* activity, uint32_t* rng);
+// The same among those that also carry an event named `tag` (e.g. "AE_HIT_HEAD_FRONT").
+SeqRef select_weighted_tagged(const Rig& rig, const char* activity, const char* tag, uint32_t* rng);
 // Sequence by label (first library that has it).
 SeqRef find_sequence(const Rig& rig, const char* label);
 

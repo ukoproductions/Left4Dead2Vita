@@ -73,6 +73,7 @@ bool parse(const std::vector<uint8_t>& b, Collision* out, std::string* err) {
                 continue;
             }
             Hull h;
+            h.solid = s;
             std::map<int, int> local;  // pool index -> hull point
             for (int t = 0; t < ntri; ++t) {
                 std::array<int, 3> tri{};
@@ -97,6 +98,11 @@ bool parse(const std::vector<uint8_t>& b, Collision* out, std::string* err) {
         }
     }
     if (out->hulls.empty()) return fail("no convex pieces");
+    if (pos < b.size()) {
+        size_t end = pos;
+        while (end < b.size() && b[end] != 0) ++end;
+        out->text.assign(reinterpret_cast<const char*>(b.data() + pos), end - pos);
+    }
     return true;
 }
 

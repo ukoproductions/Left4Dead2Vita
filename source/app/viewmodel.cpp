@@ -104,6 +104,8 @@ void ViewModel::draw(const rmath::Mat4& proj, const rmath::Mat4& view, const flo
     const float model[12] = {fwd[0], -right[0], up[0], eye[0], fwd[1], -right[1], up[1], eye[1], fwd[2], -right[2], up[2], eye[2]};
     anim_.pose(&pose_, &scratch_);
     anim::skin_matrices(gun_.view, pose_, model, gun_skin_, &scratch_);
+    memcpy(gun_world_, scratch_.world, gun_.view.header->bones.count * 12 * sizeof(float));
+    posed_ = true;
     if (arms_ok_) {
         // scratch_.world holds the weapon's bone transforms; arms bones without a match hang
         // off their parent in their own bind pose.
@@ -127,6 +129,24 @@ void ViewModel::draw(const rmath::Mat4& proj, const rmath::Mat4& view, const flo
     if (arms_ok_) renderer_.draw(arms_, arms_skin_, 0, stats);
     renderer_.draw(gun_, gun_skin_, 0, stats);
     renderer_.end();
+}
+
+bool ViewModel::attachment(const char* name, float pos[3], float axis[3][3]) const {
+    if (!ok_ || !posed_) return false;
+    const vchrfmt::VchrView& v = gun_.view;
+    for (uint32_t i = 0; i < v.header->attachments.count; ++i) {
+        const vchrfmt::VchrAttachment& a = v.attachments[i];
+        if (strcasecmp(v.str(a.name), name) != 0) continue;
+        float m[12];
+        if (a.bone >= 0) mul34(gun_world_ + a.bone * 12, a.local, m);
+        else memcpy(m, a.local, sizeof m);
+        for (int r = 0; r < 3; ++r) {
+            pos[r] = m[r * 4 + 3];
+            for (int c = 0; c < 3; ++c) axis[c][r] = m[r * 4 + c];
+        }
+        return true;
+    }
+    return false;
 }
 
 }  // namespace demo

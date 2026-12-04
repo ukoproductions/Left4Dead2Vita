@@ -16,7 +16,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-set(VITA_APP_NAME "L4D2 Vita Viewer")
+set(VITA_APP_NAME "Left 4 Dead 2 Vita")
 set(VITA_TITLEID  "LFDV00010")
 set(VITA_VERSION  "00.91")
 
@@ -37,15 +37,21 @@ add_executable(l4d2vita
   platform/input.cpp
   platform/input_common.cpp
   platform/file.cpp
+  platform/audio.cpp
   render/debug_draw.cpp
   render/hud_draw.cpp
   render/world_renderer.cpp
+  render/particle_renderer.cpp
   render/texture_cache.cpp
   render/sky_renderer.cpp
   render/character_renderer.cpp
   anim/pose.cpp
   anim/animator.cpp
   game/infected.cpp
+  game/ragdoll.cpp
+  game/particles.cpp
+  game/sound.cpp
+  game/soundscape.cpp
   game/navmesh.cpp
   app/bench.cpp
   app/infected_crowd.cpp
@@ -65,7 +71,7 @@ target_compile_options(l4d2vita PRIVATE -Wall -Wextra -O2 -mtune=cortex-a9 -mfpu
 target_link_libraries(l4d2vita
   vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
-  SceSysmodule_stub SceIofilemgr_stub ScePower_stub stdc++ m c)
+  SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub stdc++ m c)
 
 # vita-elf-create appends about 3.3 KB of module data after the code segment and fails with
 # "segment 1 overlaps" when the data segment starts closer than that. The SDK's default linker
@@ -95,4 +101,12 @@ else()
 endif()
 
 vita_create_self(eboot.bin l4d2vita)
-vita_create_vpk(l4d2vita.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME})
+# The app's icon, boot image and LiveArea (tools/app_images/make_app_images.py), and the
+# in-game loading screen.
+vita_create_vpk(l4d2vita.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
+  FILE ${REPO_ROOT}/sce_sys/icon0.png sce_sys/icon0.png
+  FILE ${REPO_ROOT}/sce_sys/pic0.png sce_sys/pic0.png
+  FILE ${REPO_ROOT}/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
+  FILE ${REPO_ROOT}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+  FILE ${REPO_ROOT}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+  FILE ${REPO_ROOT}/assets/app/loading.rgb565 loading.rgb565)

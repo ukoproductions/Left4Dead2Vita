@@ -1,0 +1,33 @@
+// Task 26: the game's sound scripts and wave files to one .vsnd bank (source/shared/vsnd_format.h).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "gamefs.h"
+
+namespace sndc {
+
+// A wave file decoded to signed 16-bit PCM.
+struct Pcm {
+    uint32_t rate = 0, channels = 0;
+    int32_t loop_start = -1;   // [SDK] the first cue point (or sampler loop): loops from there
+    std::vector<int16_t> samples;  // interleaved
+};
+// RIFF WAVE: PCM 8/16-bit and Microsoft ADPCM. False (and *err) for anything else (MP3 in a
+// WAVE container included).
+bool decode_wav(const std::vector<uint8_t>& bytes, Pcm* out, std::string* err);
+
+struct Result {
+    std::vector<uint8_t> vsnd;
+    int scripts = 0, waves = 0;
+    size_t sample_bytes = 0;
+    std::vector<std::string> warnings;
+};
+
+// The named script entries (any case) and bare wave paths (ending in .wav), with every wave
+// they use. Unknown names are warnings; fails only if the manifest cannot be read.
+bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Result* out, std::string* err);
+
+}  // namespace sndc

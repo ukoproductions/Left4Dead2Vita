@@ -13,7 +13,15 @@ namespace weapon {
 struct Script {
     float damage = 36;             // "Damage"
     float range = 2500;            // "Range"
-    float range_modifier = 0.75f;  // "RangeModifier": damage x this per 500 units ([SDK] CS rule)
+    float range_modifier = 0.75f;  // "RangeModifier": damage x this per 500 units ([Bin] x^(d*0.002))
+    // [Bin] "GainRange": past it the damage also tapers to 0 at Range ((1 - t)^0.8); 0 = none.
+    float gain_range = 0;
+    // [Bin] CTerrorPlayer::FireBullet: a bullet goes on through what it hits; each hit uses one
+    // of "PenetrationNumLayers" (default 1), except a character (an infected) hit within
+    // "CharacterPenetrationMaxDistance" (default 0 = none). "PenetrationPower" (default 0) and
+    // "PenetrationMaxDistance" (default 0 = no limit) govern going through world surfaces.
+    int penetration_layers = 2;
+    float penetration_power = 30, penetration_max_distance = 0, character_penetration_max_distance = 0;
     int bullets = 1;               // "Bullets"
     float cycle_time = 0.175f;     // "CycleTime": seconds between shots
     int clip_size = 15;            // "clip_size"
@@ -26,6 +34,7 @@ struct Script {
     float max_player_speed = 250;  // "MaxPlayerSpeed"
     bool semi_auto = true;         // pistols fire once per press [Ours: by "WeaponType" pistol]
     char viewmodel[96] = "models/v_models/v_pistolA.mdl";
+    char muzzle_flash_fp[64] = "weapon_muzzle_flash_pistol_FP";  // "MuzzleFlashEffect_1stPerson"
 };
 
 // Reads a weapon script (KeyValues text "WeaponData { ... }"). Missing fields keep defaults.
@@ -38,6 +47,7 @@ struct ShoveTuning {
     float duration = 0.2f;
     float range = 75.f;
     float stun = 1.25f;
+    float damage = 10.f;       // [Bin] z_gun_damage: DMG_CLUB to what the shove reaches that is not a player
     float cone_cos = 0.7071f;  // [Ours] within 45 degrees of the aim
 };
 

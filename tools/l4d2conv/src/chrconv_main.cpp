@@ -21,6 +21,7 @@
 #include "gamefs.h"
 #include "infected_material.h"
 #include "mdl.h"
+#include "phy.h"
 #include "studio.h"
 #include "vchr_format.h"
 #include "vmap_writer.h"
@@ -223,6 +224,31 @@ int main(int argc, char** argv) {
                 in.materials.push_back(cm);
             }
             in.mesh_material.push_back(idx);
+        }
+
+        // Task 19b: the ragdoll. [Data] the model's own .phy, else its first included model's
+        // (the common infected have none of their own; anim_common.phy is theirs).
+        {
+            std::vector<std::string> phy_from = {model_path};
+            phy_from.insert(phy_from.end(), meta.includes.begin(), meta.includes.end());
+            for (const std::string& pp : phy_from) {
+                phy::Collision pc;
+                std::string perr;
+                if (!phy::load(gfs, pp, &pc, &perr)) continue;
+                chrw::PhyInput pin;
+                pin.text = pc.text;
+                pin.solid_points.resize(static_cast<size_t>(pc.solid_count));
+                for (const phy::Hull& hl : pc.hulls)
+                    for (const phy::Vec3& q : hl.points) pin.solid_points[static_cast<size_t>(hl.solid)].push_back({q.x, q.y, q.z});
+                if (pc.solid_count < 2) break;  // a single solid is not a ragdoll
+                if (!chrw::build_ragdoll(pin, m, in.ragdoll, &perr)) {
+                    std::fprintf(stderr, "  ragdoll from %s: %s\n", pp.c_str(), perr.c_str());
+                    ++failures;
+                } else {
+                    std::printf("  ragdoll  %s: %zu bodies\n", pp.c_str(), in.ragdoll.size());
+                }
+                break;
+            }
         }
 
         std::vector<uint8_t> bytes;

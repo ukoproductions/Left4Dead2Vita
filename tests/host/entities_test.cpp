@@ -80,6 +80,110 @@ TEST(logic_auto_relay_delays_and_counter_case) {
     CHECK_EQ(s.stats().inputs_ignored, 0u);
 }
 
+// Task 25: info_particle_system ([SDK] CParticleSystem): start_active starts with the map,
+// Start starts once, Stop and DestroyImmediately end it; cpointN names give control points.
+TEST(info_particle_system_starts_stops_and_names_control_points) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"info_particle_system\"\n\"targetname\" \"fire\"\n\"effect_name\" \"inferno_grow\"\n"
+         "\"origin\" \"10 20 30\"\n\"angles\" \"0 90 0\"\n\"start_active\" \"0\"\n\"cpoint1\" \"pt1\"\n\"cpoint3\" \"pt3\"\n}\n";
+    t += "{\n\"classname\" \"info_particle_system\"\n\"targetname\" \"strobe\"\n\"effect_name\" \"emergency_light_strobe\"\n"
+         "\"origin\" \"0 0 0\"\n\"start_active\" \"1\"\n}\n";
+    t += "{\n\"classname\" \"info_particle_target\"\n\"targetname\" \"pt1\"\n\"origin\" \"100 0 0\"\n}\n";
+    t += "{\n\"classname\" \"info_particle_target\"\n\"targetname\" \"pt3\"\n\"origin\" \"300 0 0\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    tick(s, 0.1f);
+    auto& c = s.particle_commands();
+    CHECK_EQ(c.size(), 1u);  // the start_active strobe
+    if (c.size() == 1) {
+        CHECK(c[0].kind == ent::ParticleCommand::Start);
+        CHECK(c[0].effect == "emergency_light_strobe");
+        CHECK_EQ(c[0].cp_count, 1);
+    }
+    c.clear();
+    s.post("fire", "Start", "", 0);
+    s.post("fire", "Start", "", 0.05f);  // already active: nothing
+    tick(s, 0.1f);
+    CHECK_EQ(c.size(), 1u);
+    if (c.size() == 1) {
+        CHECK(c[0].effect == "inferno_grow");
+        CHECK_EQ(c[0].cp_count, 4);  // cpoint3 is the highest named
+        CHECK_NEAR(c[0].cp[0][2], 30.f, 1e-3f);
+        CHECK_NEAR(c[0].cp[1][0], 100.f, 1e-3f);
+        CHECK_NEAR(c[0].cp[2][0], 10.f, 1e-3f);  // the gap takes control point 0
+        CHECK_NEAR(c[0].cp[3][0], 300.f, 1e-3f);
+        CHECK_NEAR(c[0].angles[1], 90.f, 1e-3f);
+    }
+    c.clear();
+    s.post("fire", "Stop", "", 0);
+    s.post("strobe", "DestroyImmediately", "", 0);
+    s.post("strobe", "Stop", "", 0.05f);  // no longer active: nothing
+    tick(s, 0.1f);
+    CHECK_EQ(c.size(), 2u);
+    int stops = 0, destroys = 0;
+    for (const auto& k : c) {
+        stops += k.kind == ent::ParticleCommand::Stop;
+        destroys += k.kind == ent::ParticleCommand::Destroy;
+    }
+    CHECK_EQ(stops, 1);
+    CHECK_EQ(destroys, 1);
+    CHECK_EQ(s.stats().inputs_ignored, 0u);
+}
+
+// Task 26: ambient_generic ([SDK] CAmbientGeneric): a looped sound plays from the start unless
+// "start silent"; PlaySound / StopSound / Volume / FadeOut; SourceEntityName places it; the
+// worldspawn's musicpostfix is readable.
+TEST(ambient_generic_plays_stops_and_places_its_sound) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n\"musicpostfix\" \"Mall\"\n}\n";
+    t += "{\n\"classname\" \"ambient_generic\"\n\"targetname\" \"loop\"\n\"message\" \"c1m1.Fireloop02\"\n"
+         "\"origin\" \"1 2 3\"\n\"health\" \"10\"\n\"radius\" \"1250\"\n\"spawnflags\" \"0\"\n}\n";
+    t += "{\n\"classname\" \"ambient_generic\"\n\"targetname\" \"ding\"\n\"message\" \"ambient/tones/elev1.wav\"\n"
+         "\"origin\" \"0 0 0\"\n\"health\" \"5\"\n\"radius\" \"0\"\n\"pitch\" \"-90\"\n\"spawnflags\" \"49\"\n"
+         "\"SourceEntityName\" \"spk\"\n}\n";
+    t += "{\n\"classname\" \"info_target\"\n\"targetname\" \"spk\"\n\"origin\" \"500 0 0\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    CHECK(s.value(0, "musicpostfix") == "Mall");
+    tick(s, 0.1f);
+    auto& c = s.sound_commands();
+    CHECK_EQ(c.size(), 1u);  // the loop; "ding" starts silent
+    if (c.size() == 1) {
+        CHECK(c[0].kind == ent::SoundCommand::Play);
+        CHECK(c[0].name == "c1m1.Fireloop02");
+        CHECK(!c[0].everywhere);
+        CHECK_NEAR(c[0].volume, 1.f, 1e-3f);
+        CHECK_NEAR(c[0].soundlevel, 40.f + 20.f * std::log10(1250.f / 36.f), 1e-2f);
+    }
+    c.clear();
+    s.post("ding", "PlaySound", "", 0);
+    s.post("loop", "Volume", "5", 0);
+    tick(s, 0.1f);
+    CHECK_EQ(c.size(), 2u);
+    for (const auto& k : c) {
+        if (k.kind == ent::SoundCommand::Play) {
+            CHECK(k.everywhere);
+            CHECK_NEAR(k.pos[0], 500.f, 1e-3f);  // from the source entity
+            CHECK_NEAR(k.volume, 0.5f, 1e-3f);
+            CHECK_NEAR(k.pitch, 100.f, 1e-3f);  // out of range
+        } else {
+            CHECK(k.kind == ent::SoundCommand::Volume);
+            CHECK_NEAR(k.volume, 0.5f, 1e-3f);
+        }
+    }
+    c.clear();
+    s.post("loop", "FadeOut", "2", 0);
+    s.post("loop", "StopSound", "", 0.05f);  // already stopped: nothing
+    tick(s, 0.1f);
+    CHECK_EQ(c.size(), 1u);
+    if (c.size() == 1) {
+        CHECK(c[0].kind == ent::SoundCommand::Stop);
+        CHECK_NEAR(c[0].fade, 2.f, 1e-3f);
+    }
+    CHECK_EQ(s.stats().inputs_ignored, 0u);
+}
+
 TEST(templates_spawn_on_force_spawn_and_relay_refire_waits) {
     std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
     t += "{\n\"classname\" \"point_template\"\n\"targetname\" \"tpl\"\n\"Template01\" \"spawned_later\"\n\"spawnflags\" \"2\"\n}\n";
@@ -510,6 +614,39 @@ TEST(c1m1_window_glass_breaks_when_shot) {
     CHECK(with_health >= 60);  // 71 hotel window panes, among others
     CHECK(pick >= 0);
     if (pick < 0) return;
+    // Every pane: does a bullet reach it before the world? (from both sides, through the centre)
+    {
+        int reach = 0, blocked = 0;
+        for (uint32_t i = 0; i < v.header->prop_instances.count; ++i) {
+            const vmapfmt::PropInstance& q = v.prop_instances[i];
+            if (vmapfmt::prop_health(q.flags) != 1 || q.entity == vmapfmt::kNone) continue;
+            float cc[3], ee[3];
+            int th = 0;
+            for (int a = 0; a < 3; ++a) {
+                cc[a] = (q.bounds_min[a] + q.bounds_max[a]) * 0.5f;
+                ee[a] = q.bounds_max[a] - q.bounds_min[a];
+                if (ee[a] < ee[th]) th = a;
+            }
+            for (int side = -1; side <= 1; side += 2) {
+                float p0[3] = {cc[0], cc[1], cc[2]}, p1[3] = {cc[0], cc[1], cc[2]};
+                p0[th] += side * 60.f;
+                p1[th] -= side * 60.f;
+                coll::Trace tr;
+                const float z[3] = {0, 0, 0};
+                world.trace(p0, p1, z, z, vmapfmt::MASK_SHOT, &tr);
+                float bf = 2;
+                const int be = s.trace_breakable(p0, p1, &bf);
+                // The pane's own collision hull (an entity model) counts as the pane.
+                const int hull_ent = tr.fraction < 1.f && tr.model >= 0 ? s.model_entity(tr.model) : -1;
+                if ((be >= 0 && bf <= tr.fraction) || (hull_ent >= 0 && hull_ent == static_cast<int>(q.entity))) ++reach;
+                else {
+                    ++blocked;
+                    if (blocked <= 4) std::printf("  pane %u side %d: world %.3f (contents 0x%x model %d) vs pane %d at %.3f\n", i, side, tr.fraction, tr.contents, tr.model, be, bf);
+                }
+            }
+        }
+        std::printf("  bullets through pane centres: %d reach the glass first, %d stopped by the world\n", reach, blocked);
+    }
     const vmapfmt::PropInstance& pi = v.prop_instances[pick];
     float c[3], ext[3];
     int thin = 0;
@@ -531,4 +668,63 @@ TEST(c1m1_window_glass_breaks_when_shot) {
     CHECK(!s.alive(e));
     CHECK(!s.damage(e, 36.f));  // already broken
     CHECK(s.trace_breakable(a0, b0, &frac) != e);
+    // Two more glass panes: one walked into, one shoved.
+    int walk_pane = -1, shove_pane = -1;
+    for (uint32_t i = 0; i < v.header->prop_instances.count && shove_pane < 0; ++i) {
+        const vmapfmt::PropInstance& q = v.prop_instances[i];
+        if (static_cast<int>(i) == pick || !(q.flags & vmapfmt::PROP_DAMAGE_GLASS) || q.entity == vmapfmt::kNone) continue;
+        if (!s.alive(static_cast<int>(q.entity))) continue;
+        if (walk_pane < 0) walk_pane = static_cast<int>(i);
+        else if (v.prop_instances[walk_pane].entity != q.entity) shove_pane = static_cast<int>(i);
+    }
+    CHECK(walk_pane >= 0 && shove_pane >= 0);
+    if (walk_pane < 0 || shove_pane < 0) return;
+    auto centre = [&](int i, float* cc, int* th) {
+        const vmapfmt::PropInstance& q = v.prop_instances[i];
+        *th = 0;
+        float ee[3];
+        for (int a = 0; a < 3; ++a) {
+            cc[a] = (q.bounds_min[a] + q.bounds_max[a]) * 0.5f;
+            ee[a] = q.bounds_max[a] - q.bounds_min[a];
+            if (ee[a] < ee[*th]) *th = a;
+        }
+    };
+    {
+        // The player's hull (32 x 32 x 72) pressed against the pane, walking (220 u/s) into it.
+        float cc[3];
+        int th;
+        centre(walk_pane, cc, &th);
+        const int we = static_cast<int>(v.prop_instances[walk_pane].entity);
+        float mn[3], mx[3], vel[3] = {0, 0, 0};
+        for (int a = 0; a < 3; ++a) mn[a] = cc[a] - 16.f, mx[a] = cc[a] + 16.f;
+        mn[2] = cc[2] - 36.f, mx[2] = cc[2] + 36.f;
+        mn[th] = cc[th] - 33.f, mx[th] = cc[th] + 1.f;  // reaching 1 unit past the pane's middle
+        vel[th] = 5.f;  // creeping: 25 < the table's 64 minimum
+        CHECK(s.impact_glass(mn, mx, vel) == 0);
+        CHECK(s.alive(we));
+        vel[th] = -220.f;  // moving away: no impact
+        CHECK(s.impact_glass(mn, mx, vel) == 0);
+        vel[th] = 220.f;
+        const int n = s.impact_glass(mn, mx, vel);
+        std::printf("  walked into pane %d (entity %d): %d broke\n", walk_pane, we, n);
+        CHECK(n >= 1);
+        CHECK(!s.alive(we));
+    }
+    {
+        // A shove (z_gun_range 75) from 40 units in front of the pane, facing it.
+        float cc[3], eye[3], fwd[3] = {0, 0, 0};
+        int th;
+        centre(shove_pane, cc, &th);
+        const int se = static_cast<int>(v.prop_instances[shove_pane].entity);
+        memcpy(eye, cc, sizeof eye);
+        eye[th] -= 40.f;
+        fwd[th] = 1.f;
+        const float back[3] = {-fwd[0], -fwd[1], -fwd[2]};
+        CHECK(s.damage_breakables_near(eye, back, 75.f, 0.7071f, 10.f) == 0);  // facing away
+        CHECK(s.alive(se));
+        const int n = s.damage_breakables_near(eye, fwd, 75.f, 0.7071f, 10.f);
+        std::printf("  shoved pane %d (entity %d): %d broke\n", shove_pane, se, n);
+        CHECK(n >= 1);
+        CHECK(!s.alive(se));
+    }
 }

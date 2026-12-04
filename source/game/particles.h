@@ -1,0 +1,121 @@
+// Task 25: particle systems from the game's .pcf definitions (converted to .vpcf by pcfconv).
+// An effect is a system and its children, started at a control point (position and axes:
+// x forward, y left, z up, [SDK] the control point's matrix). Each frame the emitters add
+// particles, the initializers set them up, and the operators move, fade and kill them, with
+// the parameters from the files ([Data]) and the operators' meaning from the Source SDK's
+// particle library [SDK]. Noise-driven initializers draw uniform random values in the same
+// ranges instead of the engine's noise field [Ours].
+//
+// Platform-independent (host tests and the Vita); render/particle_renderer draws the result.
+#pragma once
+
+#include <stdint.h>
+
+#include <vector>
+
+#include "vpcf_format.h"
+
+namespace particles {
+
+struct ControlPoint {
+    float pos[3] = {0, 0, 0};
+    float axis[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // forward, left, up (world)
+};
+
+struct Particle {
+    uint32_t id;                // per instance: seeds the particle's own random values
+    float pos[3], vel[3];
+    float radius, radius0;
+    float rot, spin;            // radians
+    float color[3], color0[3];
+    float alpha, alpha0;
+    float life, age;            // seconds
+    float created;              // system time at creation
+    float trail;                // trail length (seconds of travel)
+    float fade;                 // Alpha Fade Out Random: this particle's fade time
+    float cull;                 // Cull Random: this particle's draw
+    float osc_rate, osc_freq;   // Oscillate Scalar
+    float fade_in;              // Alpha Fade In Random: this particle's fade-in time
+    int32_t seq;
+};
+
+struct Instance {
+    int def = -1;               // system index, -1: free
+    int effect = 0;             // effect id (shared by a system and its children)
+    float time = 0, delay = 0;  // seconds since start (after the delay)
+    float emit_acc = 0;
+    bool emitted = false;       // instantaneous emitters done
+    int drawn = 0;              // frames drawn with particles (System::drawn)
+    bool view_model = false;    // [SDK] the effect's root is a "view model effect": drawn with the weapon
+    bool stopped = false;       // emission stopped; the particles live out their lives
+    bool dormant = false;       // [SDK] neither simulated nor drawn (its entity is outside the PVS)
+    bool visible = true;        // in the view and within "maximum draw distance" (System::set_view)
+    float unseen = 0;           // seconds not visible ("time to sleep when not drawn")
+    float step_acc = 0;         // time held back by "minimum simulation time step"
+    float bmin[3] = {0, 0, 0}, bmax[3] = {0, 0, 0};  // particle bounds after the last step (radius included)
+    uint32_t seed = 0;          // random per instance: operators' time offset, time scale, strength
+    uint32_t next_id = 0;
+    int cp_count = 1;           // control points supplied (the highest is cp_count - 1)
+    ControlPoint cp[vpcf::kMaxControlPoints], cp_prev[vpcf::kMaxControlPoints];
+    std::vector<Particle> p;
+    bool done() const;
+};
+
+class System {
+public:
+    // Keeps pointers into `data`, which must outlive the system.
+    bool load(const void* data, size_t size, const char** err);
+    const vpcf::View& view() const { return v_; }
+    // Starts the named effect at `cp`; returns its id (> 0) or 0.
+    int start(const char* name, const ControlPoint& cp) { return start(name, &cp, 1); }
+    // With control points 0..count-1 ([SDK] an info_particle_system's origin and its cpointN
+    // targets; count is at most vpcf::kMaxControlPoints).
+    int start(const char* name, const ControlPoint* cps, int count);
+    // Moves an effect's control point 0 (particles locked to it follow).
+    void move(int effect, const ControlPoint& cp) { move(effect, 0, cp); }
+    void move(int effect, int index, const ControlPoint& cp);
+    // [SDK] "Stop": emission ends, the particles live out their lives.
+    void stop(int effect);
+    // [SDK] "DestroyImmediately": the effect and its particles are gone.
+    void kill(int effect);
+    // [SDK] a dormant client entity's effects are neither simulated nor drawn until it wakes.
+    void set_dormant(int effect, bool dormant);
+    // The view for this frame's culling ([SDK] the systems' level of detail): an instance whose
+    // bounds are outside the planes (a x + b y + c z + d < 0 outside) or farther from `eye`
+    // than its "maximum draw distance" is not drawn, and after "time to sleep when not drawn"
+    // unseen it is not simulated. Without a view everything counts as seen.
+    void set_view(const float eye[3], const float planes[6][4]);
+    void update(float dt);
+    // Call after drawing a frame: counts it for systems' "minimum rendered frames".
+    void drawn();
+    bool alive(int effect) const;
+    const std::vector<Instance>& instances() const { return inst_; }
+    int particle_count() const;
+
+private:
+    void add(int sys, int effect, float delay, const ControlPoint* cps, int count, bool view_model);
+    float strength(const vpcf::Op& o, const Instance& in) const;
+    void step(Instance& in, float h, bool lock);
+    void spawn(Instance& in, int n, float t0, float t1);
+    void init_particle(Instance& in, Particle& p);
+    float rnd();                // 0..1
+    float rnd(float a, float b) { return a + (b - a) * rnd(); }
+    vpcf::View v_;
+    std::vector<Instance> inst_;
+    uint32_t rng_ = 0x9e3779b9u;
+    bool have_view_ = false;
+    float eye_[3] = {0, 0, 0}, planes_[6][4] = {};
+    int next_effect_ = 1;
+};
+
+// The renderer op that draws system `s` (sprites or a trail), or nullptr.
+const vpcf::Op* draw_op(const vpcf::View& v, const vpcf::System& s);
+// render_screen_velocity_rotate's op for system `s`, or nullptr.
+const vpcf::Op* screen_rotate_op(const vpcf::View& v, const vpcf::System& s);
+
+// The sheet frame of particle `p` for material `m` drawn by renderer op `r` (nullptr: no
+// animation): out uv (u0 v0 u1 v1) and the next frame's uv2; returns how far toward the next
+// frame to blend (0 unless the material has $blendframes).
+float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4]);
+
+}  // namespace particles

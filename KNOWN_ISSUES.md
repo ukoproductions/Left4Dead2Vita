@@ -59,24 +59,102 @@
 - Vita3K ignores `SCE_O_TRUNC`, so a shorter new `log.txt` leaves the tail of the previous one.
   Hardware truncates correctly.
 
-### Weapons and combat (0.29.0)
-- **Fire is not implemented.** c1m1's fires are particle systems (`.pcf`); there is no particle
-  system yet.
-- **Bullets stop at the first infected.** `weapon_pistol.txt` gives PenetrationNumLayers 2 and
-  PenetrationPower 30; how the game applies them to bodies is not yet read from the binaries.
+### Particles (0.31.0, fire in 0.33.0)
+- **Converted: the pistol's muzzle flash, the infected's blood, and every effect c1m1's
+  info_particle_system entities name** (`pcfconv --map c1m1_hotel`). Other maps need their own
+  `--map`; effects the code starts itself (molotov, pipe bomb, the infected's fire) are not
+  hooked up yet.
+- **Operators not run** (skipped with a warning by pcfconv): Position on Model Random (c1m1's
+  `inferno_wall_low`, `_occlusion`, `_embers`, `awning_collapse`: their flames stay at the control
+  point instead of spreading over a model), Normal Align to CP, Position Along Path Random and
+  Set Control Point Positions (`inferno_wall_curved`, `inferno_door_explosion_screen`), Set
+  Control Point to Impact Point (debris, rain), Position Along Ring, Remap Speed to Scalar, emit
+  noise, Set child control points (plaster), Velocity Repulse from World, Position From Parent
+  Particles, Rotation Speed Random / Rotation Basic, render_rope, Cull when crossing plane,
+  Lifespan Minimum Velocity Decay.
+- **Operator meanings not checked against the binary** are from memory of the Source SDK's
+  particle library and marked so in `game/particles.cpp`: the Oscillate formulas, Alpha Fade In,
+  Velocity Random, Position Within Box (keeps earlier initializers' velocity), Remap Distance,
+  the `$addself` shader terms, how "minimum rendered frames" holds a system back. Checked in
+  client.dll [Bin]: operator strength, the continuous emitter, the sphere's control point choice,
+  `render_screen_velocity_rotate`, every new operator's attribute names and defaults.
+- **The engine's per-particle random table is replaced by a hash** (the same kind of fixed
+  random value per particle and per effect); noise initializers use uniform random values.
+- **`render_screen_velocity_rotate` ignores "rotate_rate(dps)"** (client.dll's renderer does not
+  read it either) and is applied before drawing, not one frame late as when the file lists it
+  after the sprite renderer.
+- **A gap in cpointN takes control point 0's position** [Ours]; control points past 15 are dropped.
+- **Map effects sleep outside the PVS by control point 0's cluster** (the entity's origin), so a
+  fire whose points reach into view while its origin is out of the PVS is not drawn.
+- `$dualsequence` draws only the first sequence; the smoke's "tint" and "Visibility" settings
+  are ignored; the cheap fallbacks (`..._cheap`) and cull radii are not used.
+- **Teammates' panels and carried items are not shown**: there are no teammates or items yet;
+  the item slots always show empty.
+- **The muzzle flash's sparks rarely show at 30 fps**: they live 0.05 s with a random head
+  start, as the file says.
+- The fire has not yet been seen on the Vita; its CPU cost there is not measured.
+
+### Sound (0.34.0)
+- **Not yet heard on the Vita.** Memory, the loader's speed from the card and the mixer's CPU
+  cost there are not measured.
+- **Missing sounds:**
+  - Footsteps: they need each surface's material (surfaceprop), which the `.vmap` does not keep.
+  - Jump footsteps: the survivor's jump gesture fires AE_FOOTSTEP events, which need the
+    surface material, as walking does.
+  - Survivor dialogue (Nick): the response-rules system (`scripts/talker/*.txt`, with scenes)
+    is not implemented.
+  - prop_door_rotating sounds: they come from the door model's own settings, which are not
+    converted yet.
+  - The soundscapes' "dsp" room reverb.
+  - `Zombie.AttackMiss`, `ClawScrape`, `IgniteScream`, `HeadlessCough`: there are no misses,
+    fire or headless infected to hook them to.
+  - env_fire and other entity classes that make sounds.
+- **Music:** only the mission start track and its loop play. LeavingSafety, StartAtmosphere,
+  the horde (Zombat) and the other dynamic music need the director and saferoom triggers,
+  which do not exist yet.
+- **Ours, not checked against the game:**
+  - Pan and gain: a simple left/right pan from the listener's right axis. There is no DSP, room
+    reverb, occlusion or Doppler.
+  - Attenuation and the ambient_generic radius-to-level formula are from memory of the Source
+    SDK.
+  - Which infected state plays which `Zombie.*` script, and how often vocals repeat.
+  - When all 32 voices are in use, the quietest is taken. The cache size (8 MB), the stream size
+    (over 512 KB) and the ring length (2 s).
+- A script's level and pitch override the ambient_generic's own (a bare wave uses the
+  entity's); [SDK] may let the entity's values win.
+- An ambient_generic `pitch` outside 1–255 plays at 100 (c1m1's `sound_elevator_arrived` has
+  −90).
+- Other maps need `sndconv --map NAME` for their ambient sounds and music.
+
+### Weapons and combat (0.30.0)
+- **Bullets do not go through walls.** The penetration rules found in server.dll (exit-trace
+  thickness against PenetrationPower x a material factor, at most 24 units) are not applied;
+  bullets go through infected and breakable props (PenetrationNumLayers) only.
 - **Only infected posed this frame can be shot** (those in view). Shots go forward from the eye,
   so this matters only for an infected right at the edge of the view.
-- **Infected hitboxes need the reconverted `.vchr` files** (0.29.0 adds the hitbox section).
-  Older files load but have no hitboxes, so shots pass through.
-- **Spread shape, the 45-degree shove cone, the red bar under 25 health, temporary health in
-  white, and the health number in white** are [Ours]; the game's client code was not read for
-  them.
+- **Infected hitboxes and ragdolls need the reconverted `.vchr` files** (0.29.0 hitboxes,
+  0.30.0 ragdoll). Older files load without them: shots pass through and the dead freeze at the
+  end of their clip.
+- **The ragdoll's motion is our own solver** [Ours]: the bodies, masses, damping, joint limits
+  and hull points are the game's (`anim_common.phy`), the game's physics engine is not copied.
+  Collision is the hull points against the world; ragdolls do not collide with each other (the
+  `.phy`'s collision pairs are converted but not used), with props drawn as models, or with
+  the player. Inertia is taken from the hull's bounds, not its volume.
+- **The death clip plays to its end before the ragdoll takes over.** The clips have
+  AE_OPTIONAL_END points where the game may hand over earlier; when it does was not found.
+  The hit-location tag for a hit (head front or back, chest, back, shoulders, legs) is chosen
+  by the tags' names [Ours]; the game's own mapping was not found.
+- **Corpses stay until 2000 units away or their slot is needed** ([Bin]
+  `z_ragdoll_discard_range`; the oldest goes first). The game keeps up to 45
+  (`sv_ragdoll_maxcount_generic`); here corpses share the 32 infected slots.
+- **The shove's cone (45 degrees), the red bar under 25 health, temporary health in white, the
+  health number in white, and where the pistol's box sits inside HudWeaponSelection** are
+  [Ours]; the game's client code was not read for them.
 - **The prop's `dmg.bullets` factor is not applied** (Glass.CSWindow2: 0.5). With health 1 it
   makes no difference for the windows.
-- **No gun sounds, muzzle flash, shell casings, impact decals or blood**, and broken glass
-  vanishes without shards.
-- **No ammunition reserve or ammo display**: the pistol has unlimited reloads (as in the game),
-  but the HUD shows only health.
+- **No gun sounds, shell casings, impact decals**, and broken glass vanishes without shards.
+- **Glass in maps other than c1m1 needs reconverting** (0.30.0 gives breakable props their own
+  collision hulls; older `.vmap` files keep them in the static world, where bullets stop).
 - The `usetitlesafe` inset of the HUD panels is taken as zero on the Vita [Ours].
 
 ## Converter

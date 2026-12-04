@@ -1,0 +1,193 @@
+// Task 25: particle systems. The game's .pcf particle system definitions (binary DMX), converted
+// by tools/l4d2conv pcfconv into one .vpcf file for the Vita: the systems, their children,
+// their operators (emitters, initializers, operators, renderers) with every parameter resolved
+// (the file's value, else the operator's default), and the SpriteCard materials with their
+// sprite sheets (the VTF "sheet" resource). Same conventions as vmap_format.h.
+//
+// No STL, no exceptions: this header must compile with arm-vita-eabi-g++ as well.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "vmap_format.h"  // Section, kNone
+
+namespace vpcf {
+
+using vmapfmt::Section;
+constexpr uint32_t kNone = vmapfmt::kNone;
+constexpr char kMagic[4] = {'V', 'P', 'C', 'F'};
+constexpr uint32_t kVersion = 3;
+constexpr int kMaxControlPoints = 16;  // [Ours] c1m1 uses up to 9; [SDK] allows 64
+constexpr int kMaxParams = 24;
+
+struct Header {
+    char magic[4];
+    uint32_t version;
+    uint32_t file_size;
+    uint32_t reserved;
+    Section strings;    // bytes
+    Section systems;    // System
+    Section children;   // Child
+    Section ops;        // Op
+    Section materials;  // Material
+    Section sequences;  // Sequence
+    Section frames;     // Frame
+};
+
+struct System {
+    uint32_t name;             // string
+    uint32_t material;         // into materials, kNone: draws nothing
+    uint32_t max_particles;
+    uint32_t op_first, op_count;
+    uint32_t child_first, child_count;
+    uint32_t flags;            // SystemFlags
+    float    radius, alpha;    // [SDK] defaults for particles: "radius" (5), "color" alpha
+    float    color[3];         // [SDK] "color" (255 255 255) / 255
+    float    max_dt;           // "maximum sim tick rate": longest simulation step (0: none)
+    uint32_t min_frames;       // "minimum rendered frames": drawn at least this often before ending
+    float    draw_dist;        // "maximum draw distance" (100000): not drawn farther than this
+    float    sleep_time;       // "time to sleep when not drawn" (8): not simulated after this long unseen
+    float    min_step;         // "minimum simulation time step" (0): simulated in steps at least this long
+};
+enum SystemFlags : uint32_t {
+    SYS_VIEW_MODEL = 1u << 0,  // "view model effect": drawn with the viewmodel
+    SYS_SORT = 1u << 1,        // "Sort particles" ([SDK] default on): drawn back to front
+};
+
+struct Child {
+    uint32_t system;           // into systems
+    float    delay;            // seconds after the parent starts
+};
+
+// Operator kinds and types; params per type are listed in pcf_ops (tools) and particles.cpp.
+enum Kind : uint16_t { KIND_EMITTER, KIND_INIT, KIND_OP, KIND_RENDER };
+enum OpType : uint16_t {
+    // emitters
+    EMIT_INSTANT, EMIT_CONTINUOUS,
+    // initializers
+    INIT_SPHERE, INIT_LIFETIME, INIT_COLOR, INIT_ALPHA, INIT_RADIUS, INIT_ROTATION, INIT_SEQUENCE,
+    INIT_TRAIL_LENGTH, INIT_VELOCITY_NOISE, INIT_PREAGE, INIT_OFFSET, INIT_WARP, INIT_NOISE_SCALAR,
+    INIT_REMAP_SCALAR, INIT_REMAP_VECTOR, INIT_VELOCITY_CP, INIT_LIFETIME_SEQUENCE, INIT_SEQUENCE2,
+    INIT_YAW_FLIP, INIT_VELOCITY_RANDOM, INIT_BOX, INIT_REMAP_DISTANCE,
+    // operators
+    OP_MOVE, OP_DECAY, OP_ALPHA_FADE_DECAY, OP_ALPHA_FADE_OUT, OP_COLOR_FADE, OP_RADIUS_SCALE,
+    OP_CULL_RANDOM, OP_LOCK_CP, OP_SPIN, OP_OSCILLATE, OP_FADE_IN, OP_OSCILLATE_VECTOR,
+    // renderers (RENDER_SCREEN_VEL_ROTATE only sets the roll of the sprites drawn)
+    RENDER_SPRITES, RENDER_TRAIL, RENDER_SCREEN_VEL_ROTATE,
+    OP_TYPE_COUNT
+};
+
+struct Op {
+    uint16_t kind;             // Kind
+    uint16_t type;             // OpType
+    float    p[kMaxParams];
+    // [Bin] client.dll: every operator's strength over the system's time. It runs only while
+    // the strength is above 0 (emitters scale their rate by it, oscillators their rate).
+    float    fade[5];          // "operator start fadein", "end fadein", "start fadeout", "end fadeout", "fade oscillate"
+    float    time_offset[2];   // "operator time offset min/max": used only with a seed
+    float    time_scale[2];    // "operator time scale min/max": used only with a seed
+    float    strength[2];      // "operator strength random scale min/max": used only with a seed
+    uint32_t seed[3];          // "operator time offset seed", "time scale seed", "strength scale seed"
+};
+
+enum Blend : uint32_t { BLEND_ALPHA, BLEND_ADDITIVE, BLEND_ADDSELF };
+struct Material {
+    uint32_t name;             // string: the .vmt
+    uint32_t texture;          // string: textures/<texture>.vtex
+    uint32_t blend;            // Blend
+    float    overbright;       // $overbrightfactor (1)
+    float    addself;          // $addself (0)
+    float    maxsize;          // $maxsize (20: no limit)
+    float    startfadesize, endfadesize;  // (10, 20: no fade)
+    uint32_t blendframes;      // $blendframes (1)
+    uint32_t seq_first, seq_count;  // sheet sequences (0: the whole texture)
+};
+struct Sequence {
+    uint32_t frame_first, frame_count;
+    uint32_t clamp;            // hold the last frame instead of looping
+    float    total;            // sum of frame durations
+};
+struct Frame {
+    float duration;
+    float uv[4];               // u0 v0 u1 v1
+};
+
+struct View {
+    const Header* header = nullptr;
+    const System* systems = nullptr;
+    const Child* children = nullptr;
+    const Op* ops = nullptr;
+    const Material* materials = nullptr;
+    const Sequence* sequences = nullptr;
+    const Frame* frames = nullptr;
+    const char* strings = nullptr;
+    uint32_t strings_size = 0;
+    const char* str(uint32_t o) const { return o < strings_size ? strings + o : ""; }
+    // System by name, or -1.
+    int find(const char* name) const {
+        for (uint32_t i = 0; header && i < header->systems.count; ++i)
+            if (strcmp(str(systems[i].name), name) == 0) return static_cast<int>(i);
+        return -1;
+    }
+};
+
+namespace detail {
+template <class T>
+inline bool sec(const uint8_t* base, size_t size, const Section& s, const T** out) {
+    if (s.count == 0) {
+        *out = nullptr;
+        return true;
+    }
+    if (s.offset > size || s.count > (size - s.offset) / sizeof(T)) return false;
+    *out = reinterpret_cast<const T*>(base + s.offset);
+    return true;
+}
+}  // namespace detail
+
+inline bool parse(const void* data, size_t size, View* v, const char** err) {
+    static const char* dummy;
+    if (!err) err = &dummy;
+    *v = View();
+    const uint8_t* b = static_cast<const uint8_t*>(data);
+    if (size < sizeof(Header)) return (*err = "vpcf: too small", false);
+    const Header* h = reinterpret_cast<const Header*>(b);
+    if (memcmp(h->magic, kMagic, 4) != 0) return (*err = "vpcf: bad magic", false);
+    if (h->version != kVersion) return (*err = "vpcf: unsupported version (reconvert with pcfconv)", false);
+    if (h->file_size != size) return (*err = "vpcf: size mismatch", false);
+    const char* sp = nullptr;
+    if (!detail::sec(b, size, h->strings, &sp) || !detail::sec(b, size, h->systems, &v->systems) ||
+        !detail::sec(b, size, h->children, &v->children) || !detail::sec(b, size, h->ops, &v->ops) ||
+        !detail::sec(b, size, h->materials, &v->materials) || !detail::sec(b, size, h->sequences, &v->sequences) ||
+        !detail::sec(b, size, h->frames, &v->frames))
+        return (*err = "vpcf: section out of range", false);
+    if (h->strings.count == 0 || sp[h->strings.count - 1] != 0) return (*err = "vpcf: strings not terminated", false);
+    v->header = h;
+    v->strings = sp;
+    v->strings_size = h->strings.count;
+    for (uint32_t i = 0; i < h->systems.count; ++i) {
+        const System& s = v->systems[i];
+        if (s.op_first > h->ops.count || s.op_count > h->ops.count - s.op_first || s.child_first > h->children.count ||
+            s.child_count > h->children.count - s.child_first || (s.material != kNone && s.material >= h->materials.count) ||
+            s.name >= v->strings_size || s.max_particles > 4096)
+            return (*err = "vpcf: bad system", false);
+    }
+    for (uint32_t i = 0; i < h->children.count; ++i)
+        if (v->children[i].system >= h->systems.count) return (*err = "vpcf: bad child", false);
+    for (uint32_t i = 0; i < h->ops.count; ++i)
+        if (v->ops[i].type >= OP_TYPE_COUNT || v->ops[i].kind > KIND_RENDER) return (*err = "vpcf: bad op", false);
+    for (uint32_t i = 0; i < h->materials.count; ++i) {
+        const Material& m = v->materials[i];
+        if (m.texture >= v->strings_size || m.seq_first > h->sequences.count || m.seq_count > h->sequences.count - m.seq_first)
+            return (*err = "vpcf: bad material", false);
+    }
+    for (uint32_t i = 0; i < h->sequences.count; ++i) {
+        const Sequence& q = v->sequences[i];
+        if (q.frame_first > h->frames.count || q.frame_count > h->frames.count - q.frame_first || q.frame_count == 0)
+            return (*err = "vpcf: bad sequence", false);
+    }
+    return true;
+}
+
+}  // namespace vpcf

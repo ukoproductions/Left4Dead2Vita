@@ -149,6 +149,9 @@ struct PropModel {
 enum PropFlags : uint32_t {
     PROP_TRANSLUCENT = 1u << 0,  // the model has a translucent draw (drawn back to front)
     PROP_START_DISABLED = 1u << 1,  // v10: an entity prop with StartDisabled 1 (hidden until Enable)
+    // Task 19: the prop's prop_data "damage_table" is "glass" [Data]: it takes impact damage from
+    // server.dll's glass table when something runs into it.
+    PROP_DAMAGE_GLASS = 1u << 2,
     // Task 19: bits 16..31 hold an entity prop's health from its model's prop_data [Data]
     // (scripts/propdata.txt, following "base"); 0 = not breakable by damage.
     PROP_HEALTH_SHIFT = 16,
@@ -246,6 +249,8 @@ enum ContentsFlags : uint32_t {
 };
 // What blocks a player (Source MASK_PLAYERSOLID without the runtime-only MONSTER bit).
 constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_PLAYERCLIP | CONTENTS_MOVEABLE;
+// What a ragdoll collides with (Source MASK_SOLID without the runtime-only MONSTER bit).
+constexpr uint32_t MASK_SOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_MOVEABLE;
 // What stops a bullet (Source MASK_SHOT without the runtime-only MONSTER / HITBOX bits;
 // 0x4000000 = CONTENTS_DEBRIS).
 constexpr uint32_t MASK_SHOT = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_MOVEABLE | 0x4000000u;

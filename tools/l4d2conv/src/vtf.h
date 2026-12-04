@@ -36,6 +36,7 @@ struct Texture {
     int32_t format = FMT_NONE;
     std::vector<uint8_t> bytes;     // whole file
     size_t hires_offset = 0;        // start of the high-res data in `bytes`
+    size_t sheet_offset = 0, sheet_size = 0;  // 7.3+ "sheet" resource (tag 0x10): sprite sheet data
 
     int mip_width(int level) const { int w = width >> level; return w < 1 ? 1 : w; }
     int mip_height(int level) const { int h = height >> level; return h < 1 ? 1 : h; }

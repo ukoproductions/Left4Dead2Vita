@@ -1,0 +1,480 @@
+#include "ragdoll.h"
+
+#include <math.h>
+#include <string.h>
+
+namespace ragdoll {
+
+namespace {
+
+inline float dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+inline void cross(const float a[3], const float b[3], float o[3]) {
+    const float x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0] - a[0] * b[2], z = a[0] * b[1] - a[1] * b[0];
+    o[0] = x, o[1] = y, o[2] = z;
+}
+
+void qmul(const float a[4], const float b[4], float o[4]) {
+    const float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    const float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    const float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    const float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    o[0] = x, o[1] = y, o[2] = z, o[3] = w;
+}
+inline void qconj(const float a[4], float o[4]) { o[0] = -a[0], o[1] = -a[1], o[2] = -a[2], o[3] = a[3]; }
+void qnorm(float q[4]) {
+    const float l = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    const float s = l > 1e-12f ? 1.f / l : 0.f;
+    for (int k = 0; k < 4; ++k) q[k] *= s;
+    if (s == 0.f) q[3] = 1.f;
+}
+// v rotated by q.
+void qrot(const float q[4], const float v[3], float o[3]) {
+    const float u[3] = {q[0], q[1], q[2]};
+    float t[3], c[3];
+    cross(u, v, t);
+    for (int k = 0; k < 3; ++k) t[k] *= 2.f;
+    cross(u, t, c);
+    for (int k = 0; k < 3; ++k) o[k] = v[k] + q[3] * t[k] + c[k];
+}
+void qrot_inv(const float q[4], const float v[3], float o[3]) {
+    float c[4];
+    qconj(q, c);
+    qrot(c, v, o);
+}
+// Rotation vector (axis * angle) of q, shortest way.
+void qlog(const float q[4], float o[3]) {
+    float s = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+    float w = q[3], sg = 1.f;
+    if (w < 0) w = -w, sg = -1.f;
+    if (s < 1e-9f) {
+        for (int k = 0; k < 3; ++k) o[k] = 2.f * q[k] * sg;
+        return;
+    }
+    const float a = 2.f * atan2f(s, w) / s * sg;
+    for (int k = 0; k < 3; ++k) o[k] = q[k] * a;
+}
+void qexp(const float r[3], float q[4]) {
+    const float a = sqrtf(dot(r, r));
+    if (a < 1e-9f) {
+        q[0] = r[0] * 0.5f, q[1] = r[1] * 0.5f, q[2] = r[2] * 0.5f, q[3] = 1.f;
+        qnorm(q);
+        return;
+    }
+    const float s = sinf(a * 0.5f) / a;
+    q[0] = r[0] * s, q[1] = r[1] * s, q[2] = r[2] * s, q[3] = cosf(a * 0.5f);
+}
+// 3x4 row-major rotation -> quaternion.
+void m2q(const float m[12], float q[4]) {
+    const float t = m[0] + m[5] + m[10];
+    if (t > 0) {
+        const float s = sqrtf(t + 1.f) * 2.f;
+        q[3] = 0.25f * s, q[0] = (m[9] - m[6]) / s, q[1] = (m[2] - m[8]) / s, q[2] = (m[4] - m[1]) / s;
+    } else if (m[0] > m[5] && m[0] > m[10]) {
+        const float s = sqrtf(1.f + m[0] - m[5] - m[10]) * 2.f;
+        q[3] = (m[9] - m[6]) / s, q[0] = 0.25f * s, q[1] = (m[1] + m[4]) / s, q[2] = (m[2] + m[8]) / s;
+    } else if (m[5] > m[10]) {
+        const float s = sqrtf(1.f + m[5] - m[0] - m[10]) * 2.f;
+        q[3] = (m[2] - m[8]) / s, q[0] = (m[1] + m[4]) / s, q[1] = 0.25f * s, q[2] = (m[6] + m[9]) / s;
+    } else {
+        const float s = sqrtf(1.f + m[10] - m[0] - m[5]) * 2.f;
+        q[3] = (m[4] - m[1]) / s, q[0] = (m[2] + m[8]) / s, q[1] = (m[6] + m[9]) / s, q[2] = 0.25f * s;
+    }
+    qnorm(q);
+}
+void q2m(const float q[4], const float t[3], float m[12]) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    m[0] = 1 - 2 * (y * y + z * z), m[1] = 2 * (x * y - w * z), m[2] = 2 * (x * z + w * y), m[3] = t[0];
+    m[4] = 2 * (x * y + w * z), m[5] = 1 - 2 * (x * x + z * z), m[6] = 2 * (y * z - w * x), m[7] = t[1];
+    m[8] = 2 * (x * z - w * y), m[9] = 2 * (y * z + w * x), m[10] = 1 - 2 * (x * x + y * y), m[11] = t[2];
+}
+void mul34(const float* a, const float* b, float* o) {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) o[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c];
+        o[r * 4 + 3] = a[r * 4] * b[3] + a[r * 4 + 1] * b[7] + a[r * 4 + 2] * b[11] + a[r * 4 + 3];
+    }
+}
+// Inverse of a rigid 3x4.
+void inv34(const float* a, float* o) {
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) o[r * 4 + c] = a[c * 4 + r];
+    for (int r = 0; r < 3; ++r) o[r * 4 + 3] = -(o[r * 4] * a[3] + o[r * 4 + 1] * a[7] + o[r * 4 + 2] * a[11]);
+}
+
+// Inverse inertia (world) times v.
+void inv_inertia(const Body& b, const float v[3], float o[3]) {
+    float l[3];
+    qrot_inv(b.q, v, l);
+    for (int k = 0; k < 3; ++k) l[k] *= b.inv_i[k];
+    qrot(b.q, l, o);
+}
+// Generalised inverse mass of a point at r (from the COM, world) along unit n.
+float gen_w(const Body& b, const float r[3], const float n[3]) {
+    float rn[3], t[3];
+    cross(r, n, rn);
+    inv_inertia(b, rn, t);
+    return b.inv_mass + dot(rn, t);
+}
+// q += s * 0.5 * [d, 0] * q
+void turn(float q[4], const float d[3], float s) {
+    const float dq[4] = {d[0] * s, d[1] * s, d[2] * s, 0.f};
+    float t[4];
+    qmul(dq, q, t);
+    for (int k = 0; k < 4; ++k) q[k] += 0.5f * t[k];
+    qnorm(q);
+}
+// A positional correction p (world) at r from the COM, sign +1 or -1.
+void push(Body& b, const float r[3], const float p[3], float sign) {
+    for (int k = 0; k < 3; ++k) b.x[k] += sign * p[k] * b.inv_mass;
+    float rp[3], d[3];
+    cross(r, p, rp);
+    inv_inertia(b, rp, d);
+    turn(b.q, d, sign);
+}
+// Brings point a (body A, r_a from its COM) and point b (body B) together.
+void join(Body& A, const float ra[3], const float pa[3], Body& B, const float rb[3], const float pb[3]) {
+    float d[3] = {pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]};
+    const float c = sqrtf(dot(d, d));
+    if (c < 1e-6f) return;
+    for (int k = 0; k < 3; ++k) d[k] /= c;
+    const float w = gen_w(A, ra, d) + gen_w(B, rb, d);
+    if (w <= 0) return;
+    const float l = c / w;
+    const float p[3] = {d[0] * l, d[1] * l, d[2] * l};
+    push(A, ra, p, -1.f);
+    push(B, rb, p, 1.f);
+}
+// Turns B by the world rotation vector th relative to A (shared by their inertia).
+void twist(Body& A, Body& B, const float th[3]) {
+    const float a = sqrtf(dot(th, th));
+    if (a < 1e-7f) return;
+    const float n[3] = {th[0] / a, th[1] / a, th[2] / a};
+    float ia[3], ib[3];
+    inv_inertia(A, n, ia);
+    inv_inertia(B, n, ib);
+    const float w = dot(n, ia) + dot(n, ib);
+    if (w <= 0) return;
+    const float l = a / w;
+    turn(A.q, ia, -l);
+    turn(B.q, ib, l);
+}
+
+// Where body b's bone origin is (world) and its offset from the COM.
+void bone_origin(const Body& b, float r[3], float p[3]) {
+    const float c[3] = {-b.com[0], -b.com[1], -b.com[2]};
+    qrot(b.q, c, r);
+    for (int k = 0; k < 3; ++k) p[k] = b.x[k] + r[k];
+}
+
+}  // namespace
+
+bool reference(const vchrfmt::VchrView& body, const float* bone_world, float (*out)[4]) {
+    const uint32_t n = body.header->ragdoll.count;
+    if (n == 0) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+        float qc[4];
+        m2q(bone_world + rb.bone * 12, qc);
+        if (rb.parent < 0) {
+            out[i][0] = out[i][1] = out[i][2] = 0, out[i][3] = 1;
+            continue;
+        }
+        float qp[4], ip[4];
+        m2q(bone_world + body.ragdoll[rb.parent].bone * 12, qp);
+        qconj(qp, ip);
+        qmul(ip, qc, out[i]);
+    }
+    return true;
+}
+
+bool start(Ragdoll* r, const vchrfmt::VchrView& body, const float* world, const float* world_next, float dt, const float (*ref)[4]) {
+    const uint32_t n = body.header->ragdoll.count, nb = body.header->bones.count;
+    if (n == 0 || n > static_cast<uint32_t>(kMaxBodies) || nb > anim::kMaxBones) return false;
+    r->count = static_cast<int>(n);
+    r->bones = static_cast<uint16_t>(nb);
+    r->asleep = false;
+    r->still = r->age = 0;
+    for (uint32_t b = 0; b < nb; ++b) r->body_of[b] = -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+        Body& B = r->b[i];
+        r->body_of[rb.bone] = static_cast<int8_t>(i);
+        // Centre of mass: the hull points' centroid; inertia: their bounds as a box, scaled by
+        // the .phy's "inertia" [Ours: the engine computes it from the convex hull].
+        float c[3] = {0, 0, 0};
+        for (uint32_t k = 0; k < rb.point_count; ++k)
+            for (int a = 0; a < 3; ++a) c[a] += rb.points[k][a];
+        for (int a = 0; a < 3; ++a) B.com[a] = rb.point_count ? c[a] / static_cast<float>(rb.point_count) : 0.f;
+        for (int a = 0; a < 3; ++a) B.lo[a] = 1e9f, B.hi[a] = -1e9f;
+        for (uint32_t k = 0; k < rb.point_count; ++k)
+            for (int a = 0; a < 3; ++a) {
+                const float v = rb.points[k][a] - B.com[a];
+                if (v < B.lo[a]) B.lo[a] = v;
+                if (v > B.hi[a]) B.hi[a] = v;
+            }
+        if (rb.point_count == 0)
+            for (int a = 0; a < 3; ++a) B.lo[a] = -1.f, B.hi[a] = 1.f;
+        const float d[3] = {B.hi[0] - B.lo[0], B.hi[1] - B.lo[1], B.hi[2] - B.lo[2]};
+        const float m = rb.mass, s = rb.inertia > 0 ? rb.inertia : 1.f;
+        const float I[3] = {m / 12.f * (d[1] * d[1] + d[2] * d[2]) * s, m / 12.f * (d[0] * d[0] + d[2] * d[2]) * s,
+                            m / 12.f * (d[0] * d[0] + d[1] * d[1]) * s};
+        B.inv_mass = 1.f / m;
+        for (int a = 0; a < 3; ++a) B.inv_i[a] = I[a] > 1e-6f ? 1.f / I[a] : 0.f;
+        // Pose and velocity.
+        const float* M = world + rb.bone * 12;
+        const float* Mn = world_next + rb.bone * 12;
+        m2q(M, B.q);
+        float qn[4];
+        m2q(Mn, qn);
+        if (B.q[0] * qn[0] + B.q[1] * qn[1] + B.q[2] * qn[2] + B.q[3] * qn[3] < 0)
+            for (int k = 0; k < 4; ++k) qn[k] = -qn[k];
+        float rc[3], rcn[3];
+        qrot(B.q, B.com, rc);
+        qrot(qn, B.com, rcn);
+        const float t[3] = {M[3], M[7], M[11]}, tn[3] = {Mn[3], Mn[7], Mn[11]};
+        for (int a = 0; a < 3; ++a) {
+            B.x[a] = t[a] + rc[a];
+            B.v[a] = dt > 0 ? (tn[a] + rcn[a] - B.x[a]) / dt : 0.f;
+        }
+        float iq[4], dq[4];
+        qconj(B.q, iq);
+        qmul(qn, iq, dq);
+        float rv[3];
+        qlog(dq, rv);
+        for (int a = 0; a < 3; ++a) B.w[a] = dt > 0 ? rv[a] / dt : 0.f;
+        memcpy(B.ref, ref[i], sizeof B.ref);
+        B.contact = 0;
+    }
+    // Joint anchors: each child's bone origin in its parent body's frame.
+    for (uint32_t i = 0; i < n; ++i) {
+        const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+        Body& B = r->b[i];
+        B.anchor[0] = B.anchor[1] = B.anchor[2] = 0;
+        if (rb.parent < 0) continue;
+        const Body& P = r->b[rb.parent];
+        const float* M = world + rb.bone * 12;
+        const float d[3] = {M[3] - P.x[0], M[7] - P.x[1], M[11] - P.x[2]};
+        qrot_inv(P.q, d, B.anchor);
+    }
+    // Bones without a body: those under a body follow their parent as they were; the others
+    // (above the root, e.g. the skeleton's root) move with the root body.
+    const int root_bone = body.ragdoll[0].bone;
+    float root_inv[12];
+    inv34(world + root_bone * 12, root_inv);
+    bool under[anim::kMaxBones] = {};
+    for (uint32_t b = 0; b < nb; ++b) {
+        const int p = body.bones[b].parent;
+        under[b] = p >= 0 && (r->body_of[p] >= 0 || under[p]);
+        if (r->body_of[b] >= 0) continue;
+        if (under[b]) {
+            float pi[12];
+            inv34(world + p * 12, pi);
+            mul34(pi, world + b * 12, r->rel + b * 12);
+            r->follow[b] = 1;
+        } else {
+            mul34(root_inv, world + b * 12, r->rel + b * 12);
+            r->follow[b] = 2;
+        }
+    }
+    return true;
+}
+
+void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World& world, const Params& p) {
+    if (r->asleep || r->count == 0 || dt <= 0) return;
+    if (dt > 0.1f) dt = 0.1f;
+    r->age += dt;
+    const int n = r->count;
+    // Contacts [Ours]: each body's hull bounds swept along its motion this frame (and 1 unit
+    // down, so a body at rest keeps its floor); where that touches the world, a ray from the
+    // body's centre of mass to each hull point (moved on by its velocity) gives the point its
+    // own plane.
+    for (int i = 0; i < n; ++i) {
+        Body& B = r->b[i];
+        const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+        float mid[3], hl[3], c[3];
+        for (int a = 0; a < 3; ++a) mid[a] = (B.lo[a] + B.hi[a]) * 0.5f, hl[a] = (B.hi[a] - B.lo[a]) * 0.5f;
+        qrot(B.q, mid, c);
+        float R[12];
+        const float z[3] = {0, 0, 0};
+        q2m(B.q, z, R);
+        float mn[3], mx[3];
+        for (int a = 0; a < 3; ++a) {
+            const float e = fabsf(R[a * 4]) * hl[0] + fabsf(R[a * 4 + 1]) * hl[1] + fabsf(R[a * 4 + 2]) * hl[2];
+            mn[a] = c[a] - e, mx[a] = c[a] + e;
+        }
+        const float end[3] = {B.x[0] + B.v[0] * dt, B.x[1] + B.v[1] * dt, B.x[2] + B.v[2] * dt - 1.f};
+        coll::Trace tr;
+        world.trace(B.x, end, mn, mx, p.mask, &tr);
+        B.contact = 0;
+        if (!tr.start_solid && tr.fraction >= 1.f) continue;
+        for (uint32_t k = 0; k < rb.point_count; ++k) {
+            const float lp[3] = {rb.points[k][0] - B.com[0], rb.points[k][1] - B.com[1], rb.points[k][2] - B.com[2]};
+            float rw[3], pv[3];
+            qrot(B.q, lp, rw);
+            cross(B.w, rw, pv);
+            const float pe[3] = {B.x[0] + rw[0] + (B.v[0] + pv[0]) * dt, B.x[1] + rw[1] + (B.v[1] + pv[1]) * dt,
+                                 B.x[2] + rw[2] + (B.v[2] + pv[2]) * dt - 1.f};
+            coll::Trace pt;
+            world.trace(B.x, pe, z, z, p.mask, &pt);
+            if (pt.start_solid || pt.fraction >= 1.f) continue;
+            B.contact |= 1u << k;
+            for (int a = 0; a < 3; ++a) B.cn[k][a] = pt.normal[a];
+            B.cd[k] = dot(pt.normal, pt.end);
+        }
+    }
+    // Where the bodies are at the start of the frame (for the net motion, to sleep).
+    float fx[kMaxBodies][3], fq[kMaxBodies][4];
+    for (int i = 0; i < n; ++i) {
+        memcpy(fx[i], r->b[i].x, sizeof fx[i]);
+        memcpy(fq[i], r->b[i].q, sizeof fq[i]);
+    }
+    const int ns = p.substeps > 0 ? p.substeps : 1;
+    const float h = dt / static_cast<float>(ns);
+    for (int s = 0; s < ns; ++s) {
+        for (int i = 0; i < n; ++i) {
+            Body& B = r->b[i];
+            memcpy(B.px, B.x, sizeof B.px);
+            memcpy(B.pq, B.q, sizeof B.pq);
+            B.v[2] -= p.gravity * h;
+            for (int a = 0; a < 3; ++a) B.x[a] += B.v[a] * h;
+            turn(B.q, B.w, h);
+        }
+        // Joints: positions, then angle limits (two passes).
+        for (int pass = 0; pass < 2; ++pass)
+        for (int i = 1; i < n; ++i) {
+            const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+            if (rb.parent < 0) continue;
+            Body& C = r->b[i];
+            Body& P = r->b[rb.parent];
+            float rp[3], pp[3], rc[3], pc[3];
+            qrot(P.q, C.anchor, rp);
+            for (int a = 0; a < 3; ++a) pp[a] = P.x[a] + rp[a];
+            bone_origin(C, rc, pc);
+            join(P, rp, pp, C, rc, pc);
+            // The child's turn from its reference, in its own axes, kept inside the limits.
+            float ip[4], rel[4], iref[4], e[4];
+            qconj(P.q, ip);
+            qmul(ip, C.q, rel);
+            qconj(C.ref, iref);
+            qmul(iref, rel, e);
+            float rv[3], cl[3];
+            qlog(e, rv);
+            bool out = false;
+            for (int a = 0; a < 3; ++a) {
+                const float lo = rb.limit_min[a] * 0.0174532925f, hi = rb.limit_max[a] * 0.0174532925f;
+                cl[a] = rv[a] < lo ? lo : rv[a] > hi ? hi : rv[a];
+                out |= cl[a] != rv[a];
+            }
+            if (!out) continue;
+            float ec[4], t1[4], target[4], ic[4], dq[4], th[3];
+            qexp(cl, ec);
+            qmul(P.q, C.ref, t1);
+            qmul(t1, ec, target);
+            qconj(C.q, ic);
+            qmul(target, ic, dq);
+            qlog(dq, th);
+            twist(P, C, th);
+        }
+        // The world.
+        for (int i = 0; i < n; ++i) {
+            Body& B = r->b[i];
+            if (!B.contact) continue;
+            const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+            for (uint32_t k = 0; k < rb.point_count; ++k) {
+                if (!(B.contact & (1u << k))) continue;
+                const float* cn = B.cn[k];
+                const float lp[3] = {rb.points[k][0] - B.com[0], rb.points[k][1] - B.com[1], rb.points[k][2] - B.com[2]};
+                float rw[3], pw[3];
+                qrot(B.q, lp, rw);
+                for (int a = 0; a < 3; ++a) pw[a] = B.x[a] + rw[a];
+                const float c = dot(cn, pw) - B.cd[k];
+                if (c >= 0) continue;
+                const float w = gen_w(B, rw, cn);
+                if (w <= 0) continue;
+                const float ln = -c / w;
+                const float pn[3] = {cn[0] * ln, cn[1] * ln, cn[2] * ln};
+                push(B, rw, pn, 1.f);
+                // Friction: undo the point's sliding this substep, up to friction * the push.
+                float rp[3], pp[3];
+                qrot(B.q, lp, rw);
+                qrot(B.pq, lp, rp);
+                for (int a = 0; a < 3; ++a) pw[a] = B.x[a] + rw[a], pp[a] = B.px[a] + rp[a];
+                float dp[3] = {pw[0] - pp[0], pw[1] - pp[1], pw[2] - pp[2]};
+                const float dn = dot(dp, cn);
+                for (int a = 0; a < 3; ++a) dp[a] -= cn[a] * dn;
+                const float L = sqrtf(dot(dp, dp));
+                if (L < 1e-6f) continue;
+                const float t[3] = {dp[0] / L, dp[1] / L, dp[2] / L};
+                const float wt = gen_w(B, rw, t);
+                if (wt <= 0) continue;
+                float lt = L / wt;
+                if (lt > p.friction * ln) lt = p.friction * ln;
+                const float pt[3] = {t[0] * lt, t[1] * lt, t[2] * lt};
+                push(B, rw, pt, -1.f);
+            }
+        }
+        // Velocities from the moves, with the .phy's damping.
+        for (int i = 0; i < n; ++i) {
+            Body& B = r->b[i];
+            const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+            for (int a = 0; a < 3; ++a) B.v[a] = (B.x[a] - B.px[a]) / h;
+            float ip[4], dq[4];
+            qconj(B.pq, ip);
+            qmul(B.q, ip, dq);
+            const float sg = dq[3] < 0 ? -1.f : 1.f;
+            for (int a = 0; a < 3; ++a) B.w[a] = 2.f * dq[a] * sg / h;
+            const float lv = 1.f / (1.f + rb.damping * h), av = 1.f / (1.f + rb.rotdamping * h);
+            for (int a = 0; a < 3; ++a) B.v[a] *= lv, B.w[a] *= av;
+        }
+    }
+    // Sleep on the net motion over the frame (the solver's corrections jitter the per-substep
+    // velocities of a body lying still).
+    float vmax = 0, wmax = 0;
+    for (int i = 0; i < n; ++i) {
+        float d[3], iq[4], dq[4], rv[3];
+        for (int a = 0; a < 3; ++a) d[a] = (r->b[i].x[a] - fx[i][a]) / dt;
+        qconj(fq[i], iq);
+        qmul(r->b[i].q, iq, dq);
+        qlog(dq, rv);
+        const float v = dot(d, d), w = dot(rv, rv) / (dt * dt);
+        if (v > vmax) vmax = v;
+        if (w > wmax) wmax = w;
+    }
+    if (vmax < p.sleep_speed * p.sleep_speed && wmax < p.sleep_spin * p.sleep_spin) r->still += dt;
+    else r->still = 0;
+    if (r->still >= p.sleep_time || r->age >= p.max_time) r->asleep = true;
+}
+
+void bones(const Ragdoll& r, const vchrfmt::VchrView& body, float* world) {
+    const uint32_t nb = r.bones;
+    const int root_bone = r.count ? body.ragdoll[0].bone : 0;
+    float root[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    if (r.count) {
+        float rc[3], o[3];
+        bone_origin(r.b[0], rc, o);
+        q2m(r.b[0].q, o, root);
+    }
+    (void)root_bone;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const int i = r.body_of[b];
+        if (i >= 0) {
+            float rc[3], o[3];
+            bone_origin(r.b[i], rc, o);
+            q2m(r.b[i].q, o, world + b * 12);
+        } else if (r.follow[b] == 1) {
+            mul34(world + body.bones[b].parent * 12, r.rel + b * 12, world + b * 12);
+        } else {
+            mul34(root, r.rel + b * 12, world + b * 12);
+        }
+    }
+}
+
+void root_origin(const Ragdoll& r, float out[3]) {
+    if (!r.count) {
+        out[0] = out[1] = out[2] = 0;
+        return;
+    }
+    float rc[3];
+    bone_origin(r.b[0], rc, out);
+}
+
+}  // namespace ragdoll

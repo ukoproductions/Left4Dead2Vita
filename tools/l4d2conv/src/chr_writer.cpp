@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 
+#include "kv.h"
 #include "vchr_format.h"
 #include "vchr_reader.h"
 #include "vmap_format.h"
@@ -188,6 +189,7 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
     h.attachments = o.put(atts);
     h.anim_libs = o.put(libs);
     h.hitboxes = o.put(hbs);
+    h.ragdoll = o.put(in.ragdoll);
     h.strings = o.put(str.data);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());
@@ -461,6 +463,117 @@ bool build_vtex_dxt1(const std::vector<infmat::Image>& mips, std::vector<uint8_t
     out.resize(sizeof hd);
     std::memcpy(out.data(), &hd, sizeof hd);
     out.insert(out.end(), data.begin(), data.end());
+    return true;
+}
+
+}  // namespace chrw
+
+namespace chrw {
+
+bool build_ragdoll(const PhyInput& phy, const mdl::Model& model, std::vector<vchrfmt::VchrRagdollBody>& out, std::string* err) {
+    out.clear();
+    auto fail = [&](const std::string& why) {
+        if (err) *err = why;
+        out.clear();
+        return false;
+    };
+    kv::Document doc;
+    try {
+        doc = kv::parse(phy.text);
+    } catch (const std::exception& e) {
+        return fail(std::string("phy text: ") + e.what());
+    }
+    auto bone_of = [&](std::string_view name) {
+        for (size_t b = 0; b < model.bones.size(); ++b)
+            if (kv::iequals(model.bones[b].name, name)) return static_cast<int>(b);
+        return -1;
+    };
+    auto num = [](std::string_view v, float def) {
+        if (v.empty()) return def;
+        return std::strtof(std::string(v).c_str(), nullptr);
+    };
+    std::vector<std::string> names;
+    for (const kv::Node& n : doc.root.children) {
+        if (!n.is_block || !kv::iequals(n.key, "solid")) continue;
+        const int index = static_cast<int>(num(n.get("index"), -1));
+        if (index != static_cast<int>(out.size())) return fail("phy: solids out of order");
+        vchrfmt::VchrRagdollBody b{};
+        const std::string_view name = n.get("name");
+        b.bone = bone_of(name);
+        if (b.bone < 0) return fail("phy: no bone " + std::string(name));
+        b.parent = -1;
+        const std::string_view parent = n.get("parent");
+        if (!parent.empty()) {
+            for (size_t k = 0; k < names.size(); ++k)
+                if (kv::iequals(names[k], parent)) b.parent = static_cast<int32_t>(k);
+            if (b.parent < 0) return fail("phy: parent " + std::string(parent) + " not before " + std::string(name));
+        }
+        b.mass = num(n.get("mass"), 1.f);
+        b.damping = num(n.get("damping"), 0.f);
+        b.rotdamping = num(n.get("rotdamping"), 0.f);
+        b.inertia = num(n.get("inertia"), 1.f);
+        if (static_cast<size_t>(index) >= phy.solid_points.size()) return fail("phy: solid without a hull");
+        // Up to kRagdollMaxPoints hull points: the farthest-first subset (all of them for the
+        // game's ragdolls, whose hulls have 8 or 9).
+        const auto& pts = phy.solid_points[static_cast<size_t>(index)];
+        std::vector<bool> used(pts.size(), false);
+        for (uint32_t k = 0; k < vchrfmt::kRagdollMaxPoints && k < pts.size(); ++k) {
+            size_t best = 0;
+            double best_d = -1;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (used[i]) continue;
+                double d = 1e30;
+                for (uint32_t j = 0; j < k; ++j) {
+                    double e = 0;
+                    for (int a = 0; a < 3; ++a) e += (pts[i][a] - b.points[j][a]) * (pts[i][a] - b.points[j][a]);
+                    d = std::min(d, e);
+                }
+                if (k == 0) d = pts[i][0] * pts[i][0] + pts[i][1] * pts[i][1] + pts[i][2] * pts[i][2];
+                if (d > best_d) best_d = d, best = i;
+            }
+            used[best] = true;
+            for (int a = 0; a < 3; ++a) b.points[k][a] = static_cast<float>(pts[best][a]);
+            b.point_count = k + 1;
+        }
+        names.emplace_back(name);
+        out.push_back(b);
+    }
+    if (out.empty()) return fail("phy: no solids");
+    if (out.size() > 32) return fail("phy: more than 32 solids");
+    for (const kv::Node& n : doc.root.children) {
+        if (!n.is_block || !kv::iequals(n.key, "ragdollconstraint")) continue;
+        const int p = static_cast<int>(num(n.get("parent"), -1)), c = static_cast<int>(num(n.get("child"), -1));
+        if (c < 0 || static_cast<size_t>(c) >= out.size() || out[static_cast<size_t>(c)].parent != p) return fail("phy: constraint does not match the solids' parents");
+        vchrfmt::VchrRagdollBody& b = out[static_cast<size_t>(c)];
+        const char* ax[3] = {"x", "y", "z"};
+        for (int a = 0; a < 3; ++a) {
+            b.limit_min[a] = num(n.get(std::string(ax[a]) + "min"), 0.f);
+            b.limit_max[a] = num(n.get(std::string(ax[a]) + "max"), 0.f);
+            b.friction[a] = num(n.get(std::string(ax[a]) + "friction"), 0.f);
+        }
+    }
+    // [SDK] collisionrules: "selfcollisions" "0" turns self-collision off; otherwise the listed
+    // pairs collide, or every pair but parent and child when none are listed.
+    const kv::Node* rules = doc.root.find("collisionrules");
+    bool pairs = false, self = true;
+    if (rules) {
+        if (num(rules->get("selfcollisions"), 1.f) == 0.f) self = false;
+        for (const kv::Node& r : rules->children) {
+            if (!kv::iequals(r.key, "collisionpair")) continue;
+            const std::string v(r.value);
+            int a = -1, c = -1;
+            if (std::sscanf(v.c_str(), "%d,%d", &a, &c) != 2 || a < 0 || c < 0 || static_cast<size_t>(a) >= out.size() ||
+                static_cast<size_t>(c) >= out.size())
+                return fail("phy: bad collisionpair " + v);
+            out[static_cast<size_t>(a)].collide |= 1u << c;
+            out[static_cast<size_t>(c)].collide |= 1u << a;
+            pairs = true;
+        }
+    }
+    if (!pairs && self)
+        for (size_t a = 0; a < out.size(); ++a)
+            for (size_t c = 0; c < out.size(); ++c)
+                if (a != c && out[a].parent != static_cast<int32_t>(c) && out[c].parent != static_cast<int32_t>(a)) out[a].collide |= 1u << c;
     return true;
 }
 

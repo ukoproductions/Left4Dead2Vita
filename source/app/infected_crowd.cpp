@@ -170,6 +170,7 @@ bool InfectedCrowd::init(const char* data_dir, render::TexFilter filter) {
     for (int i = 0; i < n && model_count_ < kMaxModels; ++i) {
         render::CharacterModel& m = models_[model_count_];
         if (!m.load(data_dir, names[i], filter)) continue;
+        female_[model_count_] = strstr(names[i], "female") != nullptr;
         const vchrfmt::VanmView* libs[anim::kMaxRigLibs];
         int nl = 0;
         for (uint32_t k = 0; k < m.view.header->anim_libs.count && nl < anim::kMaxRigLibs; ++k) {
@@ -180,6 +181,23 @@ bool InfectedCrowd::init(const char* data_dir, render::TexFilter filter) {
             LOGI("infected %s: no usable animation library or too many bones; skipped", names[i]);
             m.unload();
             continue;
+        }
+        // Task 19b: the ragdoll's joint reference, [SDK] the model's "ragdoll" sequence pose
+        // (the bind pose when it has none).
+        {
+            const int mi = model_count_;
+            anim::Animator ra;
+            ra.reset(&rigs_[mi]);
+            const anim::SeqRef rs = anim::find_sequence(rigs_[mi], "ragdoll");
+            if (rs.valid()) ra.play(rs);
+            if (rs.valid()) ra.pose(&pose_[0], &scratch_[0]);
+            else anim::bind_pose(m.view, &pose_[0]);
+            static float tmp[render::kMaxSkinBones * 12];
+            const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+            anim::skin_matrices(m.view, pose_[0], id, tmp, &scratch_[0]);
+            rag_ok_[mi] = ragdoll::reference(m.view, scratch_[0].world, rag_ref_[mi]);
+            LOGI("infected model %d: ragdoll %u bodies%s", mi, m.view.header->ragdoll.count,
+                 rag_ok_[mi] ? (rs.valid() ? " (reference: ragdoll pose)" : " (reference: bind pose)") : " (none: reconvert with chrconv)");
         }
         LOGI("infected model %d: %s, %u bones, %d libraries, idle %d walk %d alert %d sit %d lie %d", model_count_, names[i],
              m.view.header->bones.count, rigs_[model_count_].lib_count,
@@ -206,9 +224,21 @@ int InfectedCrowd::lib_index(const char* name) {
     return l.ok ? lib_count_ - 1 : -1;
 }
 
+bool InfectedCrowd::retire_corpse() {
+    int oldest = -1;
+    for (int i = 0; i < agent_count_; ++i)
+        if (!infected::alive(&agents_[i]) && (oldest < 0 || died_at_[i] < died_at_[oldest])) oldest = i;
+    if (oldest < 0) return false;
+    remove(oldest);
+    return true;
+}
+
 int InfectedCrowd::spawn_group(const coll::World& world, const float feet[3], float yaw_deg, int n) {
     int made = 0;
-    for (int k = 0; k < n && agent_count_ < kMaxAgents && model_count_ > 0; ++k) {
+    for (int k = 0; k < n && model_count_ > 0; ++k) {
+        // [Bin] the ragdoll manager retires the oldest ragdoll when over its count; here the
+        // count is our agent slots.
+        if (agent_count_ == kMaxAgents && !retire_corpse()) break;
         float spot[3];
         bool ok = false;
         for (int tries = 0; tries < 8 && !ok; ++tries) {
@@ -221,6 +251,7 @@ int InfectedCrowd::spawn_group(const coll::World& world, const float feet[3], fl
         next_model_ = (next_model_ + 1) % model_count_;
         infected::Agent& a = agents_[agent_count_];
         a = infected::Agent();
+        rag_on_[agent_count_] = false;
         const float face = static_cast<float>(anim::next_random(&seed_) % 360);  // facing anywhere: some see the player, some not
         if (!infected::spawn(&a, &rigs_[mi], spot, face, anim::next_random(&seed_), tuning_)) continue;
         a.model = mi;
@@ -239,6 +270,9 @@ void InfectedCrowd::remove(int i) {
         agents_[i] = agents_[agent_count_];
         memcpy(skin_[i], skin_[agent_count_], sizeof skin_[i]);
         visible_[i] = visible_[agent_count_];
+        rag_on_[i] = rag_on_[agent_count_];
+        died_at_[i] = died_at_[agent_count_];
+        if (rag_on_[i]) rag_[i] = rag_[agent_count_];
     }
 }
 
@@ -265,10 +299,38 @@ void InfectedCrowd::pose_job(void* self, int index, int worker) {
     InfectedCrowd* c = static_cast<InfectedCrowd*>(self);
     const int i = c->posing_[index];
     const infected::Agent& a = c->agents_[i];
+    const vchrfmt::VchrView& body = c->models_[a.model].view;
+    if (c->rag_on_[i]) {
+        // The ragdoll's bones, then the skinning matrices.
+        float* world = c->scratch_[worker].world;
+        ragdoll::bones(c->rag_[i], body, world);
+        for (uint32_t b = 0; b < body.header->bones.count; ++b) anim::mul34(world + b * 12, body.bones[b].pose_to_bone, c->skin_[i] + b * 12);
+        return;
+    }
     float m[12];
     a.model_matrix(m);
     a.anim.pose(&c->pose_[worker], &c->scratch_[worker]);
-    anim::skin_matrices(c->models_[a.model].view, c->pose_[worker], m, c->skin_[i], &c->scratch_[worker]);
+    anim::skin_matrices(body, c->pose_[worker], m, c->skin_[i], &c->scratch_[worker]);
+}
+
+void InfectedCrowd::start_ragdoll(int i, const anim::Animator& before, float dt) {
+    infected::Agent& a = agents_[i];
+    const vchrfmt::VchrView& body = models_[a.model].view;
+    if (!rag_ok_[a.model]) return;
+    // The bones as the clip left them and a frame before: the ragdoll starts with that motion.
+    static float now[anim::kMaxBones * 12], prev[anim::kMaxBones * 12], tmp[render::kMaxSkinBones * 12];
+    float m[12];
+    a.model_matrix(m);
+    before.pose(&pose_[0], &scratch_[0]);
+    anim::skin_matrices(body, pose_[0], m, tmp, &scratch_[0]);
+    memcpy(prev, scratch_[0].world, body.header->bones.count * 12 * sizeof(float));
+    a.anim.pose(&pose_[0], &scratch_[0]);
+    anim::skin_matrices(body, pose_[0], m, tmp, &scratch_[0]);
+    memcpy(now, scratch_[0].world, body.header->bones.count * 12 * sizeof(float));
+    // The velocity over the last frame, given as now -> now + dt.
+    static float next[anim::kMaxBones * 12];
+    for (uint32_t b = 0; b < body.header->bones.count * 12; ++b) next[b] = now[b] + (now[b] - prev[b]);
+    rag_on_[i] = ragdoll::start(&rag_[i], body, now, next, dt, rag_ref_[a.model]);
 }
 
 void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3],
@@ -294,17 +356,44 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     have_last_player_ = true;
     ctx.player_vel = player_vel_;
     CrowdStats s;
+    rag_awake_ = rag_count_ = 0;
+    rag_params_.mask = vmapfmt::MASK_SOLID;
     const uint64_t t0 = plat::now_us();
     for (int i = 0; i < agent_count_;) {
         infected::Agent& a = agents_[i];
         const float dx = a.pos[0] - player_feet[0], dy = a.pos[1] - player_feet[1];
-        if (dx * dx + dy * dy > 3000.f * 3000.f ||                  // far behind: despawn
-            (!a.on_ground && a.fall_from - a.pos[2] > 2048.f) ||     // fell out of the world
-            infected::expired(&a, tuning_)) {                        // corpse lain long enough [Ours]
+        const bool dead = !infected::alive(&a);
+        const float discard = tuning_.corpse_discard_range;
+        if (dx * dx + dy * dy > 3000.f * 3000.f ||                       // far behind: despawn
+            (!a.on_ground && a.fall_from - a.pos[2] > 2048.f) ||          // fell out of the world
+            (dead && dx * dx + dy * dy > discard * discard) ||            // [Bin] z_ragdoll_discard_range
+            (rag_on_[i] && rag_[i].b[0].x[2] < a.pos[2] - 4096.f)) {      // ragdoll fell out of the world
             remove(i);
             continue;
         }
+        if (rag_on_[i]) {
+            a.dead_for += dt;
+            if (!rag_[i].asleep) {
+                const uint64_t tr = plat::now_us();
+                ragdoll::step(&rag_[i], models_[a.model].view, dt, world, rag_params_);
+                s.ragdoll_ms += (plat::now_us() - tr) / 1000.f;
+                ++rag_awake_;
+            }
+            ++rag_count_;
+            ++s.by_state[static_cast<int>(a.state)];
+            ++i;
+            continue;
+        }
+        const bool clip_done = dead && (!a.death_clip || a.anim.finished());
+        anim::Animator before;
+        if (dead && !clip_done) before = a.anim;
         infected::update(&a, dt, ctx, tuning_);
+        if (dead) {
+            // Task 19b: when the death clip ends the ragdoll takes over ([Data] the clips end
+            // mid-fall: the game hands them to the ragdoll).
+            if (!died_at_[i]) died_at_[i] = ++deaths_;
+            if (!a.death_clip || a.anim.finished()) start_ragdoll(i, clip_done ? a.anim : before, dt);
+        }
         ++s.by_state[static_cast<int>(a.state)];
         s.events += a.events;
         s.footsteps += a.footsteps;
@@ -317,7 +406,8 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         const infected::Agent& a = agents_[i];
         // [Ours] sphere: centre at mid height, radius covering a standing, climbing or
         // reaching infected (72 units tall, arms out).
-        const float centre[3] = {a.pos[0], a.pos[1], a.pos[2] + 36.f};
+        float centre[3] = {a.pos[0], a.pos[1], a.pos[2] + 36.f};
+        if (rag_on_[i]) ragdoll::root_origin(rag_[i], centre);
         visible_[i] = !vp || in_view(*vp, centre, 60.f);
         if (visible_[i]) posing_[n++] = i;
     }
@@ -325,6 +415,8 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     s.posed = n;
     s.pose_threads = jobs_.active();
     s.agents = agent_count_;
+    s.ragdolls = rag_count_;
+    s.ragdolls_awake = rag_awake_;
     s.behaviour_ms = (t1 - t0) / 1000.f;
     s.pose_ms = (plat::now_us() - t1) / 1000.f;
     stats_ = s;
@@ -372,7 +464,7 @@ bool InfectedCrowd::push_out(float feet[3], float r, float height) const {
     return moved;
 }
 
-int InfectedCrowd::trace(const float a[3], const float b[3], float* frac, int* group) const {
+int InfectedCrowd::trace(const float a[3], const float b[3], float* frac, int* group, const int* skip, int nskip) const {
     const float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
     const float len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
     if (len2 <= 0) return -1;
@@ -381,6 +473,9 @@ int InfectedCrowd::trace(const float a[3], const float b[3], float* frac, int* g
     for (int i = 0; i < agent_count_; ++i) {
         const infected::Agent& ag = agents_[i];
         if (!visible_[i] || !infected::alive(&ag)) continue;
+        bool skipped = false;
+        for (int k = 0; k < nskip; ++k) skipped = skipped || skip[k] == i;
+        if (skipped) continue;
         // Broad phase: the same 60-unit sphere the posing uses.
         const float c[3] = {ag.pos[0] - a[0], ag.pos[1] - a[1], ag.pos[2] + 36.f - a[2]};
         float t = (c[0] * d[0] + c[1] * d[1] + c[2] * d[2]) / len2;
@@ -399,10 +494,14 @@ int InfectedCrowd::trace(const float a[3], const float b[3], float* frac, int* g
     return best;
 }
 
-bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[3]) {
+bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[3], int group) {
     if (i < 0 || i >= agent_count_) return false;
-    const bool died = infected::damage(&agents_[i], amount, headshot, from, tuning_);
-    if (died) ++kills_;
+    const bool died = infected::damage(&agents_[i], amount, headshot, from, tuning_, group);
+    if (died) {
+        ++kills_;
+        died_at_[i] = ++deaths_;
+        rag_on_[i] = false;
+    }
     return died;
 }
 

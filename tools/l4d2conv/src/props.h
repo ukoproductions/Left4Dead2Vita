@@ -82,6 +82,7 @@ struct Instance {
     int entity = -1;               // task 24: entity index in the lump (-1 = static prop)
     bool start_disabled = false;   // task 24: StartDisabled 1 (kept so Enable can show it)
     int health = 0;                // task 19: prop_data health (entity props), 0 = unbreakable
+    bool damage_glass = false;     // prop_data "damage_table" "glass"
 };
 struct Instances {
     std::vector<InstModel> models;

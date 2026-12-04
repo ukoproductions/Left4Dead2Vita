@@ -39,6 +39,11 @@
 #include "viewmodel.h"
 #include "health_panel.h"
 #include "../game/weapon.h"
+#include "../game/particles.h"
+#include "../game/sound.h"
+#include "../game/soundscape.h"
+#include "../platform/audio.h"
+#include "../render/particle_renderer.h"
 #include "../render/fog_math.h"
 #include "../platform/file.h"
 #include "../platform/input.h"
@@ -68,7 +73,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.29.0 (task 18: pistol and shove, infected die, glass breaks)";
+constexpr const char* kVersion = "0.34.3 (Left 4 Dead 2 Vita: icon, LiveArea, loading screen)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -248,7 +253,7 @@ int main() {
     char log_path[128];
     snprintf(log_path, sizeof log_path, "%s/log.txt", kDataDir);
     plat::log_init(log_path);
-    LOGI("L4D2 Vita viewer %s starting", kVersion);
+    LOGI("Left 4 Dead 2 Vita %s starting", kVersion);
 
     // vglInit*() returns GL_TRUE only when the resolution fell back (it does not report
     // success). Plain vglInit() would also enable 4x MSAA; start without MSAA.
@@ -261,6 +266,38 @@ int main() {
     LOGI("vitaGL ready in %.0f ms: free VRAM %u KB, RAM %u KB", (plat::now_us() - t_init) / 1000.0,
          static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
     plat::input_init();
+    // The loading screen (app0:loading.rgb565, 960x544 RGB565, from the user's art) while the
+    // game loads and between maps. Its texture is freed again after each load (VRAM is tight).
+    static GLuint loading_tex = 0;
+    auto show_loading = [&]() {
+        if (!loading_tex) {
+            plat::FileData lf;
+            if (plat::read_file("app0:loading.rgb565", &lf) && lf.size == static_cast<size_t>(kScreenW) * kScreenH * 2) {
+                glGenTextures(1, &loading_tex);
+                glBindTexture(GL_TEXTURE_2D, loading_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, kScreenW, kScreenH, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, lf.data);
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
+            lf.release();
+        }
+        if (!loading_tex) return;
+        for (int k = 0; k < 2; ++k) {  // both buffers, so the image stays up during the load
+            glViewport(0, 0, kScreenW, kScreenH);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            render::hud_begin(kScreenW, kScreenH);
+            render::hud_image(loading_tex, 0, 0, static_cast<float>(kScreenW), static_cast<float>(kScreenH), 0, 0, 1, 1, 0xffffffffu);
+            render::hud_end();
+            vglSwapBuffers(GL_FALSE);
+        }
+    };
+    auto hide_loading = [&]() {
+        if (loading_tex) glDeleteTextures(1, &loading_tex);
+        loading_tex = 0;
+    };
+    show_loading();
     {
         const Clocks c = Clocks::now();
         LOGI("clocks at start: cpu %d bus %d gpu %d xbar %d MHz", c.cpu, c.bus, c.gpu, c.xbar);
@@ -300,6 +337,71 @@ int main() {
              wscript.damage, wscript.cycle_time, wscript.clip_size, wscript.range_modifier);
     }
     if (shaders_ok) vm.init(kDataDir, "v_pistolA", "v_arms_gambler_new", render::TexFilter::Bilinear);
+    // Task 25: particle effects (pcfconv's particles/effects.vpcf): the weapon's muzzle flash
+    // and the infected's blood.
+    static particles::System fx;
+    static plat::FileData fx_file;
+    static render::ParticleRenderer fx_renderer;
+    bool fx_ok = false;
+    {
+        char pp[160];
+        snprintf(pp, sizeof pp, "%s/particles/effects.vpcf", kDataDir);
+        const char* e = "no file (run pcfconv)";
+        if (shaders_ok && plat::read_file(pp, &fx_file) && fx.load(fx_file.data, fx_file.size, &e)) {
+            fx_ok = fx_renderer.init();
+            e = fx_ok ? "" : "program failed";
+            if (fx_ok) fx_renderer.load(kDataDir, fx.view());
+        }
+        LOGI("particles: %s %s%s (%u systems)", pp, fx_ok ? "ready" : "unavailable: ", fx_ok ? "" : e,
+             fx_ok ? static_cast<unsigned>(fx.view().header->systems.count) : 0u);
+    }
+    // Task 26: sound (sndconv's sound/sounds.vsnd), mixed on its own thread.
+    static snd::Sounds sounds;
+    static plat::Audio audio;
+    bool snd_ok = false;
+    {
+        char sp[160];
+        snprintf(sp, sizeof sp, "%s/sound/sounds.vsnd", kDataDir);
+        const char* e = "";
+        const uint64_t ts = plat::now_us();
+        if (sounds.open(sp, &e)) {
+            snd_ok = audio.init(&sounds);
+            if (!snd_ok) e = "no audio port";
+        }
+        const snd::Stats ss = sounds.stats();
+        LOGI("sound: %s %s%s in %.0f ms (%u scripts, %u KB preloaded)", sp, snd_ok ? "ready" : "unavailable: ", snd_ok ? "" : e,
+             (plat::now_us() - ts) / 1000.0, sounds.ready() ? static_cast<unsigned>(sounds.view().header->scripts.count) : 0u,
+             static_cast<unsigned>(ss.resident_bytes / 1024));
+    }
+    // Soundscapes ([Data] the map's env_soundscape entities and sndconv's soundscapes.txt).
+    static snd::Soundscapes soundscapes;
+    bool ss_ok = false;
+    if (snd_ok) {
+        char sp[160];
+        snprintf(sp, sizeof sp, "%s/sound/soundscapes.txt", kDataDir);
+        plat::FileData sf;
+        if (plat::read_file(sp, &sf)) ss_ok = soundscapes.load(reinterpret_cast<const char*>(sf.data), sf.size);
+        sf.release();
+        LOGI("soundscapes: %d definitions%s", soundscapes.definitions(), ss_ok ? "" : " (none: run sndconv --map)");
+    }
+    // Sound owners ([SDK] a sound replaces the one on its owner's channel): map entities by
+    // index, then the player, then the infected by slot. [Ours]
+    constexpr int kSndPlayer = 1 << 20, kSndInfected = kSndPlayer + 1;
+    auto play_at = [&](const char* name, int owner, const float* pos, const char* gender = nullptr) {
+        if (!snd_ok) return 0;
+        snd::PlayParams p;
+        p.entity = owner;
+        p.pos = pos;
+        p.gender = gender;
+        return sounds.play(name, p);
+    };
+    float reload_snd_t = -1;  // seconds into the reload gesture's sounds, -1 = none
+    int reload_snd_next = 0;
+    int muzzle_fx = 0;      // the latest muzzle flash (moved with the weapon)
+    int fx_peak = 0;        // most particles alive since the last perf line
+    float fx_ms_max = 0;    // slowest particle update since the last perf line
+    float fx_draw_ms_max = 0;           // slowest particle draw (CPU side) since the last perf line
+    uint32_t fx_drawn_max = 0, fx_draws_max = 0;  // most particles / draw calls in one frame
     weapon::State wstate;
     const weapon::ShoveTuning shove_tune;
     if (vm.active()) {  // [SDK] reloads last as long as the viewmodel's reload sequences
@@ -309,6 +411,8 @@ int main() {
     weapon::Events wev;
     uint32_t shot_rng = 0x9e3779b9u;
     unsigned shots_fired = 0, shots_hit = 0, headshots = 0, shoved = 0, broken = 0;
+    float rag_ms_max = 0;  // task 19b: slowest frame of ragdoll stepping since the last perf line
+    int rag_awake_max = 0;
 
     MapList maps;
     scan_maps(maps);
@@ -346,7 +450,7 @@ int main() {
     hud_icons.load(kDataDir);
     render::hud_load_font(kDataDir, "instructortitle", &hint_font);
     static demo::HealthPanel health_panel;
-    health_panel.load(kDataDir);
+    health_panel.load(kDataDir, &hud_icons);
     // Hints fading in and out, by lesson caption and target [Ours: the game fades over
     // locator_fade_time; its default is not in the binary's strings, 0.3 s here].
     struct ShownHint {
@@ -356,13 +460,117 @@ int main() {
     };
     static std::vector<ShownHint> shown_hints;
     // Passes the entities' game events to the instructor and runs it for this tick.
+    // Task 25: the map's info_particle_system effects, by entity.
+    static std::vector<int> map_fx, map_fx_cluster;
+    auto run_map_particles = [&]() {
+        std::vector<ent::ParticleCommand>& cmds = ents.particle_commands();
+        if (!fx_ok) {
+            cmds.clear();
+            return;
+        }
+        if (map_fx.size() != ents.count()) {
+            map_fx.assign(ents.count(), 0);
+            map_fx_cluster.assign(ents.count(), -1);
+        }
+        for (const ent::ParticleCommand& c : cmds) {
+            if (c.entity < 0 || static_cast<size_t>(c.entity) >= map_fx.size()) continue;
+            int& id = map_fx[static_cast<size_t>(c.entity)];
+            if (c.kind == ent::ParticleCommand::Start) {
+                if (id) fx.stop(id);
+                particles::ControlPoint cps[ent::ParticleCommand::kMaxPoints];
+                // [SDK] AngleVectors: control point 0 faces the entity's angles.
+                const float d2r = 0.017453292f;
+                const float sp = sinf(c.angles[0] * d2r), cp = cosf(c.angles[0] * d2r), sy = sinf(c.angles[1] * d2r),
+                            cy = cosf(c.angles[1] * d2r), sr = sinf(c.angles[2] * d2r), cr = cosf(c.angles[2] * d2r);
+                const float axis[3][3] = {{cp * cy, cp * sy, -sp},
+                                          {sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, sr * cp},  // left = -right
+                                          {cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp}};
+                for (int k = 0; k < c.cp_count; ++k) memcpy(cps[k].pos, c.cp[k], sizeof cps[k].pos);
+                memcpy(cps[0].axis, axis, sizeof axis);
+                id = fx.start(c.effect.c_str(), cps, c.cp_count);
+                map_fx_cluster[static_cast<size_t>(c.entity)] = map.ok ? vmapfmt::vis_cluster(map.view, c.cp[0]) : -1;
+                if (!id) LOGI("particles: %s not in effects.vpcf (entity %d)", c.effect.c_str(), c.entity);
+            } else if (id) {
+                if (c.kind == ent::ParticleCommand::Stop) fx.stop(id);
+                else fx.kill(id);
+                id = 0;
+            }
+        }
+        cmds.clear();
+    };
+    // Task 26: the map's ambient_generic sounds, by entity.
+    static std::vector<int> map_snd;
+    auto run_map_sounds = [&]() {
+        std::vector<ent::SoundCommand>& cmds = ents.sound_commands();
+        if (!snd_ok) {
+            cmds.clear();
+            return;
+        }
+        if (map_snd.size() != ents.count()) map_snd.assign(ents.count(), 0);
+        for (const ent::SoundCommand& c : cmds) {
+            if (c.entity < 0 || static_cast<size_t>(c.entity) >= map_snd.size()) continue;
+            int& id = map_snd[static_cast<size_t>(c.entity)];
+            if (c.kind == ent::SoundCommand::Play) {
+                if (id) sounds.stop(id);
+                snd::PlayParams p;
+                p.entity = c.entity;
+                p.pos = c.everywhere ? nullptr : c.pos;
+                p.volume = c.volume;
+                // A bare wave takes the entity's level and pitch; a script keeps its own.
+                const size_t n = c.name.size();
+                if (n > 4 && strcasecmp(c.name.c_str() + n - 4, ".wav") == 0) {
+                    p.soundlevel = c.soundlevel;
+                    p.pitch = c.pitch;
+                } else if (c.everywhere) {
+                    p.soundlevel = 0;
+                }
+                id = sounds.play(c.name.c_str(), p);
+                if (!id)
+                    LOGI("sound: %s %s (entity %d)", c.name.c_str(),
+                         sounds.view().find(c.name.c_str()) < 0 ? "not in sounds.vsnd" : "not started (no voice or stream free)", c.entity);
+            } else if (id) {
+                if (c.kind == ent::SoundCommand::Volume) {
+                    sounds.set_volume(id, c.volume);
+                } else {
+                    sounds.stop(id, c.fade);
+                    id = 0;
+                }
+            }
+        }
+        cmds.clear();
+        // Sounds on moving entities (the elevator, doors) move with them.
+        for (size_t e = 0; e < map_snd.size(); ++e) {
+            int& id = map_snd[e];
+            if (!id) continue;
+            if (!sounds.playing(id)) {
+                id = 0;
+                continue;
+            }
+            if (ents.is_class(static_cast<int>(e), "ambient_generic")) continue;
+            float p[3];
+            ents.position(static_cast<int>(e), p);
+            sounds.move(id, p);
+        }
+    };
     auto run_instructor = [&](float dt, const instr::View& iv) {
+        run_map_particles();
+        run_map_sounds();
         for (const ent::GameEvent& ev : ents.events()) instructor.event(ev, ents);
         ents.events().clear();
         instructor.update(dt, iv, ents);
     };
     auto start_entities = [&]() {
         world.set_entity_states(nullptr, 0, nullptr, 0);
+        for (int& id : map_fx)
+            if (id) {
+                fx.kill(id);
+                id = 0;
+            }
+        for (int& id : map_snd)
+            if (id) {
+                sounds.stop(id);
+                id = 0;
+            }
         const uint64_t te = plat::now_us();
         if (!map.ok || !ents.init(map.view, &collision)) {
             ents.clear();
@@ -371,6 +579,48 @@ int main() {
         }
         world.set_entity_states(ents.model_states(), ents.model_count(), ents.prop_states(), ents.prop_count());
         instructor.start(ents);
+        if (ss_ok) {
+            soundscapes.stop(sounds);
+            std::vector<snd::Soundscapes::Emitter> ems;
+            for (uint32_t i = 0; i < ents.count(); ++i) {
+                const int e = static_cast<int>(i);
+                if (!ents.is_class(e, "env_soundscape") || !ents.alive(e)) continue;
+                snd::Soundscapes::Emitter em;
+                ents.position(e, em.pos);
+                const std::string r = ents.value(e, "radius");
+                em.radius = r.empty() ? -1.f : static_cast<float>(atof(r.c_str()));
+                em.soundscape = ents.value(e, "soundscape");
+                for (int k = 0; k < 8; ++k) {
+                    char key[16];
+                    snprintf(key, sizeof key, "position%d", k);
+                    const std::string t = ents.value(e, key);
+                    const int te = t.empty() ? -1 : ents.find(t.c_str());
+                    if (te >= 0) {
+                        ents.position(te, em.positions[k]);
+                        em.has_position[k] = true;
+                    }
+                }
+                ems.push_back(em);
+            }
+            LOGI("soundscapes: %u env_soundscape entities", static_cast<unsigned>(ems.size()));
+            soundscapes.set_emitters(std::move(ems));
+        }
+        // [Data] worldspawn "musicpostfix" names the campaign's music: the mission start
+        // track (scripts/game_sounds_music.txt Event.MissionStart_<postfix>), whose GameData
+        // MusicAutoQueue continues into the base loop. [Bin] client.dll reads the postfix
+        // (m_iszMusicPostFix) and plays "Event.MissionStart" with it.
+        if (snd_ok) {
+            std::string post;
+            for (uint32_t e = 0; e < ents.count() && post.empty(); ++e)
+                if (ents.is_class(static_cast<int>(e), "worldspawn")) post = ents.value(static_cast<int>(e), "musicpostfix");
+            if (!post.empty()) {
+                const std::string track = "Event.MissionStart_" + post;
+                sounds.music(track.c_str());
+                LOGI("music: %s", track.c_str());
+            } else {
+                sounds.music("");
+            }
+        }
         LOGI("entities started in %.2f ms", (plat::now_us() - te) / 1000.0);
     };
     // Task 17: the survivor (movement, health rules, view effects).
@@ -395,6 +645,8 @@ int main() {
         weapon::Events e;
         weapon::deploy(&wstate, wscript, &e);
         if (vm.active()) vm.play("ACT_VM_DEPLOY");
+        // [Data] anim_gambler.mdl Unholster_Standing_Pistol: Survivor.Unholster_Pistol at its start.
+        play_at("Survivor.Unholster_Pistol", kSndPlayer, nullptr);
         LOGI("spawn at (%.0f %.0f %.0f), on ground %d, stuck %d", player.pos[0], player.pos[1], player.pos[2], player.on_ground,
              player.stuck);
     };
@@ -404,7 +656,10 @@ int main() {
         world.set_entity_states(nullptr, 0, nullptr, 0);
         collision.clear();  // points into the old map buffer
         sky.clear();
-        if (!load_map(map, name, world, textures)) return;
+        show_loading();
+        const bool loaded = load_map(map, name, world, textures);
+        hide_loading();
+        if (!loaded) return;
         sky.set(textures, map.view.header->sky_texture);
         LOGI("sky: %s", sky.has_sky() ? "2D skybox" : "none");
         const uint64_t t0 = plat::now_us();
@@ -416,6 +671,7 @@ int main() {
         respawn();
     };
     if (maps.count && shaders_ok) enter_map(maps.names[map_idx]);
+    hide_loading();
     LOGI("after load: free VRAM %u KB, RAM %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
          static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
 
@@ -520,6 +776,24 @@ int main() {
                 LOGI("weapon: %u shots, %u hit infected (%u headshots), %d killed in all, %u shoved, %u broken; clip %d%s", shots_fired, shots_hit,
                      headshots, chars.kills(), shoved, broken, wstate.clip, weapon::reloading(wstate) ? " (reloading)" : "");
             shots_fired = shots_hit = headshots = shoved = broken = 0;
+            if (snd_ok) {
+                const snd::Stats ss = sounds.stats();
+                LOGI("sound: %d voices (%d waiting, %d streams), cache %u KB, %u loads, %u underruns, %u missing", ss.voices, ss.waiting,
+                     ss.streams, static_cast<unsigned>(ss.cache_bytes / 1024), static_cast<unsigned>(ss.loads),
+                     static_cast<unsigned>(ss.underruns), static_cast<unsigned>(ss.missing));
+            }
+            if (chars.stats().ragdolls || rag_awake_max)
+                LOGI("ragdolls: %d (%d awake now, at most %d), slowest frame %.2f ms", chars.stats().ragdolls, chars.stats().ragdolls_awake,
+                     rag_awake_max, rag_ms_max);
+            rag_ms_max = 0;
+            rag_awake_max = 0;
+            if (fx_peak)
+                LOGI("particles: at most %d alive, slowest update %.2f ms; draw at most %u particles in %u draws, slowest %.2f ms", fx_peak,
+                     fx_ms_max, static_cast<unsigned>(fx_drawn_max), static_cast<unsigned>(fx_draws_max), fx_draw_ms_max);
+            fx_peak = 0;
+            fx_ms_max = 0;
+            fx_draw_ms_max = 0;
+            fx_drawn_max = fx_draws_max = 0;
             // The background log writer's slowest calls since the last perf line.
             const plat::LogStats ls = plat::log_stats();
             plat::log_reset_max();
@@ -698,8 +972,26 @@ int main() {
                 run_instructor(dt, iv);
             }
             const uint64_t tm = plat::now_us();
+            const float vel_before[3] = {pl.mv.vel[0], pl.mv.vel[1], pl.mv.vel[2]};
+            const bool ground_before = pl.mv.on_ground;
             player::update(pl, pin, dt, collision);
+            // [Data] game_sounds_player.txt Player.JumpLand on landing; [SDK, from memory] only
+            // from a fall of at least PLAYER_MIN_BOUNCE_SPEED (200 units/s).
+            if (walk && !ground_before && pl.mv.on_ground && -vel_before[2] >= 200.f) {
+                const float feet[3] = {pl.mv.pos[0], pl.mv.pos[1], pl.mv.pos[2]};
+                play_at("Player.JumpLand", -1, feet);
+            }
             move_ms = (plat::now_us() - tm) / 1000.f;
+            // Task 19: running into glass: [Bin] the glass impact table, for the speed the player
+            // was moving into the pane.
+            if (ents.stats().entities) {
+                float mn[3], mx[3];
+                for (int k = 0; k < 3; ++k) {
+                    mn[k] = pl.mv.pos[k] + pl.mp.hull_mins[k] - 2.f;
+                    mx[k] = pl.mv.pos[k] + pl.mp.hull_maxs[k] + 2.f;
+                }
+                broken += static_cast<unsigned>(ents.impact_glass(mn, mx, vel_before));
+            }
             if (pl.life != before) LOGI("player: %s -> %s", player::life_name(before), player::life_name(pl.life));
             // Task 18: the pistol. [Bin]/[SDK] an incapacitated survivor still fires a pistol
             // but cannot shove; the dead do neither.
@@ -714,9 +1006,34 @@ int main() {
                 wi.speed = sqrtf(pl.mv.vel[0] * pl.mv.vel[0] + pl.mv.vel[1] * pl.mv.vel[1]);
                 weapon::update(&wstate, wscript, shove_tune, wi, dt, &wev);
                 if (wev.punch > 0) pl.punch[0] -= wev.punch;  // [Data] VerticalPunch: the view kicks up
+                // [Data] the reload's sounds are events of the survivor's own reload gesture
+                // (anim_gambler.mdl Reload_Standing_Pistol, ACT_RELOAD_PISTOL: 66 frames at 30 fps),
+                // played at the gesture's own rate. [Ours] the gesture starts with the reload.
+                if (wev.anim == weapon::Anim::Reload || wev.anim == weapon::Anim::ReloadEmpty) {
+                    reload_snd_t = 0;
+                    reload_snd_next = 0;
+                } else if (wev.anim == weapon::Anim::Deploy) {
+                    reload_snd_t = -1;
+                }
                 if (wev.anim != weapon::Anim::None && vm.active())
                     // [Data] v_pistolA's last-shot sequence "fire_last" has no activity of its own.
                     vm.play(weapon::anim_activity(wev.anim), wev.anim == weapon::Anim::FireLast ? "fire_last" : nullptr);
+            }
+            if (reload_snd_t >= 0) {
+                struct Ev {
+                    float cycle;
+                    const char* name;
+                };
+                static const Ev kReload[] = {{0.092f, "Pistol.ClipOut"}, {0.446f, "Pistol.ClipIn"}, {0.477f, "Pistol.ClipLocked"},
+                                             {0.631f, "Pistol.Slideback"}, {0.692f, "Pistol.SlideForward"}};
+                constexpr float kLen = 65.f / 30.f;  // [SDK] cycle 1 is the last frame
+                if (!weapon::reloading(wstate) && reload_snd_t > 0) reload_snd_t = -1;  // cancelled or done
+                else {
+                    reload_snd_t += dt;
+                    while (reload_snd_next < 5 && reload_snd_t >= kReload[reload_snd_next].cycle * kLen)
+                        play_at(kReload[reload_snd_next++].name, kSndPlayer + 0, nullptr);
+                    if (reload_snd_next >= 5) reload_snd_t = -1;
+                }
             }
             if (map.ok && player.pos[2] < map.view.header->bounds_min[2] - 1024.f) {
                 LOGI("fell out of the region at (%.0f %.0f %.0f): respawn", player.pos[0], player.pos[1], player.pos[2]);
@@ -768,11 +1085,60 @@ int main() {
         if (chars.active() && map.ok) {
             chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, player::eye_height(pl),
                              pl.life != player::Life::Alive, &vp);
+            if (chars.stats().ragdoll_ms > rag_ms_max) rag_ms_max = chars.stats().ragdoll_ms;
+            if (chars.stats().ragdolls_awake > rag_awake_max) rag_awake_max = chars.stats().ragdolls_awake;
+            // Task 26: the infected's voices ([Data] the Zombie.* scripts, "$gender" by model).
+            // A state change says its line once; while a state lasts its vocal repeats after a
+            // pause ([Ours] the mapping of states to scripts and the pauses).
+            if (snd_ok) {
+                static infected::State was[demo::kMaxAgents];
+                static float quiet[demo::kMaxAgents];
+                static int voice[demo::kMaxAgents];
+                static int known = 0;
+                using S = infected::State;
+                auto gap = [&](float lo, float hi) {
+                    return lo + (hi - lo) * static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
+                };
+                const int n = chars.count();
+                for (int i = 0; i < n; ++i) {
+                    const infected::Agent& a = chars.agent(i);
+                    const S st = a.state;
+                    if (i >= known) {  // new: silent until its first pause ends
+                        was[i] = st;
+                        quiet[i] = gap(0.5f, 4.f);
+                        voice[i] = 0;
+                    }
+                    const float head[3] = {a.pos[0], a.pos[1], a.pos[2] + 60.f};  // [Ours] about head height
+                    const char* line = nullptr;
+                    const bool angry_before = was[i] == S::Chase || was[i] == S::Attack || was[i] == S::Climb || was[i] == S::Land ||
+                                              was[i] == S::Shoved || was[i] == S::Lost;
+                    if (st != was[i]) {
+                        if (st == S::Dead) line = "Zombie.Die";
+                        else if (st == S::Shoved) line = "Zombie.Shoved";
+                        else if (st == S::React) line = "Zombie.BecomeAlert";
+                        else if (st == S::Chase && !angry_before) line = "Zombie.BecomeEnraged";
+                        if (line) quiet[i] = gap(0.5f, 1.5f);
+                    } else if (st != S::Dead && (quiet[i] -= dt) <= 0.f && !(voice[i] && sounds.playing(voice[i]))) {
+                        const bool calm = st == S::Idle || st == S::Wander || st == S::Shamble || st == S::Sit || st == S::Lie;
+                        line = st == S::Sit || st == S::Lie ? "Zombie.Sleeping"
+                               : calm                       ? "Zombie.Wander"
+                               : st == S::Attack            ? "Zombie.RageAtVictim"
+                               : st == S::React || st == S::Lost ? "Zombie.Alert"
+                                                            : "Zombie.Rage";
+                        quiet[i] = calm ? gap(3.f, 8.f) : gap(0.3f, 1.5f);
+                    }
+                    if (line) voice[i] = play_at(line, kSndInfected + i, head, chars.gender(i));
+                    else if (voice[i]) sounds.move(voice[i], head);
+                    was[i] = st;
+                }
+                known = n;
+            }
             // Task 19: the infected's claw hits and their hulls.
             if (walk && pl.life != player::Life::Dead) {
                 float from[demo::kMaxAgents * 2][3];
                 const int nh = chars.take_hits(from, demo::kMaxAgents * 2);
                 for (int h = 0; h < nh; ++h) {
+                    play_at("Zombie.Punch", -1, nullptr);  // [Data] the claw's hit, on the player
                     dmg::Info d;
                     d.amount = tune::common_claw_damage(pl.difficulty, pl.life == player::Life::Incapacitated);
                     d.type = dmg::kSlash | dmg::kClub;  // [Ours] the claw's damage type bits
@@ -799,64 +1165,129 @@ int main() {
                 const rcam::Basis bs = rcam::basis(cam);
                 const float eye_p[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
                 const float fwd[3] = {bs.fwd.x, bs.fwd.y, bs.fwd.z};
+                // [Data] the script's MuzzleFlashEffect_1stPerson at the viewmodel's muzzle_flash
+                // attachment ([Data] v_pistolA; [Bin] client.dll names it), once per shot.
+                // [Data] the script's "single_shot" sound (Pistol.Fire), on the player.
+                if (wev.shots > 0) play_at("Pistol.Fire", kSndPlayer, nullptr);
+                // [Bin] client.dll's shove plays Weapon.Swing.
+                if (wev.shove) play_at("Weapon.Swing", kSndPlayer, nullptr);
+                if (fx_ok && wev.shots > 0) {
+                    particles::ControlPoint mcp;
+                    if (vm.attachment("muzzle_flash", mcp.pos, mcp.axis)) muzzle_fx = fx.start(wscript.muzzle_flash_fp, mcp);
+                }
                 for (int sh = 0; sh < wev.shots; ++sh) {
-                    // [Ours] spread: a uniform point in a cone of `spread` degrees (diameter).
+                    // [Bin] CTerrorGun::FireBullet: pitch and yaw each get a uniform random offset
+                    // within +-spread degrees, on top of the view (which carries the punch).
                     const float r1 = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
                     const float r2 = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
-                    const float rad = tanf(wev.spread * 0.5f * 3.14159265f / 180.f) * sqrtf(r1), ang = r2 * 6.2831853f;
-                    float dir[3];
-                    for (int k = 0; k < 3; ++k) {
-                        const float rv = k == 0 ? bs.right.x : k == 1 ? bs.right.y : bs.right.z;
-                        const float uv = k == 0 ? bs.up.x : k == 1 ? bs.up.y : bs.up.z;
-                        dir[k] = fwd[k] + rv * rad * cosf(ang) + uv * rad * sinf(ang);
-                    }
-                    const float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-                    float a0[3], end[3];
-                    for (int k = 0; k < 3; ++k) {
-                        dir[k] /= dl;
-                        a0[k] = eye_p[k];
-                        end[k] = eye_p[k] + dir[k] * wscript.range;  // [Data] "Range"
-                    }
+                    rcam::Camera sc = cam;
+                    sc.pitch_deg += (r1 * 2.f - 1.f) * wev.spread;
+                    sc.yaw_deg += (r2 * 2.f - 1.f) * wev.spread;
+                    const rcam::Basis sb = rcam::basis(sc);
+                    const float dir[3] = {sb.fwd.x, sb.fwd.y, sb.fwd.z};
+                    float end[3];
+                    for (int k = 0; k < 3; ++k) end[k] = eye_p[k] + dir[k] * wscript.range;  // [Data] "Range"
                     ++shots_fired;
-                    float travelled = 0;
-                    // Up to 4 breakables on the way (the bullet goes on through broken glass [Ours]).
-                    for (int seg = 0; seg < 4; ++seg) {
-                        coll::Trace tr;
-                        const float zero[3] = {0, 0, 0};
-                        collision.trace(a0, end, zero, zero, vmapfmt::MASK_SHOT, &tr);
-                        float bf = 1.f;
-                        const int bp = ents.stats().entities ? ents.trace_breakable(a0, end, &bf) : -1;
-                        float inf_f = 1.f;
+                    // [Bin] CTerrorPlayer::FireBullet: everything along the line, nearest first; each
+                    // hit takes the full damage at its distance and uses a layer (an infected within
+                    // CharacterPenetrationMaxDistance does not); the bullet stops when the layers
+                    // run out or at the world.
+                    coll::Trace wt;
+                    const float zero[3] = {0, 0, 0};
+                    collision.trace(eye_p, end, zero, zero, vmapfmt::MASK_SHOT, &wt);
+                    int layers = wscript.penetration_layers > 0 ? wscript.penetration_layers : 1;
+                    int hit_agents[16], nhit = 0;
+                    float from_f = 0;  // the bullet's progress along eye..end
+                    while (layers > 0) {
+                        float a0[3];
+                        for (int k = 0; k < 3; ++k) a0[k] = eye_p[k] + (end[k] - eye_p[k]) * from_f;
+                        float inf_f = 1.f, bf = 2.f;
                         int group = 0;
-                        const int hit = chars.trace(a0, end, &inf_f, &group);
-                        const float seg_len = sqrtf((end[0] - a0[0]) * (end[0] - a0[0]) + (end[1] - a0[1]) * (end[1] - a0[1]) + (end[2] - a0[2]) * (end[2] - a0[2]));
-                        const float world_f = tr.fraction;
-                        const int brush_ent = tr.fraction < 1.f && tr.model >= 0 ? ents.model_entity(tr.model) : -1;
-                        if (hit >= 0 && inf_f <= world_f && (bp < 0 || inf_f <= bf)) {
-                            const float dist = travelled + inf_f * seg_len;
+                        const int hit = chars.trace(a0, end, &inf_f, &group, hit_agents, nhit);
+                        const int bp = ents.stats().entities ? ents.trace_breakable(a0, end, &bf) : -1;
+                        const float span = 1.f - from_f;
+                        const float fi = hit >= 0 ? from_f + inf_f * span : 2.f, fb = bp >= 0 ? from_f + bf * span : 2.f;
+                        const int brush_ent = wt.fraction < 1.f && wt.model >= 0 ? ents.model_entity(wt.model) : -1;
+                        const float fw = wt.fraction;
+                        if (fi <= fb && fi <= fw && hit >= 0) {
+                            const float dist = fi * wscript.range;
                             const bool head = group == 1;  // [Bin] hit group 1 is the head
                             const float amount = weapon::damage_at(wscript, dist) * (head ? 1.f : tune::non_head_damage_factor(pl.difficulty));
-                            const bool died = chars.damage(hit, amount, head, eye_p);
+                            const bool died = chars.damage(hit, amount, head, eye_p, group);
+                            if (snd_ok) {
+                                float hp[3];
+                                for (int k = 0; k < 3; ++k) hp[k] = eye_p[k] + (end[k] - eye_p[k]) * fi;
+                                play_at("Zombie.BulletImpact", -1, hp);
+                                const infected::Agent& ha = chars.agent(hit);
+                                const float hh[3] = {ha.pos[0], ha.pos[1], ha.pos[2] + 60.f};
+                                if (!died) play_at("Zombie.Shot", kSndInfected + hit, hh, chars.gender(hit));
+                            }
+                            if (fx_ok) {
+                                // [Bin] server.dll (the infected's bullet hit): blood_impact_infected_01
+                                // at the trace's end, angles VectorAngles(-shot direction), control point
+                                // 1 at the infected's origin (no motion, see particles.cpp). [SDK] the
+                                // angles' matrix: forward, left (horizontal, no roll), up.
+                                particles::ControlPoint bcp;
+                                for (int k = 0; k < 3; ++k) {
+                                    bcp.pos[k] = eye_p[k] + (end[k] - eye_p[k]) * fi;
+                                    bcp.axis[0][k] = -dir[k];
+                                }
+                                // The reversed direction's yaw is the shot's + 180: its left is the shot's right.
+                                bcp.axis[1][0] = sb.right.x;
+                                bcp.axis[1][1] = sb.right.y;
+                                bcp.axis[1][2] = sb.right.z;
+                                const float* f0 = bcp.axis[0];
+                                const float* l0 = bcp.axis[1];
+                                bcp.axis[2][0] = f0[1] * l0[2] - f0[2] * l0[1];  // up = forward x left
+                                bcp.axis[2][1] = f0[2] * l0[0] - f0[0] * l0[2];
+                                bcp.axis[2][2] = f0[0] * l0[1] - f0[1] * l0[0];
+                                fx.start("blood_impact_infected_01", bcp);
+                                // [Bin] a killing hit (damage at least the health) with the head flag
+                                // set: blood_impact_headshot_01 at the damage position, pointing straight
+                                // down, when a 0..10 roll is at most 4. Reading that flag as the headshot
+                                // is ours.
+                                if (died && head && anim::next_random(&shot_rng) % 11u <= 4u) {
+                                    particles::ControlPoint hcp;
+                                    memcpy(hcp.pos, bcp.pos, sizeof hcp.pos);
+                                    const float down[3][3] = {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
+                                    memcpy(hcp.axis, down, sizeof down);
+                                    fx.start("blood_impact_headshot_01", hcp);
+                                }
+                            }
                             ++shots_hit;
                             if (head) ++headshots;
                             if (died) LOGI("shot: infected %d killed (%s, %.0f damage at %.0f units)", hit, head ? "headshot" : "body", amount, dist);
-                            break;
-                        }
-                        const bool prop_first = bp >= 0 && bf <= world_f;
-                        const int be = prop_first ? bp : brush_ent;
-                        const float f = prop_first ? bf : world_f;
-                        if (be >= 0 && ents.damage(be, weapon::damage_at(wscript, travelled + f * seg_len))) {
-                            ++broken;
-                            travelled += f * seg_len;
-                            for (int k = 0; k < 3; ++k) a0[k] += (end[k] - a0[k]) * f + dir[k] * 1.f;
+                            if (nhit < 16) hit_agents[nhit++] = hit;
+                            const float cpm = wscript.character_penetration_max_distance;
+                            if (!(cpm > 0 && dist <= cpm)) --layers;
+                            from_f = fi;
                             continue;
                         }
-                        break;  // the world (or something unbreakable) stopped it
+                        if (fb <= fw && bp >= 0) {
+                            if (ents.damage(bp, weapon::damage_at(wscript, fb * wscript.range))) ++broken;
+                            --layers;
+                            from_f = fb + 1.f / wscript.range;
+                            continue;
+                        }
+                        // The world: a breakable's hull (func_breakable, or a breakable prop's collision
+                        // model) is damaged; if it breaks it uses a layer and the bullet goes on
+                        // (its hull is gone at once). Otherwise the bullet stops (going through world
+                        // surfaces is not done, see KNOWN_ISSUES).
+                        if (brush_ent >= 0 && ents.damage(brush_ent, weapon::damage_at(wscript, fw * wscript.range))) {
+                            ++broken;
+                            if (--layers <= 0) break;
+                            collision.trace(eye_p, end, zero, zero, vmapfmt::MASK_SHOT, &wt);
+                            from_f = fw;
+                            continue;
+                        }
+                        break;
                     }
                 }
                 if (wev.shove) {
                     const int n = chars.shove(eye_p, fwd, shove_tune.range, shove_tune.cone_cos);
                     shoved += static_cast<unsigned>(n);
+                    if (ents.stats().entities)
+                        broken += static_cast<unsigned>(ents.damage_breakables_near(eye_p, fwd, shove_tune.range, shove_tune.cone_cos, shove_tune.damage));
                     if (n) LOGI("shove: %d infected", n);
                 }
             }
@@ -867,6 +1298,86 @@ int main() {
             rmath::fog_params(wf.enabled && world.tweaks().fog && shade == render::ShadeMode::Textured, wf.start, wf.end, wf.max_density, fogp);
             if (gb_cfg < 0 || GpuBreakdown::kDrawInfected[gb_cfg]) chars.draw(vp, fogp, wf.color, &cs);
             chars_ms = (plat::now_us() - tch) / 1000.f;
+        }
+
+        // Task 26: the listener is the camera.
+        if (snd_ok) {
+            const rcam::Basis lb = rcam::basis(cam);
+            const float lp[3] = {cam.pos.x, cam.pos.y, cam.pos.z}, lr[3] = {lb.right.x, lb.right.y, lb.right.z};
+            sounds.set_listener(lp, lr);
+            sounds.update();
+            if (ss_ok && map.ok) {
+                static std::string ss_last;
+                soundscapes.update(dt, sounds, lp, [&](const float* a, const float* b) {
+                    coll::Trace tr;
+                    const float zero[3] = {0, 0, 0};
+                    collision.trace(a, b, zero, zero, vmapfmt::CONTENTS_SOLID, &tr);
+                    return tr.fraction >= 1.f;
+                });
+                if (soundscapes.current() != ss_last) {
+                    ss_last = soundscapes.current();
+                    LOGI("soundscape -> %s", ss_last.c_str());
+                }
+            }
+        }
+        // Task 25: particles in the world, after the opaque geometry.
+        if (fx_ok) {
+            const uint64_t tp = plat::now_us();
+            // [SDK] the map's effects sleep while their entity (control point 0) is outside the
+            // camera cluster's PVS, as a dormant client entity's do.
+            if (map.ok && map.view.vis_nodes && !map_fx.empty()) {
+                static std::vector<uint8_t> row;
+                static int row_cluster = -2;
+                const float e3[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
+                const int cl = vmapfmt::vis_cluster(map.view, e3);
+                if (cl != row_cluster) {
+                    row.assign((map.view.header->cluster_count + 7) / 8, 0);
+                    row_cluster = vmapfmt::vis_pvs_row(map.view, cl, row.data()) ? cl : -1;
+                }
+                for (size_t i = 0; i < map_fx.size(); ++i) {
+                    if (!map_fx[i]) continue;
+                    const int c = map_fx_cluster[i];
+                    const bool vis = row_cluster < 0 || c < 0 || (row[static_cast<size_t>(c) >> 3] & (1u << (c & 7)));
+                    fx.set_dormant(map_fx[i], !vis);
+                }
+            }
+            {
+                // [SDK] the systems' level of detail: culled to this frame's view.
+                const rmath::Frustum fr = rmath::frustum_from(vp);
+                float planes[6][4];
+                for (int k = 0; k < 6; ++k) {
+                    planes[k][0] = fr.p[k].a;
+                    planes[k][1] = fr.p[k].b;
+                    planes[k][2] = fr.p[k].c;
+                    planes[k][3] = fr.p[k].d;
+                }
+                const float eye[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
+                fx.set_view(eye, planes);
+            }
+            fx.update(dt);
+            const float ms = (plat::now_us() - tp) / 1000.f;
+            if (ms > fx_ms_max) fx_ms_max = ms;
+            if (fx.particle_count() > fx_peak) fx_peak = fx.particle_count();
+            const rcam::Basis bs = rcam::basis(cam);
+            render::ParticleView pv;
+            pv.view_proj = vp;
+            const float e3[3] = {cam.pos.x, cam.pos.y, cam.pos.z}, f3[3] = {bs.fwd.x, bs.fwd.y, bs.fwd.z},
+                        r3[3] = {bs.right.x, bs.right.y, bs.right.z}, u3[3] = {bs.up.x, bs.up.y, bs.up.z};
+            memcpy(pv.eye, e3, sizeof e3);
+            memcpy(pv.fwd, f3, sizeof f3);
+            memcpy(pv.right, r3, sizeof r3);
+            memcpy(pv.up, u3, sizeof u3);
+            pv.tan_half_vfov = tanf(rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect) * 0.5f);
+            const vmapfmt::Fog& wf = world.fog();
+            rmath::fog_params(wf.enabled && world.tweaks().fog && shade == render::ShadeMode::Textured, wf.start, wf.end, wf.max_density, pv.fog);
+            memcpy(pv.fog_color, wf.color, sizeof pv.fog_color);
+            render::ParticleDrawStats pds;
+            const uint64_t tdraw = plat::now_us();
+            fx_renderer.draw(fx, pv, false, &pds);
+            const float dms = (plat::now_us() - tdraw) / 1000.f;
+            if (dms > fx_draw_ms_max) fx_draw_ms_max = dms;
+            if (pds.particles > fx_drawn_max) fx_drawn_max = pds.particles;
+            if (pds.draws > fx_draws_max) fx_draws_max = pds.draws;
         }
 
         // Task 18: the weapon in the survivor's hands, over everything else in the world.
@@ -889,8 +1400,23 @@ int main() {
                 const float e3[3] = {cam.pos.x, cam.pos.y, cam.pos.z}, f3[3] = {bs.fwd.x, bs.fwd.y, bs.fwd.z},
                             r3[3] = {bs.right.x, bs.right.y, bs.right.z}, u3[3] = {bs.up.x, bs.up.y, bs.up.z};
                 vm.draw(vproj, rcam::view_matrix(cam), e3, f3, r3, u3, &cs);
+                // Task 25: view-model effects (the muzzle flash) with the weapon's projection,
+                // following the muzzle.
+                if (fx_ok) {
+                    particles::ControlPoint mcp;
+                    if (muzzle_fx && fx.alive(muzzle_fx) && vm.attachment("muzzle_flash", mcp.pos, mcp.axis)) fx.move(muzzle_fx, mcp);
+                    render::ParticleView pv;
+                    pv.view_proj = rmath::mul(vproj, rcam::view_matrix(cam));
+                    memcpy(pv.eye, e3, sizeof e3);
+                    memcpy(pv.fwd, f3, sizeof f3);
+                    memcpy(pv.right, r3, sizeof r3);
+                    memcpy(pv.up, u3, sizeof u3);
+                    pv.tan_half_vfov = tanf(vm_vfov * 0.5f);
+                    fx_renderer.draw(fx, pv, true, nullptr);
+                }
             }
         }
+        if (fx_ok) fx.drawn();
 
         const uint64_t to = plat::now_us();
         if (!overlay_off) {
@@ -932,26 +1458,6 @@ int main() {
                                     st.agents, chars.calm(), st.by_state[1], chars.chasing(), st.by_state[7], st.by_state[8], st.behaviour_ms,
                                     st.pose_ms, st.posed, chars_ms, map.nav.area_count());
                 y += lh;
-            }
-            // Health, large at the bottom left until the HUD (task 20), so it reads while hits
-            // kick the view.
-            if (walk) {
-                const float hsz = 5, font_adv = 4;  // 3x5 font, 4 pixels per character
-                const float hy = kScreenH - (full_overlay ? 3 * lh + 12 : 0) - 7 * hsz - 10;
-                const bool down = pl.life != player::Life::Alive;
-                const uint32_t col = pl.life == player::Life::Dead ? rgba(255, 80, 80)
-                                     : down                         ? rgba(255, 160, 80)
-                                     : player::limping(pl)          ? rgba(255, 230, 90)
-                                                                    : rgba(140, 255, 140);
-                render::debug_rect(4, hy - 6, 16 + 15 * font_adv * hsz, 5 * hsz + 12, rgba(0, 0, 0, 140));  // fits "DEAD  O RESPAWN"
-                if (pl.life == player::Life::Dead)
-                    render::debug_text(12, hy, hsz, col, "DEAD  O RESPAWN");
-                else if (down)
-                    render::debug_textf(12, hy, hsz, col, "DOWN %.0f", pl.incap_health);
-                else if (pl.temp_health >= 0.5f)
-                    render::debug_textf(12, hy, hsz, col, "HP %.0f +%.0f", pl.health, pl.temp_health);
-                else
-                    render::debug_textf(12, hy, hsz, col, "HP %.0f", pl.health);
             }
             if (full_overlay) {
                 render::debug_textf(8, y, s, rgba(220, 220, 220), "EYE %.0f %.0f %.0f  YAW %.0f PITCH %.0f  VSYNC %s", cam.pos.x,
@@ -1072,10 +1578,11 @@ int main() {
             }
             render::hud_end();
         }
-        // Task 19: the survivor's health panel (bottom left, the game's own layout and images).
+        // Task 19: the survivor's health panel and weapon slot (bottom right, the game's own layout and images).
         if (walk && health_panel.ok() && gb_cfg < 0 && !overlay_off) {
             render::hud_begin(kScreenW, kScreenH);
             health_panel.draw(pl, kScreenW, kScreenH);
+            if (vm.active() && pl.life != player::Life::Dead) health_panel.draw_weapon(wstate.clip, kScreenW, kScreenH);
             render::hud_end();
         }
         overlay_ms = (plat::now_us() - to) / 1000.f;

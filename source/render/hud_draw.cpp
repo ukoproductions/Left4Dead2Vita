@@ -187,6 +187,20 @@ void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float
     g_b[g_nb - 1].count += 6;
 }
 
+void hud_rect(float x, float y, float w, float h, uint32_t c) {
+    static unsigned white = 0;
+    if (!white) {
+        const uint8_t px[4 * 4] = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+        glGenTextures(1, &white);
+        glBindTexture(GL_TEXTURE_2D, white);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    hud_image(white, x, y, w, h, 0, 0, 1, 1, c);
+}
+
 void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t c, float angle) {
     hud_image(ic.tex, x, y, w, h, ic.u0, ic.v0, ic.u1, ic.v1, c, angle);
 }

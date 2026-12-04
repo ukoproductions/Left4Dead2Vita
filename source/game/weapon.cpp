@@ -26,6 +26,11 @@ bool parse_script(const char* text, size_t size, Script* out) {
         else if (!strcasecmp(key, "Range")) out->range = f;
         else if (!strcasecmp(key, "RangeModifier")) out->range_modifier = f;
         else if (!strcasecmp(key, "Bullets")) out->bullets = atoi(k.value.c_str());
+        else if (!strcasecmp(key, "GainRange")) out->gain_range = f;
+        else if (!strcasecmp(key, "PenetrationNumLayers")) out->penetration_layers = atoi(k.value.c_str());
+        else if (!strcasecmp(key, "PenetrationPower")) out->penetration_power = f;
+        else if (!strcasecmp(key, "PenetrationMaxDistance")) out->penetration_max_distance = f;
+        else if (!strcasecmp(key, "CharacterPenetrationMaxDistance")) out->character_penetration_max_distance = f;
         else if (!strcasecmp(key, "CycleTime")) out->cycle_time = f;
         else if (!strcasecmp(key, "clip_size")) out->clip_size = atoi(k.value.c_str());
         else if (!strcasecmp(key, "DeployDuration")) out->deploy = f;
@@ -40,6 +45,8 @@ bool parse_script(const char* text, size_t size, Script* out) {
         else if (!strcasecmp(key, "MaxPlayerSpeed")) out->max_player_speed = f;
         else if (!strcasecmp(key, "WeaponType")) out->semi_auto = strcasecmp(k.value.c_str(), "pistol") == 0;
         else if (!strcasecmp(key, "viewmodel")) snprintf(out->viewmodel, sizeof out->viewmodel, "%s", k.value.c_str());
+        else if (!strcasecmp(key, "MuzzleFlashEffect_1stPerson"))
+            snprintf(out->muzzle_flash_fp, sizeof out->muzzle_flash_fp, "%s", k.value.c_str());
     }
     return true;
 }
@@ -70,7 +77,16 @@ void deploy(State* s, const Script& w, Events* ev) {
     ev->anim = Anim::Deploy;
 }
 
-float damage_at(const Script& w, float distance) { return w.damage * powf(w.range_modifier, distance / 500.f); }
+// [Bin] server.dll's damage-at-distance routine (0x103c4800), in our words.
+float damage_at(const Script& w, float distance) {
+    if (distance <= 0) return w.damage;
+    float f = powf(w.range_modifier, distance * 0.002f);
+    if (w.gain_range > 0 && distance > w.gain_range) {
+        if (distance > w.range) return 0.f;
+        f *= powf(1.f - (distance - w.gain_range) / (w.range - w.gain_range), 0.8f);
+    }
+    return w.damage * f;
+}
 
 void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, float dt, Events* ev) {
     *ev = Events();

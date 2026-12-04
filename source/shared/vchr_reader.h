@@ -20,6 +20,7 @@ struct VchrView {
     const VchrAttachment* attachments = nullptr;
     const uint32_t* anim_libs = nullptr;
     const VchrHitbox* hitboxes = nullptr;  // header->hitboxes.count
+    const VchrRagdollBody* ragdoll = nullptr;  // header->ragdoll.count
     const char* strings = nullptr;
     uint32_t strings_size = 0;
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
@@ -93,7 +94,8 @@ inline bool parse_vchr(const void* data, size_t size, VchrView* v, const char** 
         !detail::section(base, size, h->materials, &v->materials, err, "vchr: materials out of range") ||
         !detail::section(base, size, h->attachments, &v->attachments, err, "vchr: attachments out of range") ||
         !detail::section(base, size, h->anim_libs, &v->anim_libs, err, "vchr: anim libs out of range") ||
-        !detail::section(base, size, h->hitboxes, &v->hitboxes, err, "vchr: hitboxes out of range"))
+        !detail::section(base, size, h->hitboxes, &v->hitboxes, err, "vchr: hitboxes out of range") ||
+        !detail::section(base, size, h->ragdoll, &v->ragdoll, err, "vchr: ragdoll out of range"))
         return false;
     v->header = h;
     v->strings = sp;
@@ -134,6 +136,13 @@ inline bool parse_vchr(const void* data, size_t size, VchrView* v, const char** 
         if (v->hitboxes[b].bone < 0 || v->hitboxes[b].bone >= int32_t(nb)) return (*err = "vchr: bad hitbox bone", false);
     for (uint32_t l = 0; l < h->anim_libs.count; ++l)
         if (!detail::str_ok(v->anim_libs[l], ss, sp)) return (*err = "vchr: bad anim lib name", false);
+    if (h->ragdoll.count > 32) return (*err = "vchr: too many ragdoll bodies", false);
+    for (uint32_t r = 0; r < h->ragdoll.count; ++r) {
+        const VchrRagdollBody& rb = v->ragdoll[r];
+        if (rb.bone < 0 || rb.bone >= int32_t(nb) || rb.parent < -1 || rb.parent >= int32_t(r) || rb.point_count > kRagdollMaxPoints ||
+            !(rb.mass > 0))
+            return (*err = "vchr: bad ragdoll body", false);
+    }
     return true;
 }
 

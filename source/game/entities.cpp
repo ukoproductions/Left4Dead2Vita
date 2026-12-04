@@ -122,6 +122,8 @@ void System::clear() {
     model_entity_.clear();
     ignored_.clear();
     events_.clear();
+    particle_cmds_.clear();
+    sound_cmds_.clear();
     bm_ = nullptr;
     world_ = nullptr;
     time_ = 0;
@@ -211,6 +213,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
         {"prop_dynamic_override", Cls::PropDynamic}, {"filter_activator_team", Cls::FilterTeam},
         {"prop_door_rotating", Cls::PropDoor}, {"prop_door_rotating_checkpoint", Cls::PropDoor},
         {"func_door_rotating", Cls::DoorRotating}, {"info_game_event_proxy", Cls::EventProxy},
+        {"info_particle_system", Cls::ParticleSystem}, {"ambient_generic", Cls::AmbientGeneric},
     };
     for (size_t i = 0; i < ents_.size(); ++i) {
         const int e = static_cast<int>(i);
@@ -411,6 +414,11 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
                 en.visible = en.solid = en.enabled;
                 break;
             case Cls::Illusionary: en.solid = false; break;
+            case Cls::ParticleSystem: en.enabled = false; break;  // active once started
+            case Cls::AmbientGeneric:
+                en.enabled = false;  // playing
+                en.value = keyf(e, "health", 10) / 10.f;  // [SDK] volume 0..10
+                break;
             case Cls::TriggerOnce:
             case Cls::TriggerMultiple:
             case Cls::TriggerHurt:
@@ -585,11 +593,18 @@ void System::add_output(int e, const char* spec) {
 
 void System::press(int e, int activator) {
     Entity& en = ents_[static_cast<size_t>(e)];
+    // [SDK] CBaseButton: "sounds" / "locked_sound" pick Buttons.snd<N> (0 = none).
+    auto button_sound = [&](const char* k) {
+        const int n = keyi(e, k, 0);
+        if (n > 0) emit(e, "Buttons.snd" + std::to_string(n));
+    };
     if (en.locked) {
+        button_sound("locked_sound");
         fire(e, "OnUseLocked", activator);
         return;
     }
     if (time_ < en.next_time) return;  // still pressed (wait), or for good (wait -1)
+    button_sound("sounds");
     fire(e, "OnPressed", activator);
     en.next_time = en.wait < 0 ? 1e30f : time_ + en.wait;
 }
@@ -599,6 +614,7 @@ void System::start_move(int e, float to) {
     en.target_frac = to < 0 ? 0 : to > 1 ? 1 : to;
     en.moving = en.target_frac != en.frac;
     if (!en.moving) return;
+    move_sound(e, true);
     if (en.cls == Cls::Door) fire(e, en.target_frac > en.frac ? "OnOpen" : "OnClose", kWorld);
 }
 
@@ -606,10 +622,16 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
     Entity& en = ents_[static_cast<size_t>(e)];
     // Inputs every entity has. [SDK]
     if (ieq(in, "Kill") || ieq(in, "KillHierarchy")) {
+        // [SDK, from memory] a removed entity's particle effects end at once.
+        if (en.cls == Cls::ParticleSystem && en.enabled) particles(e, ParticleCommand::Destroy);
+        if (en.cls == Cls::AmbientGeneric && en.enabled) sound(e, SoundCommand::Stop);
         en.killed = true;
         if (ieq(in, "KillHierarchy"))
-            for (Entity& c : ents_)
-                if (c.parent == e) c.killed = true;
+            for (size_t c = 0; c < ents_.size(); ++c)
+                if (ents_[c].parent == e) {
+                    if (ents_[c].cls == Cls::ParticleSystem && ents_[c].enabled) particles(static_cast<int>(c), ParticleCommand::Destroy);
+                    ents_[c].killed = true;
+                }
         return true;
     }
     if (istarts(in, "FireUser") && in.n == 9) {
@@ -852,11 +874,11 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
             }
             if (ieq(in, "Close")) {
                 en.target_angle = 0;
-                if (en.angle != 0) { en.moving = true; fire(e, "OnClose", activator); }
+                if (en.angle != 0) { en.moving = true; move_sound(e, true); fire(e, "OnClose", activator); }
                 return true;
             }
             if (ieq(in, "Toggle")) {
-                if (en.target_angle != 0) { en.target_angle = 0; en.moving = true; fire(e, "OnClose", activator); }
+                if (en.target_angle != 0) { en.target_angle = 0; en.moving = true; move_sound(e, true); fire(e, "OnClose", activator); }
                 else open_door(e, en.opendir != 2);
                 return true;
             }
@@ -864,6 +886,45 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
             if (ieq(in, "Unlock")) { en.locked = false; return true; }
             if (ieq(in, "SetSpeed")) { en.speed = static_cast<float>(atof(param)); return true; }
             if (ieq(in, "SetRotationDistance")) { en.distance = static_cast<float>(atof(param)); return true; }
+            break;
+        case Cls::ParticleSystem:
+            // [SDK] CParticleSystem: Start does nothing while active; Stop ends the emission
+            // and the particles live out; DestroyImmediately removes them too.
+            if (ieq(in, "Start")) {
+                if (!en.enabled) particles(e, ParticleCommand::Start);
+                return true;
+            }
+            if (ieq(in, "Stop") || ieq(in, "StopPlayEndCap")) {
+                if (en.enabled) particles(e, ParticleCommand::Stop);
+                return true;
+            }
+            if (ieq(in, "DestroyImmediately")) {
+                if (en.enabled) particles(e, ParticleCommand::Destroy);
+                return true;
+            }
+            break;
+        case Cls::AmbientGeneric:
+            // [SDK] CAmbientGeneric. PlaySound restarts a sound that is playing.
+            if (ieq(in, "PlaySound")) { sound(e, SoundCommand::Play); return true; }
+            if (ieq(in, "StopSound")) {
+                if (en.enabled) sound(e, SoundCommand::Stop);
+                return true;
+            }
+            if (ieq(in, "ToggleSound")) {
+                sound(e, en.enabled ? SoundCommand::Stop : SoundCommand::Play);
+                return true;
+            }
+            if (ieq(in, "Volume")) {
+                const float v = static_cast<float>(atof(param)) / 10.f;
+                en.value = v < 0 ? 0 : v > 1 ? 1 : v;
+                if (en.enabled) sound(e, SoundCommand::Volume);
+                return true;
+            }
+            if (ieq(in, "FadeIn")) { sound(e, SoundCommand::Play, static_cast<float>(atof(param))); return true; }
+            if (ieq(in, "FadeOut")) {
+                if (en.enabled) sound(e, SoundCommand::Stop, static_cast<float>(atof(param)));
+                return true;
+            }
             break;
         case Cls::EventProxy:
             if (ieq(in, "GenerateGameEvent")) {
@@ -882,6 +943,84 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
     }
     (void)caller;
     return false;
+}
+
+void System::particles(int e, ParticleCommand::Kind kind) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    en.enabled = kind == ParticleCommand::Start;
+    ParticleCommand c;
+    c.kind = kind;
+    c.entity = e;
+    if (kind == ParticleCommand::Start) {
+        c.effect = str(key(e, "effect_name"));
+        const std::string a = str(key(e, "angles"));
+        sscanf(a.c_str(), "%f %f %f", &c.angles[0], &c.angles[1], &c.angles[2]);
+        position(e, c.cp[0]);
+        // [SDK] cpointN: the named entity's position is control point N; the highest named one
+        // sets how many there are ([Ours] a gap takes control point 0's position).
+        c.cp_count = 1;
+        for (int n = 1; n < ParticleCommand::kMaxPoints; ++n) {
+            char k[16];
+            snprintf(k, sizeof k, "cpoint%d", n);
+            const Str name = key(e, k);
+            if (name.empty()) continue;
+            std::vector<int> t;
+            match(name, e, e, t);
+            if (t.empty()) continue;
+            for (int g = c.cp_count; g < n; ++g) memcpy(c.cp[g], c.cp[0], sizeof c.cp[0]);
+            position(t[0], c.cp[n]);
+            c.cp_count = n + 1;
+        }
+    }
+    particle_cmds_.push_back(c);
+}
+
+std::string System::value(int e, const char* k) const { return e >= 0 && static_cast<size_t>(e) < ents_.size() ? str(key(e, k)) : std::string(); }
+
+void System::emit(int e, const std::string& name) {
+    if (name.empty() || name == "0") return;
+    SoundCommand c;
+    c.kind = SoundCommand::Play;
+    c.entity = e;
+    c.name = name;
+    position(e, c.pos);
+    sound_cmds_.push_back(c);
+}
+
+// [SDK] movers' sounds: CFuncMoveLinear "startsound" / "stopsound", CBaseDoor "noise1" (moving)
+// / "noise2" (stopped); L4D2's func_elevator has "startsound" / "stopsound" too [Data]. The stop
+// sound takes the start sound's place (it is stopped and the stop sound played).
+void System::move_sound(int e, bool start) {
+    const Cls c = ents_[static_cast<size_t>(e)].cls;
+    const bool noise = c == Cls::Door || c == Cls::DoorRotating;
+    if (c != Cls::MoveLinear && c != Cls::Elevator && !noise) return;
+    emit(e, str(key(e, noise ? (start ? "noise1" : "noise2") : (start ? "startsound" : "stopsound"))));
+}
+
+void System::sound(int e, SoundCommand::Kind kind, float fade) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (kind != SoundCommand::Volume) en.enabled = kind == SoundCommand::Play;
+    SoundCommand c;
+    c.kind = kind;
+    c.entity = e;
+    c.fade = fade;
+    c.volume = en.value;
+    if (kind == SoundCommand::Play) {
+        c.name = str(key(e, "message"));
+        // [SDK] SourceEntityName: the sound comes from that entity instead.
+        std::vector<int> t;
+        const Str src = key(e, "SourceEntityName");
+        if (!src.empty()) match(src, e, e, t);
+        position(t.empty() ? e : t[0], c.pos);
+        c.everywhere = (en.spawnflags & 1) != 0;
+        // [SDK, from memory] a radius makes the sound level that is 40 dB at the radius:
+        // 40 + 20 log10(radius / 36). Used for bare waves; a script keeps its own level.
+        const float radius = keyf(e, "radius", 1250);
+        c.soundlevel = c.everywhere || radius <= 0 ? 0.f : 40.f + 20.f * log10f(radius / 36.f);
+        const float pitch = keyf(e, "pitch", 100);
+        c.pitch = pitch >= 1 && pitch <= 255 ? pitch : 100.f;  // [Ours] out of range: normal
+    }
+    sound_cmds_.push_back(c);
 }
 
 void System::deliver(int e, const Event& ev) {
@@ -964,6 +1103,7 @@ void System::open_door(int e, bool forward) {
     if (en.target_angle == to) return;
     en.target_angle = to;
     en.moving = true;
+    move_sound(e, true);
     fire(e, "OnOpen", kWorld);
 }
 
@@ -1015,6 +1155,7 @@ void System::use(const PlayerView& pv, Effects* fx) {
             if (en.cls == Cls::DoorRotating || (en.spawnflags & 8192)) {
                 en.target_angle = 0;
                 en.moving = true;
+                move_sound(best, true);
                 fire(best, "OnClose", kPlayer);
             }
         } else {
@@ -1081,6 +1222,7 @@ void System::step_movers(float dt) {
         if (!en.moving || en.killed) continue;
         if (en.cls == Cls::Elevator) {
             if (time_ < en.start_at) continue;
+            if (en.vel == 0) move_sound(e, true);
             const float rem = en.dest_z - en.pos[2];
             const float dist = fabsf(rem);
             // Accelerate to the speed, and brake so as to stop at the floor. [Ours] profile
@@ -1099,6 +1241,7 @@ void System::step_movers(float dt) {
                 en.moving = false;
                 en.vel = 0;
                 const float surface = en.origin[2] + en.world[2] - en.pos[2] + en.dest_z + en.top_extent;
+                move_sound(e, false);
                 fire(e, "OnReachedFloor", kWorld);
                 if (en.has_bottom && surface <= en.bottom_z + 0.5f) fire(e, "OnReachedBottom", kWorld);
                 if (en.has_top && surface >= en.top_z - 0.5f) fire(e, "OnReachedTop", kWorld);
@@ -1113,6 +1256,7 @@ void System::step_movers(float dt) {
             if (fabsf(en.target_angle - en.angle) <= step) {
                 en.angle = en.target_angle;
                 en.moving = false;
+                move_sound(e, false);
                 fire(e, en.angle == 0 ? "OnFullyClosed" : "OnFullyOpen", kWorld);
                 const float delay = en.cls == Cls::PropDoor ? en.return_delay : ((en.spawnflags & 32) ? -1.f : en.wait);
                 if (en.angle != 0 && delay >= 0) {  // [SDK] returns after its delay
@@ -1140,6 +1284,7 @@ void System::step_movers(float dt) {
         }
         for (int a = 0; a < 3; ++a) en.pos[a] = en.pos1[a] + (en.pos2[a] - en.pos1[a]) * en.frac;
         if (!en.moving) {
+            move_sound(e, false);
             if (en.frac >= 1.f) fire(e, "OnFullyOpen", kWorld);
             else if (en.frac <= 0.f) fire(e, "OnFullyClosed", kWorld);
             // [SDK] a door with a wait closes again after it (unless it is a toggle door, 32).
@@ -1221,6 +1366,12 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
         for (size_t i = 0; i < ents_.size(); ++i) {
             const int e = static_cast<int>(i);
             if (ents_[i].cls == Cls::LogicRelay) fire(e, "OnSpawn", kWorld);
+            if (ents_[i].cls == Cls::ParticleSystem && ents_[i].spawned && keyi(e, "start_active", 0) != 0)
+                particles(e, ParticleCommand::Start);
+            // [SDK] a looped ambient_generic (spawnflags 32 clear) without "start silent" (16)
+            // plays from the start.
+            if (ents_[i].cls == Cls::AmbientGeneric && ents_[i].spawned && !(ents_[i].spawnflags & (16u | 32u)))
+                sound(e, SoundCommand::Play);
             if (ents_[i].cls != Cls::LogicAuto) continue;
             Event ev;
             ev.time = 0.2f;
@@ -1422,6 +1573,68 @@ bool System::damage(int e, float amount) {
     char cn[48];
     say("break: entity %d (%s)", e, classname(e, cn, sizeof cn));
     return true;
+}
+
+int System::damage_breakables_near(const float eye[3], const float fwd[3], float range, float cone_cos, float amount) {
+    int n = 0;
+    const std::vector<int> list = breakables_;  // damage() may change states
+    for (int e : list) {
+        const Entity& en = ents_[static_cast<size_t>(e)];
+        if (!en.spawned || en.killed || en.health <= 0) continue;
+        for (uint32_t k = 0; k < en.prop_count; ++k) {
+            const vmapfmt::PropInstance& pi = pinst_[prop_index_[en.first_prop + k]];
+            float c[3], d2 = 0;
+            for (int a = 0; a < 3; ++a) {
+                const float lo = pi.bounds_min[a] + en.world[a], hi = pi.bounds_max[a] + en.world[a];
+                c[a] = eye[a] < lo ? lo : eye[a] > hi ? hi : eye[a];
+                d2 += (c[a] - eye[a]) * (c[a] - eye[a]);
+            }
+            if (d2 > range * range) continue;
+            const float d = sqrtf(d2);
+            if (d > 1e-3f && ((c[0] - eye[0]) * fwd[0] + (c[1] - eye[1]) * fwd[1] + (c[2] - eye[2]) * fwd[2]) / d < cone_cos) continue;
+            if (damage(e, amount)) ++n;
+            break;
+        }
+    }
+    return n;
+}
+
+int System::impact_glass(const float mins[3], const float maxs[3], const float vel[3]) {
+    // [Bin] server.dll's "glass" impact table: no damage under speed^2 64; then the damage of the
+    // last entry whose speed^2 the impact reaches.
+    static const float kTable[][2] = {{625, 10}, {2500, 20}, {10000, 50}, {40000, 75}, {250000, 100}};
+    auto table = [&](float s2) {
+        float dmg = 0;
+        if (s2 < 64.f) return dmg;
+        for (const auto& t : kTable) {
+            if (s2 < t[0]) break;
+            dmg = t[1];
+        }
+        return dmg;
+    };
+    int n = 0;
+    const std::vector<int> list = breakables_;
+    for (int e : list) {
+        const Entity& en = ents_[static_cast<size_t>(e)];
+        if (!en.spawned || en.killed || en.health <= 0) continue;
+        for (uint32_t k = 0; k < en.prop_count; ++k) {
+            const vmapfmt::PropInstance& pi = pinst_[prop_index_[en.first_prop + k]];
+            if (!(pi.flags & vmapfmt::PROP_DAMAGE_GLASS)) continue;
+            bool overlap = true;
+            for (int a = 0; a < 3; ++a)
+                overlap = overlap && pi.bounds_min[a] + en.world[a] <= maxs[a] && pi.bounds_max[a] + en.world[a] >= mins[a];
+            if (!overlap) continue;
+            int thin = 0;
+            for (int a = 1; a < 3; ++a)
+                if (pi.bounds_max[a] - pi.bounds_min[a] < pi.bounds_max[thin] - pi.bounds_min[thin]) thin = a;
+            const float pc = (pi.bounds_min[thin] + pi.bounds_max[thin]) * 0.5f + en.world[thin], bc = (mins[thin] + maxs[thin]) * 0.5f;
+            const float into = vel[thin] * (pc >= bc ? 1.f : -1.f);
+            const float dmg = into > 0 ? table(into * into) : 0.f;
+            if (dmg > 0 && damage(e, dmg)) ++n;
+            break;
+        }
+    }
+    return n;
 }
 
 bool System::alive(int e) const { return ents_[static_cast<size_t>(e)].spawned && !ents_[static_cast<size_t>(e)].killed; }

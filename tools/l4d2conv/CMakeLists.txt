@@ -33,6 +33,9 @@ add_library(l4d2conv_core STATIC
   src/infected_material.cpp
   src/chr_writer.cpp
   src/phy.cpp
+  src/dmx.cpp
+  src/pcf_convert.cpp
+  src/sound_convert.cpp
   src/props.cpp
   src/proplight.cpp
   src/mesh.cpp
@@ -81,6 +84,20 @@ add_executable(hudconv src/hudconv_main.cpp)
 target_link_libraries(hudconv PRIVATE l4d2conv_core)
 target_compile_options(hudconv PRIVATE -Wall -Wextra)
 target_compile_definitions(hudconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+
+# Task 25: particle systems.
+add_executable(pcfconv src/pcfconv_main.cpp)
+target_link_libraries(pcfconv PRIVATE l4d2conv_core)
+target_compile_options(pcfconv PRIVATE -Wall -Wextra)
+target_compile_definitions(pcfconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+
+# Task 26: sounds.
+add_executable(sndconv src/sndconv_main.cpp)
+target_link_libraries(sndconv PRIVATE l4d2conv_core)
+target_compile_options(sndconv PRIVATE -Wall -Wextra)
+target_compile_definitions(sndconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
 
 # Task 16a: the one command users run over their install (docs/SPEC_filesystem.md).
@@ -196,7 +213,7 @@ if(L4D2CONV_TESTS)
   set_tests_properties(chr_test PROPERTIES TIMEOUT 300)
 
   add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp
-    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
+    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
   target_include_directories(infected_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
   find_package(Threads REQUIRED)
@@ -205,6 +222,20 @@ if(L4D2CONV_TESTS)
   target_compile_definitions(infected_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME infected_test COMMAND infected_test)
   set_tests_properties(infected_test PROPERTIES TIMEOUT 300)
+
+  add_executable(particles_test ${TEST_DIR}/particles_test.cpp ${L4D2VITA_ROOT}/source/game/particles.cpp)
+  target_include_directories(particles_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(particles_test PRIVATE l4d2conv_core)
+  target_compile_options(particles_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(particles_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME particles_test COMMAND particles_test)
+
+  add_executable(sound_test ${TEST_DIR}/sound_test.cpp ${L4D2VITA_ROOT}/source/game/sound.cpp ${L4D2VITA_ROOT}/source/game/soundscape.cpp)
+  target_include_directories(sound_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(sound_test PRIVATE l4d2conv_core)
+  target_compile_options(sound_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(sound_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME sound_test COMMAND sound_test)
 
   add_executable(bench_script_test ${TEST_DIR}/bench_script_test.cpp ${L4D2VITA_ROOT}/source/app/bench.cpp)
   target_include_directories(bench_script_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)

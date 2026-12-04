@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
     // overlay.
     for (const char* sheet : {"vgui/hud/iconsheet", "vgui/hud/healthbar_bg_player", "vgui/hud/healthbar_withglow_green",
                               "vgui/hud/healthbar_withglow_orange", "vgui/hud/healthbar_withglow_red", "vgui/hud/healthbar_withglow_white",
-                              "vgui/s_panel_gambler", "vgui/s_panel_gambler_incap", "vgui/hud/overlay_dead"}) {
+                              "vgui/s_panel_gambler", "vgui/s_panel_gambler_incap", "vgui/hud/overlay_dead", "vgui/hud/icon_pistol"}) {
         std::vector<uint8_t> vb, ob;
         vtf::Texture t;
         if (!fs.read(std::string("materials/") + sheet + ".vtf", vb) || !vtf::parse(vb, t, &err) || !vmapw::build_vtex(t, 0, ob, &err)) {
@@ -138,7 +138,8 @@ int main(int argc, char** argv) {
     // HUDHealth: the health number; L4D_Icons: its cross icon (the "," glyph of ToolBox).
     const Want wants[] = {{"InstructorTitle", "instructortitle", "Trade Gothic Bold", 18.f},
                           {"HUDHealth", "hudhealth", "Trade Gothic Bold", 18.f},
-                          {"L4D_Icons", "l4d_icons", "ToolBox", 16.f}};
+                          {"L4D_Icons", "l4d_icons", "ToolBox", 16.f},
+                          {"HudAmmo", "hudammo", "Trade Gothic Bold", 18.f}};
     for (const Want& w : wants) {
         ttf::Font font;
         std::string which;

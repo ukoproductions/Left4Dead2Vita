@@ -34,7 +34,7 @@ bool Font::load(const std::vector<uint8_t>& ttf, std::string* err) {
     };
     if (d_.size() < 12) return fail("too small");
     const int ntab = u16(4);
-    size_t head = 0, hhea = 0, maxp = 0;
+    size_t head = 0, hhea = 0, maxp = 0, os2 = 0;
     uint32_t loca_len = 0;
     for (int i = 0; i < ntab; ++i) {
         const size_t r = 12 + static_cast<size_t>(i) * 16;
@@ -51,6 +51,7 @@ bool Font::load(const std::vector<uint8_t>& ttf, std::string* err) {
         else if (tag == "glyf") { glyf_ = ofs; glyf_len_ = len; }
         else if (tag == "kern") { kern_ = ofs; kern_len_ = len; }
         else if (tag == "name") name_ = ofs;
+        else if (tag == "OS/2" && len >= 78) os2 = ofs;
     }
     if (!head || !hhea || !maxp || !hmtx_ || !cmap_ || !loca_ || !glyf_) return fail("missing a required table");
     units_per_em_ = u16(head + 18);
@@ -59,13 +60,19 @@ bool Font::load(const std::vector<uint8_t>& ttf, std::string* err) {
     ascender_ = s16(hhea + 4);
     descender_ = s16(hhea + 6);
     num_hmetrics_ = u16(hhea + 34);
+    // [SDK] Windows fonts (vgui's Win32 font: CreateFont with the scheme's "tall") take the
+    // height as the cell, usWinAscent + usWinDescent, the baseline usWinAscent below its top.
+    if (os2) {
+        win_ascent_ = u16(os2 + 74);
+        win_descent_ = u16(os2 + 76);
+    }
     if (units_per_em_ <= 0 || num_glyphs_ <= 0 || num_hmetrics_ <= 0) return fail("bad header values");
     if (loca_len < static_cast<uint32_t>(num_glyphs_ + 1) * (loca_long_ ? 4u : 2u)) return fail("short loca");
     return true;
 }
 
 float Font::scale_for_cell(float px) const {
-    const int cell = ascender_ - descender_;
+    const int cell = win_ascent_ + win_descent_ > 0 ? win_ascent_ + win_descent_ : ascender_ - descender_;
     return cell > 0 ? px / static_cast<float>(cell) : px / static_cast<float>(units_per_em_);
 }
 

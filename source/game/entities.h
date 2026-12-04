@@ -90,6 +90,35 @@ struct Effects {
     int use_target = -1;           // what use would pick now (for the instructor), or -1
 };
 
+// Task 25: what info_particle_system entities ask of the app's particle system ([SDK]
+// CParticleSystem: Start, Stop, DestroyImmediately; start_active starts it with the map).
+struct ParticleCommand {
+    static constexpr int kMaxPoints = 16;  // = vpcf::kMaxControlPoints
+    enum Kind : uint8_t { Start, Stop, Destroy };
+    Kind kind = Start;
+    int entity = -1;                // the info_particle_system
+    std::string effect;             // effect_name (Start only)
+    float angles[3] = {0, 0, 0};    // control point 0's orientation: pitch yaw roll (degrees)
+    int cp_count = 1;               // control points: 0 the entity, N its cpointN target
+    float cp[kMaxPoints][3] = {};
+};
+
+// Task 26: what ambient_generic entities ask of the app's sounds ([SDK] CAmbientGeneric:
+// PlaySound, StopSound, ToggleSound, Volume, FadeIn, FadeOut; a looped sound without "start
+// silent" plays from the map's start).
+struct SoundCommand {
+    enum Kind : uint8_t { Play, Stop, Volume };
+    Kind kind = Play;
+    int entity = -1;                // the ambient_generic
+    std::string name;               // message: a sound script or a wave path (Play only)
+    float pos[3] = {0, 0, 0};       // where (its SourceEntityName's position if it has one)
+    bool everywhere = false;        // spawnflags 1: heard everywhere (no attenuation)
+    float volume = 1;               // 0..1 (health / 10)
+    float soundlevel = -1;          // dB for a bare wave (from radius); < 0: the script's
+    float pitch = -1;               // percent for a bare wave; < 0: the script's
+    float fade = 0;                 // seconds (Play: fade in; Stop: fade out)
+};
+
 struct Stats {
     uint32_t entities = 0, outputs = 0, unspawned = 0;
     uint32_t events_fired = 0;     // inputs delivered
@@ -132,6 +161,7 @@ public:
     bool glowing(int e) const;               // StartGlowing / StopGlowing state
     float door_angle(int e) const;           // rotating doors: degrees from closed
     const char* classname(int e, char* buf, int size) const;
+    std::string value(int e, const char* k) const;  // a key's value ("" if none)
     const char* targetname(int e, char* buf, int size) const;
     bool is_class(int e, const char* cls) const;
     // Where the entity is now: its brush or hull model's centre, else its moved origin.
@@ -146,16 +176,29 @@ public:
     // Damage to a breakable prop entity; at 0 health it breaks ([SDK] killed, OnBreak fired).
     // Returns true if it broke.
     bool damage(int e, float amount);
+    // Task 19. [Bin] the shove's hit handler damages what it reaches that is not a player
+    // (z_gun_damage, DMG_CLUB): breakable props whose bounds come within `range` of `eye` inside
+    // the cone of `fwd`. Returns how many broke.
+    int damage_breakables_near(const float eye[3], const float fwd[3], float range, float cone_cos, float amount);
+    // [Bin] glass impact damage (server.dll's "glass" impact table): breakable props with
+    // PROP_DAMAGE_GLASS touching the box [mins, maxs] take the table's damage for the impact
+    // speed: `vel`'s part towards the pane across its thinnest axis. Returns how many broke.
+    int impact_glass(const float mins[3], const float maxs[3], const float vel[3]);
     // The entity owning brush model m (coll::Trace::model), or -1.
     int model_entity(int m) const { return m >= 0 && static_cast<size_t>(m) < model_entity_.size() ? model_entity_[static_cast<size_t>(m)] : -1; }
     // Game events raised since the last call (info_game_event_proxy, player_use).
     std::vector<GameEvent>& events() { return events_; }
+    // info_particle_system starts and stops since the last call.
+    std::vector<ParticleCommand>& particle_commands() { return particle_cmds_; }
+    // ambient_generic plays and stops since the last call.
+    std::vector<SoundCommand>& sound_commands() { return sound_cmds_; }
 
 private:
     enum class Cls : uint8_t {
         Other, LogicAuto, LogicRelay, LogicTimer, LogicCase, MathCounter, DirectorQuery, PointTemplate,
         Button, MoveLinear, Door, Elevator, Brush, WallToggle, Illusionary, Breakable, PropDoor, DoorRotating, EventProxy,
-        TriggerOnce, TriggerMultiple, TriggerHurt, TriggerPush, PropDynamic, FilterTeam,
+        TriggerOnce, TriggerMultiple, TriggerHurt, TriggerPush, PropDynamic, FilterTeam, ParticleSystem,
+        AmbientGeneric,
     };
     struct KV {
         Str key, value;
@@ -230,6 +273,10 @@ private:
     bool input(int e, const Str& in, const char* param, int activator, int caller);
     void add_output(int e, const char* spec);
     void ignored(int e, const Str& in);
+    void particles(int e, ParticleCommand::Kind kind);
+    void sound(int e, SoundCommand::Kind kind, float fade = 0);
+    void emit(int e, const std::string& name);  // a script on entity e (movers, buttons)
+    void move_sound(int e, bool start);
 
     void start_move(int e, float to_frac);
     void step_movers(float dt);
@@ -269,6 +316,8 @@ private:
     };
     std::vector<Count> ignored_;
     std::vector<GameEvent> events_;
+    std::vector<ParticleCommand> particle_cmds_;
+    std::vector<SoundCommand> sound_cmds_;
 };
 
 }  // namespace ent

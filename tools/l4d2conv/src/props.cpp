@@ -99,13 +99,17 @@ bool apply_default_pose(const gamefs::GameFS& fs, const std::string& path, mdl::
 // [Data] a model's prop_data health: the "prop_data" block of the .mdl's keyvalues text, its
 // "health" or else its "base" entry's in scripts/propdata.txt (following "base" links).
 // 0 when there is none (not breakable).
-int propdata_health(const gamefs::GameFS& fs, const std::string& model) {
-    static std::map<std::string, int> cache;
+int propdata_health(const gamefs::GameFS& fs, const std::string& model, bool* glass = nullptr) {
+    static std::map<std::string, std::pair<int, bool>> cache;
     static std::unique_ptr<kv::Document> table;
     static bool table_tried = false;
     auto it = cache.find(model);
-    if (it != cache.end()) return it->second;
+    if (it != cache.end()) {
+        if (glass) *glass = it->second.second;
+        return it->second.first;
+    }
     int health = 0;
+    std::string table_name;
     std::vector<uint8_t> b;
     if (fs.read(model, b)) {
         const std::string text(b.begin(), b.end());
@@ -118,6 +122,7 @@ int propdata_health(const gamefs::GameFS& fs, const std::string& model) {
                 const kv::Node* pd = d.root.find("prop_data");
                 std::string hv = pd ? std::string(pd->get("health")) : std::string();
                 std::string base = pd ? std::string(pd->get("base")) : std::string();
+                table_name = pd ? std::string(pd->get("damage_table")) : std::string();
                 if (!table_tried) {
                     table_tried = true;
                     std::vector<uint8_t> t;
@@ -125,13 +130,14 @@ int propdata_health(const gamefs::GameFS& fs, const std::string& model) {
                         try { table = std::make_unique<kv::Document>(kv::parse(std::string(t.begin(), t.end()))); } catch (...) {}
                     }
                 }
-                for (int depth = 0; hv.empty() && !base.empty() && table && depth < 8; ++depth) {
+                for (int depth = 0; (hv.empty() || table_name.empty()) && !base.empty() && table && depth < 8; ++depth) {
                     // [Data] the table's root block is named "PropData.txt".
                     const kv::Node* pdt = table->root.find("PropData.txt");
                     if (!pdt) pdt = table->root.find("PropData");
                     const kv::Node* e = pdt ? pdt->find(base) : nullptr;
                     if (!e) break;
-                    hv = std::string(e->get("health"));
+                    if (hv.empty()) hv = std::string(e->get("health"));
+                    if (table_name.empty()) table_name = std::string(e->get("damage_table"));
                     base = std::string(e->get("base"));
                 }
                 if (!hv.empty()) health = std::atoi(hv.c_str());
@@ -139,7 +145,9 @@ int propdata_health(const gamefs::GameFS& fs, const std::string& model) {
             }
         }
     }
-    cache[model] = health;
+    const bool g = table_name == "glass";
+    cache[model] = {health, g};
+    if (glass) *glass = g;
     return health;
 }
 
@@ -307,6 +315,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 // [SDK] an entity's own "health" key overrides the model's prop_data.
                 const std::string_view hk = e.get("health");
                 in.health = !hk.empty() && std::atoi(std::string(hk).c_str()) > 0 ? std::atoi(std::string(hk).c_str()) : propdata_health(fs, model);
+                propdata_health(fs, model, &in.damage_glass);
                 if (in.health > 0) ++st.breakable;
                 if (std::getenv("PROPS_DEBUG")) std::printf("  health: %s %s ent %s -> %d\n", e.classname.c_str(), model.c_str(), std::string(ent_index).c_str(), in.health);
             }
@@ -383,14 +392,20 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     continue;
                 }
             }
+            bool breakable_entity = false;
+            if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0)) {
+                const std::string_view hk = e.get("health");
+                breakable_entity = (!hk.empty() && std::atoi(std::string(hk).c_str()) > 0) || propdata_health(fs, model) > 0;
+            }
             size_t added = 0;
             for (const phy::Hull& h : c.phy.hulls) {
                 std::vector<vmf::Vec3> wp;
                 wp.reserve(h.points.size());
                 for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
                 CollisionHull ch;
-                // Only doors move (other entity props' hulls stay in the static grid, as before).
-                if (door && !ent_index.empty() && opt.instances) {
+                // Doors move, and breakable props vanish when broken (task 19), so their hulls
+                // belong to their entity; other entity props' hulls stay in the static grid.
+                if ((door || breakable_entity) && !ent_index.empty() && opt.instances) {
                     ch.entity = std::atoi(std::string(ent_index).c_str());
                     ch.origin = o;
                 }

@@ -129,6 +129,13 @@ bool parse(std::vector<uint8_t> bytes, Texture& t, std::string* err) {
                 t.hires_offset = rd32(b + e + 4);
                 found = true;
             }
+            if (b[e] == 0x10 && b[e + 1] == 0 && b[e + 2] == 0) {
+                const size_t o = rd32(b + e + 4);
+                if (o + 4 <= bytes.size() && rd32(b + o) <= bytes.size() - o - 4) {
+                    t.sheet_offset = o + 4;
+                    t.sheet_size = rd32(b + o);
+                }
+            }
         }
         if (!found) return fail("no high-res image resource");
     } else {
