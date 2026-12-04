@@ -1,8 +1,7 @@
 # L4D2-Vita
 
-A native PlayStation Vita environment viewer for Left 4 Dead 2 maps, built with VitaSDK.
-Current scope: static environment geometry, textures, a first-person camera and basic
-collision. Combat, weapons and AI are out of scope.
+A native PlayStation Vita port for Left 4 Dead 2.
+
 
 Game assets are **not** included and must never be committed. The converter reads them from
 your own L4D2 install at build time.
