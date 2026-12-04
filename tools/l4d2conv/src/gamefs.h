@@ -54,6 +54,8 @@ public:
     // search path skips its addons/, downloads/ and bin/ folders (spec section 3).
     // `in_vpk` (optional) is set per path: true if it came from the VPK, false if loose.
     void list(size_t mount, std::vector<std::string>* paths, std::vector<bool>* in_vpk = nullptr) const;
+    // The paths in one mount's VPK only (none if it has no VPK).
+    void list_vpk(size_t mount, std::vector<std::string>* paths) const;
     // Reads `path` from one mount only; `from_vpk` chooses the VPK copy or the loose one.
     bool read_from(size_t mount, std::string_view path, bool from_vpk, std::vector<uint8_t>& out) const;
 

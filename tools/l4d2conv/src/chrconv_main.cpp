@@ -74,6 +74,9 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // the converter window shows each line as it comes
+#endif
     std::string game = L4D2CONV_DEFAULT_GAME_DIR, out_dir = L4D2CONV_DEFAULT_OUT_DIR;
     std::string sub_dir = "characters";
     int variants = 4, tex_max = 512;

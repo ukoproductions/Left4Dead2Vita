@@ -2172,3 +2172,47 @@ alone does not change them.
 ### Verified
 - Host: the Vita build has no warnings, and the full host suite passes (23 tests).
 - The spawning and the particle speedups are not yet tested on the Vita.
+
+## 0.35.1: the converter for Windows (tools only; the Vita app is unchanged)
+
+### Added
+- **`L4D2VitaConverter.exe`, a converter window for Windows** (`tools/converter_gui/`, Win32
+  only).
+  - Pick the Left 4 Dead 2 folder and the output folder with Browse, by dragging a folder onto
+    the window, or by dragging it onto the program's icon. A dropped folder that holds the game
+    becomes the game folder; any other becomes the output folder.
+  - The game folder is found through Steam (`SteamPath` in the registry, then each library in
+    `libraryfolders.vdf`).
+  - A list of the install's maps with tick boxes; `c1m1_hotel` is ticked by default.
+  - **Convert** runs, for the ticked maps: `mapconv` for each map, then `sndconv` and `pcfconv`
+    with every map, `chrconv` for the infected and for the pistol and arms, `hudconv`, and
+    `gamefile` for the instructor lessons, the English text and the pistol script. These are
+    the same steps the Vita build's own files were made with.
+  - The output goes to `<output>/l4d2vita`, the folder to copy to `ux0:data/`. A live log, a
+    progress bar, Cancel, and "Open output folder" are provided.
+- **`tools/package_converter.sh`** cross-builds the converter tools and the window with
+  mingw-w64 (`tools/l4d2conv/mingw-w64.cmake`, linked statically: no DLLs). It writes
+  `dist/L4D2VitaConverter.zip` with a `README.txt` for users. The zip is 4.3 MB and holds no
+  game files.
+- **`mapconv --list-maps`** prints the map names of the install (`maps/*.bsp`, loose or in the
+  VPKs). It reads each search path's `maps/` folder and VPK directory; a walk of the whole
+  game tree took 93 s.
+- On Windows the converters do not buffer their output, so the window shows each line as it
+  comes.
+
+### Verified
+- **The Windows build ran on the real install,** from a Windows folder, converting c1m1_hotel
+  and its sounds, particles, characters, HUD and text.
+  - It took 18–21 s and wrote 404 files.
+  - 403 of them are byte-identical to the Linux tools' output. In `c1m1_hotel.vmap`, 8 of the
+    12 rotation values of some prop instances differ by at most 6×10⁻²¹. The two C maths
+    libraries round sin/cos differently.
+- **The window, driven on the desktop:**
+  - it found the game through Steam and listed 62 maps;
+  - Convert ran all 7 steps with a live log and wrote the same 404 files;
+  - the status line reported the finish.
+- Folder dragging was not tried by hand. It uses the same code path as a folder given on the
+  command line, and that path was tried.
+- No warnings in the Windows build or the host build. The host suite passes (23 tests).
+- Not tried: folder names with non-ASCII letters. The converters take ANSI paths;
+  `README.txt` says so.

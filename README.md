@@ -1,19 +1,36 @@
-# L4D2-Vita
+# Left 4 Dead 2 Vita
 
 A native PlayStation Vita port for Left 4 Dead 2.
 
+It is built with VitaSDK and vitaGL. It plays the game's maps with the pistol, shoving, the
+common infected and the Hunter, sound, music and particle effects. `CHANGELOG.md` and
+`KNOWN_ISSUES.md` give the current state.
 
 Game assets are **not** included and must never be committed. The converter reads them from
-your own L4D2 install at build time.
+your own L4D2 install.
+
+## Converting your game (Windows)
+
+`dist/L4D2VitaConverter.zip`, made by `tools/package_converter.sh`, holds
+`L4D2VitaConverter.exe` and the converter tools it runs. Unzip it and run the program:
+
+1. The **Left 4 Dead 2 folder** is found through Steam when it can be. Otherwise click Browse,
+   or drag the folder that holds `left4dead2.exe` onto the window or onto the program's icon.
+2. Choose an **output folder** the same way.
+3. Tick the maps. `c1m1_hotel` is the one the Vita build is tested with.
+4. Click **Convert**, then copy the `l4d2vita` folder it writes to `ux0:data/` on the Vita.
+
+The same steps from WSL or Linux are the tools in `build/host` (see Host tools below).
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `tools/l4d2conv/` | Host-side (PC/WSL) converter tools, C++17 |
+| `tools/converter_gui/` | The Windows converter window (Win32) and its readme |
 | `tools/vita-deps/` | Script that builds vitaGL and its dependencies into a project-local prefix |
 | `tests/host/`, `tests/data/` | Host unit tests and hand-written fixtures |
-| `source/` | Vita runtime (not started yet) |
+| `source/` | Vita runtime |
 | `third_party/` | Git submodules: decompiled VMFs, vitaGL, vitaShaRK, math-neon, SceShaccCgExt, taiHEN |
 | `third_party/vita-prefix/` | Built Vita libraries and headers (generated, git-ignored) |
 | `docs/` | Audits and design notes |
@@ -66,6 +83,10 @@ build/host/vmapinfo assets/converted/maps/c1m1_rooftop.vmap --materials
 
 `tools/convert_test_maps.sh` converts the three test regions. The game dir defaults to the
 CMake variable `L4D2_GAME_DIR`; override it with `--game-dir` or `$L4D2_GAME_DIR`.
+
+To build the Windows converter, install `g++-mingw-w64-x86-64-posix` and run
+`tools/package_converter.sh`. It cross-builds into `build/win` and writes
+`dist/L4D2VitaConverter.zip`.
 
 `vmfinfo` and `vmf2obj` still read Hammer `.vmf` sources (for example a mod's own), and
 `vmf2obj` renders PNG previews.

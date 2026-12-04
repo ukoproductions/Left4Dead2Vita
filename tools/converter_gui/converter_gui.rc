@@ -1,0 +1,3 @@
+// The window's icon (from the app's icon0.png) and a manifest for the current common controls.
+1 ICON "app.ico"
+1 24 "converter_gui.manifest"

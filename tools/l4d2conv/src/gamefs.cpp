@@ -287,6 +287,12 @@ bool GameFS::mount_addons(const std::string& game_root, const std::string& mod, 
     return true;
 }
 
+void GameFS::list_vpk(size_t mi, std::vector<std::string>* paths) const {
+    paths->clear();
+    if (mi >= mounts_.size() || !mounts_[mi].vpk) return;
+    mounts_[mi].vpk->for_each([&](const std::string& p, const vpk::Entry&) { paths->push_back(p); });
+}
+
 void GameFS::list(size_t mi, std::vector<std::string>* paths, std::vector<bool>* in_vpk) const {
     paths->clear();
     if (in_vpk) in_vpk->clear();

@@ -26,6 +26,9 @@ bool write_file(const std::filesystem::path& p, const std::vector<uint8_t>& b) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // the converter window shows each line as it comes
+#endif
     std::string out_dir = L4D2CONV_DEFAULT_OUT_DIR, game_dir, mod = "left4dead2";
     if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
     if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;

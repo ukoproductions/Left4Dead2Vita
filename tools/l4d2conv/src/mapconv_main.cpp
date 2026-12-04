@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,7 @@ void usage() {
                  "  --spawn x,y,z,yaw         camera start (eye position); default: survivor spawn in region\n"
                  "  --no-textures             skip game assets (flat colours, 512x512 UV space)\n"
                  "  --no-collision            omit collision brushes\n"
+                 "  --list-maps               print the install's map names (maps/*.bsp) and exit\n"
                  "  --no-nav                  skip the navigation mesh (<name>.vnav)\n"
                  "  --no-sky                  omit the 2D skybox (worldspawn skyname)\n"
                  "  --no-fog                  omit distance fog and far clip (env_fog_controller)\n"
@@ -96,6 +98,9 @@ bool write_file(const fs::path& p, const std::vector<uint8_t>& d, std::string* e
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // the converter window shows each line as it comes
+#endif
     std::string in, name, out_dir = L4D2CONV_DEFAULT_OUT_DIR, game_dir, mod = "left4dead2";
     if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
     if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;
@@ -112,6 +117,7 @@ int main(int argc, char** argv) {
     bool use_nav = true;
     bool addons = false;
     bool lump_files = true;
+    bool list_maps = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -146,10 +152,43 @@ int main(int argc, char** argv) {
         else if (a == "--addons") addons = true;
         else if (a == "--no-lump-files") lump_files = false;
         else if (a == "--no-nav") use_nav = false;
+        else if (a == "--list-maps") list_maps = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 1; }
         else if (in.empty()) in = a;
         else { usage(); return 1; }
+    }
+    if (list_maps) {
+        // Every maps/*.bsp the game's search paths hold (loose or in VPKs), one name a line,
+        // sorted: the converter window's map list.
+        gamefs::GameFS gfs;
+        std::string err;
+        if (!gfs.mount_gameinfo(game_dir, mod, &err)) {
+            std::fprintf(stderr, "game filesystem: %s\n", err.c_str());
+            return 2;
+        }
+        // Loose maps from each search path's maps/ folder (not a walk of the whole tree) and
+        // the maps inside its VPK.
+        std::set<std::string> names;
+        auto add = [&](const std::string& p) {
+            if (p.size() > 9 && p.compare(0, 5, "maps/") == 0 && p.find('/', 5) == std::string::npos &&
+                p.compare(p.size() - 4, 4, ".bsp") == 0)
+                names.insert(p.substr(5, p.size() - 9));
+        };
+        const std::vector<gamefs::GameFS::MountInfo> mi = gfs.mounts();
+        std::vector<std::string> paths;
+        std::vector<bool> in_vpk;
+        for (size_t m = 0; m < mi.size(); ++m) {
+            std::error_code ec;
+            if (!mi[m].dir.empty())
+                for (const auto& e : fs::directory_iterator(fs::path(mi[m].dir) / "maps", ec))
+                    add("maps/" + vpk::normalize_path(e.path().filename().string()));
+            if (!mi[m].has_vpk) continue;
+            gfs.list_vpk(m, &paths);
+            for (const std::string& p : paths) add(p);
+        }
+        for (const std::string& n : names) std::printf("%s\n", n.c_str());
+        return 0;
     }
     if (in.empty()) { usage(); return 1; }
     // "c1m1_hotel", "maps/c1m1_hotel.bsp" or a path: the map's base name.

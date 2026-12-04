@@ -110,6 +110,16 @@ target_link_libraries(vmapinfo PRIVATE l4d2conv_core)
 target_compile_options(vmapinfo PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_options(vmf2obj PRIVATE -Wall -Wextra -Wpedantic)
 
+# The converter window (Windows only): runs the tools above, which sit beside it.
+if(WIN32)
+  enable_language(RC)
+  add_executable(L4D2VitaConverter WIN32 ${L4D2VITA_ROOT}/tools/converter_gui/converter_gui.cpp
+                 ${L4D2VITA_ROOT}/tools/converter_gui/converter_gui.rc)
+  target_compile_options(L4D2VitaConverter PRIVATE -Wall -Wextra)
+  target_link_options(L4D2VitaConverter PRIVATE -municode)
+  target_link_libraries(L4D2VitaConverter PRIVATE comctl32 shell32 ole32 uuid advapi32)
+endif()
+
 # --- tests ---
 option(L4D2CONV_TESTS "Build host unit tests" ON)
 if(L4D2CONV_TESTS)
