@@ -124,6 +124,8 @@ bool decode_frame(const std::vector<uint8_t>& bytes, size_t start, int frame, co
         if (!f.has(a, 4)) return (*err = "anim data out of range", false);
         const int bone = f.u8(a), flags = f.u8(a + 1);
         const int16_t next = f.i16(a + 2);
+        // [SDK] bone 255 matches no bone: an empty list (e.g. doormain01's handle idle).
+        if (bone == 255) return true;
         if (static_cast<size_t>(bone) >= bones.size()) return (*err = "anim bone out of range", false);
         const mdl::Bone& B = bones[static_cast<size_t>(bone)];
         const bool delta = (flags & kDelta) != 0;

@@ -14,8 +14,11 @@
 #include <functional>
 #include <map>
 #include <set>
+#include "breakmodels.h"
 #include "gamefs.h"
+#include "phy.h"
 #include "sound_convert.h"
+#include "vsnd_format.h"
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
@@ -37,18 +40,8 @@ int main(int argc, char** argv) {
             return 1;
         } else names.push_back(a);
     }
-    // The viewer's own sounds: [Data] weapon_pistol.txt SoundData single_shot; [Bin] client.dll
-    // plays Weapon.Swing for the shove; the common infected's sound scripts
-    // (game_sounds_infected_common.txt).
-    for (const char* n : {"Pistol.Fire", "Weapon.Swing", "Zombie.Sleeping", "Zombie.Wander", "Zombie.BecomeAlert", "Zombie.Alert",
-                          "Zombie.BecomeEnraged", "Zombie.Rage", "Zombie.RageAtVictim", "Zombie.Shoved", "Zombie.Shot", "Zombie.Die",
-                          "Zombie.IgniteScream", "Zombie.HeadlessCough", "Zombie.AttackMiss", "Zombie.BulletImpact", "Zombie.ClawScrape",
-                          "Zombie.Punch",
-                          // [Data] anim_gambler.mdl: the pistol reload gesture's and the unholster's
-                          // sound events; game_sounds_player.txt: landing.
-                          "Pistol.ClipOut", "Pistol.ClipIn", "Pistol.ClipLocked", "Pistol.Slideback", "Pistol.SlideForward",
-                          "Survivor.Unholster_Pistol", "Player.JumpLand"})
-        names.push_back(n);
+    // The game's own sounds (vsnd::kGameSounds).
+    for (const char* n : vsnd::kGameSounds) names.push_back(n);
     gamefs::GameFS fs;
     std::string err;
     if (!fs.mount_gameinfo(game_dir, mod, &err)) {
@@ -115,6 +108,10 @@ int main(int argc, char** argv) {
             if (r.is_block) waves(r);
         }
     };
+    // Breakable props: models already looked at, and the break sounds added.
+    std::set<std::string> break_checked, break_sounds;
+    breakmodels::Surfaces surfaces;
+    bool surfaces_loaded = false;
     for (const std::string& m : maps) {
         std::vector<uint8_t> bb;
         std::string src;
@@ -150,6 +147,25 @@ int main(int argc, char** argv) {
                     if (e.classname == "func_button" && (kv.key == "sounds" || kv.key == "locked_sound") && std::atoi(kv.value.c_str()) > 0)
                         names.push_back("Buttons.snd" + std::to_string(std::atoi(kv.value.c_str())));
                     if (e.classname.rfind("env_soundscape", 0) == 0 && kv.key == "soundscape" && !kv.value.empty()) use_soundscape(kv.value);
+                }
+                // v11 glass shatter: a breakable prop's pieces play its surface's "break" sound
+                // ([Data] the .phy's surfaceprop, scripts/surfaceproperties*.txt).
+                if (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0) {
+                    std::string model(e.get("model"));
+                    for (char& c : model) c = static_cast<char>(c == '\\' ? '/' : std::tolower(static_cast<unsigned char>(c)));
+                    if (model.size() > 4 && !break_checked.count(model)) {
+                        break_checked.insert(model);
+                        phy::Collision pc;
+                        std::string perr;
+                        if (phy::load(fs, model, &pc, &perr) && !breakmodels::pieces(pc).empty()) {
+                            if (!surfaces_loaded) {
+                                surfaces.load(fs);
+                                surfaces_loaded = true;
+                            }
+                            const std::string bs = surfaces.get(breakmodels::surfaceprop(pc)).break_sound;
+                            if (!bs.empty() && break_sounds.insert(bs).second) names.push_back(bs);
+                        }
+                    }
                 }
                 if (e.classname != "ambient_generic") continue;
                 for (const vmf::KeyValue& kv : e.keys)
@@ -197,6 +213,19 @@ int main(int argc, char** argv) {
         std::ofstream sf(sp, std::ios::binary);
         sf << text;
         std::printf("soundscapes %zu -> sound/soundscapes.txt\n", ss_used.size());
+    }
+    // [Data] the mix groups' volumes, byte for byte (sound/soundmixers.txt; soundmix.h).
+    {
+        std::vector<uint8_t> mb;
+        if (fs.read("scripts/soundmixers.txt", mb)) {
+            const std::filesystem::path mp = std::filesystem::path(out_dir) / "sound/soundmixers.txt";
+            std::filesystem::create_directories(mp.parent_path());
+            std::ofstream mf(mp, std::ios::binary);
+            mf.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+            std::printf("mixers    scripts/soundmixers.txt -> sound/soundmixers.txt (%zu bytes)\n", mb.size());
+        } else {
+            std::printf("warning   scripts/soundmixers.txt not found: every sound at its script volume\n");
+        }
     }
     const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/sounds.vsnd";
     std::filesystem::create_directories(p.parent_path());

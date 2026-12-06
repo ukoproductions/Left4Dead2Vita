@@ -728,6 +728,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     std::vector<Draw> pdraws;
     std::vector<PropModel> pmodels;
     std::vector<PropInstance> pinst;
+    std::vector<PropBreak> pbreaks;
     std::vector<std::array<uint8_t, 4>> pcolors;  // one 4-byte entry per vertex per instance
     if (in.instances) {
         const props::Instances& I = *in.instances;
@@ -768,8 +769,11 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             pm.draw_count = static_cast<uint32_t>(pdraws.size()) - pm.first_draw;
             pmodels.push_back(pm);
         }
-        for (const props::Instance& pi : I.list) {
+        std::vector<uint32_t> written(I.list.size(), kNone);  // I.list index -> PropInstance index
+        for (size_t li = 0; li < I.list.size(); ++li) {
+            const props::Instance& pi = I.list[li];
             if (pi.model >= pmodels.size()) continue;
+            written[li] = static_cast<uint32_t>(pinst.size());
             const PropModel& pm = pmodels[pi.model];
             PropInstance o{};
             for (int r = 0; r < 3; ++r) {
@@ -793,7 +797,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             o.fade_max = pi.fade_max;
             o.fade_scale = pi.fade_scale;
             o.flags = model_flags[pi.model] | (pi.start_disabled ? PROP_START_DISABLED : 0u) |
-                      (pi.damage_glass ? PROP_DAMAGE_GLASS : 0u) |
+                      (pi.damage_glass ? PROP_DAMAGE_GLASS : 0u) | (pi.break_piece ? PROP_BREAK_PIECE : 0u) |
                       (static_cast<uint32_t>(pi.health < 0 ? 0 : pi.health > 65535 ? 65535 : pi.health) << PROP_HEALTH_SHIFT);
             o.entity = pi.entity >= 0 ? static_cast<uint32_t>(pi.entity) : kNone;
             st.prop_entities += pi.entity >= 0;
@@ -801,6 +805,19 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             pinst.push_back(o);
             all.add(pi.bounds.lo);
             all.add(pi.bounds.hi);
+        }
+        for (const props::Break& b : I.breaks) {
+            if (b.parent >= written.size() || b.piece >= written.size() || written[b.parent] == kNone || written[b.piece] == kNone) continue;
+            PropBreak pb{};
+            pb.parent = written[b.parent];
+            pb.piece = written[b.piece];
+            pb.fade_time = b.fade_time;
+            pb.burst = b.burst;
+            pb.elasticity = b.elasticity;
+            pb.friction = b.friction;
+            pb.flags = b.motion_disabled ? BREAK_MOTION_DISABLED : 0u;
+            std::strncpy(pb.break_sound, b.break_sound.c_str(), sizeof pb.break_sound - 1);
+            pbreaks.push_back(pb);
         }
         st.prop_models = pmodels.size();
         st.prop_instances = pinst.size();
@@ -849,6 +866,8 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     st.entity_bytes = ents.size();
     h.entities = o.put(ents);
     h.brush_models = o.put(bmodels);
+    h.prop_breaks = o.put(pbreaks);
+    st.prop_breaks = pbreaks.size();
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());
     std::memcpy(o.b.data(), &h, sizeof h);

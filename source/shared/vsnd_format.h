@@ -18,6 +18,18 @@ namespace vsnd {
 using vmapfmt::Section;
 constexpr uint32_t kNone = vmapfmt::kNone;
 constexpr char kMagic[4] = {'V', 'S', 'N', 'D'};
+
+// The sounds the game itself plays, whatever the map: [Data] weapon_pistol.txt SoundData
+// single_shot; [Bin] client.dll plays Weapon.Swing for the shove; the common infected's sound
+// scripts (game_sounds_infected_common.txt); [Data] anim_gambler.mdl: the pistol reload
+// gesture's and the unholster's sound events; game_sounds_player.txt: landing. sndconv always
+// converts them and the game always precaches them.
+constexpr const char* kGameSounds[] = {
+    "Pistol.Fire", "Weapon.Swing", "Zombie.Sleeping", "Zombie.Wander", "Zombie.BecomeAlert", "Zombie.Alert",
+    "Zombie.BecomeEnraged", "Zombie.Rage", "Zombie.RageAtVictim", "Zombie.Shoved", "Zombie.Shot", "Zombie.Die",
+    "Zombie.IgniteScream", "Zombie.HeadlessCough", "Zombie.AttackMiss", "Zombie.BulletImpact", "Zombie.ClawScrape",
+    "Zombie.Punch", "Pistol.ClipOut", "Pistol.ClipIn", "Pistol.ClipLocked", "Pistol.Slideback", "Pistol.SlideForward",
+    "Survivor.Unholster_Pistol", "Player.JumpLand"};
 constexpr uint32_t kVersion = 1;
 
 struct Header {

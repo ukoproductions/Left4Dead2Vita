@@ -202,12 +202,16 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
             const float depth = dot3(rel, pv.fwd);
             if (depth <= 0.1f) continue;
             float radius = p.radius, alpha = p.alpha;
-            // [SDK] spritecard: the sprite's share of the screen is held to $maxsize, and it fades
-            // out from $startfadesize to $endfadesize (shares of the screen height).
-            const float share = radius / (depth * pv.tan_half_vfov);
-            if (m.endfadesize > m.startfadesize && share > m.startfadesize)
-                alpha *= 1.f - fminf(1.f, (share - m.startfadesize) / (m.endfadesize - m.startfadesize));
-            if (share > m.maxsize) radius = m.maxsize * depth * pv.tan_half_vfov;
+            // [SDK] spritecard: sizes are shares of the distance to the eye. The radius is at
+            // least $minsize of it; past $startfadesize the sprite fades out, gone at
+            // $endfadesize; then it is held to $maxsize.
+            const float l = sqrtf(dot3(rel, rel));
+            radius = fmaxf(radius, m.minsize * l);
+            if (radius > m.startfadesize * l) {
+                if (radius > m.endfadesize * l) continue;
+                alpha *= 1.f - (radius - m.startfadesize * l) / ((m.endfadesize - m.startfadesize) * l);
+            }
+            radius = fminf(radius, m.maxsize * l);
             if (alpha <= 0.f || radius <= 0.f) continue;
             float uv[4], uv2[4];
             const float blend = particles::frame_uv(v, m, r, p, uv, uv2);
@@ -252,9 +256,11 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                     cs = radius;
                     sn = 0.f;
                 }
+                // [SDK] $cropfactor scales the sprite's x and y before it is turned.
+                const float crx = m.crop[0], cry = m.crop[1];
                 for (int k = 0; k < 3; ++k) {
-                    c[0][k] = cs * pv.right[k] + sn * pv.up[k];   // the sprite's x
-                    c[1][k] = -sn * pv.right[k] + cs * pv.up[k];  // the sprite's y
+                    c[0][k] = (cs * pv.right[k] + sn * pv.up[k]) * crx;   // the sprite's x
+                    c[1][k] = (-sn * pv.right[k] + cs * pv.up[k]) * cry;  // the sprite's y
                 }
                 for (int k = 0; k < 3; ++k) {
                     corner[0][k] = p.pos[k] - c[0][k] + c[1][k];
@@ -263,7 +269,10 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                     corner[3][k] = p.pos[k] - c[0][k] - c[1][k];
                 }
             }
-            const float us[4] = {0, 1, 1, 0}, vs[4] = {0, 0, 1, 1};
+            // [SDK] $cropfactor: the frame's centred share, the same share as the sprite.
+            const float cu = trail ? 1.f : m.crop[0], cv = trail ? 1.f : m.crop[1];
+            const float u0 = 0.5f - 0.5f * cu, v0 = 0.5f - 0.5f * cv;
+            const float us[4] = {u0, u0 + cu, u0 + cu, u0}, vs[4] = {v0, v0, v0 + cv, v0 + cv};
             const float a1 = fminf(1.f, alpha);
             for (int i = 0; i < 4; ++i) {
                 out[0] = corner[i][0];

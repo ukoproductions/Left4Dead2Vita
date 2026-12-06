@@ -10,6 +10,9 @@ namespace plat {
 // Creates the data directory if needed, truncates the log file and starts the writer
 // thread. Safe to call once.
 void log_init(const char* path);
+// The Vita's C library has no "%zu" / "%zd": the size is read as the next argument and every
+// later conversion shifts (a "%s" after it crashed in strlen in 0.35.2). Cast sizes to
+// unsigned and use "%u".
 void log_printf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 // Writes what is still queued and closes the file.
 void log_shutdown();

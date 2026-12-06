@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 
+#include "breakmodels.h"
 #include "bspmesh.h"
 
 namespace props {
@@ -158,6 +159,28 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
     std::map<std::string, std::unique_ptr<Cached>> cache;
     std::vector<CollisionHull> local_hulls;  // for settling when the caller does not collect hulls
     std::vector<CollisionHull>& placed_hulls = (hulls && opt.collision) ? *hulls : local_hulls;
+    auto load_cached = [&](const std::string& path) -> Cached& {
+        auto& slot = cache[path];
+        if (!slot) {
+            slot = std::make_unique<Cached>();
+            slot->ok = mdl::load(fs, path, &slot->model, &slot->error);
+            if (slot->ok) slot->posed = apply_default_pose(fs, path, slot->model);
+            if (slot->ok)
+                for (const mdl::Vertex& v : slot->model.verts) slot->bounds.add(v.pos);
+        }
+        return *slot;
+    };
+    auto load_phy = [&](const std::string& path, Cached& cc) {
+        if (!cc.phy_loaded) {
+            std::string perr;
+            cc.phy_ok = phy::load(fs, path, &cc.phy, &perr);
+            cc.phy_loaded = true;
+        }
+        return cc.phy_ok;
+    };
+    // [Data] surface properties, for the break sound and the pieces' bounce (loaded on first use).
+    breakmodels::Surfaces surfaces;
+    bool surfaces_loaded = false;
     // Pass 0: everything but physics props; pass 1: physics props (settled onto pass-0 props).
     for (int pass = 0; pass < 2; ++pass)
     for (const vmf::Entity& e : map.entities) {
@@ -323,8 +346,112 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             for (const InstModel::Part& part : I.models[in.model].parts) tris += part.idx.size() / 3;
             st.triangles += tris;
             st.tris_by_model[model] += tris;
+            const bool breakable = in.health > 0 && in.entity >= 0;
+            const uint32_t parent_index = static_cast<uint32_t>(I.list.size());
             I.list.push_back(std::move(in));
             ++st.instanced;
+            // v11: the pieces it breaks into ([Data] its .phy "break" blocks), each placed like
+            // the prop itself ([SDK] PropBreakableCreateAll: the prop's angles, its origin plus
+            // the piece's "offset"), hidden until the break.
+            if (breakable && load_phy(model, c)) {
+                const std::vector<breakmodels::Piece> list = breakmodels::pieces(c.phy);
+                if (!list.empty() && !surfaces_loaded) {
+                    surfaces.load(fs);
+                    surfaces_loaded = true;
+                }
+                const breakmodels::Surface parent_surface = surfaces.get(breakmodels::surfaceprop(c.phy));
+                for (const breakmodels::Piece& pc : list) {
+                    if (pc.ragdoll || !pc.placement.empty()) { ++st.break_pieces_failed; continue; }
+                    Cached& gc = load_cached(pc.model);
+                    if (!gc.ok || gc.model.verts.empty() || gc.model.verts.size() > 65536) {
+                        ++st.break_pieces_failed;
+                        if (st.failures.size() < 20) st.failures.push_back(pc.model + ": " + (gc.ok ? "no triangles" : gc.error));
+                        continue;
+                    }
+                    const std::string gkey = pc.model + "#" + std::to_string(skin);
+                    auto gi = I.index.find(gkey);
+                    if (gi == I.index.end()) {
+                        InstModel im;
+                        im.key = gkey;
+                        for (const mdl::Vertex& v : gc.model.verts) {
+                            im.pos.push_back(v.pos);
+                            im.uv.push_back({v.u, v.v});
+                        }
+                        im.bounds = gc.bounds;
+                        for (const mdl::Mesh& me : gc.model.meshes) {
+                            InstModel::Part part;
+                            const int tex = gc.model.texture_for(skin, me.material);
+                            auto mt = gc.materials.find(tex);
+                            if (mt == gc.materials.end()) mt = gc.materials.emplace(tex, mdl::resolve_material(fs, gc.model, tex)).first;
+                            std::string mat = mt->second;
+                            if (mat.empty()) {
+                                ++st.unresolved_materials;
+                                mat = "models/unresolved/" + (tex >= 0 && static_cast<size_t>(tex) < gc.model.textures.size() ? gc.model.textures[static_cast<size_t>(tex)] : "?");
+                            }
+                            part.material = out.material_index(mat);
+                            for (size_t t = 0; t + 2 < me.tris.size(); t += 3) {
+                                const uint32_t a = me.tris[t], b = me.tris[t + 1], c2 = me.tris[t + 2];
+                                if (a == b || b == c2 || a == c2) continue;
+                                part.idx.insert(part.idx.end(), {a, b, c2});
+                            }
+                            im.parts.push_back(std::move(part));
+                        }
+                        gi = I.index.emplace(gkey, static_cast<uint32_t>(I.models.size())).first;
+                        I.models.push_back(std::move(im));
+                    }
+                    Instance g;
+                    g.model = gi->second;
+                    std::memcpy(g.rot, m, sizeof m);
+                    g.origin = o + rotate(m, pc.offset);
+                    for (int k = 0; k < 8; ++k) {
+                        const vmf::Vec3 corner{(k & 1) ? gc.bounds.hi.x : gc.bounds.lo.x, (k & 2) ? gc.bounds.hi.y : gc.bounds.lo.y,
+                                               (k & 4) ? gc.bounds.hi.z : gc.bounds.lo.z};
+                        g.bounds.add(g.origin + rotate(m, corner));
+                    }
+                    g.clusters = clusters;
+                    g.entity = I.list[parent_index].entity;
+                    g.break_piece = true;
+                    // Lit where it starts, like the prop (128 = 1.0 when unlit).
+                    g.colors.assign(gc.model.verts.size(), {128, 128, 128, 255});
+                    if (opt.lighting) {
+                        std::vector<std::vector<std::array<float, 3>>> lin;
+                        if (opt.lighting->vertex_light(e.classname, pc.model, g.origin, m, (g.bounds.lo + g.bounds.hi) * 0.5, gc.model, lin)) {
+                            std::vector<uint8_t> set(gc.model.verts.size(), 0);
+                            for (size_t mi2 = 0; mi2 < gc.model.meshes.size() && mi2 < lin.size(); ++mi2) {
+                                const mdl::Mesh& me = gc.model.meshes[mi2];
+                                if (lin[mi2].size() != me.tris.size()) continue;
+                                for (size_t k = 0; k < me.tris.size(); ++k) {
+                                    const uint32_t vi = me.tris[k];
+                                    if (set[vi]) continue;
+                                    const auto& q = lin[mi2][k];
+                                    g.colors[vi] = {bspmesh::tonemap(q[0] * opt.exposure), bspmesh::tonemap(q[1] * opt.exposure),
+                                                    bspmesh::tonemap(q[2] * opt.exposure), 255};
+                                    set[vi] = 1;
+                                }
+                            }
+                        }
+                    }
+                    Break br;
+                    br.parent = parent_index;
+                    br.piece = static_cast<uint32_t>(I.list.size());
+                    br.fade_time = pc.fade_time;
+                    br.burst = pc.burst >= 0 ? pc.burst : 100.f;  // [SDK] CBreakableProp::Break: defBurstScale 100
+                    br.motion_disabled = pc.motion_disabled;
+                    // The piece's own surface for its bounce; the prop's for the break sound
+                    // ([SDK] PhysBreakSound plays the breaking prop's surface "break" sound).
+                    breakmodels::Surface ps = parent_surface;
+                    if (load_phy(pc.model, gc)) {
+                        const std::string sp = breakmodels::surfaceprop(gc.phy);
+                        if (!sp.empty()) ps = surfaces.get(sp);
+                    }
+                    br.elasticity = ps.elasticity;
+                    br.friction = ps.friction;
+                    br.break_sound = parent_surface.break_sound;
+                    I.breaks.push_back(std::move(br));
+                    I.list.push_back(std::move(g));
+                    ++st.break_pieces;
+                }
+            }
         } else if (start_disabled) {
             ++st.disabled;  // too big to instance: cannot be shown later, so left out as before
         } else {

@@ -1,6 +1,7 @@
 #include "pcf_convert.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -263,6 +264,15 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         m.maxsize = pf("$maxsize", 20.f);
         m.startfadesize = pf("$startfadesize", 10.f);
         m.endfadesize = pf("$endfadesize", 20.f);
+        m.minsize = pf("$minsize", 0.f);
+        // [SDK] spritecard $cropfactor "[x y]" (default [1 1]).
+        m.crop[0] = m.crop[1] = 1.f;
+        if (auto i = vm.params.find("$cropfactor"); i != vm.params.end()) {
+            std::string cv = i->second;
+            for (char& ch : cv) if (ch == '[' || ch == ']' || ch == '{' || ch == '}') ch = ' ';
+            float x = 1.f, y = 1.f;
+            if (std::sscanf(cv.c_str(), "%f %f", &x, &y) == 2) { m.crop[0] = x; m.crop[1] = y; }
+        }
         m.blendframes = pf("$blendframes", 1.f) != 0.f ? 1u : 0u;
         if (vm.flag("$dualsequence")) warn("material " + n + ": $dualsequence (the second sequence is not drawn)");
         m.seq_first = static_cast<uint32_t>(seqs.size());
@@ -321,6 +331,12 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         auto have = sys_index.find(name);
         if (have != sys_index.end()) return static_cast<int>(have->second);
         auto d = defs.find(name);
+        if (d == defs.end()) {
+            // [Obs] maps name effects in another case than the .pcf (c3m*: "Fireflies_Cornfield"
+            // for Fireflies_cornfield), and the game finds them: match without case.
+            for (auto it = defs.begin(); it != defs.end(); ++it)
+                if (kv::iequals(it->first, name)) { d = it; break; }
+        }
         if (d == defs.end()) {
             warn("system " + name + " not found");
             return -1;
@@ -413,8 +429,9 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         systems[si] = s;
         return static_cast<int>(si);
     };
-    for (const std::string& n : names)
-        if (add_system(n) < 0) return fail("system " + n + " not found in the manifest's files");
+    // A missing system is left out with a warning (the game draws nothing for it either).
+    for (const std::string& n : names) add_system(n);
+    if (systems.empty()) return fail("none of the requested systems found in the manifest's files");
 
     Header h{};
     std::memcpy(h.magic, kMagic, 4);

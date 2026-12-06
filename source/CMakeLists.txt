@@ -52,11 +52,14 @@ add_executable(l4d2vita
   game/particles.cpp
   game/sound.cpp
   game/soundscape.cpp
+  game/soundmix.cpp
   game/navmesh.cpp
   app/bench.cpp
   app/infected_crowd.cpp
   app/viewmodel.cpp
   app/health_panel.cpp
+  app/menu.cpp
+  app/menu_draw.cpp
   game/collision.cpp
   game/movement.cpp
   game/player.cpp

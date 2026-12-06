@@ -107,6 +107,11 @@ const char* kFsFake =
 const char* kFsFakeAlpha =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n";
+// Break pieces fading out ([SDK] SUB_PerformFadeOut: kRenderTransTexture): the texture's alpha
+// times uFade, drawn blended in the translucent pass.
+const char* kFsFakeFade =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex, uniform float uFade) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a * uFade/*FOGA*/);\n}\n";
 const char* kFsLit =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uLightmap) : COLOR\n"
@@ -254,6 +259,7 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
 
     p.fog = glGetUniformLocation(p.id, "uFog");
     p.fog_color = glGetUniformLocation(p.id, "uFogColor");
+    p.fade = glGetUniformLocation(p.id, "uFade");
     LOGI("%s program ready (mvp %s, tex %s, tex2 %s, lightmap %s)", name, p.mvp != -1 ? "ok" : "MISSING", p.tex != -1 ? "ok" : "MISSING",
          p.tex2 != -1 ? "ok" : "-", p.lightmap != -1 ? "ok" : "-");
     return p.mvp != -1 && p.tex != -1;
@@ -272,6 +278,7 @@ bool WorldRenderer::init() {
         {kVsBlendLit, kFsBlendLitAlpha, "lit blend alphatest", kLitBlendAlpha},
         {kVsVcol, kFsFake, "vertex-lit", kVcolBase},
         {kVsVcol, kFsFakeAlpha, "vertex-lit alphatest", kVcolBaseAlpha},
+        {kVsVcol, kFsFakeFade, "vertex-lit fade", kVcolFade},
     };
     auto link_set = [&](bool fog, const char* semantic) {
         for (const Def& d : defs) {
@@ -586,6 +593,9 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
     for (uint32_t k = 0; k < n; ++k) {
         const PropInstInfo& in = pinst_[list[k]];
         const PropModelInfo& pm = pmodels_[in.model_index];
+        // A fading piece: every draw of it, blended, in the translucent pass only.
+        const float fade = pstate_ && list[k] < pstate_n_ ? pstate_[list[k]].alpha : 1.f;
+        const bool fading = fade < 1.f && pass == Pass::Translucent && textured;
         bool inst_ready = false;
         rmath::Mat4 mvp;
         const Program* mvp_for = nullptr;
@@ -594,10 +604,12 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
             const MatInfo& m = mats_[dr.material];
             const bool is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
             const bool is_alpha = textured && !is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
-            switch (pass) {
-                case Pass::Opaque: if (is_trans || is_alpha) continue; break;
-                case Pass::AlphaTest: if (!is_alpha) continue; break;
-                case Pass::Translucent: if (!is_trans) continue; break;
+            if (!fading) {
+                switch (pass) {
+                    case Pass::Opaque: if (is_trans || is_alpha) continue; break;
+                    case Pass::AlphaTest: if (!is_alpha) continue; break;
+                    case Pass::Translucent: if (!is_trans) continue; break;
+                }
             }
             if (!inst_ready) {
                 if (in.model_index != bound_model) {
@@ -618,7 +630,7 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                 mvp = rmath::mul(vp, model);
                 inst_ready = true;
             }
-            const Program& p = prog_[set_][is_alpha ? kVcolBaseAlpha : kVcolBase];
+            const Program& p = prog_[set_][fading ? kVcolFade : is_alpha ? kVcolBaseAlpha : kVcolBase];
             if (&p != cur) {
                 glUseProgram(p.id);
                 cur = &p;
@@ -635,6 +647,7 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                 ++s.texture_binds;
             }
             glUniform4fv(p.color, 1, textured ? white : m.color);
+            if (fading && p.fade != -1) glUniform1f(p.fade, fade);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
             ++s.draws;
@@ -647,7 +660,7 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
-    for (int pi : {kVcolBase, kVcolBaseAlpha}) {
+    for (int pi : {kVcolBase, kVcolBaseAlpha, kVcolFade}) {
         glUseProgram(prog_[set_][pi].id);
         glUniformMatrix4fv(prog_[set_][pi].mvp, 1, GL_FALSE, vp.m);
         mvp_state_[pi] = -1;
@@ -796,8 +809,9 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         }
         if (far > 0 && d2 > far * far) continue;
         if (!off && !vmapfmt::vis_clusters_visible(vis_, in.first_cluster, in.cluster_count, pvs)) { ++s.props_pvs_culled; continue; }
-        pvis_[pvis_count_++] = (in.model_index << 16) | i;
-        if (in.flags & vmapfmt::PROP_TRANSLUCENT) {
+        const bool fading = pstate_ && i < pstate_n_ && pstate_[i].alpha < 1.f;
+        if (!fading) pvis_[pvis_count_++] = (in.model_index << 16) | i;
+        if ((in.flags & vmapfmt::PROP_TRANSLUCENT) || fading) {
             ptrans_dist_[ptrans_count_] = d2;
             ptrans_[ptrans_count_++] = i;
         }
@@ -864,7 +878,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         draw_pass(Pass::AlphaTest, mode, tex, vp, s);
         draw_props(Pass::AlphaTest, mode, tex, vp, s);
     }
-    if ((any_translucent_ || any_prop_translucent_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
+    if ((any_translucent_ || any_prop_translucent_ || ptrans_count_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);

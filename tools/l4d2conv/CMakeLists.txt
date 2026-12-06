@@ -37,6 +37,8 @@ add_library(l4d2conv_core STATIC
   src/pcf_convert.cpp
   src/sound_convert.cpp
   src/props.cpp
+  src/breakmodels.cpp
+  src/spawnpick.cpp
   src/proplight.cpp
   src/mesh.cpp
   src/preview.cpp
@@ -240,7 +242,8 @@ if(L4D2CONV_TESTS)
   target_compile_definitions(particles_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME particles_test COMMAND particles_test)
 
-  add_executable(sound_test ${TEST_DIR}/sound_test.cpp ${L4D2VITA_ROOT}/source/game/sound.cpp ${L4D2VITA_ROOT}/source/game/soundscape.cpp)
+  add_executable(sound_test ${TEST_DIR}/sound_test.cpp ${L4D2VITA_ROOT}/source/game/sound.cpp ${L4D2VITA_ROOT}/source/game/soundscape.cpp
+                 ${L4D2VITA_ROOT}/source/game/soundmix.cpp)
   target_include_directories(sound_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
   target_link_libraries(sound_test PRIVATE l4d2conv_core)
   target_compile_options(sound_test PRIVATE -Wall -Wextra)
@@ -251,6 +254,12 @@ if(L4D2CONV_TESTS)
   target_include_directories(bench_script_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)
   target_compile_options(bench_script_test PRIVATE -Wall -Wextra)
   add_test(NAME bench_script_test COMMAND bench_script_test)
+
+  add_executable(menu_test ${TEST_DIR}/menu_test.cpp ${L4D2VITA_ROOT}/source/app/menu.cpp)
+  target_include_directories(menu_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)
+  target_compile_options(menu_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(menu_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
+  add_test(NAME menu_test COMMAND menu_test)
 
   # The shared runtime-format headers must also compile for the Vita (same layout asserts).
   find_program(VITA_CXX arm-vita-eabi-g++ HINTS "$ENV{VITASDK}/bin" "$ENV{HOME}/vitasdk/bin")

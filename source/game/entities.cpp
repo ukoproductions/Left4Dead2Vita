@@ -317,7 +317,36 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
     breakables_.clear();
     props_.assign(np, PropState());
     for (uint32_t i = 0; i < np; ++i)
-        if (v.prop_instances[i].entity != vmapfmt::kNone && v.prop_instances[i].entity < ents_.size()) prop_index_.push_back(static_cast<int>(i));
+        if (v.prop_instances[i].flags & vmapfmt::PROP_BREAK_PIECE) props_[i].visible = false;
+    for (uint32_t i = 0; i < np; ++i)
+        if (v.prop_instances[i].entity != vmapfmt::kNone && v.prop_instances[i].entity < ents_.size() &&
+            !(v.prop_instances[i].flags & vmapfmt::PROP_BREAK_PIECE))
+            prop_index_.push_back(static_cast<int>(i));
+    // v11: break pieces, hidden until their prop breaks.
+    pieces_.clear();
+    for (uint32_t i = 0; i < v.header->prop_breaks.count; ++i) {
+        const vmapfmt::PropBreak& b = v.prop_breaks[i];
+        BreakPiece pc;
+        pc.inst = b.piece;
+        pc.parent = b.parent;
+        pc.fade_time = b.fade_time;
+        pc.burst = b.burst;
+        pc.elasticity = b.elasticity;
+        pc.friction = b.friction;
+        pc.motion_disabled = (b.flags & vmapfmt::BREAK_MOTION_DISABLED) != 0;
+        pc.sound = b.break_sound;
+        const vmapfmt::PropModel& pm = v.prop_models[v.prop_instances[b.piece].model];
+        for (int a = 0; a < 3; ++a) {
+            pc.cm[a] = (pm.bounds_min[a] + pm.bounds_max[a]) * 0.5f;
+            pc.ext[a] = fmaxf(0.25f, (pm.bounds_max[a] - pm.bounds_min[a]) * 0.5f);
+        }
+        // A solid box of the piece's size, unit mass: I = (b^2 + c^2) / 3 for half extents. [Ours]
+        const float x2 = pc.ext[0] * pc.ext[0], y2 = pc.ext[1] * pc.ext[1], z2 = pc.ext[2] * pc.ext[2];
+        pc.inv_i[0] = 3.f / (y2 + z2);
+        pc.inv_i[1] = 3.f / (x2 + z2);
+        pc.inv_i[2] = 3.f / (x2 + y2);
+        pieces_.push_back(pc);
+    }
     std::stable_sort(prop_index_.begin(), prop_index_.end(),
                      [&](int a, int b) { return v.prop_instances[a].entity < v.prop_instances[b].entity; });
     for (size_t k = 0; k < prop_index_.size(); ++k) {
@@ -383,6 +412,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
                     for (int a = 0; a < 3; ++a) { en.pos1[a] = en.pos2[a]; en.pos2[a] = 0; }
                 en.speed = keyf(e, "speed", 100);
                 en.wait = keyf(e, "wait", 4);
+                en.force_closed = keyi(e, "forceclosed", 0) != 0;  // [SDK] m_bForceClosed
                 en.locked = (en.spawnflags & 2048) != 0;
                 if (en.spawnflags & 256) usables_.push_back(e);  // [SDK] SF_DOOR_PUSE
                 movers_.push_back(e);
@@ -449,24 +479,54 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
                 // func_door_rotating: about its origin, z unless spawnflags 64 (x) / 128 (y).
                 en.distance = keyf(e, "distance", 90);
                 en.speed = keyf(e, "speed", 100);
+                en.force_closed = keyi(e, "forceclosed", 0) != 0;  // [SDK] m_bForceClosed
                 en.locked = (en.spawnflags & 2048) != 0;  // [SDK] SF_DOOR_LOCKED
                 if (en.cls == Cls::PropDoor) {
                     en.opendir = keyi(e, "opendir", 0);   // 0 both ways, 1 forward only, 2 backward only
                     en.return_delay = keyf(e, "returndelay", -1);
-                    const int sp = keyi(e, "spawnpos", 0);  // 1 open forward, 2 open back
-                    en.angle = en.target_angle = sp == 1 ? en.distance : sp == 2 ? -en.distance : 0.f;
-                    float a[6] = {0, 0, 0, 0, 0, 0};
-                    char buf[128];
-                    const Str ax = key(e, "axis");
-                    const uint32_t n = ax.n < 127 ? ax.n : 127;
-                    memcpy(buf, ax.p ? ax.p : "", n);
-                    buf[n] = 0;
-                    if (sscanf(buf, "%f %f %f, %f %f %f", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 6) {
-                        const float d[3] = {a[3] - a[0], a[4] - a[1], a[5] - a[2]};
-                        const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                        if (l > 1e-3f)
-                            for (int k = 0; k < 3; ++k) en.axis[k] = d[k] / l;
+                    // [SDK] CPropDoorRotating::Spawn: the hinge axis is always z (the "axis" key
+                    // is overwritten); open forward = closed yaw - distance, open back = closed
+                    // yaw + distance, swapped when the hinge is on the door's left (the 2D box
+                    // corner farthest from the origin lies along the door's right vector).
+                    // Here, a positive angle turns counter-clockwise about z (= yaw up), so
+                    // "forward" is stored as the sign of en.distance.
+                    en.distance = fabsf(en.distance) > 0 ? fabsf(en.distance) : 90.f;
+                    float closed[3] = {0, 0, 0};
+                    {
+                        const Str as = key(e, "angles");
+                        char buf[64];
+                        const uint32_t n = as.n < 63 ? as.n : 63;
+                        memcpy(buf, as.p ? as.p : "", n);
+                        buf[n] = 0;
+                        sscanf(buf, "%f %f %f", &closed[0], &closed[1], &closed[2]);
                     }
+                    bool hinge_left = false;
+                    if (en.model >= 0) {
+                        const float* lo = bm_[en.model].bounds_min;
+                        const float* hi = bm_[en.model].bounds_max;
+                        const float l[2] = {lo[0] - en.origin[0], lo[1] - en.origin[1]};
+                        const float h[2] = {hi[0] - en.origin[0], hi[1] - en.origin[1]};
+                        const float* p = (l[0] * l[0] + l[1] * l[1] > h[0] * h[0] + h[1] * h[1]) ? l : h;
+                        // Right vector of (pitch, yaw, roll) projected to 2D: (sin yaw, -cos yaw)
+                        // for an upright door (roll 0) [SDK AngleVectors].
+                        const float y = closed[1] * 3.14159265f / 180.f;
+                        hinge_left = p[0] * sinf(y) - p[1] * cosf(y) > 0;
+                    }
+                    if (!hinge_left) en.distance = -en.distance;
+                    const int sp = keyi(e, "spawnpos", 0);  // 1 open forward, 2 open back, 3 ajar
+                    if (sp == 1) en.angle = en.distance;
+                    else if (sp == 2) en.angle = -en.distance;
+                    else if (sp == 3) {
+                        float aj[3] = {0, 0, 0};
+                        const Str as = key(e, "ajarangles");
+                        char buf[64];
+                        const uint32_t n = as.n < 63 ? as.n : 63;
+                        memcpy(buf, as.p ? as.p : "", n);
+                        buf[n] = 0;
+                        sscanf(buf, "%f %f %f", &aj[0], &aj[1], &aj[2]);
+                        en.angle = remainderf(aj[1] - closed[1], 360.f);
+                    }
+                    en.target_angle = en.angle;
                     if (!(en.spawnflags & 32768)) usables_.push_back(e);  // [SDK] SF_DOOR_IGNORE_USE
                 } else {
                     if (en.spawnflags & 64) { en.axis[0] = 1; en.axis[1] = 0; en.axis[2] = 0; }
@@ -885,7 +945,7 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
             if (ieq(in, "Lock")) { en.locked = true; return true; }
             if (ieq(in, "Unlock")) { en.locked = false; return true; }
             if (ieq(in, "SetSpeed")) { en.speed = static_cast<float>(atof(param)); return true; }
-            if (ieq(in, "SetRotationDistance")) { en.distance = static_cast<float>(atof(param)); return true; }
+            if (ieq(in, "SetRotationDistance")) { en.distance = copysignf(fabsf(static_cast<float>(atof(param))), en.distance); return true; }
             break;
         case Cls::ParticleSystem:
             // [SDK] CParticleSystem: Start does nothing while active; Stop ends the emission
@@ -1111,6 +1171,18 @@ void System::open_away(int e, const float from[3]) {
     Entity& en = ents_[static_cast<size_t>(e)];
     if (en.opendir == 1) { open_door(e, true); return; }
     if (en.opendir == 2) { open_door(e, false); return; }
+    if (en.cls == Cls::PropDoor && en.model >= 0) {
+        // [SDK] CPropDoorRotating::BeginOpening: the activator's side of the line from the
+        // hinge to the door's centre (2D cross product) against the side open-forward turns
+        // to; on the same side the door opens back.
+        const float c[2] = {(bm_[en.model].bounds_min[0] + bm_[en.model].bounds_max[0]) * 0.5f - en.origin[0],
+                            (bm_[en.model].bounds_min[1] + bm_[en.model].bounds_max[1]) * 0.5f - en.origin[1]};
+        const float t[2] = {from[0] - en.origin[0] - en.world[0], from[1] - en.origin[1] - en.world[1]};
+        const bool activator_left = c[0] * t[1] - c[1] * t[0] >= 0;
+        const bool forward_left = en.distance >= 0;  // forward yaw change >= 0
+        open_door(e, activator_left != forward_left);
+        return;
+    }
     // Both ways: the way that takes the door's middle away from the user. [Ours] rule
     float c[3] = {en.origin[0], en.origin[1], en.origin[2]};
     if (en.model >= 0)
@@ -1216,7 +1288,7 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
     }
 }
 
-void System::step_movers(float dt) {
+void System::step_movers(float dt, const PlayerView& pv, Effects* fx) {
     for (int e : movers_) {
         Entity& en = ents_[static_cast<size_t>(e)];
         if (!en.moving || en.killed) continue;
@@ -1253,7 +1325,10 @@ void System::step_movers(float dt) {
         if (en.cls == Cls::PropDoor || en.cls == Cls::DoorRotating) {
             // Angular movers at constant speed (degrees per second). [SDK] AngularMove
             const float step = (en.speed > 0 ? en.speed : 100.f) * dt;
-            if (fabsf(en.target_angle - en.angle) <= step) {
+            const bool arrive = fabsf(en.target_angle - en.angle) <= step;
+            const float next = arrive ? en.target_angle : en.angle + (en.target_angle > en.angle ? step : -step);
+            if (door_blocked(e, next, en.frac, pv, fx)) continue;
+            if (arrive) {
                 en.angle = en.target_angle;
                 en.moving = false;
                 move_sound(e, false);
@@ -1276,6 +1351,10 @@ void System::step_movers(float dt) {
         // Linear movers at constant speed. [SDK] LinearMove
         const float span = en.travel > 0 ? en.travel : 1.f;
         const float df = en.speed * dt / span;
+        if (en.cls == Cls::Door) {
+            const float next = fabsf(en.target_frac - en.frac) <= df ? en.target_frac : en.frac + (en.target_frac > en.frac ? df : -df);
+            if (door_blocked(e, en.angle, next, pv, fx)) continue;
+        }
         if (fabsf(en.target_frac - en.frac) <= df) {
             en.frac = en.target_frac;
             en.moving = false;
@@ -1301,22 +1380,93 @@ void System::step_movers(float dt) {
     }
 }
 
-void System::update_world_offsets() {
+Xf System::local_xf(const Entity& en) const {
     // Own placement: turned about the origin (doors), then moved by pos.
-    for (Entity& en : ents_) {
-        Xf l;
-        if (en.angle != 0) {
-            float R[9];
-            axis_rotation(en.axis, en.angle, R);
-            for (int r = 0; r < 3; ++r) {
-                for (int k = 0; k < 3; ++k) l.m[r * 4 + k] = R[r * 3 + k];
-                l.m[r * 4 + 3] = en.origin[r] + en.pos[r] - (R[r * 3] * en.origin[0] + R[r * 3 + 1] * en.origin[1] + R[r * 3 + 2] * en.origin[2]);
-            }
-        } else {
-            for (int r = 0; r < 3; ++r) l.m[r * 4 + 3] = en.pos[r];
+    Xf l;
+    if (en.angle != 0) {
+        float R[9];
+        axis_rotation(en.axis, en.angle, R);
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < 3; ++k) l.m[r * 4 + k] = R[r * 3 + k];
+            l.m[r * 4 + 3] = en.origin[r] + en.pos[r] - (R[r * 3] * en.origin[0] + R[r * 3 + 1] * en.origin[1] + R[r * 3 + 2] * en.origin[2]);
         }
-        en.xf = l;
+    } else {
+        for (int r = 0; r < 3; ++r) l.m[r * 4 + 3] = en.pos[r];
     }
+    return l;
+}
+
+bool System::door_blocked(int e, float angle, float frac, const PlayerView& pv, Effects* fx) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (!pv.present || !pv.alive || !world_ || en.model < 0 || !en.solid || pv.ground_model == en.model) return false;
+    const uint32_t m = static_cast<uint32_t>(en.model);
+    const ModelState& ms = models_[m];
+    if (!ms.solid) return false;
+    // Where the door would be.
+    const float a0 = en.angle, f0 = en.frac, p0[3] = {en.pos[0], en.pos[1], en.pos[2]};
+    en.angle = angle;
+    en.frac = frac;
+    for (int a = 0; a < 3; ++a) en.pos[a] = en.pos1[a] + (en.pos2[a] - en.pos1[a]) * frac;
+    Xf after = local_xf(en);
+    if (en.parent >= 0) after = compose(ents_[static_cast<size_t>(en.parent)].xf, after);
+    en.angle = a0;
+    en.frac = f0;
+    for (int a = 0; a < 3; ++a) en.pos[a] = p0[a];
+    float feet[3];
+    for (int a = 0; a < 3; ++a) feet[a] = pv.feet[a] + fx->carry[a];
+    world_->set_model(m, after.m, true);
+    const bool hits = world_->box_in_model(m, feet, pv.mins, pv.maxs);
+    bool blocked = false;
+    if (hits) {
+        world_->set_model(m, ms.xf.m, true);
+        const bool was_in = world_->box_in_model(m, feet, pv.mins, pv.maxs);
+        if (!was_in && !en.force_closed) {
+            blocked = true;
+            // [SDK] func_door / func_door_rotating move as pushers: the player is carried along
+            // with the door's movement at its centre, if there is room there. A prop door is a
+            // physics door that the player holds back.
+            if (en.cls != Cls::PropDoor) {
+                const float c[3] = {feet[0] + (pv.mins[0] + pv.maxs[0]) * 0.5f, feet[1] + (pv.mins[1] + pv.maxs[1]) * 0.5f,
+                                    feet[2] + (pv.mins[2] + pv.maxs[2]) * 0.5f};
+                float local[3], moved[3];
+                ms.xf.apply_inverse(c, local);
+                after.apply(local, moved);
+                float to[3];
+                for (int a = 0; a < 3; ++a) to[a] = feet[a] + moved[a] - c[a];
+                world_->set_model(m, after.m, true);
+                coll::Trace tr;
+                world_->trace(to, to, pv.mins, pv.maxs, vmapfmt::MASK_PLAYERSOLID, &tr);
+                if (!tr.start_solid && !tr.all_solid) {
+                    for (int a = 0; a < 3; ++a) fx->carry[a] += moved[a] - c[a];
+                    blocked = false;
+                }
+            }
+        }
+    }
+    world_->set_model(m, ms.xf.m, ms.solid);
+    const bool closing = en.cls == Cls::Door ? en.target_frac < en.frac : fabsf(en.target_angle) < fabsf(en.angle);
+    if (!blocked) {
+        if (en.blocked) fire(e, closing ? "OnUnblockedClosing" : "OnUnblockedOpening", kPlayer);  // [SDK] EndBlocked
+        en.blocked = false;
+        return false;
+    }
+    if (!en.blocked) fire(e, closing ? "OnBlockedClosing" : "OnBlockedOpening", kPlayer);  // [SDK] StartBlocked
+    en.blocked = true;
+    // [SDK] CBaseDoor::Blocked: a door with a wait (>= 0) turns back; a prop door holds.
+    if (en.cls != Cls::PropDoor && en.wait >= 0) {
+        if (en.cls == Cls::Door) {
+            en.target_frac = closing ? 1.f : 0.f;
+        } else {
+            en.target_angle = closing ? (en.angle >= 0 ? fabsf(en.distance) : -fabsf(en.distance)) : 0.f;
+            if (closing && en.angle == 0) en.target_angle = 0;
+        }
+        if (en.target_angle == en.angle && en.target_frac == en.frac) en.moving = false;
+    }
+    return true;
+}
+
+void System::update_world_offsets() {
+    for (Entity& en : ents_) en.xf = local_xf(en);
     // Children follow their parent (parents first).
     for (int e : order_) {
         Entity& en = ents_[static_cast<size_t>(e)];
@@ -1445,8 +1595,9 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
         for (int t : targets) deliver(t, ev);
     }
 
-    step_movers(dt);
+    step_movers(dt, pv, fx);
     update_world_offsets();
+    step_pieces(dt);
     if (on_model) {  // where the feet's spot on the model has gone
         float local[3], now[3];
         ground_before.apply_inverse(pv.feet, local);
@@ -1570,6 +1721,7 @@ bool System::damage(int e, float amount) {
     en.killed = true;
     fire(e, "OnBreak", kPlayerEntity);
     update_world_offsets();
+    break_pieces(e);
     char cn[48];
     say("break: entity %d (%s)", e, classname(e, cn, sizeof cn));
     return true;
@@ -1649,4 +1801,233 @@ const char* System::targetname(int e, char* buf, int size) const {
     return buf;
 }
 
+
+// ---- break pieces (v11 glass shatter) ------------------------------------------------------
+namespace {
+
+void mat_mul(const float a[9], const float b[9], float o[9]) {
+    float t[9];
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) t[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+    memcpy(o, t, sizeof t);
+}
+void mat_vec(const float m[9], const float v[3], float o[3]) {
+    const float t[3] = {m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]};
+    memcpy(o, t, sizeof t);
+}
+void mat_tvec(const float m[9], const float v[3], float o[3]) {  // transpose times v
+    const float t[3] = {m[0] * v[0] + m[3] * v[1] + m[6] * v[2], m[1] * v[0] + m[4] * v[1] + m[7] * v[2], m[2] * v[0] + m[5] * v[1] + m[8] * v[2]};
+    memcpy(o, t, sizeof t);
+}
+void cross(const float a[3], const float b[3], float o[3]) {
+    const float t[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    memcpy(o, t, sizeof t);
+}
+float dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+// Rotation by angle |w| dt about w (Rodrigues), rows.
+void rotation_of(const float w[3], float dt, float R[9]) {
+    const float l = sqrtf(dot(w, w));
+    const float ang = l * dt;
+    if (ang < 1e-6f) {
+        const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        memcpy(R, id, sizeof id);
+        return;
+    }
+    const float x = w[0] / l, y = w[1] / l, z = w[2] / l, c = cosf(ang), sn = sinf(ang), t = 1 - c;
+    const float m[9] = {t * x * x + c,     t * x * y - sn * z, t * x * z + sn * y,
+                        t * x * y + sn * z, t * y * y + c,     t * y * z - sn * x,
+                        t * x * z - sn * y, t * y * z + sn * x, t * z * z + c};
+    memcpy(R, m, sizeof m);
+}
+
+void orthonormalize(float q[9]) {
+    float* a = q;
+    float* b = q + 3;
+    float la = sqrtf(dot(a, a));
+    for (int k = 0; k < 3; ++k) a[k] /= la;
+    const float d = dot(a, b);
+    for (int k = 0; k < 3; ++k) b[k] -= d * a[k];
+    float lb = sqrtf(dot(b, b));
+    for (int k = 0; k < 3; ++k) b[k] /= lb;
+    cross(a, b, q + 6);
+}
+
+}  // namespace
+
+void System::piece_state(const BreakPiece& p) {
+    // The renderer moves an instance by Xf from where it was placed: world = Xf * (R0 s + t0).
+    // A piece is world = q (s - cm) + pos, so Xf = {q R0^T | pos - q cm - q R0^T t0}.
+    PropState& ps = props_[p.inst];
+    const float* x = pinst_[p.inst].xform;
+    const float R0[9] = {x[0], x[1], x[2], x[4], x[5], x[6], x[8], x[9], x[10]};
+    const float t0[3] = {x[3], x[7], x[11]};
+    float R0t[9] = {R0[0], R0[3], R0[6], R0[1], R0[4], R0[7], R0[2], R0[5], R0[8]};
+    float M[9];
+    mat_mul(p.q, R0t, M);
+    float qc[3], mt[3];
+    mat_vec(p.q, p.cm, qc);
+    mat_vec(M, t0, mt);
+    for (int r = 0; r < 3; ++r) {
+        for (int k = 0; k < 3; ++k) ps.xf.m[r * 4 + k] = M[r * 3 + k];
+        ps.xf.m[r * 4 + 3] = p.pos[r] - qc[r] - mt[r];
+    }
+    ps.visible = p.active && p.alpha > 0.f;
+    ps.alpha = p.alpha;
+}
+
+void System::break_pieces(int e) {
+    bool sounded = false;
+    for (BreakPiece& p : pieces_) {
+        if (p.active || pinst_[p.parent].entity != static_cast<uint32_t>(e)) continue;
+        const Entity& en = ents_[static_cast<size_t>(e)];
+        // [SDK] PropBreakableCreateAll: the piece starts where the prop is, with its angles.
+        const float* x = pinst_[p.inst].xform;
+        const float R0[9] = {x[0], x[1], x[2], x[4], x[5], x[6], x[8], x[9], x[10]};
+        float c[3];
+        mat_vec(R0, p.cm, c);
+        for (int a = 0; a < 3; ++a) c[a] += x[a * 4 + 3];
+        en.xf.apply(c, p.pos);
+        const float Re[9] = {en.xf.m[0], en.xf.m[1], en.xf.m[2], en.xf.m[4], en.xf.m[5], en.xf.m[6], en.xf.m[8], en.xf.m[9], en.xf.m[10]};
+        mat_mul(Re, R0, p.q);
+        // ... and bursts out from the prop's origin through its own centre at `burst` units/s
+        // (the prop itself is still: no velocity of its own).
+        const float* px = pinst_[p.parent].xform;
+        const float po[3] = {px[3], px[7], px[11]};
+        float o[3];
+        en.xf.apply(po, o);
+        float d[3] = {p.pos[0] - o[0], p.pos[1] - o[1], p.pos[2] - o[2]};
+        const float l = sqrtf(dot(d, d));
+        for (int a = 0; a < 3; ++a) {
+            p.vel[a] = l > 1e-4f && !p.motion_disabled ? d[a] / l * p.burst : 0.f;
+            p.w[a] = 0.f;
+        }
+        p.active = true;
+        p.resting = p.motion_disabled;
+        p.age = 0;
+        p.alpha = 1;
+        p.still = 0;
+        piece_state(p);
+        // [SDK] PhysBreakSound: the prop's surface "break" sound, once.
+        if (!sounded && p.sound[0]) {
+            SoundCommand sc;
+            sc.kind = SoundCommand::Play;
+            sc.entity = e;
+            sc.name = p.sound;
+            position(e, sc.pos);
+            sc.volume = 1.f;
+            sound_cmds_.push_back(sc);
+            sounded = true;
+        }
+    }
+}
+
+uint32_t System::pieces_shown() const {
+    uint32_t n = 0;
+    for (const BreakPiece& p : pieces_) n += p.active;
+    return n;
+}
+
+void System::step_pieces(float dt) {
+    // [Ours] a small rigid-body stand-in for the game's physics (vphysics is not ours to copy):
+    // each piece is a box the size of its model, unit mass, falling at sv_gravity 800 ([SDK]
+    // default; = movement's gravity) and bouncing off the world at its corners with its
+    // surface's elasticity and friction ([Data] surfaceproperties). It rests once still.
+    const float kGravity = 800.f;
+    for (BreakPiece& p : pieces_) {
+        if (!p.active) continue;
+        p.age += dt;
+        // [SDK] SUB_StartFadeOut(fadetime) then SUB_PerformFadeOut: 256 alpha a second.
+        if (p.fade_time > 0 && p.age > p.fade_time) {
+            p.alpha -= fminf(dt, 0.1f) * 256.f / 255.f;
+            if (p.alpha <= 0) {
+                p.alpha = 0;
+                p.active = false;
+            }
+        }
+        if (!p.resting && world_) {
+            const int steps = dt > 1.f / 50.f ? 2 : 1;
+            const float h = dt / static_cast<float>(steps);
+            for (int sstep = 0; sstep < steps; ++sstep) {
+                p.vel[2] -= kGravity * h;
+                float np[3], R[9], nq[9];
+                for (int a = 0; a < 3; ++a) np[a] = p.pos[a] + p.vel[a] * h;
+                rotation_of(p.w, h, R);
+                mat_mul(R, p.q, nq);
+                // The corner that hits first, swept from its old place to its new one.
+                float best = 2.f, hit_n[3] = {0, 0, 0}, hit_p[3] = {0, 0, 0};
+                const float zero[3] = {0, 0, 0};
+                // Its eight corners and its centre (corners that start inside the wall it was set
+                // in are skipped; the centre keeps it from passing through anything).
+                for (int k = 0; k < 9; ++k) {
+                    float lc[3] = {(k & 1) ? p.ext[0] : -p.ext[0], (k & 2) ? p.ext[1] : -p.ext[1], (k & 4) ? p.ext[2] : -p.ext[2]};
+                    if (k == 8) lc[0] = lc[1] = lc[2] = 0.f;
+                    float a0[3], a1[3];
+                    mat_vec(p.q, lc, a0);
+                    mat_vec(nq, lc, a1);
+                    for (int a = 0; a < 3; ++a) {
+                        a0[a] += p.pos[a];
+                        a1[a] += np[a];
+                    }
+                    coll::Trace tr;
+                    world_->trace(a0, a1, zero, zero, vmapfmt::MASK_SOLID, &tr);
+                    if (tr.start_solid || tr.fraction >= 1.f || tr.fraction >= best) continue;
+                    best = tr.fraction;
+                    memcpy(hit_n, tr.normal, sizeof hit_n);
+                    memcpy(hit_p, tr.end, sizeof hit_p);
+                }
+                if (best > 1.f) {
+                    memcpy(p.pos, np, sizeof np);
+                    memcpy(p.q, nq, sizeof nq);
+                    continue;
+                }
+                // Up to the contact, then an impulse at the corner: restitution along the
+                // normal, Coulomb friction along the surface.
+                for (int a = 0; a < 3; ++a) p.pos[a] += p.vel[a] * h * best + hit_n[a] * 0.03f;
+                float r[3] = {hit_p[0] - p.pos[0], hit_p[1] - p.pos[1], hit_p[2] - p.pos[2]};
+                auto inv_inertia = [&](const float v[3], float out[3]) {  // q I^-1 q^T v
+                    float b[3];
+                    mat_tvec(p.q, v, b);
+                    for (int a = 0; a < 3; ++a) b[a] *= p.inv_i[a];
+                    mat_vec(p.q, b, out);
+                };
+                float wr[3], vr[3];
+                cross(p.w, r, wr);
+                for (int a = 0; a < 3; ++a) vr[a] = p.vel[a] + wr[a];
+                const float vn = dot(vr, hit_n);
+                if (vn >= 0.f) continue;
+                auto k_along = [&](const float dir[3]) {
+                    float rn[3], t[3], u[3];
+                    cross(r, dir, rn);
+                    inv_inertia(rn, t);
+                    cross(t, r, u);
+                    return 1.f + dot(u, dir);
+                };
+                const float jn = -(1.f + p.elasticity) * vn / k_along(hit_n);
+                float J[3] = {hit_n[0] * jn, hit_n[1] * jn, hit_n[2] * jn};
+                float vt[3] = {vr[0] - vn * hit_n[0], vr[1] - vn * hit_n[1], vr[2] - vn * hit_n[2]};
+                const float vtl = sqrtf(dot(vt, vt));
+                if (vtl > 1e-4f) {
+                    const float tdir[3] = {vt[0] / vtl, vt[1] / vtl, vt[2] / vtl};
+                    const float jt = fminf(p.friction * jn, vtl / k_along(tdir));
+                    for (int a = 0; a < 3; ++a) J[a] -= tdir[a] * jt;
+                }
+                float rj[3], dw[3];
+                cross(r, J, rj);
+                inv_inertia(rj, dw);
+                for (int a = 0; a < 3; ++a) {
+                    p.vel[a] += J[a];
+                    p.w[a] += dw[a];
+                }
+            }
+            orthonormalize(p.q);
+            // Rest after half a second slow (no more simulation for it). [Ours]
+            const float sp = dot(p.vel, p.vel), sw = dot(p.w, p.w);
+            p.still = (sp < 15.f * 15.f && sw < 1.f) ? p.still + dt : 0.f;
+            if (p.still > 0.5f) p.resting = true;
+            if (p.age > 30.f) p.resting = true;  // never fell onto anything
+        }
+        piece_state(p);
+    }
+}
 }  // namespace ent

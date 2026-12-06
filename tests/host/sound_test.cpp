@@ -5,9 +5,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <vector>
 
 #include "gamefs.h"
 #include "sound.h"
+#include "soundmix.h"
 #include "soundscape.h"
 #include "sound_convert.h"
 #include "test.h"
@@ -91,8 +93,21 @@ TEST(bank_opens_and_finds_gender_scripts) {
     CHECK(s.view().find("Zombie.Rage@female") >= 0);
     CHECK(s.view().find("Zombie.Rage@male") >= 0);
     CHECK(s.view().find("no.such.sound") < 0);
-    // Pistol.Fire is a preload_file script: in memory from the start.
-    CHECK(s.stats().resident_bytes > 0);
+    // Nothing is preloaded until a map precaches ([SDK] per-map precache).
+    CHECK(s.stats().resident_bytes == 0);
+    // Pistol.Fire is a preload_file script: precaching it keeps it in memory; unknown names
+    // and scripts that are not preload_file are skipped.
+    const char* names[] = {"Pistol.Fire", "no.such.sound", "Zombie.Rage"};
+    const uint32_t kept = s.precache(names, 3);
+    std::printf("  precached %u KB\n", kept / 1024u);
+    CHECK(kept > 0 && kept == s.stats().resident_bytes);
+    // A precache without it frees it again.
+    CHECK(s.precache(nullptr, 0) == 0);
+    CHECK(s.stats().resident_bytes == 0);
+    // The game's own sounds alone stay well under the heap (they are always precached).
+    const uint32_t game = s.precache(vsnd::kGameSounds, sizeof vsnd::kGameSounds / sizeof vsnd::kGameSounds[0]);
+    std::printf("  the game's own sounds: %u KB\n", game / 1024u);
+    CHECK(game < 8u * 1024u * 1024u);
 }
 
 TEST(a_shot_is_heard_and_ends) {
@@ -192,6 +207,57 @@ TEST(music_streams_then_queues_its_loop) {
     CHECK(st.voices == 1);  // the base loop
     run(s, 8192, &l);
     CHECK(l > 0);
+}
+
+// [Data] scripts/soundmixers.txt: the first group (top to bottom) that includes a sound and that
+// Default_Mix sets gives its volume; music plays below full volume.
+TEST(mix_groups_set_the_volumes) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    std::vector<uint8_t> text;
+    CHECK(fs.read("scripts/soundmixers.txt", text));
+    snd::SoundMixers m;
+    CHECK(m.load(reinterpret_cast<const char*>(text.data()), text.size()));
+    std::printf("  %zu group rules\n", m.group_count());
+    auto vol = [&](const char* wave, bool local = false, const char* cls = "", float lvl = 75) {
+        snd::MixSource ms;
+        ms.wave = wave;
+        ms.local_player = local;
+        ms.classname = cls;
+        ms.soundlevel = lvl;
+        return m.volume(ms);
+    };
+    CHECK(std::fabs(vol("music/stmusic/southofhuman.wav") - 0.4f) < 1e-5f);      // stMusic
+    CHECK(std::fabs(vol("music/mob/mallgermm1a.wav") - 0.98f) < 1e-5f);          // mobMusic
+    CHECK(std::fabs(vol("music/cpmusic/prayfordeath.wav") - 0.35f) < 1e-5f);     // cpMusic
+    CHECK(std::fabs(vol("music/something_else.wav") - 0.7f) < 1e-5f);            // Music
+    CHECK(std::fabs(vol("ambient/ambience/tunnel_tone_loop.wav") - 0.55f) < 1e-5f);  // Ambient
+    CHECK(std::fabs(vol("weapons/pistol/gunfire/pistol_fire.wav", true, "player") - 0.6f) < 1e-5f);  // localSurvivorGunFire
+    CHECK(std::fabs(vol("npc/infected/action/rageat/rage_at_victim01.wav", false, "infected") - 0.98f) < 1e-5f);  // InfectedRageAt
+    CHECK(std::fabs(vol("doors/door_squeek1.wav") - 0.7f) < 1e-5f);              // Doors
+    CHECK(std::fabs(vol("nothing/known.wav") - 0.7f) < 1e-5f);                   // All
+
+    // In the mixer: the same music voice peaks lower with the mixers set.
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    float full = 0, mixed = 0;
+    {
+        snd::Sounds s;
+        CHECK(s.open(f.path.c_str(), nullptr));
+        s.music("Event.MissionStart_Mall");
+        run(s, 48000, &full);
+    }
+    {
+        snd::Sounds s;
+        CHECK(s.open(f.path.c_str(), nullptr));
+        s.set_mixers(&m);
+        s.music("Event.MissionStart_Mall");
+        run(s, 48000, &mixed);
+    }
+    std::printf("  music peak: %.0f at full volume, %.0f mixed\n", full, mixed);
+    CHECK(full > 0 && mixed > 0 && mixed < full);
 }
 
 // Soundscapes: the nearest visible env_soundscape in range picks the soundscape; its loop fades

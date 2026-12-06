@@ -56,6 +56,7 @@ struct ModelState {
 struct PropState {
     Xf xf;
     bool visible = true;
+    float alpha = 1.f;  // < 1: fading out (break pieces); drawn blended
     bool glow = false;  // StartGlowing (L4D2's outline highlight); also for undrawn props
 };
 
@@ -173,6 +174,8 @@ public:
     // The nearest live one the segment a->b passes through (its turned model bounds), with the
     // fraction along the segment; -1 if none.
     int trace_breakable(const float a[3], const float b[3], float* frac) const;
+    // Break pieces moving or shown now (for the overlay).
+    uint32_t pieces_shown() const;
     // Damage to a breakable prop entity; at 0 health it breaks ([SDK] killed, OnBreak fired).
     // Returns true if it broke.
     bool damage(int e, float amount);
@@ -246,6 +249,8 @@ private:
         float pos1[3] = {0, 0, 0}, pos2[3] = {0, 0, 0};
         float frac = 0, target_frac = 0, speed = 0, travel = 0;
         bool moving = false;
+        bool force_closed = false;       // doors: "forceclosed", not stopped by a blocker
+        bool blocked = false;            // doors: blocked by the player last tick
         // Elevator.
         float top_extent = 0;            // car floor surface above its origin
         float top_z = 0, bottom_z = 0, accel = 0, vel = 0, dest_z = 0, start_at = 0;
@@ -279,7 +284,11 @@ private:
     void move_sound(int e, bool start);
 
     void start_move(int e, float to_frac);
-    void step_movers(float dt);
+    void step_movers(float dt, const PlayerView& pv, Effects* fx);
+    // A door about to move to (angle, frac): pushes the player out of its way, or reports it
+    // blocked (then the door holds or turns back).
+    bool door_blocked(int e, float angle, float frac, const PlayerView& pv, Effects* fx);
+    Xf local_xf(const Entity& en) const;
     void update_world_offsets();
     bool passes_filter(int e) const;
     void touch(float dt, const PlayerView& pv, Effects* fx);
@@ -306,6 +315,26 @@ private:
     const vmapfmt::PropInstance* pinst_ = nullptr;
     const vmapfmt::PropModel* pmodels_ = nullptr;
     std::vector<int> breakables_;
+    // v11 glass shatter: the pieces breakable props break into ([Data] .phy "break" blocks via
+    // vmapfmt::PropBreak), each a hidden prop instance that is shown and moved after the break.
+    struct BreakPiece {
+        uint32_t inst = 0, parent = 0;   // prop instances
+        float fade_time = 20, burst = 100, elasticity = 0.25f, friction = 0.8f;
+        bool motion_disabled = false;
+        const char* sound = "";          // the parent's break sound (into the .vmap)
+        bool active = false, resting = false;
+        float age = 0, alpha = 1, still = 0;
+        float cm[3] = {0, 0, 0};         // model-space centre of its bounds
+        float ext[3] = {0, 0, 0};        // model-space half extents
+        float inv_i[3] = {0, 0, 0};      // inverse inertia per unit mass, model axes (a box)
+        float pos[3] = {0, 0, 0};        // world centre
+        float q[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // world rotation of model space (rows)
+        float vel[3] = {0, 0, 0}, w[3] = {0, 0, 0};  // linear and angular (world) velocity
+    };
+    std::vector<BreakPiece> pieces_;
+    void break_pieces(int e);
+    void step_pieces(float dt);
+    void piece_state(const BreakPiece& p);
     coll::World* world_ = nullptr;
     float time_ = 0;
     bool started_ = false;

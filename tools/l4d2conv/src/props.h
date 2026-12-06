@@ -83,11 +83,20 @@ struct Instance {
     bool start_disabled = false;   // task 24: StartDisabled 1 (kept so Enable can show it)
     int health = 0;                // task 19: prop_data health (entity props), 0 = unbreakable
     bool damage_glass = false;     // prop_data "damage_table" "glass"
+    bool break_piece = false;      // a piece of a breakable prop, hidden until it breaks (v11)
+};
+// A breakable instance's piece (both indices into Instances::list); see vmapfmt::PropBreak.
+struct Break {
+    uint32_t parent = 0, piece = 0;
+    float fade_time = 20.f, burst = 100.f, elasticity = 0.25f, friction = 0.8f;
+    bool motion_disabled = false;
+    std::string break_sound;
 };
 struct Instances {
     std::vector<InstModel> models;
     std::map<std::string, uint32_t> index;
     std::vector<Instance> list;
+    std::vector<Break> breaks;
     size_t color_conflicts = 0;  // corners of one vertex with different baked colours
 };
 
@@ -104,6 +113,8 @@ struct CollisionHull {
 
 struct Stats {
     size_t breakable = 0;  // entity props with health (task 19: prop_data / "health")
+    size_t break_pieces = 0;      // pieces placed for breakable props (v11)
+    size_t break_pieces_failed = 0;  // pieces whose model could not be loaded, or ragdolls
     size_t placed = 0;            // props placed (baked into the mesh or instanced)
     size_t instanced = 0;         // of which as instances
     size_t outside = 0;           // outside the region

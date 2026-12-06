@@ -579,6 +579,35 @@ TEST(c1m1_door_turns_on_use_with_its_hull_and_hint) {
     std::printf("  used again: angle %.0f\n", s.door_angle(door));
     CHECK(s.door_angle(door) == 0.f);
     CHECK(blocked());
+
+    // Open it again, step into its swing (the doorway's far side) and close it: the prop door
+    // is held by the player ([SDK] StartBlocked) and never closes into them; once they step
+    // back out it closes.
+    for (int a = 0; a < 3; ++a) pv.fwd[a] = 0;
+    pv.fwd[thin] = -1.f;
+    fx = tick(true);
+    for (int i = 0; i < 60 * 2; ++i) tick(false);
+    const float open_ang = s.door_angle(door);
+    CHECK(std::fabs(std::fabs(open_ang) - 90.f) < 0.5f);
+    const float stand[3] = {pv.feet[0], pv.feet[1], pv.feet[2]};
+    pv.feet[thin] = c[thin] - 22.f;
+    float held = open_ang;
+    bool overlapped = false;
+    for (int a = 0; a < 3; ++a) pv.fwd[a] = mid3[a] / l;  // look at the open door again and use it
+    fx = tick(true);
+    CHECK_EQ(fx.used, door);
+    for (int i = 0; i < 60 * 2; ++i) {
+        tick(false);
+        overlapped = overlapped || world.box_in_model(static_cast<uint32_t>(door_m), pv.feet, pv.mins, pv.maxs);
+        held = s.door_angle(door);
+    }
+    std::printf("  closed onto the player: held at %.1f degrees, overlapped %d\n", held, overlapped ? 1 : 0);
+    CHECK(!overlapped);
+    CHECK(std::fabs(held) > 1.f);
+    for (int a = 0; a < 3; ++a) pv.feet[a] = stand[a];
+    for (int i = 0; i < 60 * 2; ++i) tick(false);
+    std::printf("  stepped back: angle %.1f\n", s.door_angle(door));
+    CHECK(s.door_angle(door) == 0.f);
 }
 
 TEST_MAIN()
@@ -726,5 +755,75 @@ TEST(c1m1_window_glass_breaks_when_shot) {
         std::printf("  shoved pane %d (entity %d): %d broke\n", shove_pane, se, n);
         CHECK(n >= 1);
         CHECK(!s.alive(se));
+    }
+    // v11 glass shatter: the first pane's pieces ([Data] its .phy "break" blocks) appear where
+    // it was, burst out, fall to the floor and rest there, then fade after their fadetime
+    // (10 s); the frame piece (motiondisabled, fadetime 0) stays where it is.
+    {
+        std::vector<int> pieces, frames;
+        for (uint32_t b = 0; b < v.header->prop_breaks.count; ++b) {
+            const vmapfmt::PropBreak& br = v.prop_breaks[b];
+            if (br.parent != static_cast<uint32_t>(pick)) continue;
+            (br.flags & vmapfmt::BREAK_MOTION_DISABLED ? frames : pieces).push_back(static_cast<int>(br.piece));
+            CHECK(v.prop_instances[br.piece].flags & vmapfmt::PROP_BREAK_PIECE);
+            CHECK(std::string(br.break_sound) == "Glass.Break");  // [Data] surfaceprop glass "break"
+        }
+        std::printf("  pane %d breaks into %zu pieces and %zu fixed (%u prop breaks in the map)\n", pick, pieces.size(), frames.size(),
+                    v.header->prop_breaks.count);
+        CHECK(pieces.size() >= 4);
+        CHECK(frames.size() == 1);
+        auto world_centre = [&](int i, float out[3]) {
+            const vmapfmt::PropInstance& q = v.prop_instances[i];
+            float cc[3];
+            for (int a = 0; a < 3; ++a) cc[a] = (q.bounds_min[a] + q.bounds_max[a]) * 0.5f;
+            s.prop_states()[i].xf.apply(cc, out);
+        };
+        // Broken above: shown now (the first update moves them).
+        ent::PlayerView pv;
+        const float dt = 1.f / 60.f;
+        ent::Effects fx;
+        bool sound = false;
+        for (const ent::SoundCommand& sc : s.sound_commands()) sound = sound || sc.name == "Glass.Break";
+        CHECK(sound);
+        for (int i : pieces) CHECK(s.prop_states()[i].visible);
+        // The floor under the pane.
+        coll::Trace fl;
+        {
+            const float z[3] = {0, 0, 0};
+            float a[3] = {c[0], c[1], pi.bounds_min[2] + 1.f}, b[3] = {c[0], c[1], pi.bounds_min[2] - 400.f};
+            world.trace(a, b, z, z, vmapfmt::MASK_SOLID, &fl);
+        }
+        for (int t = 0; t < 60 * 5; ++t) s.update(dt, pv, &fx);
+        // Each lies on something: the world is right under it (some fall out of the window, so
+        // not always onto the floor below it).
+        int fell = 0, through = 0;
+        float lowest = 1e9f;
+        for (int i : pieces) {
+            float w[3];
+            world_centre(i, w);
+            lowest = std::fmin(lowest, w[2]);
+            fell += w[2] < c[2] - 10.f;
+            coll::Trace dn;
+            const float z[3] = {0, 0, 0};
+            const float b[3] = {w[0], w[1], w[2] - 40.f};
+            world.trace(w, b, z, z, vmapfmt::MASK_SOLID, &dn);
+            through += dn.start_solid || dn.fraction >= 1.f;
+            if (dn.start_solid || dn.fraction >= 1.f) std::printf("  piece %d at %.1f %.1f %.1f: down trace start_solid %d frac %.2f\n", i, w[0], w[1], w[2], dn.start_solid ? 1 : 0, dn.fraction);
+        }
+        std::printf("  after 5 s: %d of %zu pieces fell, %d not lying on anything (floor z %.0f; lowest piece %.1f; pane centre %.0f); %u shown\n", fell,
+                    pieces.size(), through, fl.end[2], lowest, c[2], s.pieces_shown());
+        CHECK(fell >= static_cast<int>(pieces.size()) / 2);
+        CHECK(through == 0);
+        for (int i : frames) CHECK(s.prop_states()[i].xf.identity() || std::fabs(s.prop_states()[i].xf.m[3]) < 0.01f);
+        for (int t = 0; t < 60 * 5 + 30; ++t) s.update(dt, pv, &fx);  // 10.5 s: fading
+        float a_mid = 1;
+        for (int i : pieces) a_mid = std::fmin(a_mid, s.prop_states()[i].alpha);
+        for (int t = 0; t < 60 * 2 + 30; ++t) s.update(dt, pv, &fx);  // 13 s: gone
+        int left = 0;
+        for (int i : pieces) left += s.prop_states()[i].visible;
+        std::printf("  at 10.5 s alpha %.2f; at 13 s %d pieces shown; frame shown %d\n", a_mid, left, frames.empty() ? -1 : s.prop_states()[frames[0]].visible ? 1 : 0);
+        CHECK(a_mid < 1.f && a_mid > 0.f);
+        CHECK(left == 0);
+        CHECK(!frames.empty() && s.prop_states()[frames[0]].visible);
     }
 }

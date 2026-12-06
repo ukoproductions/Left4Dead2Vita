@@ -1,0 +1,120 @@
+#include "breakmodels.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+
+#include "kv.h"
+
+namespace breakmodels {
+namespace {
+
+std::string lower(std::string_view s) {
+    std::string o(s);
+    for (char& c : o) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return o;
+}
+
+// [SDK] FixupModelName: "models/" in front unless there, ".mdl" unless there; we also use
+// forward slashes and lower case, as the game filesystem does.
+std::string fixup_model(std::string_view v) {
+    std::string m = lower(v);
+    std::replace(m.begin(), m.end(), '\\', '/');
+    if (m.rfind("models/", 0) != 0) m = "models/" + m;
+    if (m.size() < 4 || m.compare(m.size() - 4, 4, ".mdl") != 0) m += ".mdl";
+    return m;
+}
+
+bool parse_text(const std::string& text, kv::Document* d) {
+    try {
+        *d = kv::parse(text);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace
+
+std::vector<Piece> pieces(const phy::Collision& c) {
+    std::vector<Piece> out;
+    kv::Document d;
+    if (c.text.empty() || !parse_text(c.text, &d)) return out;
+    for (const kv::Node& n : d.root.children) {
+        if (!n.is_block || !kv::iequals(n.key, "break")) continue;
+        Piece p;
+        for (const kv::Node& k : n.children) {
+            if (k.is_block) continue;
+            const std::string v(k.value);
+            if (kv::iequals(k.key, "model")) p.model = fixup_model(v);
+            else if (kv::iequals(k.key, "ragdoll")) { p.model = fixup_model(v); p.ragdoll = true; }
+            else if (kv::iequals(k.key, "motiondisabled")) p.motion_disabled = true;  // [SDK] any value
+            else if (kv::iequals(k.key, "health")) p.health = static_cast<float>(std::atof(v.c_str()));
+            else if (kv::iequals(k.key, "fadetime")) p.fade_time = static_cast<float>(std::atof(v.c_str()));
+            else if (kv::iequals(k.key, "burst")) p.burst = static_cast<float>(std::atof(v.c_str()));
+            else if (kv::iequals(k.key, "offset")) std::sscanf(v.c_str(), "%lf %lf %lf", &p.offset.x, &p.offset.y, &p.offset.z);
+            else if (kv::iequals(k.key, "placementbone") || kv::iequals(k.key, "placementattachment")) p.placement = v;
+        }
+        if (!p.model.empty()) out.push_back(std::move(p));
+    }
+    return out;
+}
+
+std::string surfaceprop(const phy::Collision& c) {
+    kv::Document d;
+    if (c.text.empty() || !parse_text(c.text, &d)) return {};
+    for (const kv::Node& n : d.root.children)
+        if (n.is_block && kv::iequals(n.key, "solid")) return lower(n.get("surfaceprop"));
+    return {};
+}
+
+bool Surfaces::load(const gamefs::GameFS& fs) {
+    entries_.clear();
+    std::vector<uint8_t> b;
+    if (!fs.read("scripts/surfaceproperties_manifest.txt", b)) return false;
+    kv::Document man;
+    if (!parse_text(std::string(b.begin(), b.end()), &man)) return false;
+    const kv::Node* root = man.root.find("surfaceproperties_manifest");
+    if (!root) return false;
+    for (const kv::Node& f : root->children) {
+        if (f.is_block || !kv::iequals(f.key, "file")) continue;
+        std::vector<uint8_t> t;
+        if (!fs.read(std::string(f.value), t)) continue;
+        kv::Document d;
+        if (!parse_text(std::string(t.begin(), t.end()), &d)) continue;
+        for (const kv::Node& e : d.root.children) {
+            if (!e.is_block) continue;
+            auto& m = entries_[lower(e.key)];
+            for (const kv::Node& k : e.children)
+                if (!k.is_block) m[lower(k.key)] = std::string(k.value);
+        }
+    }
+    return !entries_.empty();
+}
+
+Surface Surfaces::get(const std::string& name) const {
+    // The entry, then its bases, then "default": the first that has each key.
+    std::vector<const std::map<std::string, std::string>*> chain;
+    std::string n = lower(name);
+    for (int depth = 0; depth < 8 && !n.empty(); ++depth) {
+        auto it = entries_.find(n);
+        if (it == entries_.end()) break;
+        chain.push_back(&it->second);
+        auto b = it->second.find("base");
+        n = b == it->second.end() ? std::string() : lower(b->second);
+    }
+    if (auto it = entries_.find("default"); it != entries_.end()) chain.push_back(&it->second);
+    auto key = [&](const char* k) -> const std::string* {
+        for (const auto* m : chain)
+            if (auto it = m->find(k); it != m->end()) return &it->second;
+        return nullptr;
+    };
+    Surface s;
+    if (const std::string* v = key("elasticity")) s.elasticity = static_cast<float>(std::atof(v->c_str()));
+    if (const std::string* v = key("friction")) s.friction = static_cast<float>(std::atof(v->c_str()));
+    if (const std::string* v = key("break")) s.break_sound = *v;
+    return s;
+}
+
+}  // namespace breakmodels

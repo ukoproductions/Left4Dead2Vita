@@ -376,7 +376,8 @@ TEST(instanced_props_match_baked) {
     size_t total = 0, found = 0;
     std::vector<Tri> unmatched;
     for (const props::Instance& in : I.list) {
-        if (in.start_disabled) continue;
+        // Hidden break pieces (v11 glass shatter) are only instanced: baking has no pieces.
+        if (in.start_disabled || in.break_piece) continue;
         const props::InstModel& im = I.models[in.model];
         auto world = [&](uint32_t i) {
             const vmf::Vec3& p = im.pos[i];

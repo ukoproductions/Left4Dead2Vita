@@ -2216,3 +2216,172 @@ alone does not change them.
 - No warnings in the Windows build or the host build. The host suite passes (23 tests).
 - Not tried: folder names with non-ASCII letters. The converters take ANSI paths;
   `README.txt` says so.
+
+## 0.35.2: crosshair, aim, and the sound mix
+
+### Fixed
+- **The shots went 2° above the aim.**
+  - Each shot's view kick ([Data] `VerticalPunch` 2.0) was added before the bullet was traced,
+    so the bullet left along the already-kicked view.
+  - The bullets now leave along the aim as it was when the trigger was pulled. That is the
+    eye angles plus any punch still there [SDK]. The kick comes after.
+  - At 10 m the old error was about 14 units, enough to miss a head.
+- **Music and ambience were too loud and distorted.** Every sound played at its script volume
+  with nothing on top, and the mix was hard-clipped at 16 bits.
+  - The game sets a volume for each sound through its mix groups ([Data]
+    `scripts/soundmixers.txt`, `Default_Mix`), for example:
+
+    | Group | Volume |
+    |---|---|
+    | `stMusic` (c1's opening music) | 0.4 |
+    | `Music` | 0.7 |
+    | `Ambient` | 0.55 |
+    | `localSurvivorGunFire` | 0.6 |
+    | `Infected` | 0.78 |
+    | `All` | 0.7 |
+
+  - c1's opening track peaks at full scale (32768) on its own. Mixed at 1.0, it clipped as soon
+    as anything else played; at its group's 0.4 it peaks at 13107.
+  - The engine's own levels (`volume`, `snd_musicvolume`, `snd_mixer_master_level`,
+    `snd_gain`) default to 1.0 [Bin], so the groups were the missing part.
+
+### Added
+- **The crosshair** [Bin] client.dll `CHudTerrorCrosshair` and the `cl_crosshair_*` defaults.
+  - Colour 138 182 220, alpha 255, thickness 2, dynamic.
+  - The gap from the centre is 0.4 × the spread in pixels, at least 2.
+  - Each line is the larger of 1/128 of the screen width and 0.2 × the spread in pixels, at
+    least twice the gap, and at most 1.25 % of the width.
+  - [Ours] the spread in pixels is the current spread ÷ the horizontal FOV (90°) × the screen
+    width. That reading of the rule's inputs is ours.
+  - At rest (1.5°) the gap is 6 px and the lines are 12 px. The gap widens as the spread grows
+    with each shot and while moving.
+- **Mix groups** (`source/game/soundmix.{h,cpp}`).
+  - `sndconv` copies `scripts/soundmixers.txt` to `sound/soundmixers.txt`.
+  - The runtime reads the group rules (wave path, source class, channel and sound-level
+    range) and `Default_Mix`'s volumes.
+  - Each sound takes the volume of the first group that includes it.
+  - The survivor's sounds count as the local player's, the infected's as class "infected".
+  - Ducking and mix layers are not used [Ours].
+- The c1m1 sound bank now also holds c2m1_highway's sounds, including its Fairgrounds music:
+  169 scripts, 539 waves, 126.4 MB.
+
+### Notes from the 0.35.0 log
+- **The fire is much cheaper.** In the heaviest fire view, at most 3,986 particles were alive
+  and 811 were drawn. The update took 1.6 ms and the draw 2.6 ms, against 5.3 ms and 9.5 ms in
+  0.34.1. The GPU stayed at 6–13 ms there, against 19.8 ms. The view was not identical to
+  0.34.1's.
+- **The slow frames are now the infected's behaviour.** With 23–32 infected the behaviour step
+  took up to 20–32 ms in single frames (for example 32 infected: behaviour 32.0 ms, posing
+  1.2 ms). Then fps fell to 20–35. With 29 infected it was 1–2 ms in other frames, so the cost
+  comes in spikes. Not yet investigated.
+
+## 0.35.3: crash fix
+
+### Fixed
+- **0.35.2 crashed at start-up, before the map loaded.** The new log line for the sound mixers
+  used `%zu`. The Vita's C library does not know it, so the following `%s` read a bad pointer
+  and `printf` crashed in `strlen`.
+  - Found from two crash dumps (`ux0:data/psp2core-*.psp2dmp.tmp`, written only in part). In
+    both, the main thread stopped in `strlen`, called from `_svfprintf_r`, right after the
+    "soundscapes: 36 definitions" line.
+  - The size is now printed as `%u`. That was the only `%z` in the Vita code.
+  - `log.h` says not to use `%z`.
+
+## 0.35.4: fire sprites cropped, doors no longer trap the player
+
+### Fixed
+- **Fire up close showed hard-edged, diamond-shaped sprites.** The fire materials
+  (`fire_molotov_crop`, `fire_molotov_crop_low`) set `$CROPFACTOR "[0.5 1]"`, which we ignored.
+  - [SDK] spritecard (Alien Swarm era): the sprite's corners are scaled by the crop factor
+    before the sprite is turned, and it shows the frame's centred share. So each flame is half
+    as wide and shows only the middle of its frame. We drew the whole frame, so its hard side
+    edges showed.
+  - The size limits now follow the same shader: `$minsize`, `$startfadesize`, `$endfadesize`
+    and `$maxsize` are shares of the distance to the eye. We used to use the depth times
+    tan(fov/2).
+  - The particle file format is now version 4 (crop and minsize per material). Run `pcfconv`
+    again.
+- **Opening or closing a door into the player trapped them inside it.** Doors moved without
+  checking the player.
+  - A `prop_door_rotating` is now held back by the player: it waits and goes on once the
+    player steps out ([SDK] CBasePropDoor blocked).
+  - `func_door` and `func_door_rotating` push the player along. If there is no room, the door
+    turns back when it has a wait ([SDK] CBaseDoor::Blocked).
+  - Either way the door fires OnBlockedOpening / OnBlockedClosing, then OnUnblocked... when
+    it is clear. `forceclosed` doors keep going.
+  - New test: close a c1m1 door onto a player in the doorway.
+
+## 0.36.0: glass shatters, doors face the right way, start points from the nav, all particles convert
+
+### Added
+- **Glass shatters into pieces.** A breakable prop now breaks into its model's pieces ([Data] the
+  `.phy` "break" blocks; [SDK] CBreakParser defaults and PropBreakableCreateAll placement). The
+  hotel window gives 10 shards and a fixed frame.
+  - The shards fall with gravity, bounce and slide by their surface's elasticity and friction
+    ([Data] surfaceproperties: glass 0.2 / 0.5), and come to rest.
+  - After their `fadetime` they fade out at 256 alpha a second ([SDK] SUB_StartFadeOut).
+  - The surface's break sound plays (`Glass.Break`). `sndconv` now includes the break sound of
+    every breakable map prop's surface.
+  - The map format is now version 11 (a prop break table). Convert the maps again.
+  - The c1m1 glass test checks that pieces fall, land on something, fade and disappear.
+- **Start points from the nav mesh.** `mapconv` now picks where the player starts:
+  - On a campaign's first map: the nav's PLAYER_START areas, standing on an
+    `info_survivor_position` there if one exists.
+  - On later maps: the nav's CHECKPOINT areas nearest the landmark the previous map's
+    `info_changelevel` arrives at. The previous map comes from the `missions/` campaign order.
+  - Otherwise, `info_survivor_position`, then `info_player_start`.
+  - 60 of the 62 maps now start from nav marks; `credits` and `c5m1_waterfront_sndscape` use
+    `info_survivor_position`. Before, most maps started at
+    the first `info_survivor_position`, which was often out of bounds.
+
+### Fixed
+- **Doors looked open when closed, and closed when open, on most campaigns.** The studio
+  parser rejected any model holding an animation with an empty bone list (bone 255). Without
+  the model's default pose, the visible door lay 90° from its hull. This hit
+  `props_doors/doormain01.mdl` among others. Bone 255 now ends the list ([SDK]). All 40 door
+  models used in the campaigns now line up with their hulls. Convert the maps again.
+- **Doors that start open stood on the wrong side, and ajar doors started closed.** Doors now
+  follow [SDK] CPropDoorRotating:
+  - The hinge axis is always z.
+  - Open forward is closed yaw − distance, and back is + distance. The two swap when the
+    hinge is on the door's left.
+  - `spawnpos` 3 uses `ajarangles`.
+  - With no forced direction, a door opens away from whoever uses it. The side is judged from
+    the line between the hinge and the door's centre.
+- **"Particle effects failed (exit code 3)"** on c3 (Swamp Fever). The maps name
+  `Fireflies_Cornfield`; the `.pcf` defines `Fireflies_cornfield`. System names now match
+  regardless of case. A system a map names that no file defines is only a warning. All maps now
+  convert (548 systems).
+
+## 0.37.0: main menu, crash fix (per-map sounds)
+
+### Added
+- **Main menu, game settings and pause menu**, after the game's 360 UI ([Data]
+  `resource/ui/l4d360ui/mainmenu.res`, `gamesettings.res`, `ingamemainmenu.res`,
+  `dropdowndifficulty.res`, `dropdowncharacters.res`). The game no longer drops straight into a map.
+  - Strings come from `resource/l4d360ui_english.txt` and the update's
+    `l4d360ui_tu_english.txt`. Conditions follow the 360 build: `$X360` and `$ENGLISH` hold.
+  - The game-mode carousel lists the game's nine modes. **Only Single Player works.** The other
+    modes and the Achievements, Options, Add-ons and Extras buttons say "Coming soon" [Ours, by
+    request].
+  - Single Player opens the game settings: Campaign, Chapter, Difficulty, Character and Start
+    Game. The campaigns and chapters come from `missions/campaign*.txt` (14 campaigns, 57
+    chapters). A chapter whose map is not on the memory card cannot start.
+  - **Difficulty and Character are placeholders.** They can be picked and are kept, but nothing
+    uses them yet.
+  - START in a map opens the pause menu, and the game freezes. Return to Game resumes. Exit to
+    Main Menu unloads the map.
+  - Controls: d-pad, CROSS confirms, CIRCLE goes back. LEFT/RIGHT no longer change maps, and
+    START no longer toggles the texture filter.
+  - `hudconv` now also writes the menu strings, `resource/menu_missions.txt`, the menu images
+    (91: background, mode pictures, campaign and chapter pictures, portraits) and five more
+    Trade Gothic fonts. **Run the converter's HUD step again.**
+  - Host test `menu_test`: string conditions, every menu token present in the game's strings, and
+    the menu navigation.
+
+### Fixed
+- **The game crashed while loading a map.** All sounds (101 MB) were loaded at start-up, which
+  left too little of the 128 MB heap for a map. Now a map loads only the sounds it names plus the
+  game's own (6.5 MB on c1m1), and frees them when it unloads.
+- Reads that fail for lack of memory now say "(out of memory)" in the log and on screen. The
+  "map loaded" log line shows the heap in use.

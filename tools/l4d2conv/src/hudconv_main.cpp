@@ -112,6 +112,76 @@ int main(int argc, char** argv) {
         std::printf("icons     %s %dx%d (%s) -> textures/%s.vtex\n", sheet, t.width, t.height, vtf::format_name(t.format), sheet);
     }
 
+    // Main menu (the game's own 360 UI: resource/ui/l4d360ui/mainmenu.res, gamesettings.res,
+    // ingamemainmenu.res and the dropdowns): its strings, its images, and the campaigns'
+    // chapter list and pictures.
+    {
+        // The base strings, and the update's (loose in update/resource: the mutations, The
+        // Last Stand), which the runtime reads after them.
+        for (const char* sf : {"resource/l4d360ui_english.txt", "resource/l4d360ui_tu_english.txt"}) {
+            std::vector<uint8_t> ui;
+            if (fs.read(sf, ui)) {
+                write_file(out / sf, ui);
+                std::printf("menu      %s (%zu bytes)\n", sf, ui.size());
+            } else {
+                std::fprintf(stderr, "menu: missing %s\n", sf);
+                ++failed;
+            }
+        }
+        std::vector<std::string> images = {
+            "console/background_menu_widescreen",  // [Data] materials/console: the menu's still background
+            "vgui/menu_mode_campaign", "vgui/menu_mode_mutation", "vgui/menu_mode_realism", "vgui/menu_mode_versus",
+            "vgui/menu_mode_realismversus", "vgui/menu_mode_survival", "vgui/menu_mode_versussurvival",
+            "vgui/menu_mode_scavenge", "vgui/menu_mode_singleplayer", "vgui/menu_mode_border", "vgui/arrow_left",
+            "vgui/arrow_right", "vgui/campaignframe", "vgui/icon_button_arrow_left", "vgui/icon_button_arrow_right",
+            "vgui/s_panel_producer", "vgui/s_panel_coach", "vgui/s_panel_mechanic", "vgui/maps/any"};
+        // [Data] missions/campaignN.txt (the coop chapters): written as one line per campaign
+        // and chapter for the runtime: "campaign<TAB>title token<TAB>image" then
+        // "chapter<TAB>map<TAB>name token<TAB>image".
+        std::string list = "// hudconv: the campaigns of missions/campaign*.txt (coop)\n";
+        int campaigns = 0, chapters = 0;
+        for (int c = 1; c <= 64; ++c) {
+            std::vector<uint8_t> b;
+            if (!fs.read("missions/campaign" + std::to_string(c) + ".txt", b)) continue;
+            try {
+                const kv::Document d = kv::parse(std::string(b.begin(), b.end()));
+                const kv::Node* m = d.root.find("mission");
+                const kv::Node* modes = m ? m->find("modes") : nullptr;
+                const kv::Node* coop = modes ? modes->find("coop") : nullptr;
+                if (!m || !coop) continue;
+                const std::string img(m->get("Image"));
+                list += "campaign\t" + std::string(m->get("DisplayTitle")) + "\t" + img + "\n";
+                if (!img.empty()) images.push_back("vgui/" + lower(img));
+                ++campaigns;
+                for (int n = 1; n <= 32; ++n) {
+                    const kv::Node* ch = coop->find(std::to_string(n));
+                    if (!ch) break;
+                    const std::string ci(ch->get("Image"));
+                    list += "chapter\t" + lower(std::string(ch->get("Map"))) + "\t" + std::string(ch->get("DisplayName")) + "\t" + ci + "\n";
+                    if (!ci.empty()) images.push_back("vgui/" + lower(ci));
+                    ++chapters;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "menu: missions/campaign%d.txt: %s\n", c, e.what());
+            }
+        }
+        write_file(out / "resource/menu_missions.txt", std::vector<uint8_t>(list.begin(), list.end()));
+        std::printf("menu      %d campaigns, %d chapters -> resource/menu_missions.txt\n", campaigns, chapters);
+        int made = 0;
+        for (const std::string& im : images) {
+            std::vector<uint8_t> vb, ob;
+            vtf::Texture t;
+            if (!fs.read("materials/" + im + ".vtf", vb) || !vtf::parse(vb, t, &err) || !vmapw::build_vtex(t, 0, ob, &err)) {
+                std::fprintf(stderr, "menu image %s: %s\n", im.c_str(), fs.read("materials/" + im + ".vtf", vb) ? err.c_str() : "not found");
+                ++failed;
+                continue;
+            }
+            write_file(out / "textures" / (im + ".vtex"), ob);
+            ++made;
+        }
+        std::printf("menu      %d of %zu images -> textures/\n", made, images.size());
+    }
+
     // Font.
     std::vector<uint8_t> cs;
     if (!fs.read("resource/clientscheme.res", cs)) { std::fprintf(stderr, "missing resource/clientscheme.res\n"); return 3; }
@@ -142,7 +212,14 @@ int main(int argc, char** argv) {
     const Want wants[] = {{"InstructorTitle", "instructortitle", "Trade Gothic Bold", 18.f},
                           {"HUDHealth", "hudhealth", "Trade Gothic Bold", 18.f},
                           {"L4D_Icons", "l4d_icons", "ToolBox", 16.f},
-                          {"HudAmmo", "hudammo", "Trade Gothic Bold", 18.f}};
+                          {"HudAmmo", "hudammo", "Trade Gothic Bold", 18.f},
+                          // The menu's fonts, from resource/l4d360uischeme.res ($X360 sizes: the
+                          // Vita, like the 360, is driven with a pad; not high definition as above).
+                          {"MainBold", "mainbold", "Trade Gothic Bold", 20.f},
+                          {"DefaultLarge", "defaultlarge", "Trade Gothic Bold", 18.f},
+                          {"DefaultMedium", "defaultmedium", "Trade Gothic Bold", 16.f},
+                          {"Default", "uidefault", "Trade Gothic Bold", 14.f},
+                          {"FrameTitle", "frametitle", "Trade Gothic Bold", 24.f}};
     for (const Want& w : wants) {
         ttf::Font font;
         std::string which;

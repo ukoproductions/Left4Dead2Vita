@@ -205,7 +205,7 @@ unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter
     const bool read_ok = plat::read_file(path, &f, &code);
     if (read_ms) *read_ms = (plat::now_us() - tr0) / 1000.f;
     if (!read_ok) {
-        LOGI("texture %s: read failed 0x%08X", name, static_cast<unsigned>(code));
+        LOGI("texture %s: read failed 0x%08X%s", name, static_cast<unsigned>(code), code == -1 ? " (out of memory)" : "");
         return 0;
     }
     vmapfmt::VtexView tv;

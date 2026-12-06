@@ -33,8 +33,10 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // indices and draws) and placed by PropInstance, each with its own baked colours.
 // v10 (task 24): the compiled entity lump (text, unchanged) and separate brush entity models
 // (BrushModel: own chunks and collision brushes, moved at runtime); PropInstance::entity.
+// v11 (glass shatter): prop_breaks, the pieces a breakable prop breaks into ([Data] the "break"
+// blocks of its .phy), each an extra PropInstance hidden until the break (PROP_BREAK_PIECE).
 // Older files are rejected (reconvert with mapconv).
-constexpr uint32_t kVmapVersion  = 10;
+constexpr uint32_t kVmapVersion  = 11;
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 // Draw::lightmap value: per-vertex baked colour. The 4 bytes of Vertex::lm are R G B A (half
@@ -109,7 +111,7 @@ struct VmapHeader {
     // by the writer), entity index = position of its { } block (0 = worldspawn).
     Section  entities;        // char[]
     Section  brush_models;    // BrushModel[]
-    uint32_t reserved2[2];
+    Section  prop_breaks;     // v11: PropBreak[]
 };
 
 enum BrushModelFlags : uint32_t {
@@ -152,6 +154,8 @@ enum PropFlags : uint32_t {
     // Task 19: the prop's prop_data "damage_table" is "glass" [Data]: it takes impact damage from
     // server.dll's glass table when something runs into it.
     PROP_DAMAGE_GLASS = 1u << 2,
+    // v11: a piece of a breakable prop (a PropBreak's `piece`): not drawn until its prop breaks.
+    PROP_BREAK_PIECE = 1u << 3,
     // Task 19: bits 16..31 hold an entity prop's health from its model's prop_data [Data]
     // (scripts/propdata.txt, following "base"); 0 = not breakable by damage.
     PROP_HEALTH_SHIFT = 16,
@@ -173,6 +177,24 @@ struct PropInstance {
     float    fade_min, fade_max, fade_scale;
     uint32_t flags;          // PropFlags
     uint32_t entity;         // v10: entity index in the lump (prop_dynamic, ...), kNone = static
+};
+
+// v11: one piece a breakable prop breaks into. [Data] the model's .phy "break" block; defaults
+// and meaning from [SDK] props_shared.cpp (CBreakParser, PropBreakableCreateAll): the piece
+// starts at the prop's place, is pushed out from the prop's origin through its own centre at
+// `burst` units/s, and fades out (over about a second) `fade_time` seconds after the break.
+enum PropBreakFlags : uint32_t {
+    BREAK_MOTION_DISABLED = 1u << 0,  // "motiondisabled": stays where it is (the window frame)
+};
+struct PropBreak {
+    uint32_t parent;      // PropInstance that breaks
+    uint32_t piece;       // PropInstance of the piece (PROP_BREAK_PIECE)
+    float    fade_time;   // "fadetime" (20); 0 = stays
+    float    burst;       // "burst" (100: CBreakableProp::Break's defBurstScale)
+    float    elasticity;  // [Data] the piece's surfaceprop (surfaceproperties_*.txt)
+    float    friction;
+    uint32_t flags;       // PropBreakFlags
+    char     break_sound[36];  // the parent's surfaceprop "break" sound ("" = none), NUL-terminated
 };
 
 // A BSP node: point p is in front when dot(n, p) - d >= 0 (child[0]), else behind (child[1]).
@@ -331,6 +353,7 @@ static_assert(sizeof(Material) == 20, "layout");
 static_assert(sizeof(TextureRef) == 8, "layout");
 static_assert(sizeof(CollisionBrush) == 36, "layout");
 static_assert(sizeof(Plane) == 16, "layout");
+static_assert(sizeof(PropBreak) == 64, "layout");
 static_assert(sizeof(VtexHeader) == 48, "layout");
 
 }  // namespace vmapfmt

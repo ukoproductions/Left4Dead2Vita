@@ -34,6 +34,7 @@
 #include "vmap_reader.h"
 #include "fog.h"
 #include "nav.h"
+#include "spawnpick.h"
 #include "vmap_writer.h"
 #include "chr_writer.h"
 #include "infected_material.h"
@@ -380,7 +381,8 @@ int main(int argc, char** argv) {
             std::printf("                %zu world lights; check: baked / (ambient + lights) median %.2f over %zu static props; %zu engine-lit matched to neighbours\n",
                         bmap.worldlights.size(), prop_lighting->engine_check_ratio, prop_lighting->engine_check_props, prop_lighting->matched_local);
         }
-        std::printf("                %zu entity props breakable (health from prop_data or their key)\n", pst.breakable);
+        std::printf("                %zu entity props breakable (health from prop_data or their key); %zu break pieces placed, %zu not placed\n",
+                    pst.breakable, pst.break_pieces, pst.break_pieces_failed);
         for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
         for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
         (void)faces_before;
@@ -451,6 +453,41 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Where the player starts: the game's start marks in the .nav, else the entities (see
+    // spawnpick.h). Eye height 64 above the floor ([SDK] standing view offset).
+    if (!vin.spawn && gfs_ok) {
+        std::vector<uint8_t> nb;
+        nav::Mesh snm;
+        std::string serr;
+        const bool have_nav = use_nav && gfs.read("maps/" + base + ".nav", nb) && nav::parse(nb, &snm, &serr);
+        // The arrival landmark: the one the campaign's previous map changes level with.
+        std::vector<std::string> arrival;
+        const std::string prev = spawnpick::previous_map(gfs, base);
+        if (!prev.empty()) {
+            std::vector<uint8_t> pb;
+            std::string psrc;
+            if (gfs.read("maps/" + prev + ".bsp", pb, &psrc)) {
+                std::vector<bsp::LumpFile> pp;  // its entity lump patches, as for this map
+                for (int n = 0; n < 128; ++n) {
+                    std::vector<uint8_t> lb;
+                    bsp::LumpFile lf;
+                    std::string lerr;
+                    if (gfs.read("maps/" + prev + "_l_" + std::to_string(n) + ".lmp", lb) && bsp::parse_lump_file(lb, &lf, &lerr)) pp.push_back(std::move(lf));
+                }
+                try {
+                    const bsp::Map pm = bsp::load_memory(pb, psrc, &pp);
+                    arrival = spawnpick::changelevel_landmarks(bsp::entity_map(pm));
+                } catch (...) {
+                }
+            }
+        }
+        const spawnpick::Pick pk = spawnpick::pick_start(map, arrival, have_nav ? &snm : nullptr);
+        if (!prev.empty()) std::printf("previous map    %s (%zu changelevel landmarks)\n", prev.c_str(), arrival.size());
+        if (pk.ok && (!bopt.bbox || bopt.bbox->contains(pk.feet))) {
+            vin.spawn = vmapw::Spawn{pk.feet + vmf::Vec3{0, 0, 64}, pk.yaw};
+            std::printf("start           (%.0f %.0f %.0f) yaw %.0f: %s\n", pk.feet.x, pk.feet.y, pk.feet.z, pk.yaw, pk.source.c_str());
+        }
+    }
     vin.mesh = &m;
     vin.prop_hulls = &prop_hulls;
     if (!prop_instances.list.empty()) vin.instances = &prop_instances;

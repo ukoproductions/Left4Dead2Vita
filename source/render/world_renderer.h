@@ -102,11 +102,13 @@ private:
         unsigned id = 0;
         int mvp = -1, color = -1, mode = -1, light = -1, tex = -1, tex2 = -1, lightmap = -1;
         int fog = -1, fog_color = -1;
+        int fade = -1;  // uFade (vertex-lit fade program only)
     };
 
     enum class Pass { Opaque, AlphaTest, Translucent };
     // Fake-lit programs, then the same four with lightmaps (index + kLitBase).
     enum { kBase, kBaseAlpha, kBlend, kBlendAlpha, kLitBase, kLitBaseAlpha, kLitBlend, kLitBlendAlpha, kVcolBase, kVcolBaseAlpha,
+           kVcolFade,  // break pieces fading out: alpha times uFade
            kProgramCount };
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);

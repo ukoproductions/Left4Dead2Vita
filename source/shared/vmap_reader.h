@@ -39,6 +39,7 @@ struct VmapView {
     const char* entities = nullptr;  // entity lump text, NUL-terminated
     uint32_t entities_size = 0;      // bytes including the NUL
     const BrushModel* brush_models = nullptr;
+    const PropBreak* prop_breaks = nullptr;  // v11
 
     // Returns "" for invalid offsets (validated at parse time for all stored offsets).
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
@@ -141,6 +142,12 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
         }
         if (d.index_count % 3 != 0) { *err = "draw index count not a multiple of 3"; return false; }
         if (uint64_t(d.first_index) + d.index_count > h->indices.count) { *err = "draw indices out of range"; return false; }
+    }
+    if (!section(base, size, h->prop_breaks, &v->prop_breaks, err, "prop breaks out of range")) return false;
+    for (uint32_t i = 0; i < h->prop_breaks.count; ++i) {
+        const PropBreak& b = v->prop_breaks[i];
+        if (b.parent >= h->prop_instances.count || b.piece >= h->prop_instances.count) { *err = "prop break out of range"; return false; }
+        if (b.break_sound[sizeof b.break_sound - 1] != 0) { *err = "prop break sound not terminated"; return false; }
     }
     for (uint32_t c = 0; c < h->chunks.count; ++c) {
         const Chunk& ch = v->chunks[c];

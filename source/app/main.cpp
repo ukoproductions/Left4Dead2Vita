@@ -28,6 +28,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <math.h>
 #include <stdio.h>
+#include <malloc.h>
 #include <string.h>
 #include <vitaGL.h>
 
@@ -38,6 +39,8 @@
 #include "infected_crowd.h"
 #include "viewmodel.h"
 #include "health_panel.h"
+#include "menu.h"
+#include "menu_draw.h"
 #include "../game/weapon.h"
 #include "../game/particles.h"
 #include "../game/sound.h"
@@ -73,7 +76,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.35.0 (automatic infected spawning, faster particles)";
+constexpr const char* kVersion = "0.37.0 (main menu, per-map sounds)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -138,7 +141,8 @@ bool load_map(LoadedMap& m, const char* name, render::WorldRenderer& wr, render:
     const uint64_t t0 = plat::now_us();
     int code = 0;
     if (!plat::read_file(path, &m.file, &code)) {
-        snprintf(m.status, sizeof m.status, "%s: READ FAILED 0x%08X", name, static_cast<unsigned>(code));
+        snprintf(m.status, sizeof m.status, "%s: READ FAILED 0x%08X%s", name, static_cast<unsigned>(code),
+                 code == -1 ? " (OUT OF MEMORY)" : "");
         LOGI("%s", m.status);
         return false;
     }
@@ -384,6 +388,18 @@ int main() {
         sf.release();
         LOGI("soundscapes: %d definitions%s", soundscapes.definitions(), ss_ok ? "" : " (none: run sndconv --map)");
     }
+    // [Data] the mix groups' volumes (scripts/soundmixers.txt, Default_Mix): music 0.7,
+    // ambience 0.55, most others 0.6-0.85. Without them everything played at full volume and
+    // the sum clipped.
+    static snd::SoundMixers mixers;
+    if (snd_ok) {
+        char mp[160];
+        snprintf(mp, sizeof mp, "%s/sound/soundmixers.txt", kDataDir);
+        plat::FileData mf;
+        if (plat::read_file(mp, &mf) && mixers.load(reinterpret_cast<const char*>(mf.data), mf.size)) sounds.set_mixers(&mixers);
+        mf.release();
+        LOGI("sound mixers: %u group rules%s", static_cast<unsigned>(mixers.group_count()), mixers.ready() ? " (Default_Mix)" : " (none: run sndconv)");
+    }
     // Sound owners ([SDK] a sound replaces the one on its owner's channel): map entities by
     // index, then the player, then the infected by slot. [Ours]
     constexpr int kSndPlayer = 1 << 20, kSndInfected = kSndPlayer + 1;
@@ -393,6 +409,13 @@ int main() {
         p.entity = owner;
         p.pos = pos;
         p.gender = gender;
+        // [Ours] the owners' classes for the mix groups: the survivor is the local player.
+        if (owner == kSndPlayer) {
+            p.classname = "player";
+            p.local_player = true;
+        } else if (owner >= kSndInfected) {
+            p.classname = "infected";
+        }
         return sounds.play(name, p);
     };
     float reload_snd_t = -1;  // seconds into the reload gesture's sounds, -1 = none
@@ -409,6 +432,7 @@ int main() {
         if (vm.duration("ACT_VM_RELOAD_EMPTY") > 0) wstate.reload_empty_time = vm.duration("ACT_VM_RELOAD_EMPTY");
     }
     weapon::Events wev;
+    float shot_pitch = 0, shot_yaw = 0;  // the aim the shots leave along (before their own kick)
     uint32_t shot_rng = 0x9e3779b9u;
     unsigned shots_fired = 0, shots_hit = 0, headshots = 0, shoved = 0, broken = 0;
     float rag_ms_max = 0;  // task 19b: slowest frame of ragdoll stepping since the last perf line
@@ -451,6 +475,37 @@ int main() {
     render::hud_load_font(kDataDir, "instructortitle", &hint_font);
     static demo::HealthPanel health_panel;
     health_panel.load(kDataDir, &hud_icons);
+    // The front end (menu.h): the game's UI strings (the base file, then the update's), the
+    // campaigns hudconv listed, which of their chapters are on the memory card, and its art.
+    static menu::Menu ui;
+    static menu::Strings ui_strings;
+    static menu::Art ui_art;
+    {
+        for (const char* sf : {"resource/l4d360ui_english.txt", "resource/l4d360ui_tu_english.txt"}) {
+            char sp2[160];
+            snprintf(sp2, sizeof sp2, "%s/%s", kDataDir, sf);
+            plat::FileData f;
+            if (plat::read_file(sp2, &f)) ui_strings.load(f.data, f.size);
+            else LOGI("menu: no %s (run hudconv)", sp2);
+            f.release();
+        }
+        char mp[160];
+        snprintf(mp, sizeof mp, "%s/resource/menu_missions.txt", kDataDir);
+        plat::FileData f;
+        if (plat::read_file(mp, &f)) ui.campaigns = menu::parse_missions(reinterpret_cast<const char*>(f.data), f.size);
+        else LOGI("menu: no %s (run hudconv)", mp);
+        f.release();
+        int avail = 0, total = 0;
+        for (menu::Campaign& c : ui.campaigns)
+            for (menu::Chapter& ch : c.chapters) {
+                ++total;
+                for (int i = 0; i < maps.count && !ch.available; ++i) ch.available = strcmp(maps.names[i], ch.map.c_str()) == 0;
+                avail += ch.available;
+            }
+        const bool art_ok = ui_art.load(kDataDir);
+        LOGI("menu: %u strings, %u campaigns, %d of %d chapters converted, art %s", static_cast<unsigned>(ui_strings.size()),
+             static_cast<unsigned>(ui.campaigns.size()), avail, total, art_ok ? "ready" : "incomplete (run hudconv)");
+    }
     // Hints fading in and out, by lesson caption and target [Ours: the game fades over
     // locator_fade_time; its default is not in the binary's strings, 0.3 s here].
     struct ShownHint {
@@ -657,7 +712,27 @@ int main() {
         collision.clear();  // points into the old map buffer
         sky.clear();
         show_loading();
+        // [SDK] precache per map: free the last map's preloaded sounds before the new map's
+        // file takes the heap, then keep the ones this map names.
+        if (snd_ok) sounds.precache(nullptr, 0);
         const bool loaded = load_map(map, name, world, textures);
+        if (loaded && snd_ok) {
+            std::vector<std::string> words;  // every quoted value in the entity text
+            if (const char* t = map.view.entities)
+                for (const char* p = t; *p; ++p) {
+                    if (*p != '"') continue;
+                    const char* q = strchr(p + 1, '"');
+                    if (!q) break;
+                    if (q - p > 1 && q - p < 160) words.emplace_back(p + 1, q);
+                    p = q;
+                }
+            std::vector<const char*> names;
+            for (const char* g : vsnd::kGameSounds) names.push_back(g);
+            for (const std::string& w : words) names.push_back(w.c_str());
+            const uint64_t tp = plat::now_us();
+            const uint32_t bytes = sounds.precache(names.data(), names.size());
+            LOGI("sound: precached %u KB for %s in %.0f ms", bytes / 1024u, name, (plat::now_us() - tp) / 1000.0);
+        }
         hide_loading();
         if (!loaded) return;
         sky.set(textures, map.view.header->sky_texture);
@@ -666,11 +741,45 @@ int main() {
         collision.init(map.view);
         LOGI("collision: %u brushes (%u brush models), grid built in %.2f ms", collision.brush_count(), collision.model_count(),
              (plat::now_us() - t0) / 1000.0);
-        LOGI("map %s loaded: free VRAM %u KB, RAM %u KB", name, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
-             static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
+        LOGI("map %s loaded: free VRAM %u KB, RAM %u KB, heap in use %u KB of 131072", name,
+             static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024),
+             static_cast<unsigned>(mallinfo().uordblks / 1024));
         respawn();
     };
-    if (maps.count && shaders_ok) enter_map(maps.names[map_idx]);
+    // Leaves the map for the main menu: everything that points into it goes, and its sounds.
+    auto leave_map = [&]() {
+        if (ents.stats().entities) ents.log_ignored();
+        for (int& id : map_fx)
+            if (id) {
+                fx.kill(id);
+                id = 0;
+            }
+        for (int& id : map_snd)
+            if (id) {
+                sounds.stop(id);
+                id = 0;
+            }
+        if (ss_ok) soundscapes.stop(sounds);
+        if (snd_ok) {
+            sounds.music("");
+            sounds.precache(nullptr, 0);
+        }
+        chars.clear();
+        ents.clear();
+        world.set_entity_states(nullptr, 0, nullptr, 0);
+        collision.clear();
+        sky.clear();
+        world.unload();
+        textures.unload();
+        map.nav.clear();
+        map.nav_file.release();
+        map.file.release();
+        map.ok = false;
+        LOGI("left the map: free VRAM %u KB, RAM %u KB, heap in use %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
+             static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024), static_cast<unsigned>(mallinfo().uordblks / 1024));
+    };
+    // The game opens on the main menu (a benchmark script loads its own maps).
+    if (shaders_ok) ui.open(menu::Screen::Main);
     hide_loading();
     LOGI("after load: free VRAM %u KB, RAM %u KB", static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
          static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
@@ -734,6 +843,7 @@ int main() {
         b_res = bench::Result();
     };
     if (benching) {
+        ui.open(menu::Screen::None);
         vsync = false;
         vglWaitVblankStart(GL_FALSE);
         bench_apply();
@@ -834,11 +944,46 @@ int main() {
             LOGI("exit requested (START+SELECT) after %llu frames", static_cast<unsigned long long>(frames));
             break;
         }
-        // START / SELECT act on release, so the exit chord does not also trigger them.
-        if ((in.released & SCE_CTRL_START) && !(in.held & SCE_CTRL_SELECT)) {
-            textures.set_filter(static_cast<render::TexFilter>((static_cast<int>(textures.filter()) + 1) %
-                                                               static_cast<int>(render::TexFilter::Count)));
-            LOGI("filter -> %s", render::tex_filter_name(textures.filter()));
+        // The menus (menu.h) take the pad while open; START in a game opens the pause menu.
+        if (ui.active()) {
+            menu::Input mi;
+            mi.up = (in.pressed & SCE_CTRL_UP) != 0;
+            mi.down = (in.pressed & SCE_CTRL_DOWN) != 0;
+            mi.left = (in.pressed & SCE_CTRL_LEFT) != 0;
+            mi.right = (in.pressed & SCE_CTRL_RIGHT) != 0;
+            mi.confirm = (in.pressed & SCE_CTRL_CROSS) != 0;
+            mi.back = (in.pressed & SCE_CTRL_CIRCLE) != 0;
+            mi.start = (in.pressed & SCE_CTRL_START) && !(in.held & SCE_CTRL_SELECT);
+            const menu::Action act = ui.update(mi, dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f);
+            if (act == menu::Action::Quit) {
+                LOGI("exit requested (menu)");
+                break;
+            }
+            if (act == menu::Action::StartMap) {
+                char mname[64];
+                snprintf(mname, sizeof mname, "%s", ui.start_map());
+                for (int i = 0; i < maps.count; ++i)
+                    if (strcmp(maps.names[i], mname) == 0) map_idx = i;
+                LOGI("menu: single player %s (difficulty %d, character %d: placeholders)", mname, ui.difficulty(), ui.character());
+                enter_map(mname);
+                if (!map.ok) ui.open(menu::Screen::Main);
+            }
+            if (act == menu::Action::ExitToMain) leave_map();
+            in = plat::InputState();
+        } else if (map.ok && (in.pressed & SCE_CTRL_START) && !(in.held & SCE_CTRL_SELECT) && !benching) {
+            ui.open(menu::Screen::Pause);
+            in = plat::InputState();
+        }
+        // The main menu (no map): its own frame.
+        if (ui.active() && !map.ok) {
+            glViewport(0, 0, kScreenW, kScreenH);
+            glClearColor(0.f, 0.f, 0.f, 1.f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            if (snd_ok) sounds.update();
+            menu::draw(ui, ui_strings, ui_art, kScreenW, kScreenH, false);
+            vglSwapBuffers(GL_FALSE);
+            ++frames;
+            continue;
         }
         if ((in.released & SCE_CTRL_SELECT) && !(in.held & SCE_CTRL_START)) {
             if (!select_chord) full_overlay = !full_overlay;
@@ -903,12 +1048,9 @@ int main() {
             vglWaitVblankStart(vsync ? GL_TRUE : GL_FALSE);
             LOGI("vsync -> %s", vsync ? "on" : "off");
         }
-        if (maps.count > 1 && (in.pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) {
-            map_idx = (map_idx + ((in.pressed & SCE_CTRL_RIGHT) ? 1 : maps.count - 1)) % maps.count;
-            enter_map(maps.names[map_idx]);
-        }
 
-        const float dt = dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f;
+        // Paused: the world stands still (single player pauses [Ours]: no other players).
+        const float dt = ui.active() ? 0.f : dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f;
         rcam::FlyInput fi;
         fi.look_x = in.rx;
         fi.look_y = in.ry;
@@ -1005,7 +1147,13 @@ int main() {
                 wi.in_air = !pl.mv.on_ground;
                 wi.speed = sqrtf(pl.mv.vel[0] * pl.mv.vel[0] + pl.mv.vel[1] * pl.mv.vel[1]);
                 weapon::update(&wstate, wscript, shove_tune, wi, dt, &wev);
-                if (wev.punch > 0) pl.punch[0] -= wev.punch;  // [Data] VerticalPunch: the view kicks up
+                // [SDK] the bullets leave along the aim as it is when the trigger is pulled
+                // (eye angles plus the punch already there); the shot's own kick comes after
+                // ([Data] VerticalPunch). Applying the kick first put every bullet 2 degrees
+                // above the crosshair.
+                shot_pitch = pl.pitch + pl.punch[0];
+                shot_yaw = pl.yaw + pl.punch[1];
+                if (wev.punch > 0) pl.punch[0] -= wev.punch;
                 // [Data] the reload's sounds are events of the survivor's own reload gesture
                 // (anim_gambler.mdl Reload_Standing_Pistol, ACT_RELOAD_PISTOL: 66 frames at 30 fps),
                 // played at the gesture's own rate. [Ours] the gesture starts with the reload.
@@ -1201,8 +1349,8 @@ int main() {
                     const float r1 = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
                     const float r2 = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
                     rcam::Camera sc = cam;
-                    sc.pitch_deg += (r1 * 2.f - 1.f) * wev.spread;
-                    sc.yaw_deg += (r2 * 2.f - 1.f) * wev.spread;
+                    sc.pitch_deg = shot_pitch + (r1 * 2.f - 1.f) * wev.spread;
+                    sc.yaw_deg = shot_yaw + (r2 * 2.f - 1.f) * wev.spread;
                     const rcam::Basis sb = rcam::basis(sc);
                     const float dir[3] = {sb.fwd.x, sb.fwd.y, sb.fwd.z};
                     float end[3];
@@ -1603,8 +1751,34 @@ int main() {
             render::hud_begin(kScreenW, kScreenH);
             health_panel.draw(pl, kScreenW, kScreenH);
             if (vm.active() && pl.life != player::Life::Dead) health_panel.draw_weapon(wstate.clip, kScreenW, kScreenH);
+            if (vm.active() && pl.life != player::Life::Dead) {
+                // The crosshair ([Bin] client.dll CHudTerrorCrosshair, cl_crosshair_* defaults:
+                // colour 138 182 220, alpha 255, thickness 2, dynamic 1). Dynamic: the spread
+                // in pixels p; the gap from the centre is 0.4 p (at least 2); each line is
+                // the larger of 1/128 of the screen width and 0.2 p, at least twice the gap,
+                // at most 1.25% of the width. [Ours] p = spread / horizontal FOV x width.
+                const float W = static_cast<float>(kScreenW);
+                const float p = W * wstate.spread / 90.f;
+                int gap = static_cast<int>(p * 0.4f);
+                if (gap < 2) gap = 2;
+                float len = p * 2.f * 0.1f;
+                const float unit = static_cast<float>(kScreenW / 128);
+                if (len < unit) len = unit;
+                int ilen = static_cast<int>(len);
+                if (ilen < 2 * gap) ilen = 2 * gap;
+                const float frac = static_cast<float>(ilen) / W;
+                ilen = static_cast<int>(W * (frac > 0.0125f ? 0.0125f : frac) + 0.5f);
+                const int t = 2, cx = kScreenW / 2, cy = kScreenH / 2, ht = t / 2;
+                const uint32_t c = 0x8AB6DCFFu;
+                render::hud_rect(static_cast<float>(cx - gap - ilen), static_cast<float>(cy - ht), static_cast<float>(ilen), t, c);
+                render::hud_rect(static_cast<float>(cx + gap), static_cast<float>(cy - ht), static_cast<float>(ilen), t, c);
+                render::hud_rect(static_cast<float>(cx - ht), static_cast<float>(cy - gap - ilen), t, static_cast<float>(ilen), c);
+                render::hud_rect(static_cast<float>(cx - ht), static_cast<float>(cy + gap), t, static_cast<float>(ilen), c);
+            }
             render::hud_end();
         }
+        // The pause menu over the frozen game.
+        if (ui.active()) menu::draw(ui, ui_strings, ui_art, kScreenW, kScreenH, true);
         overlay_ms = (plat::now_us() - to) / 1000.f;
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
         if (gpu_sample) {

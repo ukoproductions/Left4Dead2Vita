@@ -18,7 +18,7 @@ namespace vpcf {
 using vmapfmt::Section;
 constexpr uint32_t kNone = vmapfmt::kNone;
 constexpr char kMagic[4] = {'V', 'P', 'C', 'F'};
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersion = 4;
 constexpr int kMaxControlPoints = 16;  // [Ours] c1m1 uses up to 9; [SDK] allows 64
 constexpr int kMaxParams = 24;
 
@@ -101,6 +101,9 @@ struct Material {
     float    addself;          // $addself (0)
     float    maxsize;          // $maxsize (20: no limit)
     float    startfadesize, endfadesize;  // (10, 20: no fade)
+    float    minsize;          // $minsize (0)
+    float    crop[2];          // $cropfactor ([1 1]): the sprite's width and height share, and
+                               // the centred share of the frame it shows
     uint32_t blendframes;      // $blendframes (1)
     uint32_t seq_first, seq_count;  // sheet sequences (0: the whole texture)
 };
@@ -129,6 +132,13 @@ struct View {
     int find(const char* name) const {
         for (uint32_t i = 0; header && i < header->systems.count; ++i)
             if (strcmp(str(systems[i].name), name) == 0) return static_cast<int>(i);
+        // [Obs] the game finds effects whatever their case (c3m*: "Fireflies_Cornfield").
+        for (uint32_t i = 0; header && i < header->systems.count; ++i) {
+            const char* a = str(systems[i].name);
+            const char* b = name;
+            while (*a && *b && (*a | 32) == (*b | 32)) ++a, ++b;
+            if (!*a && !*b) return static_cast<int>(i);
+        }
         return -1;
     }
 };

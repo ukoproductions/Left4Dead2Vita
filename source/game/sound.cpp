@@ -82,31 +82,67 @@ bool Sounds::open(const char* path, const char** err) {
     f_ = f;
     clips_.assign(hh->waves.count, Clip());
     streams_.assign(kMaxStreams, Stream());
-    // [Data] "preload_file" scripts: their (short) waves stay in memory.
-    for (uint32_t i = 0; i < hh->scripts.count; ++i) {
-        const vsnd::Script& s = v_.scripts[i];
-        if (!(s.flags & vsnd::SCRIPT_PRELOAD)) continue;
-        for (uint32_t k = 0; k < s.wave_count; ++k) {
-            const uint32_t wi = s.wave_first + k;
-            const vsnd::Wave& w = v_.waves[wi];
-            const uint32_t n = w.frames * w.channels;
-            Clip& c = clips_[wi];
-            if (c.ready || n * 2u > kStreamBytes) continue;
-            c.data = static_cast<int16_t*>(malloc(n * 2u));
-            if (!c.data || !read_wave(static_cast<int>(wi), 0, w.frames, c.data)) {
-                free(c.data);
-                c.data = nullptr;
-                continue;
-            }
-            c.samples = n;
-            c.ready = c.resident = true;
-            st_.resident_bytes += n * 2u;
-        }
-    }
     return true;
 }
 
+uint32_t Sounds::precache(const char* const* names, size_t count) {
+    if (!f_) return 0;
+    std::vector<uint8_t> want(clips_.size(), 0);
+    for (size_t i = 0; i < count; ++i) {
+        const int si = v_.find(names[i]);
+        if (si < 0) continue;
+        const vsnd::Script& s = v_.scripts[si];
+        if (!(s.flags & vsnd::SCRIPT_PRELOAD)) continue;
+        for (uint32_t k = 0; k < s.wave_count; ++k) {
+            const vsnd::Wave& w = v_.waves[s.wave_first + k];
+            if (uint64_t(w.frames) * w.channels * 2u <= kStreamBytes) want[s.wave_first + k] = 1;
+        }
+    }
+    {
+        // Drop the resident waves no longer wanted (those playing stay until the next precache).
+        std::lock_guard<std::mutex> l(m_);
+        for (size_t i = 0; i < clips_.size(); ++i) {
+            Clip& c = clips_[i];
+            if (!c.resident) continue;
+            if (want[i]) { want[i] = 0; continue; }  // already in
+            if (c.users) continue;
+            free(c.data);
+            st_.resident_bytes -= c.samples * 2u;
+            c = Clip();
+        }
+    }
+    for (size_t i = 0; i < want.size(); ++i) {
+        if (!want[i]) continue;
+        const vsnd::Wave& w = v_.waves[i];
+        const uint32_t n = w.frames * w.channels;
+        int16_t* d = static_cast<int16_t*>(malloc(size_t(n) * 2u));
+        if (!d || !read_wave(static_cast<int>(i), 0, w.frames, d)) {
+            free(d);
+            continue;
+        }
+        std::lock_guard<std::mutex> l(m_);
+        Clip& c = clips_[i];
+        if (c.ready) {  // the loader got it meanwhile: keep its copy, now resident
+            free(d);
+            if (!c.resident) {
+                st_.cache_bytes -= c.samples * 2u;
+                st_.resident_bytes += c.samples * 2u;
+                c.resident = true;
+            }
+            continue;
+        }
+        c.data = d;
+        c.samples = n;
+        c.ready = c.resident = true;
+        c.failed = false;
+        st_.resident_bytes += n * 2u;
+    }
+    std::lock_guard<std::mutex> l(m_);
+    return st_.resident_bytes;
+}
+
 bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) {
+    std::lock_guard<std::mutex> fl(fm_);
     const vsnd::Wave& w = v_.waves[wave];
     const long off = static_cast<long>(samples_offset_ + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u);
     if (fseek(f_, off, SEEK_SET) != 0) return false;
@@ -115,12 +151,12 @@ bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) 
 
 void Sounds::gains(Voice& v) const {
     if (!v.placed) {
-        v.tl = v.tr = v.volume;
+        v.tl = v.tr = v.volume * v.mix;
         return;
     }
     const float d[3] = {v.pos[0] - lpos_[0], v.pos[1] - lpos_[1], v.pos[2] - lpos_[2]};
     const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    const float g = v.volume * distance_gain(v.soundlevel, dist);
+    const float g = v.volume * v.mix * distance_gain(v.soundlevel, dist);
     // Pan [Ours]: centred both sides at the gain; to the side the far ear falls to 0.
     const float dot = dist > 1e-3f ? (d[0] * lright_[0] + d[1] * lright_[1] + d[2] * lright_[2]) / dist : 0.f;
     v.tl = g * clampf(1.f - dot, 0.f, 1.f);
@@ -181,6 +217,15 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
     if (p.pos) memcpy(v->pos, p.pos, sizeof v->pos);
     v->volume = vol;
     v->soundlevel = lvl;
+    if (mixers_) {
+        MixSource ms;
+        ms.wave = v_.str(w.name);
+        ms.classname = p.classname ? p.classname : "";
+        ms.local_player = p.local_player;
+        ms.channel = chan;
+        ms.soundlevel = lvl;
+        v->mix = mixers_->volume(ms);
+    }
     v->step = double(w.rate) * pitch / 100.0 / kRate;
     v->stream = si;
     if (!stream) {

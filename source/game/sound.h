@@ -19,6 +19,7 @@
 #include <mutex>
 #include <vector>
 
+#include "soundmix.h"
 #include "vsnd_format.h"
 
 namespace snd {
@@ -34,6 +35,8 @@ struct PlayParams {
     float volume = 1.f;            // x the script's volume
     float soundlevel = -1.f;       // dB; < 0: the script's
     float pitch = -1.f;            // percent; < 0: the script's
+    const char* classname = "";    // the owner's class, for the mix groups (soundmix.h)
+    bool local_player = false;     // the owner is the local player
 };
 
 struct Stats {
@@ -44,8 +47,14 @@ struct Stats {
 class Sounds {
 public:
     ~Sounds();
-    // Reads the bank's tables and the preloaded waves. The file stays open for the loader.
+    // Reads the bank's tables. The file stays open for the loader. Nothing is preloaded until
+    // precache().
     bool open(const char* path, const char** err);
+    // [SDK] per-map precache: the waves of the named scripts that are "preload_file" stay in
+    // memory; every other preloaded wave nobody is playing is freed. Call it with no names before
+    // loading a map (frees the last map's), then with the new map's names. Unknown names are
+    // skipped. Game thread. Returns the resident bytes.
+    uint32_t precache(const char* const* names, size_t count);
     bool ready() const { return f_ != nullptr; }
     // Returns a voice id (> 0) or 0 (no such script, or no voice free).
     int play(const char* name, const PlayParams& p);
@@ -60,6 +69,9 @@ public:
     // MusicFadeOut; at its end a track's MusicAutoQueue follows.
     void music(const char* name);
     void update();                 // game thread, once a frame: music queue
+    // [Data] the mix groups' volumes (soundmix.h), applied to sounds started from now on. The
+    // object must outlive the calls; nullptr: none (every sound at its script volume).
+    void set_mixers(const SoundMixers* m) { mixers_ = m; }
     // Audio thread: `frames` stereo frames (interleaved) at kRate.
     void mix(int16_t* out, int frames);
     // Loader thread: loads waiting waves and refills streams. Returns true if it did work.
@@ -87,6 +99,7 @@ private:
         bool placed = false;
         float pos[3] = {0, 0, 0};
         float volume = 1.f, soundlevel = 75.f;
+        float mix = 1.f;               // the mix group's volume
         double t = 0;                  // position: wave frames (clip) or stream frames
         double step = 1;
         float gl = 0, gr = 0;          // current gains
@@ -99,6 +112,7 @@ private:
     void gains(Voice& v) const;
     void release(Voice& v);
     bool read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out);
+    std::mutex fm_;                    // f_: the game thread (precache) and the loader both read
     int start_voice(int script, int wave, const PlayParams& p, float vol, float lvl, float pitch);
 
     std::vector<uint8_t> table_;
@@ -112,6 +126,7 @@ private:
     int next_id_ = 1;
     uint32_t tick_ = 0, rng_ = 0x2545F491u;
     int music_voice_ = 0, music_script_ = -1;
+    const SoundMixers* mixers_ = nullptr;
     mutable std::mutex m_;
     Stats st_;
 };

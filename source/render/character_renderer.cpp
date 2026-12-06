@@ -74,7 +74,7 @@ bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilte
     const uint64_t t0 = plat::now_us();
     int code = 0;
     if (!plat::read_file(path, &file, &code)) {
-        LOGI("character %s: read failed 0x%08X", model_name, static_cast<unsigned>(code));
+        LOGI("character %s: read failed 0x%08X%s", model_name, static_cast<unsigned>(code), code == -1 ? " (out of memory)" : "");
         return false;
     }
     const char* err = nullptr;
@@ -155,7 +155,7 @@ bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* d
     const uint64_t t0 = plat::now_us();
     int code = 0;
     if (!plat::read_file(path, &file, &code)) {
-        LOGI("animation library %s: read failed 0x%08X", lib_name, static_cast<unsigned>(code));
+        LOGI("animation library %s: read failed 0x%08X%s", lib_name, static_cast<unsigned>(code), code == -1 ? " (out of memory)" : "");
         return false;
     }
     const char* err = nullptr;

@@ -1,0 +1,46 @@
+// Sound mix groups ([Data] scripts/soundmixers.txt, copied by sndconv to sound/soundmixers.txt).
+//
+// [Data] the file's own notes: "MixGroups" lists rules in order, least general first; a sound
+// belongs to every group whose rule it matches (wave name substring, source classname
+// substring, channel, sound level range), and "the mix value of a sound will be set to the
+// value referenced by the least general group found that includes the sound" in the active
+// mixer ("Default_Mix" unless a soundscape names another). Here: the volume column only;
+// ducking, mix layers and the level/dsp columns are not used [Ours].
+//
+// Platform-independent (host tests and the Vita).
+#pragma once
+
+#include <stddef.h>
+
+#include <string>
+#include <vector>
+
+namespace snd {
+
+struct MixSource {
+    const char* wave = "";       // the wave's path under sound/, e.g. "music/stmusic/x.wav"
+    const char* classname = "";  // the emitting entity's class ("" unknown)
+    bool local_player = false;   // emitted by the local player ([Data] classname "localPlayer")
+    int channel = -1;
+    float soundlevel = 0;
+};
+
+class SoundMixers {
+public:
+    // Parses the text; `mixer` is the active mixer's name. Returns false if it has no groups.
+    bool load(const char* text, size_t size, const char* mixer = "Default_Mix");
+    bool ready() const { return !rules_.empty(); }
+    // The volume factor for a sound (1 when no group of the active mixer includes it).
+    float volume(const MixSource& s) const;
+    size_t group_count() const { return rules_.size(); }
+
+private:
+    struct Rule {
+        std::string group, wave, classname, channel;
+        float lvl_min = -1, lvl_max = -1;
+        float vol = -1;  // in the active mixer; < 0: the mixer has no entry for this group
+    };
+    std::vector<Rule> rules_;
+};
+
+}  // namespace snd
