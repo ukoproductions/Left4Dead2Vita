@@ -76,8 +76,8 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.38.0 (saferoom chapter transitions)";
-constexpr int kMaxMaps = 32;
+constexpr const char* kVersion = "0.38.1 (all maps listed)";
+constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
 struct MapList {
     char names[kMaxMaps][64];

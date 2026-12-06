@@ -2406,3 +2406,10 @@ alone does not change them.
     `c1m2_streets` once it is shut.
 - Many chapters still can't be finished, because the scripted events that open the
   way (Director scripts, VScripts and finale events) are not implemented yet.
+
+## 0.38.1: every map is listed
+
+### Fixed
+- **Some chapters showed as missing from the memory card although their maps were there** (No
+  Mercy among them). The game listed only the first 32 `.vmap` files it found, and a full
+  conversion makes 62. It now lists up to 128.
