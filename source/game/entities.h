@@ -195,13 +195,16 @@ public:
     std::vector<ParticleCommand>& particle_commands() { return particle_cmds_; }
     // ambient_generic plays and stops since the last call.
     std::vector<SoundCommand>& sound_commands() { return sound_cmds_; }
+    // The end of the chapter: the map an info_changelevel names, once the player stands in its
+    // volume with the saferoom door beside it closed; "" otherwise. Reported once.
+    std::string take_level_change() { std::string m; m.swap(level_change_); return m; }
 
 private:
     enum class Cls : uint8_t {
         Other, LogicAuto, LogicRelay, LogicTimer, LogicCase, MathCounter, DirectorQuery, PointTemplate,
         Button, MoveLinear, Door, Elevator, Brush, WallToggle, Illusionary, Breakable, PropDoor, DoorRotating, EventProxy,
         TriggerOnce, TriggerMultiple, TriggerHurt, TriggerPush, PropDynamic, FilterTeam, ParticleSystem,
-        AmbientGeneric,
+        AmbientGeneric, ChangeLevel,
     };
     struct KV {
         Str key, value;
@@ -292,6 +295,7 @@ private:
     void update_world_offsets();
     bool passes_filter(int e) const;
     void touch(float dt, const PlayerView& pv, Effects* fx);
+    void check_level_change(const PlayerView& pv);
     void use(const PlayerView& pv, Effects* fx);
     bool usable(int e) const;
     void press(int e, int activator);
@@ -308,6 +312,8 @@ private:
     std::vector<int> order_;          // entities parents first (for world offsets)
     std::vector<int> prop_index_;     // prop instance indices grouped by owning entity
     std::vector<int> triggers_, movers_, usables_;
+    std::vector<int> changelevels_;
+    std::string level_change_;
     std::vector<ModelState> models_;
     std::vector<PropState> props_;
     std::vector<int> model_entity_;   // brush model -> entity

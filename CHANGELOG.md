@@ -2385,3 +2385,24 @@ alone does not change them.
   game's own (6.5 MB on c1m1), and frees them when it unloads.
 - Reads that fail for lack of memory now say "(out of memory)" in the log and on screen. The
   "map loaded" log line shows the heap in use.
+
+## 0.38.0: saferoom chapter transitions
+
+### Added
+- **Chapters end in the end saferoom and the next one loads**, so a campaign can be played
+  through to its finale.
+  - [Data] each chapter's `info_changelevel` is a volume over the end saferoom that names the next
+    `map` (c1m1: `c1m2_streets`).
+  - The chapter ends when the player stands inside it and the saferoom door
+    (`prop_door_rotating_checkpoint`) is shut ([Obs]). [Ours] its doors are the checkpoint doors
+    within 64 units of the volume; with none, standing inside is enough. Its `OnChangeLevel`
+    output fires.
+  - The screen fades to black over 1.5 s ([Ours]; no scoreboard yet). Then the map unloads and the
+    next one loads, starting at the nav checkpoint by its landmark (0.36.0). If the next map is not
+    on the memory card, the game goes back to the main menu.
+  - `mapconv` now keeps `info_changelevel` volumes as triggers ([SDK] CChangeLevel is a
+    CBaseTrigger). **Convert the maps again.**
+  - Entity test: in c1m1's end saferoom, the chapter goes on while the door is open and ends with
+    `c1m2_streets` once it is shut.
+- Many chapters still can't be finished, because the scripted events that open the
+  way (Director scripts, VScripts and finale events) are not implemented yet.

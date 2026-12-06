@@ -76,7 +76,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.37.0 (main menu, per-map sounds)";
+constexpr const char* kVersion = "0.38.0 (saferoom chapter transitions)";
 constexpr int kMaxMaps = 32;
 
 struct MapList {
@@ -849,6 +849,11 @@ int main() {
         bench_apply();
     }
     float world_ms = 0, overlay_ms = 0;
+    // The end of a chapter: the screen fades to black, then the next map loads. [Obs] the game
+    // fades out once the saferoom door shuts; [Ours] 1.5 s, no scoreboard yet.
+    constexpr float kTransitionFade = 1.5f;
+    std::string transition_map;
+    float transition_t = 0;
     // GPU time, sampled (task 14d): every kGpuSampleEvery frames the GPU is drained before the
     // frame and waited for after it is submitted, so the wait is that frame's GPU work. A
     // sampled frame loses the CPU/GPU overlap and may miss one vsync. [Ours] diagnostic.
@@ -974,6 +979,23 @@ int main() {
             ui.open(menu::Screen::Pause);
             in = plat::InputState();
         }
+        if (!transition_map.empty() && (!map.ok || transition_t >= kTransitionFade)) {
+            const std::string next = transition_map;
+            transition_map.clear();
+            if (map.ok) {
+                int idx = -1;
+                for (int i = 0; i < maps.count; ++i)
+                    if (strcmp(maps.names[i], next.c_str()) == 0) idx = i;
+                leave_map();
+                if (idx >= 0) {
+                    map_idx = idx;
+                    enter_map(maps.names[idx]);
+                } else {
+                    LOGI("next map %s is not on the memory card", next.c_str());
+                }
+                if (!map.ok) ui.open(menu::Screen::Main);
+            }
+        }
         // The main menu (no map): its own frame.
         if (ui.active() && !map.ok) {
             glViewport(0, 0, kScreenW, kScreenH);
@@ -1083,6 +1105,11 @@ int main() {
                 ent::Effects fx;
                 ents.update(dt, pv, &fx);
                 for (int a = 0; a < 3; ++a) pl.mv.pos[a] += fx.carry[a];
+                if (transition_map.empty()) {
+                    transition_map = ents.take_level_change();
+                    transition_t = 0;
+                    if (!transition_map.empty()) LOGI("chapter over: next map %s", transition_map.c_str());
+                }
                 // trigger_push: at least the push speed along its direction (its base velocity). [Ours]
                 const float pl2 = fx.push[0] * fx.push[0] + fx.push[1] * fx.push[1] + fx.push[2] * fx.push[2];
                 if (pl2 > 0) {
@@ -1775,6 +1802,15 @@ int main() {
                 render::hud_rect(static_cast<float>(cx - ht), static_cast<float>(cy - gap - ilen), t, static_cast<float>(ilen), c);
                 render::hud_rect(static_cast<float>(cx - ht), static_cast<float>(cy + gap), t, static_cast<float>(ilen), c);
             }
+            render::hud_end();
+        }
+        // The chapter's end: fade to black, then the next map.
+        if (!transition_map.empty() && map.ok) {
+            transition_t += dt;
+            float k = transition_t / kTransitionFade;
+            if (k > 1.f) k = 1.f;
+            render::hud_begin(kScreenW, kScreenH);
+            render::hud_rect(0, 0, static_cast<float>(kScreenW), static_cast<float>(kScreenH), static_cast<uint32_t>(k * 255.f + 0.5f));
             render::hud_end();
         }
         // The pause menu over the frozen game.

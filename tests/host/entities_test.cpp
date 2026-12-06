@@ -827,3 +827,57 @@ TEST(c1m1_window_glass_breaks_when_shot) {
         CHECK(!frames.empty() && s.prop_states()[frames[0]].visible);
     }
 }
+
+// c1m1's end saferoom: inside the info_changelevel with its checkpoint door open, the chapter
+// goes on; once the door is shut, it ends and names c1m2_streets ([Data] its "map").
+TEST(c1m1_saferoom_door_shut_ends_the_chapter) {
+    const std::string path = std::string(L4D2VITA_ROOT) + "/assets/converted/maps/c1m1_hotel.vmap";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::printf("  SKIP: no converted c1m1_hotel.vmap\n"); return; }
+    std::fseek(f, 0, SEEK_END);
+    const size_t n = static_cast<size_t>(std::ftell(f));
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint32_t> buf((n + 3) / 4);
+    CHECK(std::fread(buf.data(), 1, n, f) == n);
+    std::fclose(f);
+    vmapfmt::VmapView v;
+    const char* perr = nullptr;
+    CHECK(vmapfmt::parse_vmap(buf.data(), n, &v, &perr));
+    coll::World world;
+    world.init(v);
+    ent::System s;
+    s.log = [](const char* line) { std::printf("  %s\n", line); };
+    CHECK(s.init(v, &world));
+    int cm = -1;
+    for (uint32_t m = 0; m < v.header->brush_models.count; ++m)
+        if (s.is_class(static_cast<int>(v.brush_models[m].entity), "info_changelevel")) cm = static_cast<int>(m);
+    CHECK(cm >= 0);
+    const int door = s.find("checkpoint_entrance");
+    CHECK(door >= 0);
+    if (cm < 0 || door < 0) return;
+    float mn[3], mx[3];
+    world.model_bounds(static_cast<uint32_t>(cm), mn, mx);
+    ent::PlayerView pv;
+    pv.present = true;
+    pv.feet[0] = (mn[0] + mx[0]) * 0.5f;
+    pv.feet[1] = (mn[1] + mx[1]) * 0.5f;
+    pv.feet[2] = mn[2] + 1.f;
+    std::printf("  changelevel model %d (%.0f %.0f %.0f)-(%.0f %.0f %.0f); door angle %.0f\n", cm, mn[0], mn[1], mn[2], mx[0], mx[1],
+                mx[2], s.door_angle(door));
+    auto run = [&](float secs) {
+        for (int i = 0; i < static_cast<int>(secs * 60); ++i) {
+            ent::Effects fx;
+            s.update(1.f / 60.f, pv, &fx);
+        }
+    };
+    run(1.f);
+    CHECK(s.door_angle(door) != 0.f);  // spawnpos 2: starts open
+    CHECK(s.take_level_change().empty());
+    s.post("checkpoint_entrance", "Close", "", 0);
+    run(4.f);
+    std::printf("  after Close: door angle %.1f\n", s.door_angle(door));
+    const std::string next = s.take_level_change();
+    std::printf("  next map \"%s\"\n", next.c_str());
+    CHECK(next == "c1m2_streets");
+    CHECK(s.take_level_change().empty());  // once
+}

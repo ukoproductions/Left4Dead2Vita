@@ -115,6 +115,8 @@ void System::clear() {
     order_.clear();
     prop_index_.clear();
     triggers_.clear();
+    changelevels_.clear();
+    level_change_.clear();
     movers_.clear();
     usables_.clear();
     models_.clear();
@@ -209,7 +211,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
         {"func_door", Cls::Door}, {"func_elevator", Cls::Elevator}, {"func_brush", Cls::Brush},
         {"func_wall_toggle", Cls::WallToggle}, {"func_illusionary", Cls::Illusionary}, {"func_breakable", Cls::Breakable},
         {"func_breakable_surf", Cls::Breakable}, {"trigger_once", Cls::TriggerOnce}, {"trigger_multiple", Cls::TriggerMultiple},
-        {"trigger_hurt", Cls::TriggerHurt}, {"trigger_push", Cls::TriggerPush}, {"prop_dynamic", Cls::PropDynamic},
+        {"trigger_hurt", Cls::TriggerHurt}, {"trigger_push", Cls::TriggerPush}, {"info_changelevel", Cls::ChangeLevel}, {"prop_dynamic", Cls::PropDynamic},
         {"prop_dynamic_override", Cls::PropDynamic}, {"filter_activator_team", Cls::FilterTeam},
         {"prop_door_rotating", Cls::PropDoor}, {"prop_door_rotating_checkpoint", Cls::PropDoor},
         {"func_door_rotating", Cls::DoorRotating}, {"info_game_event_proxy", Cls::EventProxy},
@@ -467,6 +469,10 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
                 if (en.model >= 0) triggers_.push_back(e);
                 break;
             }
+            case Cls::ChangeLevel:
+                en.visible = en.solid = false;
+                if (en.model >= 0) changelevels_.push_back(e);
+                break;
             case Cls::PropDynamic:
                 if (!en.enabled) en.visible = false;
                 en.render_none = keyi(e, "rendermode", 0) == 10;  // [SDK] kRenderNone
@@ -1538,6 +1544,7 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
 
     use(pv, fx);
     touch(dt, pv, fx);
+    check_level_change(pv);
 
     // Timers.
     for (size_t i = 0; i < ents_.size(); ++i) {
@@ -2028,6 +2035,39 @@ void System::step_pieces(float dt) {
             if (p.age > 30.f) p.resting = true;  // never fell onto anything
         }
         piece_state(p);
+    }
+}
+
+// The end saferoom. [Data] each chapter's info_changelevel is a volume over the end saferoom
+// naming the next "map" (c1m1: c1m2_streets) and a landmark; spawnflags 1 = it does not fire on
+// touch alone. [Obs] in the game the chapter ends when the survivors are inside and the saferoom
+// door (prop_door_rotating_checkpoint) is shut. [Ours] the volume's doors are the checkpoint
+// doors within 64 units of it; with none, standing inside is enough. The player is the whole
+// team (no bots yet).
+void System::check_level_change(const PlayerView& pv) {
+    if (!level_change_.empty() || !world_ || !pv.present || !pv.alive) return;
+    for (int e : changelevels_) {
+        Entity& en = ents_[static_cast<size_t>(e)];
+        if (!en.spawned || en.killed || !en.enabled || en.value != 0) continue;
+        const uint32_t m = static_cast<uint32_t>(en.model);
+        if (!world_->box_in_model(m, pv.feet, pv.mins, pv.maxs)) continue;
+        bool shut = true;
+        static const float kMin[3] = {-64, -64, -64}, kMax[3] = {64, 64, 64};
+        for (size_t d = 0; d < ents_.size() && shut; ++d) {
+            const Entity& door = ents_[d];
+            if (door.cls != Cls::PropDoor || door.killed || !door.spawned) continue;
+            if (!ieq(door.classname, "prop_door_rotating_checkpoint")) continue;
+            if (!world_->box_in_model(m, door.origin, kMin, kMax)) continue;
+            if (door.moving || fabsf(door.angle) > 1.f) shut = false;
+        }
+        if (!shut) continue;
+        const Str mp = key(e, "map");
+        if (!mp.n) continue;
+        en.value = 1;  // once
+        level_change_.assign(mp.p, mp.n);
+        fire(e, "OnChangeLevel", kPlayer);
+        say("info_changelevel %d: chapter over, next map %s", e, level_change_.c_str());
+        return;
     }
 }
 }  // namespace ent
