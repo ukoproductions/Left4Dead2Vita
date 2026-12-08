@@ -141,7 +141,133 @@ void ground_move(State& s, float dt, const coll::World& w, const Params& p) {
     s = plain;
 }
 
+// Crouch: the ducked hull and view, timed as the SDK's (see Params).
+void duck(State& s, bool want, float dt, const coll::World& w, const Params& p) {
+    const float delta = p.hull_maxs[2] - p.duck_hull_height;
+    Params stand = p, low = p;
+    low.hull_maxs[2] = p.duck_hull_height;
+    if (want) {
+        if (s.ducked) { s.duck_amount = 1.f; return; }
+        if (!s.on_ground) {
+            // In the air: duck at once, lifting the feet as far as there is room (head stays).
+            coll::Trace tr;
+            const float up[3] = {s.pos[0], s.pos[1], s.pos[2] + delta};
+            box_trace(w, low, s.pos, up, &tr);
+            if (!tr.all_solid) copy3(s.pos, tr.end);
+            s.ducked = true;
+            s.duck_amount = 1.f;
+            return;
+        }
+        s.duck_amount += p.time_to_duck > 0 ? dt / p.time_to_duck : 1.f;
+        if (s.duck_amount >= 1.f) {
+            s.duck_amount = 1.f;
+            s.ducked = true;
+        }
+        return;
+    }
+    if (!s.ducked) {
+        s.duck_amount -= p.time_to_unduck > 0 ? dt / p.time_to_unduck : 1.f;
+        if (s.duck_amount < 0) s.duck_amount = 0;
+        return;
+    }
+    // Standing up needs room for the standing hull (in the air, with the feet lowered).
+    float at[3] = {s.pos[0], s.pos[1], s.on_ground ? s.pos[2] : s.pos[2] - delta};
+    coll::Trace tr;
+    box_trace(w, stand, at, at, &tr);
+    if (tr.start_solid) {
+        if (s.on_ground) return;
+        at[2] = s.pos[2];  // in the air: try standing where the feet are
+        box_trace(w, stand, at, at, &tr);
+        if (tr.start_solid) return;
+    }
+    if (!s.on_ground) {
+        copy3(s.pos, at);
+        s.ducked = false;
+        s.duck_amount = 0;
+        return;
+    }
+    s.duck_amount -= p.time_to_unduck > 0 ? dt / p.time_to_unduck : 1.f;
+    if (s.duck_amount <= 0) {
+        s.duck_amount = 0;
+        s.ducked = false;
+    }
+}
+
+// Ladders. [SDK] CGameMovement::LadderMove, with the map's func_simpleladder volumes in place
+// of CONTENTS_LADDER brushes: a survivor moving towards a ladder whose volume its hull reaches
+// (2 units ahead, the SDK's trace length) climbs it; while climbing, the ladder holds as long
+// as the hull reaches it towards its face. Returns true if this step was a ladder move.
+bool ladder_move(State& s, const Input& in, float dt, const coll::World& w, const Params& p) {
+    if (!in.ladders || in.ladder_count <= 0) { s.ladder = -1; return false; }
+    const float yr = in.yaw_deg * 3.14159265f / 180.f, pr = in.pitch_deg * 3.14159265f / 180.f;
+    // [SDK] the view's forward includes the pitch; right is level.
+    const float fwd[3] = {cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), -sinf(pr)};
+    const float rgt[3] = {sinf(yr), -cosf(yr), 0};
+    const float fm = in.forward * p.climb_speed, sm = in.right * p.climb_speed;
+    int found = -1;
+    for (int pass = 0; pass < 2 && found < 0; ++pass) {
+        for (int i = 0; i < in.ladder_count && found < 0; ++i) {
+            const Ladder& L = in.ladders[i];
+            float dir[3];
+            if (pass == 0) {  // already on this one: towards its face
+                if (i != s.ladder) continue;
+                for (int k = 0; k < 3; ++k) dir[k] = -L.normal[k];
+            } else {  // getting on: only when moving towards it
+                if (i == s.ladder || (fm == 0 && sm == 0)) continue;
+                for (int k = 0; k < 3; ++k) dir[k] = fwd[k] * fm + rgt[k] * sm;
+                const float len = sqrtf(dot3(dir, dir));
+                if (len < 1e-4f) continue;
+                for (float& c : dir) c /= len;
+                if (dot3(dir, L.normal) >= 0) continue;
+            }
+            const float at[3] = {s.pos[0] + dir[0] * 2.f, s.pos[1] + dir[1] * 2.f, s.pos[2] + dir[2] * 2.f};
+            if (w.box_in_model(L.model, at, p.hull_mins, p.hull_maxs)) found = i;
+        }
+    }
+    s.ladder = found;
+    if (found < 0) return false;
+    const float* n = in.ladders[found].normal;
+    s.on_ground = false;
+    if (in.jump) {  // [SDK] push off the ladder
+        for (int k = 0; k < 3; ++k) s.vel[k] = n[k] * p.ladder_jump_speed;
+        s.ladder = -1;
+        return true;
+    }
+    // [SDK] the wanted velocity, split against the ladder's face: the part along the face is
+    // kept, and the part into the face turns into climbing along it.
+    float v[3];
+    for (int k = 0; k < 3; ++k) v[k] = fwd[k] * fm + rgt[k] * sm;
+    const float up[3] = {0, 0, 1};
+    float perp[3] = {up[1] * n[2] - up[2] * n[1], up[2] * n[0] - up[0] * n[2], up[0] * n[1] - up[1] * n[0]};
+    const float pl = sqrtf(dot3(perp, perp));
+    if (pl > 1e-4f)
+        for (float& c : perp) c /= pl;
+    const float into = dot3(v, n);
+    float lateral[3];
+    for (int k = 0; k < 3; ++k) lateral[k] = v[k] - n[k] * into;
+    const float climb[3] = {n[1] * perp[2] - n[2] * perp[1], n[2] * perp[0] - n[0] * perp[2], n[0] * perp[1] - n[1] * perp[0]};
+    for (int k = 0; k < 3; ++k) s.vel[k] = lateral[k] - into * climb[k];
+    // [SDK] standing on the floor and backing away: step off the ladder.
+    coll::Trace tr;
+    const float down[3] = {s.pos[0], s.pos[1], s.pos[2] - 2.f};
+    box_trace(w, p, s.pos, down, &tr);
+    if (tr.fraction < 1.f && tr.normal[2] >= p.walkable_normal_z && into > 0)
+        for (int k = 0; k < 3; ++k) s.vel[k] += n[k] * p.climb_speed;
+    slide_move(s, dt, w, p);
+    return true;
+}
+
 }  // namespace
+
+float hull_height(const State& s, const Params& p) { return s.ducked ? p.duck_hull_height : p.hull_maxs[2]; }
+
+float eye_height(const State& s, const Params& p) {
+    // [SDK] the view moves along a smooth curve while ducking.
+    const float t = s.duck_amount < 0 ? 0.f : s.duck_amount > 1 ? 1.f : s.duck_amount;
+    const float k = t * t * (3.f - 2.f * t);
+    const float stand = p.eye_height, low = p.duck_eye_height;
+    return stand + (low - stand) * k;
+}
 
 void spawn(State& s, const float feet[3], const coll::World& w, const Params& p) {
     s = State();
@@ -159,9 +285,17 @@ void spawn(State& s, const float feet[3], const coll::World& w, const Params& p)
     categorize(s, w, p);
 }
 
-void update(State& s, const Input& in, float dt, const coll::World& w, const Params& p) {
+void update(State& s, const Input& in, float dt, const coll::World& w, const Params& params) {
     if (dt <= 0) return;
     if (dt > 0.05f) dt = 0.05f;  // keep steps small after a hitch
+    // Crouch first (not while on a ladder), then move with the hull it leaves.
+    if (s.ladder < 0 || !in.duck) {
+        categorize(s, w, params);
+        duck(s, in.duck && s.ladder < 0, dt, w, params);
+    }
+    Params p = params;
+    p.hull_maxs[2] = hull_height(s, params);
+    if (ladder_move(s, in, dt, w, p)) return;
 
     // Stuck check: if we start inside something, try to pop up (e.g. after a map edit).
     {

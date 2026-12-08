@@ -49,7 +49,8 @@ std::vector<BrushEntity> brush_entities(const bsp::Map& bm) {
         b.origin = e.origin.value_or(vmf::Vec3{});
         for (const char* k : kMovers) b.mover = b.mover || e.classname == k;
         // [SDK] info_changelevel is a trigger too (CChangeLevel : CBaseTrigger): the end saferoom.
-        b.trigger = e.classname.rfind("trigger_", 0) == 0 || e.classname == "info_changelevel";
+        // [Data] func_simpleladder is a non-solid volume the movement climbs: kept apart the same way.
+        b.trigger = e.classname.rfind("trigger_", 0) == 0 || e.classname == "info_changelevel" || e.classname == "func_simpleladder";
         const bool named = !b.targetname.empty() || !e.get("parentname").empty();
         const bool static_class = vmf::is_static_brush_class(e.classname);
         b.separate = b.mover || b.trigger || (static_class && named);

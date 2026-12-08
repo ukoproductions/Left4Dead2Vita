@@ -158,6 +158,9 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
 // A shove from `from`: the stagger clip for the push direction relative to the agent's facing
 // (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead.
 void shove(Agent* a, const float from[3], const Tuning& t);
+// A mob member: spawned already after the survivors, it starts chasing at once ([Obs] the
+// director's mobs rush in).
+void rush(Agent* a, const Tuning& t);
 bool alive(const Agent* a);
 // [SDK] hitboxes: the ray a + t*d (t in [0, tmax]) against the body's hitbox set (oriented
 // boxes on their bones), with `skin` the body's skinning matrices (3x4 per bone: world x

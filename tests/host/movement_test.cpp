@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
@@ -529,6 +530,149 @@ TEST(saferoom_checkpoint_doorway_is_passable) {
                 int(!through(-2045)));
     CHECK(through(-2018));
     CHECK(!through(-2045));
+}
+
+// Crouching ([SDK] timings and ducked hull): a 48-unit gap under a ceiling stops a standing
+// survivor and lets a crouched one through; under it, letting go of crouch keeps the survivor
+// ducked until there is room to stand.
+TEST(crouch_passes_under_a_low_ceiling) {
+    std::string v = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+    v += box(2, -1024, -1024, -64, 1024, 1024, 0);
+    v += box(3, 100, -1024, 48, 300, 1024, 128);  // ceiling 48 above the floor
+    v += "}\n";
+    TestWorld tw;
+    CHECK(build_world(v, tw));
+    move::Params p;
+    move::State s;
+    const float start[3] = {0, 0, 1};
+    move::spawn(s, start, tw.world, p);
+    move::Input in;
+    in.forward = 1;
+    for (int i = 0; i < 120; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
+    CHECK_NEAR(s.pos[0], 100.f - 16.f, 0.1f);  // standing: blocked
+    CHECK(!s.ducked);
+    CHECK_NEAR(move::eye_height(s, p), p.eye_height, 0.01f);
+    in.duck = true;
+    for (int i = 0; i < 12; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
+    CHECK(!s.ducked);  // 0.2 s: still going down
+    for (int i = 0; i < 18; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
+    CHECK(s.ducked);   // after 0.4 s
+    CHECK_NEAR(move::eye_height(s, p), p.duck_eye_height, 0.01f);
+    CHECK_NEAR(move::hull_height(s, p), p.duck_hull_height, 0.01f);
+    p.max_speed = 75.f;  // [Bin] survivor_crouch_speed (the player sets it while ducked)
+    for (int i = 0; i < 60; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
+    CHECK(s.pos[0] > 120.f && s.pos[0] < 280.f);  // under the ceiling
+    in.duck = false;
+    in.forward = 0;
+    for (int i = 0; i < 30; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
+    CHECK(s.ducked);  // no room to stand
+    in.forward = 1;
+    in.duck = false;
+    for (int i = 0; i < 600 && s.ducked; ++i) {
+        p.max_speed = 75.f;
+        move::update(s, in, 1.f / 60.f, tw.world, p);
+    }
+    std::printf("  stood up at x %.0f\n", s.pos[0]);
+    CHECK(!s.ducked && s.pos[0] > 300.f + 16.f - 1.f);
+    // In the air, ducking is instant and lifts the feet.
+    move::State a = s;
+    a.pos[2] = 200.f;
+    a.on_ground = false;
+    a.vel[0] = a.vel[1] = a.vel[2] = 0;
+    move::Input j;
+    j.duck = true;
+    move::update(a, j, 1.f / 60.f, tw.world, p);
+    CHECK(a.ducked);
+    CHECK(a.pos[2] > 200.f + 30.f);
+}
+
+// Ladders: c2m1's func_simpleladder volumes with a level normal. Walking into one looking up
+// climbs it; jumping pushes off along its normal. The climbing is checked on all of them with
+// the player clips off: most are the infected's (team 2), standing behind player clips.
+TEST(c2m1_ladder_climbs) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    vmf::Bounds b;
+    b.lo = {-1e5, -1e5, -1e5};
+    b.hi = {1e5, 1e5, 1e5};
+    TestWorld tw;
+    const vmf::Map* map = nullptr;
+    CHECK(build_real("c2m1_highway.bsp", b, tw, nullptr, false, &map));
+    std::vector<move::Ladder> ladders;
+    std::vector<std::string> teams;
+    for (uint32_t m = 0; m < tw.view.header->brush_models.count; ++m) {
+        const vmf::Entity& e = map->entities[tw.view.brush_models[m].entity];
+        if (e.classname != "func_simpleladder") continue;
+        move::Ladder L;
+        L.model = m;
+        L.normal[0] = std::stof(std::string(e.get("normal.x")));
+        L.normal[1] = std::stof(std::string(e.get("normal.y")));
+        L.normal[2] = std::stof(std::string(e.get("normal.z")));
+        if (std::fabs(L.normal[2]) > 0.7f) continue;
+        teams.push_back(std::string(e.get("team")));
+        ladders.push_back(L);
+    }
+    std::printf("  %zu climbable ladders\n", ladders.size());
+    CHECK(!ladders.empty());
+    move::Params p;
+    p.mask &= ~vmapfmt::CONTENTS_PLAYERCLIP;
+    int climbed = 0, tried = 0;
+    for (size_t li = 0; li < ladders.size(); ++li) {
+        const move::Ladder& L = ladders[li];
+        float mn[3], mx[3];
+        tw.world.model_bounds(L.model, mn, mx);
+        if (mx[2] - mn[2] < 128.f) continue;
+        ++tried;
+        // Stand 24 units out from the face, at the bottom, facing the ladder.
+        float c[3] = {(mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, mn[2] + 40.f};
+        const float half = std::fabs(L.normal[0]) * (mx[0] - mn[0]) * 0.5f + std::fabs(L.normal[1]) * (mx[1] - mn[1]) * 0.5f;
+        for (int k = 0; k < 2; ++k) c[k] += L.normal[k] * (half + 16.f + 8.f);
+        move::State s;
+        move::spawn(s, c, tw.world, p);
+        if (s.stuck) continue;
+        move::Input in;
+        in.ladders = ladders.data();
+        in.ladder_count = static_cast<int>(ladders.size());
+        in.yaw_deg = std::atan2(-L.normal[1], -L.normal[0]) * 180.f / 3.14159265f;
+        in.pitch_deg = -40.f;  // looking up
+        in.forward = 1;
+        // Settle on the floor first (not moving), then walk in.
+        move::Input idle;
+        for (int i = 0; i < 30; ++i) move::update(s, idle, 1.f / 60.f, tw.world, p);
+        const float z0 = s.pos[2];
+        bool on = false;
+        float top = z0;
+        for (int i = 0; i < 150; ++i) {
+            move::update(s, in, 1.f / 60.f, tw.world, p);
+            on = on || s.ladder >= 0;
+            top = std::max(top, s.pos[2]);
+        }
+        const float rise = top - z0;
+        if (tried <= 3)
+            std::printf("  ladder %zu: normal (%.2f %.2f) box (%.0f %.0f %.0f)-(%.0f %.0f %.0f) start (%.0f %.0f %.0f) now (%.0f %.0f %.0f) on %d rise %.0f\n",
+                        li, L.normal[0], L.normal[1], mn[0], mn[1], mn[2], mx[0], mx[1], mx[2], c[0], c[1], c[2], s.pos[0], s.pos[1], s.pos[2],
+                        on, rise);
+        std::printf("  ladder %zu team %s: %s\n", li, teams[li].c_str(), on && rise > 60.f ? "climbed" : s.stuck ? "start in solid" : "not climbed");
+        if (on && rise > 60.f) {
+            ++climbed;
+            if (climbed == 1) {
+                std::printf("  ladder %zu (model %u): rose %.0f units\n", li, L.model, rise);
+                // Back onto it (below the top) to test the jump.
+                s.pos[2] = z0 + 32.f;
+                s.ladder = -1;
+                in.jump = false;
+                for (int i = 0; i < 10; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
+                CHECK(s.ladder >= 0);
+                // Jump off: away along the normal.
+                in.jump = true;
+                move::update(s, in, 1.f / 60.f, tw.world, p);
+                CHECK(s.ladder < 0);
+                CHECK(s.vel[0] * L.normal[0] + s.vel[1] * L.normal[1] > 200.f);
+            }
+        }
+    }
+    std::printf("  %d of %d tall ladders climbed from their foot\n", climbed, tried);
+    CHECK(climbed > 0);
+    CHECK(climbed * 4 >= tried * 3);
 }
 
 TEST_MAIN()

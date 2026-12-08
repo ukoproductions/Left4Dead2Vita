@@ -325,6 +325,72 @@ int InfectedCrowd::spawn_away(const coll::World& world, const navm::NavMesh& nav
     return 0;
 }
 
+int InfectedCrowd::spawn_mob(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n,
+                             bool behind, float min_dist, float max_dist) {
+    if (model_count_ == 0 || !nav.ok() || n <= 0) return 0;
+    const int start = nav.find_area(feet);
+    if (start < 0) return 0;
+    const float here = nav.flow(start);
+    uint32_t rng = anim::next_random(&seed_) | 1u;
+    const float eye[3] = {feet[0], feet[1], feet[2] + eye_height};
+    // Side: 0 the wanted one, 1 the other, 2 any.
+    for (int side = 0; side < 3; ++side) {
+        for (int tries = 0; tries < 24; ++tries) {
+            const int ai = nav.random_reachable(start, max_dist * 1.5f, &rng);
+            if (ai < 0 || ai == start) continue;
+            const float f = nav.flow(ai);
+            if (side < 2 && here >= 0 && f >= 0) {
+                const bool is_behind = f < here;
+                if (is_behind != (side == 0 ? behind : !behind)) continue;
+            }
+            const vnavfmt::VnavArea& a = nav.area(ai);
+            float c[3] = {a.x0 + (a.x1 - a.x0) * random01(), a.y0 + (a.y1 - a.y0) * random01(), 0};
+            c[2] = nav.height(ai, c[0], c[1]);
+            const float dx = c[0] - feet[0], dy = c[1] - feet[1], dz = c[2] - feet[2];
+            const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d < min_dist || d > max_dist) continue;
+            const float head[3] = {c[0], c[1], c[2] + 64.f}, knee[3] = {c[0], c[1], c[2] + 16.f};
+            if (!blocked(world, eye, head) || !blocked(world, eye, knee)) continue;
+            int made = 0;
+            for (int k = 0; k < n; ++k) {
+                float spot[3];
+                bool ok = false;
+                for (int t = 0; t < 6 && !ok; ++t)
+                    ok = infected::find_spot(world, c, random01() * 360.f, 48.f + 160.f * random01(), tuning_, spot);
+                if (!ok) memcpy(spot, c, sizeof spot), ok = k == 0;
+                if (ok && add_agent(spot)) {
+                    infected::rush(&agents_[agent_count_ - 1], tuning_);
+                    ++made;
+                }
+            }
+            if (made) {
+                LOGI("director: mob of %d at nav area %d (flow %.0f, player %.0f, %s), %.0f units away", made, ai, f, here,
+                     side == 2 ? "any side" : (f < here) ? "behind" : "ahead", d);
+                return made;
+            }
+        }
+    }
+    return 0;
+}
+
+int InfectedCrowd::take_deaths(float (*pos)[3], int max) {
+    const int n = deaths_n_ < max ? deaths_n_ : max;
+    memcpy(pos, deaths_pos_, sizeof(float) * 3 * static_cast<size_t>(n));
+    deaths_n_ = 0;
+    return n;
+}
+
+bool InfectedCrowd::threat_near(const float feet[3], float range) const {
+    for (int i = 0; i < agent_count_; ++i) {
+        const infected::Agent& a = agents_[i];
+        if (!infected::alive(&a)) continue;
+        if (a.state != infected::State::Chase && a.state != infected::State::Attack && a.state != infected::State::React) continue;
+        const float dx = a.pos[0] - feet[0], dy = a.pos[1] - feet[1], dz = a.pos[2] - feet[2];
+        if (dx * dx + dy * dy + dz * dz < range * range) return true;
+    }
+    return false;
+}
+
 int InfectedCrowd::cull_far(const float feet[3], float dist) {
     int removed = 0;
     for (int i = agent_count_ - 1; i >= 0; --i) {
@@ -465,7 +531,10 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         if (dead) {
             // Task 19b: when the death clip ends the ragdoll takes over ([Data] the clips end
             // mid-fall: the game hands them to the ragdoll).
-            if (!died_at_[i]) died_at_[i] = ++deaths_;
+            if (!died_at_[i]) {
+                died_at_[i] = ++deaths_;
+                if (deaths_n_ < 32) memcpy(deaths_pos_[deaths_n_++], a.pos, 12);
+            }
             if (!a.death_clip || a.anim.finished()) start_ragdoll(i, clip_done ? a.anim : before, dt);
         }
         ++s.by_state[static_cast<int>(a.state)];
@@ -483,6 +552,15 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         float centre[3] = {a.pos[0], a.pos[1], a.pos[2] + 36.f};
         if (rag_on_[i]) ragdoll::root_origin(rag_[i], centre);
         visible_[i] = !vp || in_view(*vp, centre, 60.f);
+        // [SDK] and outside the camera's PVS: not drawn, so not posed (the same 60-unit box).
+        if (visible_[i] && in_pvs_) {
+            const float mn[3] = {centre[0] - 60.f, centre[1] - 60.f, centre[2] - 60.f};
+            const float mx[3] = {centre[0] + 60.f, centre[1] + 60.f, centre[2] + 60.f};
+            if (!in_pvs_(pvs_ctx_, mn, mx)) {
+                visible_[i] = false;
+                ++s.pvs_culled;
+            }
+        }
         if (visible_[i]) posing_[n++] = i;
     }
     jobs_.parallel_for(n, pose_job, this);

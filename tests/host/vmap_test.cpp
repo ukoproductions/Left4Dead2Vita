@@ -563,4 +563,61 @@ TEST(vtex_reader_rejects_bad_chain) {
     CHECK(std::string(err) == "data_size does not match mip chain");
 }
 
+// Characters are culled by the PVS of the boxes they stand in ([SDK] the leaves an entity's
+// bounds touch). On c1m1: a box around the eye is always visible; a box is visible whenever any
+// point sampled inside it lies in a visible cluster (the walk finds every leaf the box touches);
+// and from the hotel rooftop some boxes across the map are culled.
+TEST(c1m1_boxes_follow_the_pvs) {
+    const std::string path = std::string(L4D2VITA_ROOT) + "/assets/converted/maps/c1m1_hotel.vmap";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::printf("  SKIP: no converted c1m1_hotel.vmap\n"); return; }
+    std::fseek(f, 0, SEEK_END);
+    const size_t n = static_cast<size_t>(std::ftell(f));
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint32_t> buf((n + 3) / 4);
+    CHECK(std::fread(buf.data(), 1, n, f) == n);
+    std::fclose(f);
+    vmapfmt::VmapView v;
+    const char* err = nullptr;
+    CHECK(vmapfmt::parse_vmap(buf.data(), n, &v, &err));
+    if (!v.vis_nodes) return;
+    std::vector<uint8_t> bits((v.header->cluster_count + 7) / 8);
+    uint32_t seed = 12345;
+    auto rnd = [&](float lo, float hi) {
+        seed = seed * 1664525u + 1013904223u;
+        return lo + (hi - lo) * static_cast<float>(seed >> 8) / 16777216.f;
+    };
+    const float* bmn = v.header->bounds_min;
+    const float* bmx = v.header->bounds_max;
+    int eyes = 0, boxes = 0, culled = 0, unsound = 0, eye_hidden = 0;
+    for (int e = 0; e < 400 && eyes < 60; ++e) {
+        const float eye[3] = {rnd(bmn[0], bmx[0]), rnd(bmn[1], bmx[1]), rnd(bmn[2], bmx[2])};
+        const int cl = vmapfmt::vis_cluster(v, eye);
+        if (cl < 0 || !vmapfmt::vis_pvs_row(v, cl, bits.data())) continue;
+        ++eyes;
+        const float emn[3] = {eye[0] - 60, eye[1] - 60, eye[2] - 60}, emx[3] = {eye[0] + 60, eye[1] + 60, eye[2] + 60};
+        eye_hidden += !vmapfmt::vis_box_visible(v, emn, emx, bits.data());
+        for (int b = 0; b < 200; ++b) {
+            const float c[3] = {rnd(bmn[0], bmx[0]), rnd(bmn[1], bmx[1]), rnd(bmn[2], bmx[2])};
+            if (vmapfmt::vis_cluster(v, c) < 0) continue;  // in solid or outside: not a place to stand
+            const float mn[3] = {c[0] - 60, c[1] - 60, c[2] - 60}, mx[3] = {c[0] + 60, c[1] + 60, c[2] + 60};
+            const bool vis = vmapfmt::vis_box_visible(v, mn, mx, bits.data());
+            ++boxes;
+            culled += !vis;
+            if (vis) continue;
+            for (int k = 0; k < 27; ++k) {
+                const float p[3] = {mn[0] + 60.f * (k % 3), mn[1] + 60.f * (k / 3 % 3), mn[2] + 60.f * (k / 9)};
+                const int pc = vmapfmt::vis_cluster(v, p);
+                if (pc >= 0 && (bits[pc >> 3] & (1u << (pc & 7)))) { ++unsound; break; }
+            }
+        }
+    }
+    std::printf("  %d eyes, %d boxes: %d culled (%.0f%%), %d culled with a visible point inside, %d eye boxes hidden\n", eyes, boxes,
+                culled, boxes ? 100.0 * culled / boxes : 0.0, unsound, eye_hidden);
+    CHECK(eyes >= 20);
+    CHECK_EQ(eye_hidden, 0);
+    CHECK_EQ(unsound, 0);
+    CHECK(culled > boxes / 10);
+}
+
 TEST_MAIN()

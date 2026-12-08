@@ -117,6 +117,7 @@ void System::clear() {
     triggers_.clear();
     changelevels_.clear();
     level_change_.clear();
+    seen_player_ = false;
     movers_.clear();
     usables_.clear();
     models_.clear();
@@ -2046,6 +2047,19 @@ void System::step_pieces(float dt) {
 // team (no bots yet).
 void System::check_level_change(const PlayerView& pv) {
     if (!level_change_.empty() || !world_ || !pv.present || !pv.alive) return;
+    // [Data] many maps also have an info_changelevel in the start saferoom (c1m2's names
+    // c1m2_streets itself, c2m2's names no map). [Ours] one the player is inside on the first
+    // tick is the start saferoom's and never ends the chapter.
+    if (!seen_player_) {
+        seen_player_ = true;
+        for (int e : changelevels_) {
+            Entity& en = ents_[static_cast<size_t>(e)];
+            if (world_->box_in_model(static_cast<uint32_t>(en.model), pv.feet, pv.mins, pv.maxs)) {
+                en.value = 2;
+                say("info_changelevel %d: the start saferoom's (player starts inside), never ends the chapter", e);
+            }
+        }
+    }
     for (int e : changelevels_) {
         Entity& en = ents_[static_cast<size_t>(e)];
         if (!en.spawned || en.killed || !en.enabled || en.value != 0) continue;

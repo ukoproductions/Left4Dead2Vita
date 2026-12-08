@@ -2413,3 +2413,68 @@ alone does not change them.
 - **Some chapters showed as missing from the memory card although their maps were there** (No
   Mercy among them). The game listed only the first 32 `.vmap` files it found, and a full
   conversion makes 62. It now lists up to 128.
+
+## 0.39.0: crouching, ladders, infected hidden behind walls
+
+### Added
+- **Crouching: hold d-pad down.** [SDK] timing: ducking takes 0.4 s on the ground and standing
+  up 0.2 s, and both are instant in the air (the feet lift so the head stays put). The ducked
+  hull is 36 tall with the eyes at 28 ([SDK]; [Pending] L4D2's own values). Crouched speed is
+  75 ([Bin] survivor_crouch_speed). You can't stand up without room, and crouching tightens the
+  weapon's spread (MinDuckingSpread). The shading debug cycle moved to SELECT+RIGHT.
+- **Ladders.** [Data] each map's `func_simpleladder` volumes and their normals. [SDK] climbing
+  (CGameMovement::LadderMove): walk into a ladder to get on, then climb up to 200 units/s,
+  up or down by where you look. Jump pushes off at 270, and backing away on the floor steps off.
+  - Survivors climb team 0 ladders only. Team 2 ladders are the infected's: every map has many,
+    standing behind player clips [Obs].
+  - `mapconv` now keeps ladder volumes. **Convert the maps again.**
+  - Tests: crouching under a low ceiling; 12 of 14 tall c2m1 ladders climbed (the test turns
+    player clips off).
+
+### Changed
+- **Infected outside the camera's PVS are no longer posed or drawn**, the same visibility the
+  world uses ([SDK]: an entity is drawn when a leaf its bounds touch is visible). Before, every
+  infected in the view direction was posed and drawn, walls or not. On c1m1, about half of the
+  infected-sized boxes in open space are hidden from a typical spot. The perf log shows "pvs
+  culled".
+
+## 0.40.0: the AI Director, and chapters no longer restart themselves
+
+### Fixed
+- **Maps faded out and reloaded over and over at the start, and some went back a chapter.**
+  [Data] many maps also have an `info_changelevel` in the start saferoom. c1m2's names
+  `c1m2_streets` itself, c2m3's names `c2m3_coaster`, and c2m2's names no map. Starting inside it
+  with the door shut ended the chapter at once.
+  - [Ours] a changelevel the player is inside on the first tick is the start saferoom's and never
+    ends the chapter.
+  - [Ours] a chapter only moves forward: a changelevel naming the current map or an earlier
+    chapter of the campaign is ignored.
+  - Test: c1m2's start never fires; its end saferoom leads to `c1m3_mall`.
+
+### Added
+- **The AI Director paces the common infected** (`game/director.h`). Every number is the game's
+  own cvar default ([Bin] server.dll); the shape is the documented L4D director ([Obs]).
+  - **Survivor intensity** rises with damage, going down, and infected dying within 150–500 units.
+    It decays over 30 s once no threat has been within 750 units for 5 s. [Ours] the exact
+    increments.
+  - **Pacing:** RELAX (30–45 s, or until 3000 units of progress) → BUILD_UP → SUSTAIN_PEAK (3–5 s
+    once intensity reaches 0.9, after at least 15 s of build-up) → PEAK_FADE (until the fighting
+    stops and intensity drops below 0.9) → RELAX. A chapter opens relaxed.
+  - **Mobs** come on the `z_mob_spawn_*_interval` timer (normal: 90–180 s) during build-up. Their
+    size is 10–30, growing with the time since the last mob (`z_mob_recharge_rate`). They spawn
+    out of sight 550–1500 units away, 75% from behind along the nav flow, and rush in.
+  - **Wanderers** (up to 20, `z_background_limit`) during build-up and peak, and while relaxing
+    once intensity is under 0.3 (0.5 hard, 0.8 expert). Never more than 30 commons
+    (`z_common_limit`).
+  - Out-of-sight infected beyond 2500 units are removed (`z_discard_range`).
+  - The menu's Difficulty now picks the mob timer (easy 120–240 s).
+  - **Nav flow:** the walking distance along the nav mesh from the chapter's start; on c1m1 it
+    reaches 1209 of 1252 areas, 16196 units at the farthest.
+  - **Fallback:** the basic spawner (about 20 around you, groups of 2–5) is kept. SELECT+LEFT
+    switches between them, and the game switches to it by itself if it stays under 25 fps for
+    10 s. The log shows the phases, intensity and mobs.
+  - Not yet: specials, Tanks and Witches, panic events, finales, and the population by place
+    (`scripts/population.txt`).
+  - Host test `director_test`: relax and build-up timing, early relax end on progress, intensity
+    gain and decay, the peak cycle, mob timing, sizes and the behind chance over 200 seeds, and
+    c1m1's flow.

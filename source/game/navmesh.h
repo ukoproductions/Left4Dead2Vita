@@ -45,6 +45,13 @@ public:
     bool find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out,
                    float max_climb = 0.f) const;
 
+    // Flow: walking distance along the mesh from the map's start (the director's measure of
+    // progress [Obs], here the area-centre graph distance from `start`, steps of any height
+    // allowed). Areas not reached get -1. Call once per map.
+    void compute_flow(int start);
+    float flow(int a) const { return a >= 0 && static_cast<size_t>(a) < flow_.size() ? flow_[static_cast<size_t>(a)] : -1.f; }
+    float max_flow() const { return max_flow_; }
+
     // Stats of the last find_path (for the overlay / tests).
     uint32_t last_expanded() const { return last_expanded_; }
 
@@ -63,6 +70,8 @@ private:
     mutable std::vector<int32_t> heap_;
     mutable uint32_t search_ = 0;
     mutable uint32_t last_expanded_ = 0;
+    std::vector<float> flow_;
+    float max_flow_ = 0;
 };
 
 }  // namespace navm

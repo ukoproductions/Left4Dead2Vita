@@ -907,4 +907,12 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     if (st) *st = s;
 }
 
+bool WorldRenderer::box_in_pvs(const float eye[3], const float mn[3], const float mx[3]) {
+    if (!tweaks_.pvs || !vis_.vis_nodes || !pvs_bits_) return true;
+    const int cl = vmapfmt::vis_cluster(vis_, eye);
+    if (cl != pvs_cluster_) pvs_cluster_ = vmapfmt::vis_pvs_row(vis_, cl, pvs_bits_) ? cl : -1;
+    if (pvs_cluster_ < 0) return true;
+    return vmapfmt::vis_box_visible(vis_, mn, mx, pvs_bits_);
+}
+
 }  // namespace render

@@ -53,12 +53,13 @@ bool limping(const Player& p) { return p.life == Life::Alive && total_health(p) 
 
 bool last_life(const Player& p) { return p.life == Life::Alive && p.incap_count >= p.tune.max_incapacitated_count; }
 
-float eye_height(const Player& p) { return p.life == Life::Alive ? p.mp.eye_height : p.tune.incap_eye_height; }
+float eye_height(const Player& p) { return p.life == Life::Alive ? move::eye_height(p.mv, p.mp) : p.tune.incap_eye_height; }
 
 float current_max_speed(const Player& p) {
     if (p.life != Life::Alive) return 0.f;
     float s = limping(p) ? p.tune.limp_walk_speed : p.tune.speed;
     if (p.slow_for > 0) s *= p.tune.damage_speed_factor;
+    if (p.mv.ducked && s > p.tune.crouch_speed) s = p.tune.crouch_speed;  // [Bin] survivor_crouch_speed
     return s;
 }
 
@@ -145,8 +146,14 @@ void update(Player& p, const Input& in, float dt, const coll::World& w) {
         mi.forward = in.forward;
         mi.right = in.right;
         mi.jump = in.jump;
+        mi.duck = in.duck;
     }
     mi.yaw_deg = p.yaw;
+    mi.pitch_deg = p.pitch;
+    if (p.life == Life::Alive) {
+        mi.ladders = in.ladders;
+        mi.ladder_count = in.ladder_count;
+    }
     p.mp.max_speed = current_max_speed(p);
     move::update(p.mv, mi, dt, w, p.mp);
     if (p.life != Life::Alive) p.mv.vel[0] = p.mv.vel[1] = 0;

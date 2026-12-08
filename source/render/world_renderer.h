@@ -76,6 +76,9 @@ public:
         pstate_ = props;
         pstate_n_ = prop_count;
     }
+    // Whether the box [mn, mx] is in the PVS of the cluster holding `eye` (true when visibility
+    // is off, missing, or the eye is outside the world). For culling characters as the world.
+    bool box_in_pvs(const float eye[3], const float mn[3], const float mx[3]);
     // Far clip distance in use (the map's farz when far_clip is on), or `fallback`.
     float far_z(float fallback) const { return tweaks_.far_clip && fog_.far_z > 0 ? fog_.far_z : fallback; }
     const vmapfmt::Fog& fog() const { return fog_; }

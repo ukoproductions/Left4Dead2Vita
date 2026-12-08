@@ -23,6 +23,7 @@ struct CrowdStats {
     float ragdoll_ms = 0;                // of behaviour_ms: stepping the awake ragdolls
     int ragdolls = 0, ragdolls_awake = 0;
     int posed = 0;                       // agents in view, posed and drawn
+    int pvs_culled = 0;                  // in the frustum but outside the camera's PVS
     int pose_threads = 1;
 };
 
@@ -39,6 +40,15 @@ public:
     // Returns how many were placed.
     int spawn_away(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n,
                    float min_dist, float max_dist);
+    // Director mobs: up to `n` infected around one nav area `min_dist`..`max_dist` away (straight
+    // line), out of sight, whose flow is below the player's (`behind`) or above it; they all
+    // rush the player. Falls back to the other side, then to any side. Returns how many.
+    int spawn_mob(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n, bool behind,
+                  float min_dist, float max_dist);
+    // Where infected died since the last call (feet), up to `max`; returns how many.
+    int take_deaths(float (*pos)[3], int max);
+    // Living infected chasing or attacking within `range` of `feet`.
+    bool threat_near(const float feet[3], float range) const;
     // [Ours] removes infected (living but not chasing, or corpses) farther than `dist` from
     // `feet` and out of view, so the population follows the player. Returns how many.
     int cull_far(const float feet[3], float dist);
@@ -47,6 +57,12 @@ public:
     // `vp` (all when null), posed across the CPU cores. `nav` may be null.
     void update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3], float player_eye_height,
                 bool player_down = false, const rmath::Mat4* vp = nullptr);
+    // Optional PVS test for the posing and drawing (the world renderer's box_in_pvs from the
+    // camera): an infected outside it is skipped like one outside the frustum. Null = none.
+    void set_visibility(bool (*in_pvs)(void* ctx, const float mn[3], const float mx[3]), void* ctx) {
+        in_pvs_ = in_pvs;
+        pvs_ctx_ = ctx;
+    }
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats);
     const CrowdStats& stats() const { return stats_; }
     // Claw hits on the player since the last call: up to `max` attacker positions (feet).
@@ -96,6 +112,10 @@ private:
     infected::Agent agents_[kMaxAgents];
     float skin_[kMaxAgents][render::kMaxSkinBones * 12] = {};
     bool visible_[kMaxAgents] = {};
+    float deaths_pos_[32][3] = {};
+    int deaths_n_ = 0;
+    bool (*in_pvs_)(void*, const float*, const float*) = nullptr;
+    void* pvs_ctx_ = nullptr;
     int posing_[kMaxAgents] = {};          // this frame's visible agents
     plat::Jobs jobs_;
     anim::PoseScratch scratch_[plat::Jobs::kMaxWorkers];

@@ -140,7 +140,7 @@ if(L4D2CONV_TESTS)
   target_compile_definitions(geom_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data"
     TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(assets_test PRIVATE TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-  target_compile_definitions(vmap_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data")
+  target_compile_definitions(vmap_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data" L4D2VITA_ROOT="${L4D2VITA_ROOT}")
   target_compile_definitions(bsp_realdata_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   set_tests_properties(bsp_realdata_test PROPERTIES TIMEOUT 900)
 
@@ -260,6 +260,12 @@ if(L4D2CONV_TESTS)
   target_compile_options(menu_test PRIVATE -Wall -Wextra)
   target_compile_definitions(menu_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
   add_test(NAME menu_test COMMAND menu_test)
+
+  add_executable(director_test ${TEST_DIR}/director_test.cpp ${L4D2VITA_ROOT}/source/game/director.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
+  target_include_directories(director_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_compile_options(director_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(director_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
+  add_test(NAME director_test COMMAND director_test)
 
   # The shared runtime-format headers must also compile for the Vita (same layout asserts).
   find_program(VITA_CXX arm-vita-eabi-g++ HINTS "$ENV{VITASDK}/bin" "$ENV{HOME}/vitasdk/bin")

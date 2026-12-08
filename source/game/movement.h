@@ -27,6 +27,25 @@ struct Params {
     float hull_maxs[3] = {16.f, 16.f, 71.f};
     float eye_height = 64.f;
     uint32_t mask = vmapfmt::MASK_PLAYERSOLID;
+    // Crouching. [SDK] gamemovement / shareddefs: the ducked hull is 36 tall with the eyes at
+    // 28; ducking takes 0.4 s on the ground (the view lowers, then the hull shrinks), standing
+    // up 0.2 s, and in the air both are instant, the feet moving so the head stays put.
+    // [Pending] L4D2's own survivor duck hull and view.
+    float duck_hull_height = 36.f;
+    float duck_eye_height = 28.f;
+    float time_to_duck = 0.4f;
+    float time_to_unduck = 0.2f;
+    // Ladders. [SDK] CGameMovement::LadderMove: climb at up to 200 units/s; a jump pushes off
+    // along the ladder's normal at 270.
+    float climb_speed = 200.f;
+    float ladder_jump_speed = 270.f;
+};
+
+// A ladder volume ([Data] func_simpleladder: a brush model whose outward "normal.x/y/z" the
+// entity gives).
+struct Ladder {
+    uint32_t model = 0;
+    float normal[3] = {1, 0, 0};
 };
 
 struct State {
@@ -36,13 +55,24 @@ struct State {
     float ground_normal[3] = {0, 0, 1};
     int ground_model = -1;     // brush model stood on (task 24), -1 = static world or none
     bool stuck = false;        // could not leave a solid this frame
+    bool ducked = false;       // the ducked hull is in use
+    float duck_amount = 0;     // 0 standing .. 1 ducked (the view's position)
+    int ladder = -1;           // index of the ladder being climbed, -1 = none
 };
+
+// The hull height and eye height for the current crouch state.
+float hull_height(const State& s, const Params& p);
+float eye_height(const State& s, const Params& p);
 
 struct Input {
     float forward = 0;   // -1..1 (stick up = +1)
     float right = 0;     // -1..1
     float yaw_deg = 0;   // view yaw (Source convention: 0 = +X, 90 = +Y)
+    float pitch_deg = 0; // view pitch (down = +), for climbing ladders
     bool jump = false;   // pressed this frame
+    bool duck = false;   // held
+    const Ladder* ladders = nullptr;  // the map's ladders (may be null)
+    int ladder_count = 0;
 };
 
 // Places the player at `feet`, nudging up (max step_height) out of any overlap.

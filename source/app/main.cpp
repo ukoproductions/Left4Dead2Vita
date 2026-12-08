@@ -53,6 +53,7 @@
 #include "../platform/log.h"
 #include "../platform/timer.h"
 #include "../game/collision.h"
+#include "../game/director.h"
 #include "../game/entities.h"
 #include "../game/instructor.h"
 #include "../game/movement.h"
@@ -76,7 +77,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.38.1 (all maps listed)";
+constexpr const char* kVersion = "0.40.0 (director, saferoom fix)";
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
 struct MapList {
@@ -439,6 +440,13 @@ int main() {
     int rag_awake_max = 0;
 
     MapList maps;
+    std::vector<move::Ladder> ladders;  // this map's func_simpleladder volumes
+    // The AI Director paces the common infected (game/director.h). The basic spawner (task
+    // 0.35.0: keep about 20 nearby) stays as the fallback: SELECT+LEFT switches, and the game
+    // falls back by itself if the frame rate stays under 25 fps for 10 s while directing.
+    director::Director dir;
+    bool use_director = true;
+    float slow_for_s = 0;
     scan_maps(maps);
     int map_idx = 0;
     for (int i = 0; i < maps.count; ++i)
@@ -626,6 +634,7 @@ int main() {
                 sounds.stop(id);
                 id = 0;
             }
+        ladders.clear();
         const uint64_t te = plat::now_us();
         if (!map.ok || !ents.init(map.view, &collision)) {
             ents.clear();
@@ -634,6 +643,28 @@ int main() {
         }
         world.set_entity_states(ents.model_states(), ents.model_count(), ents.prop_states(), ents.prop_count());
         instructor.start(ents);
+        // [Data] func_simpleladder: a brush volume with its outward normal ("normal.x/y/z") and
+        // the team that may climb it. Only 0 and 2 occur in the campaigns; the many team 2
+        // ladders on each map stand behind player clips (on c2m1, 12 of 14 tall ones), so 2 is
+        // the infected's and the survivor climbs team 0 (any) [Obs]. Ladders whose normal is not
+        // roughly level are left out (no face to climb along).
+        ladders.clear();
+        for (uint32_t m = 0; m < map.view.header->brush_models.count; ++m) {
+            const int e = static_cast<int>(map.view.brush_models[m].entity);
+            if (!ents.is_class(e, "func_simpleladder")) continue;
+            const std::string team = ents.value(e, "team");
+            if (!team.empty() && team != "0") continue;
+            move::Ladder L;
+            L.model = m;
+            L.normal[0] = static_cast<float>(atof(ents.value(e, "normal.x").c_str()));
+            L.normal[1] = static_cast<float>(atof(ents.value(e, "normal.y").c_str()));
+            L.normal[2] = static_cast<float>(atof(ents.value(e, "normal.z").c_str()));
+            const float len = sqrtf(L.normal[0] * L.normal[0] + L.normal[1] * L.normal[1] + L.normal[2] * L.normal[2]);
+            if (len < 1e-3f || fabsf(L.normal[2]) / len > 0.7f) continue;
+            for (float& c : L.normal) c /= len;
+            ladders.push_back(L);
+        }
+        LOGI("ladders: %zu", ladders.size());
         if (ss_ok) {
             soundscapes.stop(sounds);
             std::vector<snd::Soundscapes::Emitter> ems;
@@ -745,6 +776,12 @@ int main() {
              static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024),
              static_cast<unsigned>(mallinfo().uordblks / 1024));
         respawn();
+        // The director's flow runs from where the chapter starts.
+        if (map.nav.ok()) {
+            map.nav.compute_flow(map.nav.find_area(player.pos));
+            LOGI("nav flow: %.0f units from the start to the farthest area", map.nav.max_flow());
+        }
+        dir.start(ui.difficulty(), static_cast<uint32_t>(plat::now_us()) | 1u);
     };
     // Leaves the map for the main menu: everything that points into it goes, and its sounds.
     auto leave_map = [&]() {
@@ -872,14 +909,14 @@ int main() {
             last_report = stats.reports();
             const Clocks clk = Clocks::now();
             LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks (pvs %s: %u culled, cluster %d), props %u/%u (%u pvs culled; %u draws, %u tris), %u draws, %u tris, "
-                 "%u binds, %u prog | gpu %.2f ms avg, %.2f max (%d samples) | clocks %d/%d/%d/%d | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f (%d in view, %d threads) draw %.2f, "
+                 "%u binds, %u prog | gpu %.2f ms avg, %.2f max (%d samples) | clocks %d/%d/%d/%d | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f (%d in view, %d pvs culled, %d threads) draw %.2f, "
                  "events %u footsteps %u | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
                  world.tweaks().pvs ? "on" : "off", ds.chunks_pvs_culled, ds.view_cluster, ds.props_drawn, ds.props_total, ds.props_pvs_culled,
                  ds.prop_draws, ds.prop_triangles,
                  ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, gpu_n ? gpu_sum / gpu_n : 0.f, gpu_max, gpu_n, clk.cpu, clk.bus, clk.gpu, clk.xbar, chars.stats().agents, chars.calm(), chars.stats().by_state[1],
                  chars.chasing(), chars.stats().by_state[7], chars.stats().by_state[8], cs.triangles, chars.stats().behaviour_ms,
-                 chars.stats().pose_ms, chars.stats().posed, chars.stats().pose_threads, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
+                 chars.stats().pose_ms, chars.stats().posed, chars.stats().pvs_culled, chars.stats().pose_threads, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
                  cam.yaw_deg, cam.pitch_deg, walk && player.on_ground, render::shade_mode_name(shade),
                  world.tweaks().fog ? "" : " NOFOG", render::tex_filter_name(textures.filter()), full_overlay ? "full" : "compact", vsync ? "on" : "off");
             if (claw_hits)
@@ -1015,7 +1052,8 @@ int main() {
             select_chord = true;
             world.tweaks().pvs = !world.tweaks().pvs;
             LOGI("pvs -> %s", world.tweaks().pvs ? "on" : "off");
-        } else if (in.pressed & SCE_CTRL_DOWN) {  // TEXTURED, TEXTURED without fog, MATERIAL, NORMALS, CHUNKS
+        } else if ((in.pressed & SCE_CTRL_RIGHT) && (in.held & SCE_CTRL_SELECT)) {  // TEXTURED, TEXTURED without fog, MATERIAL, NORMALS, CHUNKS (d-pad down crouches now)
+            select_chord = true;
             bool& fog = world.tweaks().fog;
             if (shade == render::ShadeMode::Textured && fog) fog = false;
             else {
@@ -1047,6 +1085,13 @@ int main() {
             select_chord = true;
             chars.clear();
             LOGI("infected: cleared");
+        }
+        if (walk && (in.pressed & SCE_CTRL_LEFT) && (in.held & SCE_CTRL_SELECT)) {  // director / basic spawner
+            select_chord = true;
+            use_director = !use_director;
+            slow_for_s = 0;
+            if (use_director) dir.start(ui.difficulty(), static_cast<uint32_t>(plat::now_us()) | 1u);
+            LOGI("infected spawning -> %s", use_director ? "director" : "basic");
         }
         if (in.pressed & SCE_CTRL_TRIANGLE) {
             walk = !walk;
@@ -1083,6 +1128,9 @@ int main() {
             pin.look_x = in.rx;
             pin.look_y = in.ry;
             pin.jump = (in.pressed & SCE_CTRL_CROSS) && !(in.held & SCE_CTRL_SELECT);
+            pin.duck = (in.held & SCE_CTRL_DOWN) && !(in.held & SCE_CTRL_SELECT);  // crouch: hold d-pad down
+            pin.ladders = ladders.empty() ? nullptr : ladders.data();
+            pin.ladder_count = static_cast<int>(ladders.size());
             const player::Life before = pl.life;
             // Task 24: the map's entities first (they move the platform the player stands on).
             if (ents.stats().entities) {
@@ -1093,6 +1141,7 @@ int main() {
                 memcpy(pv.feet, pl.mv.pos, sizeof pv.feet);
                 memcpy(pv.mins, pl.mp.hull_mins, sizeof pv.mins);
                 memcpy(pv.maxs, pl.mp.hull_maxs, sizeof pv.maxs);
+                pv.maxs[2] = move::hull_height(pl.mv, pl.mp);  // crouched: the ducked hull
                 pv.eye[0] = cam.pos.x;
                 pv.eye[1] = cam.pos.y;
                 pv.eye[2] = cam.pos.z;
@@ -1108,7 +1157,26 @@ int main() {
                 if (transition_map.empty()) {
                     transition_map = ents.take_level_change();
                     transition_t = 0;
-                    if (!transition_map.empty()) LOGI("chapter over: next map %s", transition_map.c_str());
+                    // [Ours] a chapter only moves forward: a changelevel naming this map or an
+                    // earlier chapter of its campaign (left in some start saferooms) is ignored.
+                    if (!transition_map.empty()) {
+                        const char* here = map_idx >= 0 && map_idx < maps.count ? maps.names[map_idx] : "";
+                        bool back = strcmp(transition_map.c_str(), here) == 0;
+                        for (const menu::Campaign& c : ui.campaigns) {
+                            int at = -1, to = -1;
+                            for (size_t k = 0; k < c.chapters.size(); ++k) {
+                                if (c.chapters[k].map == here) at = static_cast<int>(k);
+                                if (c.chapters[k].map == transition_map) to = static_cast<int>(k);
+                            }
+                            if (at >= 0 && to >= 0 && to <= at) back = true;
+                        }
+                        if (back) {
+                            LOGI("chapter over ignored: %s is not ahead of %s", transition_map.c_str(), here);
+                            transition_map.clear();
+                        } else {
+                            LOGI("chapter over: next map %s", transition_map.c_str());
+                        }
+                    }
                 }
                 // trigger_push: at least the push speed along its direction (its base velocity). [Ours]
                 const float pl2 = fx.push[0] * fx.push[0] + fx.push[1] * fx.push[1] + fx.push[2] * fx.push[2];
@@ -1157,7 +1225,7 @@ int main() {
                 float mn[3], mx[3];
                 for (int k = 0; k < 3; ++k) {
                     mn[k] = pl.mv.pos[k] + pl.mp.hull_mins[k] - 2.f;
-                    mx[k] = pl.mv.pos[k] + pl.mp.hull_maxs[k] + 2.f;
+                    mx[k] = pl.mv.pos[k] + (k == 2 ? move::hull_height(pl.mv, pl.mp) : pl.mp.hull_maxs[k]) + 2.f;
                 }
                 broken += static_cast<unsigned>(ents.impact_glass(mn, mx, vel_before));
             }
@@ -1171,7 +1239,8 @@ int main() {
                 wi.fire = can && !sel && (in.held & SCE_CTRL_RTRIGGER);
                 wi.shove = can && pl.life == player::Life::Alive && !sel && (in.held & SCE_CTRL_LTRIGGER);
                 wi.reload = can && !sel && (in.pressed & SCE_CTRL_SQUARE);
-                wi.in_air = !pl.mv.on_ground;
+                wi.in_air = !pl.mv.on_ground && pl.mv.ladder < 0;
+                wi.ducking = pl.mv.ducked;
                 wi.speed = sqrtf(pl.mv.vel[0] * pl.mv.vel[0] + pl.mv.vel[1] * pl.mv.vel[1]);
                 weapon::update(&wstate, wscript, shove_tune, wi, dt, &wev);
                 // [SDK] the bullets leave along the aim as it is when the trigger is pulled
@@ -1258,13 +1327,73 @@ int main() {
         // Task 14c: infected (behaviour and posing on the CPU, skinning on the GPU).
         cs = render::CharacterDrawStats();
         if (chars.active() && map.ok) {
-            // [Ours] automatic spawning until the director exists: every 2 s while walking,
-            // infected far behind are removed and, below 20 living, a group of 2-5 appears on a
-            // nav area 800-2000 units away along the mesh, out of sight (the 25-30 on screen
-            // target leaves room for the player's own SELECT+SQUARE groups).
             static float spawn_timer = 0.f;
             spawn_timer -= dt;
-            if (walk && map.nav.ok() && pl.life == player::Life::Alive && spawn_timer <= 0.f) {
+            const bool can_spawn = walk && map.nav.ok() && pl.life == player::Life::Alive;
+            // Fallback when the Vita can't keep up with what the director asks for.
+            if (use_director && can_spawn && dt > 0) {
+                slow_for_s = dt_ms > 40.f ? slow_for_s + dt : 0.f;
+                if (slow_for_s > 10.f) {
+                    use_director = false;
+                    slow_for_s = 0;
+                    LOGI("director: under 25 fps for 10 s, falling back to the basic spawner");
+                }
+            }
+            if (use_director) {
+                // What happened to the survivor since the last step.
+                static float last_health = -1.f;
+                static player::Life last_life = player::Life::Alive;
+                director::Events ev;
+                const float h = player::total_health(pl);
+                if (last_health >= 0 && h < last_health) ev.damage = last_health - h;
+                last_health = h;
+                ev.incapacitated = pl.life == player::Life::Incapacitated && last_life == player::Life::Alive;
+                last_life = pl.life;
+                float dpos[32][3];
+                const int nd = chars.take_deaths(dpos, 32);
+                for (int k = 0; k < nd; ++k) {
+                    const float dx = dpos[k][0] - player.pos[0], dy = dpos[k][1] - player.pos[1], dz = dpos[k][2] - player.pos[2];
+                    ev.kill_dist[ev.kills++] = sqrtf(dx * dx + dy * dy + dz * dz);
+                }
+                ev.threat_near = chars.threat_near(player.pos, dir.tune.decay_threat_range);
+                if (map.nav.ok()) ev.flow = map.nav.flow(map.nav.find_area(player.pos));
+                const int living = chars.living();
+                const director::Orders o = walk && map.nav.ok() ? dir.update(dt, ev, living) : director::Orders();
+                static director::Phase last_phase = director::Phase::Relax;
+                if (dir.phase() != last_phase) {
+                    LOGI("director: %s -> %s (intensity %.2f, flow %.0f)", director::phase_name(last_phase), director::phase_name(dir.phase()),
+                         dir.intensity(), ev.flow);
+                    last_phase = dir.phase();
+                }
+                if (o.mob > 0) {
+                    const int made = chars.spawn_mob(collision, map.nav, player.pos, player::eye_height(pl), o.mob, o.mob_behind,
+                                                     dir.tune.safety_range, dir.tune.spawn_range);
+                    LOGI("director: mob of %d asked (%s), %d placed; %d living", o.mob, o.mob_behind ? "behind" : "ahead", made, chars.living());
+                }
+                if (can_spawn && spawn_timer <= 0.f) {
+                    spawn_timer = 2.f;
+                    // [Bin] z_discard_range: out-of-sight infected beyond it are removed.
+                    const int culled = chars.cull_far(player.pos, dir.tune.discard_range);
+                    if (culled) LOGI("infected: %d far away removed", culled);
+                    const int alive_now = chars.living();
+                    int want = o.wanderers - alive_now;
+                    if (want > dir.tune.common_limit - alive_now) want = dir.tune.common_limit - alive_now;
+                    if (want > 0) {
+                        static uint32_t wrng = 0x2545F491u;
+                        wrng ^= wrng << 13; wrng ^= wrng >> 17; wrng ^= wrng << 5;
+                        const int n = 2 + static_cast<int>(wrng % 4u);
+                        chars.spawn_away(collision, map.nav, player.pos, player::eye_height(pl), n < want ? n : want, dir.tune.safety_range,
+                                         dir.tune.spawn_range);
+                    }
+                    static int dlog = 0;
+                    if (++dlog % 5 == 0)
+                        LOGI("director: %s %.0f s, intensity %.2f, mob in %.0f s (charge %.2f), %d living, wanderers wanted %d", director::phase_name(dir.phase()),
+                             dir.phase_time(), dir.intensity(), dir.mob_timer(), dir.mob_charge(), chars.living(), o.wanderers);
+                }
+            } else if (can_spawn && spawn_timer <= 0.f) {
+                // The basic spawner ([Ours], the fallback): every 2 s infected far behind are
+                // removed and, below 20 living, a group of 2-5 appears on a nav area 800-2000
+                // units away along the mesh, out of sight.
                 spawn_timer = 2.f;
                 const int culled = chars.cull_far(player.pos, 3000.f);
                 if (culled) LOGI("infected: %d far away removed", culled);
@@ -1277,6 +1406,22 @@ int main() {
                                                       n < 20 - living ? n : 20 - living, 800.f, 2000.f);
                     if (made) LOGI("infected: %d living, %d total", chars.living(), chars.count());
                 }
+            }
+            {
+                // Infected outside the camera's PVS are neither posed nor drawn, like the world.
+                struct PvsCtx {
+                    render::WorldRenderer* w;
+                    float eye[3];
+                };
+                static PvsCtx pc;
+                pc.w = &world;
+                pc.eye[0] = cam.pos.x;
+                pc.eye[1] = cam.pos.y;
+                pc.eye[2] = cam.pos.z;
+                chars.set_visibility([](void* c, const float* mn, const float* mx) {
+                    PvsCtx* p = static_cast<PvsCtx*>(c);
+                    return p->w->box_in_pvs(p->eye, mn, mx);
+                }, &pc);
             }
             chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, player::eye_height(pl),
                              pl.life != player::Life::Alive, &vp);
@@ -1348,10 +1493,11 @@ int main() {
                 }
                 float feet[3];
                 memcpy(feet, pl.mv.pos, sizeof feet);
-                if (chars.push_out(feet, pl.mp.hull_maxs[0], pl.mp.hull_maxs[2])) {
+                if (chars.push_out(feet, pl.mp.hull_maxs[0], move::hull_height(pl.mv, pl.mp))) {
                     // Only as far as the world lets the hull go.
                     coll::Trace tr;
-                    collision.trace(pl.mv.pos, feet, pl.mp.hull_mins, pl.mp.hull_maxs, pl.mp.mask, &tr);
+                    float hmax[3] = {pl.mp.hull_maxs[0], pl.mp.hull_maxs[1], move::hull_height(pl.mv, pl.mp)};
+                    collision.trace(pl.mv.pos, feet, pl.mp.hull_mins, hmax, pl.mp.mask, &tr);
                     if (!tr.start_solid) memcpy(pl.mv.pos, tr.end, sizeof tr.end);
                 }
             }

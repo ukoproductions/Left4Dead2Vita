@@ -314,6 +314,7 @@ private:
     std::vector<int> triggers_, movers_, usables_;
     std::vector<int> changelevels_;
     std::string level_change_;
+    bool seen_player_ = false;  // check_level_change has seen the player once
     std::vector<ModelState> models_;
     std::vector<PropState> props_;
     std::vector<int> model_entity_;   // brush model -> entity

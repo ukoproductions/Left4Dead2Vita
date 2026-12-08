@@ -327,6 +327,40 @@ inline bool vis_pvs_row(const VmapView& v, int c, uint8_t* bits) {
     return true;
 }
 
+// True if the box [mn, mx] touches a leaf whose cluster is set in the PVS row `bits`
+// (nullptr = everything visible). [SDK] an entity is in the PVS when any leaf its bounds touch
+// is: the tree is walked down both sides of every plane the box straddles. Leaves in solid
+// (cluster -1) do not count; a box touching only those counts as visible.
+inline bool vis_box_visible(const VmapView& v, const float mn[3], const float mx[3], const uint8_t* bits) {
+    if (!bits || !v.vis_nodes) return true;
+    int32_t stack[64];
+    int sp = 0;
+    stack[sp++] = v.header->vis_root;
+    bool any_leaf = false;
+    uint32_t guard = 0;
+    while (sp > 0 && guard++ <= v.header->vis_nodes.count * 2 + 64) {
+        const int32_t node = stack[--sp];
+        if (node < 0) {
+            const int c = v.vis_leaves[-(int64_t)node - 1];
+            if (c < 0) continue;
+            any_leaf = true;
+            if (bits[c >> 3] & (1u << (c & 7))) return true;
+            continue;
+        }
+        const VisNode& n = v.vis_nodes[node];
+        // The box's extreme points along the plane normal.
+        float lo = -n.d, hi = -n.d;
+        for (int k = 0; k < 3; ++k) {
+            const float a = n.n[k] * mn[k], b = n.n[k] * mx[k];
+            lo += a < b ? a : b;
+            hi += a < b ? b : a;
+        }
+        if (hi >= 0.f && sp < 64) stack[sp++] = n.child[0];
+        if (lo < 0.f && sp < 64) stack[sp++] = n.child[1];
+    }
+    return !any_leaf;
+}
+
 // True if any of the clusters chunk_clusters[first .. first + count) is set in the PVS row
 // `bits` (nullptr = everything visible; count 0 = always drawn).
 inline bool vis_clusters_visible(const VmapView& v, uint32_t first, uint32_t count, const uint8_t* bits) {

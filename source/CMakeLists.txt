@@ -47,6 +47,7 @@ add_executable(l4d2vita
   render/character_renderer.cpp
   anim/pose.cpp
   anim/animator.cpp
+  game/director.cpp
   game/infected.cpp
   game/ragdoll.cpp
   game/particles.cpp

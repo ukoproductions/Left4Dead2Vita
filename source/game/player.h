@@ -28,6 +28,9 @@ struct Input {
     float forward = 0, right = 0;  // -1..1
     float look_x = 0, look_y = 0;  // right stick: +x turn right, +y look down
     bool jump = false;
+    bool duck = false;                       // held
+    const move::Ladder* ladders = nullptr;   // the map's ladders
+    int ladder_count = 0;
 };
 
 struct Player {

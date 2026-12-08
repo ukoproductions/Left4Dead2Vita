@@ -974,4 +974,9 @@ bool find_spot(const coll::World& w, const float from[3], float yaw_deg, float d
     return true;
 }
 
+void rush(Agent* a, const Tuning& t) {
+    if (!alive(a)) return;
+    enter(a, State::Chase, t);
+}
+
 }  // namespace infected

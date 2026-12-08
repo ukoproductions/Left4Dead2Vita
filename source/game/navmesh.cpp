@@ -283,4 +283,38 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
     return true;
 }
 
+void NavMesh::compute_flow(int start) {
+    flow_.assign(area_count(), -1.f);
+    max_flow_ = 0;
+    if (!ok() || start < 0 || static_cast<uint32_t>(start) >= area_count()) return;
+    // Dijkstra over area centres.
+    std::vector<std::pair<float, int>> heap;
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
+    flow_[static_cast<size_t>(start)] = 0;
+    heap.push_back({0.f, start});
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), cmp);
+        const std::pair<float, int> top = heap.back();
+        heap.pop_back();
+        if (top.first > flow_[static_cast<size_t>(top.second)]) continue;
+        const vnavfmt::VnavArea& a = view_.areas[top.second];
+        float c0[2];
+        center(a, c0);
+        const float z0 = height(top.second, c0[0], c0[1]);
+        for (uint32_t k = 0; k < a.conn_count; ++k) {
+            const int b = static_cast<int>(view_.connections[a.conn_first + k].area);
+            float c1[2];
+            center(view_.areas[b], c1);
+            const float dz = height(b, c1[0], c1[1]) - z0;
+            const float d = top.first + sqrtf((c1[0] - c0[0]) * (c1[0] - c0[0]) + (c1[1] - c0[1]) * (c1[1] - c0[1]) + dz * dz);
+            float& f = flow_[static_cast<size_t>(b)];
+            if (f >= 0 && f <= d) continue;
+            f = d;
+            if (d > max_flow_) max_flow_ = d;
+            heap.push_back({d, b});
+            std::push_heap(heap.begin(), heap.end(), cmp);
+        }
+    }
+}
+
 }  // namespace navm
