@@ -30,6 +30,10 @@ struct BrushEntity {
     bool merged = false;    // merged into the static world (as before task 24)
     bool trigger = false;   // trigger_* volume: brushes only, never drawn or solid
     bool mover = false;     // a class that moves
+    // v0.43: what the entity's brushes are to a survivor at spawn ([SDK] each class's
+    // collision rules; see static_solid in bspmesh.cpp). Merged entities get static collision
+    // from this; separate ones are switched at run time.
+    bool solid = false;
 };
 // docs/DESIGN_entity_io.md section 3.
 std::vector<BrushEntity> brush_entities(const bsp::Map& bm);

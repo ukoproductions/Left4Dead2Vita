@@ -1,6 +1,7 @@
 #include "mdl.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "vmt.h"
@@ -199,7 +200,7 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
         out->cdtextures.push_back(h.str(static_cast<size_t>(off)));
     }
     const int nref = h.i32(kHdrNumSkinRef), nfam = h.i32(kHdrNumSkinFam);
-    if (nref < 0 || nref > 1024 || nfam < 0 || nfam > 256) return fail("bad skin table");
+    if (nref < 0 || nref > 1024 || nfam < 0 || nfam > 4096) return fail("bad skin table");
     for (int f = 0; f < nfam; ++f) {
         std::vector<int16_t> fam;
         for (int r = 0; r < nref; ++r)
@@ -289,14 +290,37 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
             part.submodels.push_back(nm);
         }
         out->body_parts.push_back(part);
-        int sub = body && static_cast<size_t>(bp) < body->size() ? (*body)[static_cast<size_t>(bp)] : 0;
-        if (sub < 0 || sub >= nmodels) sub = 0;
+        int want_sub = body && static_cast<size_t>(bp) < body->size() ? (*body)[static_cast<size_t>(bp)] : 0;
+        // v0.50.2: -1 takes every sub-model, each mesh tagged with its part and sub-model (a
+        // common infected picks one per part when it spawns).
+        const bool every = want_sub == -1;
+        if (want_sub < 0 || want_sub >= nmodels) want_sub = 0;
+        for (int sub = every ? 0 : want_sub; sub < (every ? nmodels : want_sub + 1); ++sub) {
         const size_t m = models + static_cast<size_t>(sub) * kModelSize;  // the chosen sub-model
         const int nmeshes = h.i32(m + 72), model_vert_bytes = h.i32(m + 84);
         size_t meshes;
         if (!h.ok || nmeshes < 0 || model_vert_bytes < 0 || !rel(m, h.i32(m + 76), mdl_bytes.size(), &meshes))
             return fail("bad MDL sub-model");
         const int model_first = model_vert_bytes / static_cast<int>(kVvdVertexSize);
+        // Eyeballs (mstudiomodel numeyeballs at 100, index at 104; mstudioeyeball_t 172 bytes).
+        const int eye_base = static_cast<int>(out->eyeballs.size());
+        {
+            const int neyes = h.i32(m + 100);
+            size_t eyes = 0;
+            if (h.ok && neyes > 0 && neyes < 16 && rel(m, h.i32(m + 104), mdl_bytes.size(), &eyes) && eyes + static_cast<size_t>(neyes) * 172 <= mdl_bytes.size())
+                for (int e = 0; e < neyes; ++e) {
+                    const size_t eo = eyes + static_cast<size_t>(e) * 172;
+                    Eyeball eb;
+                    eb.bone = h.i32(eo + 4);
+                    eb.org = {h.f32(eo + 8), h.f32(eo + 12), h.f32(eo + 16)};
+                    eb.zoffset = h.f32(eo + 20);
+                    eb.radius = h.f32(eo + 24);
+                    eb.up = {h.f32(eo + 28), h.f32(eo + 32), h.f32(eo + 36)};
+                    eb.forward = {h.f32(eo + 40), h.f32(eo + 44), h.f32(eo + 48)};
+                    eb.iris_scale = h.f32(eo + 60);
+                    out->eyeballs.push_back(eb);
+                }
+        }
 
         // Matching VTX nodes.
         const size_t vb = vtx_body + static_cast<size_t>(bp) * kVtxBodyPart;
@@ -308,7 +332,7 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
         const int nlods = x.i32(vmods);
         rel(vmods, x.i32(vmods + 4), vtx_bytes.size(), &vlods);
         const int lod = std::max(0, std::min(want_lod, nlods - 1));
-        if (bp == 0) {
+        if (bp == 0 && out->lod_switch.empty()) {
             out->lod_count = nlods;
             out->lod = lod;
             for (int li = 0; li < nlods; ++li) out->lod_switch.push_back(x.f32(vlods + static_cast<size_t>(li) * kVtxLod + 8));
@@ -322,6 +346,10 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
             const size_t mm = meshes + static_cast<size_t>(me) * kMeshSize;
             Mesh mesh;
             mesh.material = h.i32(mm);
+            if (h.i32(mm + 24) == 1) {  // materialtype 1: an eyeball, materialparam its index
+                const int e = eye_base + h.i32(mm + 28);
+                if (e >= eye_base && e < static_cast<int>(out->eyeballs.size())) mesh.eyeball = e;
+            }
             const int ordinal = mesh_ordinal_base + me;
             if (static_cast<int>(out->mesh_vertex_counts.size()) <= ordinal) out->mesh_vertex_counts.resize(static_cast<size_t>(ordinal) + 1, 0);
             out->mesh_vertex_counts[static_cast<size_t>(ordinal)] = h.i32(mm + 8);
@@ -388,9 +416,14 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
                 group_base += group_verts;
             }
             mesh.ordinal = ordinal;
+            if (every && nmodels > 1) {
+                mesh.body_part = bp;
+                mesh.submodel = sub;
+            }
             if (!mesh.tris.empty()) out->meshes.push_back(std::move(mesh));
         }
         mesh_ordinal_base += nmeshes;
+        }  // sub-models
     }
     if (!h.ok || !x.ok || !d.ok) return fail("model data out of range");
     return true;
@@ -423,6 +456,67 @@ std::string resolve_material(const gamefs::GameFS& fs, const Model& m, int tex) 
         if (fs.exists("materials/" + cand + ".vmt")) return cand;
     }
     return {};
+}
+
+int eyeball_uvs(Model* m) {
+    auto sub = [](const Vec3& a, const Vec3& b) { return Vec3{a.x - b.x, a.y - b.y, a.z - b.z}; };
+    auto dot = [](const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    auto cross = [](const Vec3& a, const Vec3& b) { return Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; };
+    auto unit = [&](Vec3 a) {
+        const double l = std::sqrt(dot(a, a));
+        return l > 1e-9 ? Vec3{a.x / l, a.y / l, a.z / l} : a;
+    };
+    struct Planes {
+        Vec3 org, right, up;
+        double scale = 0;
+    };
+    std::vector<Planes> planes;
+    for (const Eyeball& e : m->eyeballs) {
+        // Bone space -> model space: the inverse of the bone's pose_to_bone (rotation | shift).
+        double r[3][3] = {}, t[3] = {};
+        if (e.bone >= 0 && static_cast<size_t>(e.bone) < m->bones.size()) {
+            const Bone& b = m->bones[static_cast<size_t>(e.bone)];
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) r[i][j] = b.pose_to_bone[j][i];
+                t[i] = -(r[i][0] * b.pose_to_bone[0][3] + r[i][1] * b.pose_to_bone[1][3] + r[i][2] * b.pose_to_bone[2][3]);
+            }
+        } else {
+            r[0][0] = r[1][1] = r[2][2] = 1;
+        }
+        auto rot = [&](const Vec3& v) { return Vec3{r[0][0] * v.x + r[0][1] * v.y + r[0][2] * v.z, r[1][0] * v.x + r[1][1] * v.y + r[1][2] * v.z, r[2][0] * v.x + r[2][1] * v.y + r[2][2] * v.z}; };
+        Planes p;
+        const Vec3 o = rot(e.org);
+        p.org = {o.x + t[0], o.y + t[1], o.z + t[2]};
+        Vec3 fwd = unit(rot(e.forward));
+        const Vec3 up0 = unit(rot(e.up));
+        Vec3 right = unit(cross(fwd, up0));
+        fwd = unit(Vec3{fwd.x + right.x * e.zoffset, fwd.y + right.y * e.zoffset, fwd.z + right.z * e.zoffset});
+        p.right = unit(cross(fwd, up0));
+        p.up = unit(cross(p.right, fwd));
+        p.scale = e.iris_scale * 0.5;
+        planes.push_back(p);
+    }
+    std::vector<int> eye_of_ordinal;
+    for (const Mesh& me : m->meshes) {
+        if (me.ordinal < 0) continue;
+        if (eye_of_ordinal.size() <= static_cast<size_t>(me.ordinal)) eye_of_ordinal.resize(static_cast<size_t>(me.ordinal) + 1, -1);
+        eye_of_ordinal[static_cast<size_t>(me.ordinal)] = me.eyeball;
+    }
+    int n = 0;
+    for (Vertex& v : m->verts) {
+        if (v.mesh_ordinal < 0 || static_cast<size_t>(v.mesh_ordinal) >= eye_of_ordinal.size()) continue;
+        const int e = eye_of_ordinal[static_cast<size_t>(v.mesh_ordinal)];
+        if (e < 0 || static_cast<size_t>(e) >= planes.size()) continue;
+        const Planes& p = planes[static_cast<size_t>(e)];
+        const Vec3 d = sub(v.pos, p.org);
+        // [Ours] held within the texture: its edge is the white of the eye, and our textures
+        // repeat (a few stray vertices, e.g. six of Zoey's left-eye mesh at her right eye, would
+        // otherwise show the iris again).
+        v.u = static_cast<float>(std::clamp(0.5 + dot(d, p.right) * p.scale, 0.0, 1.0));
+        v.v = static_cast<float>(std::clamp(0.5 - dot(d, p.up) * p.scale, 0.0, 1.0));  // texture rows run downward
+        ++n;
+    }
+    return n;
 }
 
 }  // namespace mdl

@@ -10,6 +10,7 @@
 #include "kv.h"
 #include "mesh.h"
 #include "player.h"
+#include "flashlight_aim.h"
 #include "test.h"
 #include "vmap_reader.h"
 #include "vmap_writer.h"
@@ -39,8 +40,9 @@ struct Floor {
     std::vector<uint32_t> buf;
     vmapfmt::VmapView view;
     coll::World world;
-    Floor() {
-        const std::string text = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n" + box(2, -4096, -4096, -64, 4096, 4096, 0) + "}\n";
+    explicit Floor(const std::string& extra = "") {
+        const std::string text =
+            "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n" + box(2, -4096, -4096, -64, 4096, 4096, 0) + extra + "}\n";
         kv::Document doc = kv::parse(text);
         vmf::Map map = vmf::load(doc);
         mesh::BuildStats bs;
@@ -192,6 +194,30 @@ TEST(hard_fall_kills_outright) {
     CHECK(player::take_damage(q, fall).died);
 }
 
+// v0.50 [Bin] landing faster than 580 units/s costs (speed - 580) * 100 / 520 * 1.25.
+TEST(falls_hurt_by_the_landing_speed) {
+    Floor f;
+    auto drop = [&](float height) {
+        player::Player p = fresh(f);
+        p.mv.pos[2] += height;
+        p.mv.on_ground = false;
+        player::Input in;
+        float taken = 0;
+        for (int i = 0; i < 600 && taken == 0; ++i) {
+            player::update(p, in, 1.f / 60.f, f.world);
+            taken = p.fell;
+        }
+        return std::make_pair(taken, p);
+    };
+    const auto low = drop(150);   // lands at about 490 units/s: no harm
+    CHECK(low.first == 0);
+    const auto mid = drop(400);   // about 800 units/s
+    std::printf("  400 unit fall: %.1f damage, health %.0f\n", mid.first, mid.second.health);
+    CHECK(mid.first > 40 && mid.first < 65);
+    const auto high = drop(1500);  // about 1550 units/s, 233 damage: over survivor_incap_max_fall_damage, dead
+    CHECK(high.second.life == player::Life::Dead);
+}
+
 TEST(hit_flashes_and_kicks_the_view_then_settles) {
     Floor f;
     player::Player p = fresh(f);
@@ -208,6 +234,87 @@ TEST(hit_flashes_and_kicks_the_view_then_settles) {
     CHECK(peak < 8.f);
     CHECK(std::fabs(p.punch[0]) < 0.05f && std::fabs(p.punch[1]) < 0.05f);
     CHECK_NEAR(player::flash_alpha(p), 0.f, 1e-6f);
+}
+
+// v0.51.1 [Bin] a Tank's punch: thrown away from it at z_tank_throw_force 800 with 0.2 up
+// (normalised), lifted 18 units; no control until landing, then the get-up time.
+TEST(a_tank_punch_throws_the_survivor) {
+    Floor f;
+    player::Player p = fresh(f);
+    const float tank[3] = {-40, 0, 1};
+    const float z0 = p.mv.pos[2];
+    player::fling(p, tank, 800.f, 1.f, f.world);
+    const float h = std::sqrt(p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1]);
+    std::printf("  thrown at %.0f across, %.0f up\n", h, p.mv.vel[2]);
+    CHECK_NEAR(h, 800.f / std::sqrt(1.04f), 0.5f);
+    CHECK_NEAR(p.mv.vel[2], 800.f * 0.2f / std::sqrt(1.04f), 0.5f);
+    CHECK(p.mv.vel[0] > 0);  // away from the Tank
+    CHECK_NEAR(p.mv.pos[2], z0 + 18.f, 0.5f);
+    CHECK(!player::controlled(p));
+    player::Input in;
+    in.forward = -1.f;  // trying to walk back: no control in the air
+    int frames = 0;
+    while (p.flung && frames < 600) {
+        player::update(p, in, 1.f / 60.f, f.world);
+        ++frames;
+    }
+    std::printf("  landed after %.2f s at x %.0f\n", frames / 60.f, p.mv.pos[0]);
+    CHECK(!p.flung);
+    CHECK(p.mv.pos[0] > 150.f);
+    CHECK(!player::controlled(p));  // getting up
+    run(p, f, 1.1f, 1.f);
+    CHECK(player::controlled(p));
+}
+
+constexpr int kKitSlot = 3;  // [Data] a kit's "bucket"
+
+// v0.51.2 [Bin] the flashlight's placement (game/flashlight_aim.h).
+flashlight::Input eye_at(float x, float z) {
+    flashlight::Input in;
+    in.eye = {{x, 0, z}, {1, 0, 0}, {0, -1, 0}, {0, 0, 1}};  // looking along +X (right is -Y)
+    return in;
+}
+
+TEST(the_flashlight_sits_beside_the_eye_in_the_open) {
+    Floor f;
+    flashlight::Aim aim;
+    flashlight::Input in = eye_at(0, 64);
+    in.weapon_slot = kKitSlot;  // not a gun: the eye, 5 right and 5 down
+    const flashlight::Light l = aim.update(in, f.world);
+    std::printf("  at (%.1f, %.1f, %.1f), near %.1f\n", l.pos[0], l.pos[1], l.pos[2], l.near_z);
+    CHECK_NEAR(l.pos[0], 0.f, 0.01f);
+    CHECK_NEAR(l.pos[1], -5.f, 0.01f);
+    CHECK_NEAR(l.pos[2], 59.f, 0.01f);
+    CHECK_NEAR(l.near_z, 4.f, 0.01f);
+    CHECK_NEAR(l.fov, 53.f, 0.01f);
+    CHECK_NEAR(l.far_z, 750.f, 0.01f);
+    // A gun with its attachment: the attachment as it is.
+    in.weapon_slot = 1;
+    in.attachment = true;
+    in.att = {{10, -3, 60}, {1, 0, 0}, {0, -1, 0}, {0, 0, 1}};
+    const flashlight::Light g = aim.update(in, f.world);
+    CHECK_NEAR(g.pos[0], 10.f, 0.01f);
+    CHECK_NEAR(g.pos[1], -3.f, 0.01f);
+    CHECK_NEAR(g.pos[2], 60.f, 0.01f);
+}
+
+TEST(the_flashlight_pulls_back_from_a_near_wall) {
+    Floor f(box(3, 20, -256, 0, 64, 256, 256));  // a wall 20 units ahead
+    flashlight::Aim aim;
+    flashlight::Input in = eye_at(0, 64);
+    in.weapon_slot = kKitSlot;
+    flashlight::Light l{};
+    for (int i = 0; i < 60; ++i) l = aim.update(in, f.world);
+    // The beam (a 1.5 hull) stops 1.5 short of the wall, 18.5 away, inside the 32 cut-off: the
+    // light settles 13.5 back, and the near plane moves out by 0.3 of that.
+    std::printf("  pulled back %.2f, at x %.2f, near %.2f\n", aim.pull_back(), l.pos[0], l.near_z);
+    CHECK_NEAR(aim.pull_back(), 32.f - 18.5f, 0.05f);
+    CHECK_NEAR(l.pos[0], -(32.f - 18.5f), 0.05f);
+    CHECK_NEAR(l.near_z, 4.f + 0.3f * (32.f - 18.5f), 0.02f);
+    // Eased: one update moves 0.2 of the way.
+    flashlight::Aim first;
+    first.update(in, f.world);
+    CHECK_NEAR(first.pull_back(), 0.2f * (32.f - 18.5f), 0.02f);
 }
 
 TEST_MAIN()

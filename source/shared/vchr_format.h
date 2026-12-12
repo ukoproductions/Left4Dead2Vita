@@ -77,8 +77,13 @@ struct VchrMesh {
     // Most bone weights any of its vertices uses (1..3; 0 = up to 3, files from before task
     // 14d): every vertex's weights past this slot are 0. The converter writes 3; a split by
     // bone count with smaller programs was measured in task 14d and saved nothing.
+    // v0.50.2: bits 0-7 the bone count above; bits 8-15 the body part + 1 and bits 16-23 the
+    // sub-model of a mesh that belongs to one of several sub-models of its part (0: always drawn).
     uint32_t bones;
 };
+inline uint32_t mesh_bones(const VchrMesh& m) { return m.bones & 0xffu; }
+inline int mesh_body_part(const VchrMesh& m) { return static_cast<int>((m.bones >> 8) & 0xffu) - 1; }
+inline int mesh_submodel(const VchrMesh& m) { return static_cast<int>((m.bones >> 16) & 0xffu); }
 
 // Material textures are "textures/<texture>_v<k>.vtex" for variant k in [0, variant_count)
 // when VCHRM_VARIANTS is set, otherwise "textures/<texture>.vtex" for every variant.
@@ -86,13 +91,22 @@ enum VchrMaterialFlags : uint32_t {
     VCHRM_VARIANTS    = 1u << 0,  // baked Infected-shader colour variants
     VCHRM_ALPHATEST   = 1u << 1,
     VCHRM_TRANSLUCENT = 1u << 2,
+    // v0.43.1: not drawn. Its material has no base texture: an unnamed material (the game's
+    // invisible helper models, e.g. models/ghostanim's camera rigs) or a shader with none
+    // (e.g. "black" on c1_chargerexit/car_camjoint, a camera joint).
+    VCHRM_NODRAW      = 1u << 3,
+    // v0.49: coloured by the GPU (source/shared/infected_tint.h): `texture` is the tint base
+    // ("textures/<texture>.vtex", DXT5: mask in RGB, luminance in alpha) shared by every
+    // variant, VchrMaterial::reserved the string offset of the palette texture's name, and
+    // variant k uses tintfmt::variant_rows(k, ...). Older files keep VCHRM_VARIANTS.
+    VCHRM_TINTED      = 1u << 4,
 };
 
 struct VchrMaterial {
     uint32_t name;             // string: source material, e.g. "models/infected/common/l4d2/cim_tshirt_cargos"
     uint32_t texture;          // string: texture base name (see above)
     uint32_t flags;            // VchrMaterialFlags
-    uint32_t reserved;
+    uint32_t reserved;         // VCHRM_TINTED: string, the palette texture's name; else 0
 };
 
 struct VchrAttachment {

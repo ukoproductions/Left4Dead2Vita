@@ -2478,3 +2478,936 @@ alone does not change them.
   - Host test `director_test`: relax and build-up timing, early relax end on progress, intensity
     gain and decay, the peak cycle, mob timing, sizes and the behind chance over 200 seeds, and
     c1m1's flow.
+
+## 0.41.0: panic events, crescendos and finales; spawning and despawning like the game
+
+### Fixed
+- Infected now despawn soon after they fall far behind. [Bin] `z_discard_range` (2500, "Discard
+  Zombies farther away than this") now applies to chasing infected too: before, anything chasing
+  the player was never removed. The check runs every 0.5 s instead of every 2 s, in both spawning
+  modes. Only infected that are not drawn (outside the view or the PVS) are removed.
+
+### Changed: spawning
+- Each nav area carries L4D2's spawn attributes ([Data] the 4 extra bytes per area; the bits were
+  checked on c1m1, where PLAYER_START covers the start room and CHECKPOINT both saferooms).
+  Wanderers skip EMPTY, PLAYER_START and CHECKPOINT areas. Mobs skip NO_MOBS, PLAYER_START and
+  CHECKPOINT areas.
+- Wanderers populate each nav area once per map, and never areas behind the survivor's progress.
+  [Bin] `cleared_wanderer_respawn_chance` is 0, so cleared areas stay clear. They now appear ahead
+  in unexplored areas instead of refilling around the player.
+- [Bin] A mob or panic wave first sends living wanderers at the player (server.dll: "wanderers
+  grabbed for an IT mob"), nearest first within `z_spawn_range`. Only the remainder spawns.
+
+### Added: map scripting for the director
+- `info_director` inputs: PanicEvent, ForcePanicEvent, ScriptedPanicEvent, BeginScript and
+  EndScript go to the director. RunScriptCode and RunScriptFile are logged as not run.
+- Outputs back to the map: OnPanicEventFinished, OnCustomPanicStageFinished, and OnGameplayStart
+  (fired with the map; 25 maps hang events off it, and before this nothing fired it).
+- Panic events follow [Bin] server.dll's stage machine: MEGA_MOB, then WAIT_FOR_COMBAT_TO_END,
+  then PAUSE (`director_panic_wave_pause_min/max`, 5–7 s). A wave is `z_mega_mob_size` (50)
+  infected, arriving in batches within `z_common_limit`.
+- Director scripts: all 347 of the game's VScripts ship encrypted (`.nuc`), and this port does not
+  decrypt them. A script's effect is therefore read from its name ([Ours], `director::script_kind`):
+  - onslaught, crescendo, panic, ambush, minifinale, alarm, wave or mob: waves until EndScript;
+  - quiet or cooldown: no mobs or wanderers until EndScript;
+  - any other name (reserved_wanderers, no_bosses, ...): logged, with no change yet.
+- `trigger_finale`: using it fires FirstUseStart or UseStart. FirstUseStart needs a second use
+  after FirstUseDelay; UseStart starts the finale after UseDelay. ForceFinaleStart and
+  GauntletStopPanic are handled, and FinaleEscapeFinished ends the campaign. Its outputs
+  (FinaleStart, FinalePause, FinaleEscapeStarted, EscapeVehicleLeaving, FinaleWon) now fire; they
+  were dropped before because they are not named On*.
+- Finales follow [Bin] server.dll's stage names: HORDE_ATTACK_1, HALFTIME_BOSS, HORDE_ATTACK_2,
+  FINAL_BOSS, then HORDE_ESCAPE. Each horde stage has `director_finale_panic_waves` (2) waves, with
+  `director_finale_stage_delay` (5 s) between stages. A gauntlet (type 1) is a horde until
+  GauntletStopPanic; a scavenge finale (type 4) is a horde until the map ends it. Boss stages pass
+  at once, because there are no Tanks yet. 10 s after the rescue leaves, the game fades back to
+  the menu.
+- The map's events run in both spawning modes, so the basic fallback no longer stalls a map waiting
+  on OnPanicEventFinished.
+- Converter: `trigger_finale` models (radios, switches) are placed as props. Reconvert the maps to
+  see them.
+
+### Not yet
+- Special infected, Tanks and Witches. Scavenge finales (c1m4, c6m3, c14m2) cannot be finished
+  until gas cans can be carried and poured. VScript code (minigames, scripted counters) does not
+  run.
+
+## 0.42.0: clean-room director scripts (2026-12-08)
+
+### Changed
+- The game's VScripts (`scripts/vscripts/*.nuc`) are now decrypted locally to read what they do
+  (user decision, replacing "not decrypted"). Nothing from them is shipped or copied. Every script
+  the campaigns use has a clean-room version in `source/game/director_scripts.cpp` (all those the coop campaigns load;
+  c14m2_survival runs only in survival mode),
+  their values cited [Data]. The old guess from script names (`script_kind`) is gone.
+- DirectorOptions come in layers: the BeginScript script over the finale's script over the finale
+  stage's options over director_base over the cvars. [Data] c4m5's finale deletes a key from
+  LocalScript so that its own value shows through.
+- The director reads these options:
+  - spawn limits and range: CommonLimit, MegaMobSize, ZombieSpawnRange, HordeEscapeCommonLimit
+  - mob timing and size: MobSpawnMinTime/MaxTime, MobMinSize/MaxSize, MobSpawnSize,
+    MobMaxPending, MobRechargeRate, PreferredMobDirection
+  - tempo: SustainPeakMin/MaxTime, IntensityRelaxThreshold, RelaxMin/MaxInterval,
+    RelaxMaxFlowTravel
+  - wanderers: AlwaysAllowWanderers, NumReservedWanderers (wanderers a mob may not take)
+  - panic and stages: PanicForever, PausePanicWhenRelaxing, MinimumStageTime
+  - kept for later: special infected and boss limits
+- Crescendos now behave as the game's scripts make them. An onslaught is mobs on a 1–2 s timer
+  of the script's size and direction, not panic waves. Director.ResetMobTimer() brings a mob as
+  soon as the tempo builds up. A "quiet" script sets CommonLimit 0. [Ours]: when a script loads,
+  a running mob timer longer than its MobSpawnMaxTime is cut to it.
+- A mob the common limit can't fit waits as pending up to MobMaxPending. [Ours]: none waits when
+  no script sets it.
+
+### Added
+- Custom finales: each finale script's A_CustomFinale stages run in order, then the escape.
+  - PANIC: waves of MegaMobSize.
+  - TANK: ends at once; there are no Tanks yet.
+  - DELAY: seconds, and fires FinalePause.
+  - SCRIPTED: loads the stage's script and ends on EndCustomScriptedStage.
+  - Every stage that ends fires OnCustomPanicStageFinished; c2m5's concert counters count these.
+  - Stage names follow [Data] director_base: FINALE_CUSTOM_PANIC/TANK/DELAY/SCRIPTED.
+- Finale scripts covered:
+  - The five radio finales (c8m5, c9m2, c10m5, c11m5, c12m5), plus c2m5, c3m4 and c4m5.
+  - c14m2: its difficulty-dependent stage list and the lighthouse EntFires.
+  - c7m3: random panic/tank order, and generator buttons through RunScriptCode
+    GeneratorButtonPressed() and AdvanceFinaleState. Its Update() logic and the "start the
+    generator" line through OnUserDefinedScriptEvent1.
+  - Scavenge finales (c1m4, c6m3): their per-stage options, the c1m4_delay stages driven by the
+    map's own timers through EndDelay(), and MinimumStageTime.
+- Gauntlet finales (c5m5, c13m4) run director_gauntlet. Its RecalculateLimits() is reimplemented:
+  the mob size and limit follow progress over the bridge and the survivor's speed.
+- ScriptedPanicEvent runs the script's stages (c3m1 and c9m1: two waves, then 1 s), then fires
+  OnPanicEventFinished.
+- RunScriptCode calls with a clean-room version: EndDelay, AbortDelay, GeneratorButtonPressed,
+  EnableEscapeTanks. Other calls are logged as having no version yet (c2m4's carnival games).
+- EntFire calls made by scripts reach the map's entities. Examples: c10m3's church panic, the
+  scavenge delay timers, c7m3's generator start, and c14m2's lighthouse.
+- `info_director` EndCustomScriptedStage; `trigger_finale` AdvanceFinaleState, which only works
+  while the trigger is enabled.
+- Script names that have no script (c1m2's "C1M2_reserved_wanderers", c9m2's "c9m2_nobosses")
+  load nothing, as in the game.
+- Where a script branches on game mode or platform, the PC coop branch is used. The single-player
+  branch is used for gas-can counts, because the Vita has one player.
+
+### Not yet
+- Special infected, Tanks and Witches. Their options are kept, and tank stages pass at once.
+- Scavenge finales can't be finished: carrying and pouring gas cans doesn't exist yet. c1m4 and
+  c6m3 wait in their first onslaught stage until gas cans are touched, as in the game. c14m2
+  waits in its gauntlet stage.
+- ZombieSpawnInFog. The mega mob warning sound (the call is only logged). c2m4's carnival
+  minigames.
+
+## 0.43.0: scripted props, the response system, population, hearing, collision (2026-12-09)
+
+From the 2026-12-09 hardware report: c1m1's helicopter sat still; commons were missing or came as
+a constant horde, and one pistol shot alerted all of them; c1m2's intercom said nothing, the gun
+shop door stayed shut and an invisible wall blocked the store doors; and there were collision
+problems on most maps. Every fix below is in the engine, not per map.
+
+### Added
+- **Animated props** (`source/app/prop_anims.*`): a `prop_dynamic` that has a `DefaultAnim`, or
+  that a `SetAnimation` / `SetDefaultAnimation` output names, is drawn skinned and posed by the
+  runtime animator, and its baked static copy is hidden. [SDK] behaviour:
+  - SetAnimation plays a sequence once and fires OnAnimationDone at its end. Then the default
+    animation plays again if the map gave one; otherwise the last frame holds.
+  - SetAnimationNoReset, SetDefaultAnimation and SetPlaybackRate are supported.
+  - c1m1's rescue helicopter flies its 13 s `c1m1_intro_chopper` path. c1m2's gun shop door
+    opens, and the tanker debris, awning and cables play their `debris` sequences.
+- `chrconv --map NAME` (use with `--dir props`): converts every animated prop model the map uses,
+  with its lump patches applied. The converter window has a new "Animated props" step.
+- The skinning limit goes from 80 to 128 bones (the helicopter has 81, tanker debris up to 121).
+- **Response system** (`source/game/talker.*`, a clean-room version of [SDK] the AI_ResponseSystem):
+  - Reads the game's own `scripts/talker` files: criteria, rules, response groups (norepeat,
+    sequential, speakonce, odds, weights), ApplyContext with durations, world contexts, and
+    matchonce.
+  - Responses play their scene's voice line ([SDK] `scenes/scenes.image`, VSIF v3) and run their
+    `fire` and `then` follow-ups.
+  - `SpeakResponseConcept` reaches every entity and the player.
+  - c1m2's intercom: Whitaker answers ("C1M2GunRoomDoor" picks his rule), and his response's
+    `fire relay_gunshop_door Trigger 6` opens the door. The map's 45 s fallback is still there.
+  - The survivor is the one chosen in the menu (Gambler, Producer, Coach or Mechanic).
+- `sndconv` exports the talker files (following their #includes) and `scenes/scenes.txt`, and
+  converts every scene's voice sound. That is 15,870 lines; the sound bank grows to about 2.2 GB.
+  The Vita reads waves with 64-bit offsets, because newlib's fseek stops at 2 GB.
+- **Per-campaign commons** (`source/game/population.*`): [Data] `scripts/population.txt` picks the
+  common models.
+  - Each map loads the sets its nav mesh names: the region ("c1streets" on c1m1/c1m2, with 5 %
+    CEDA; "gatorpark"; "defaultmilltown"; "crescentcity"; …), then area places, then "default".
+  - Models with the most weight load first, up to 10 per map.
+  - Mobs use a set's `_mob` variant where the file has one.
+  - `.vnav` now carries area places and the region name. The layout is unchanged; older files
+    read as having none.
+  - `chrconv --population` converts all 57 models the file names. Two of them, common_male02 and
+    common_male_suit, have 420 skin families; the skin-table limit is raised from 256 to 4096.
+- **Gunfire hearing** ([Bin] z_hear_gunfire_range 200, z_force_attack_from_sound_range 750):
+  - A calm common hears a shot within 750 units only with a clear line from its head; within 200
+    units it hears the shot regardless.
+  - Hearing a moving survivor also needs line of sight or the 200-unit range.
+  - Commons no longer hear through walls across the map.
+
+### Fixed
+- **Invisible walls at scripted doors.** Props that are named or parented now own their collision
+  hulls, which move or vanish with the entity. Before, only doors and breakables did, and the rest
+  were baked into the static world: c1m2's store doors kept blocking after they opened. c1m2 now
+  has 67 entity hull sets instead of 19.
+- **Brush entities solid to survivors** get collision. Covered:
+  - func_brush by its Solidity and StartDisabled
+  - func_wall, func_lod, func_detail and the toggled func_wall_toggle
+  - func_movelinear, func_rotating and func_tracktrain by their non-solid flags
+  - func_physbox(_multiplayer), func_monitor and func_reflective_glass
+- `prop_dynamic` `solid 0` is passable. DisableCollision and EnableCollision work.
+- Player clips are on by default.
+- The hunter model is no longer used as a common: the crowd takes `common_*` models only.
+
+### Not yet
+- Uncommon infected behaviours: CEDA fire immunity, the clown's squeaker, riot armour, mud
+  crawling, Jimmy Gibbs. They have their models only.
+- Body-group variety per common, such as common_male02's 3 heads.
+- Scenes with several sounds (21 of them) play only their first sound. `then any` needs AI
+  survivors.
+- Carryables, the remaining weapons, and dismemberment/gibs. These are next.
+
+### Converter
+- The converter window skips steps it has already finished. Each finished step is recorded in
+  `<output>\converter_steps\` with its tool version and arguments, and a step whose record
+  matches is skipped. Maps converted on or after 2026-12-09, before records existed, count as
+  done.
+  - A new "Convert finished steps again" box forces every step to run.
+  - When a tool's output changes in a later version, its steps run again by themselves.
+- sndconv no longer holds the sound bank twice. Peak memory for the full voice bank drops from
+  about 4.5 GB to 2.6 GB. It prints progress every 500 waves.
+
+### Reconvert
+- Run every map again (collision, places and props), then the "Sounds, music and voices",
+  "Animated props", "Infected" and "Game text and scripts" steps.
+
+## 0.43.1: startup crash and animated-prop helpers (2026-12-09)
+
+### Fixed
+- The game crashed on startup right after loading the sound mixers. The talker's startup log
+  line used `%zu`, which the Vita's C library does not support. That shifted the later
+  arguments, so `%s` read a bad pointer and crashed in `strlen`. Both crash dumps from the
+  Vita showed this. The talker line and the ladder count now cast to `unsigned` and use `%u`,
+  as `platform/log.h` says to.
+- Animated props: five helper models have materials with no base texture: the camera rigs
+  (`ghostanim` and similar) and one joint that uses the `black` shader. chrconv counted each
+  of these as a failure, so the step ended with exit code 1. They now get `VCHRM_NODRAW`,
+  and the character renderer skips them instead of drawing white quads.
+
+## 0.43.2: the wandering population and director fixes (2026-12-09)
+
+Reported on the Vita (c1m1): too few wanderers, a horde at the first door, and being overrun
+the moment the elevator doors opened. The log showed why.
+
+### Fixed
+- **Starting over kept the director running.** Respawning (dying, or SELECT+CIRCLE) restarted
+  the map's scripts but not the director. A panic wave that was still running carried on, and
+  its last 7 infected came at the survivor in the start room. Intensity also stayed at 1.0,
+  which held off wanderers for 100 s. A respawn now starts a new round: the director, the
+  talker's contexts, the wandering population and the survivor's progress all reset before
+  the map's scripts start.
+- **The director now waits for the survivor to leave the starting safe area** ([Bin] "survivors
+  have left the starting safe area", player_left_start_area). The pacing and the mob timer do
+  not run while the survivor is on a PLAYER_START or CHECKPOINT nav area. Before, the first
+  mob's timer was already counting down in the start room.
+- **Mobs and panic waves spawn from the farthest valid area found** ([Ours]), still out of sight
+  and within z_spawn_range. Before, they used the first valid area, often 550–700 units away,
+  so they arrived within 2–3 s.
+
+### Changed
+- **Wanderers are a map population** (new `game/wanderers.h`; [Bin]
+  `TerrorNavMesh::MaintainWanderingPopulation`, `z_wandering_density` 0.03). When a round
+  starts, every nav area that is not EMPTY, PLAYER_START or CHECKPOINT gets its share
+  ([Ours] reading: 0.03 per 25 x 25 cell). c1m1 holds 241. Each second, the nearest
+  populated areas out of sight, 550 units (z_spawn_safety_range) to the spawn range away and
+  not behind the survivor's progress, spawn their wanderers, up to z_background_limit (20).
+  A wanderer removed far away before it noticed the survivor goes back to its area. Before,
+  2–5 appeared every 2 s in one random reachable area.
+
+### Not yet
+- The elevator's panic event (c1m1 `relay_stop1_hard1`: ForcePanicEvent 1.5 s after the door
+  button) is the map's own timing. The regular mob that came just before it in that run
+  (17 infected, 193 s) was the mob timer. Not yet checked on the Vita: how both feel after
+  these changes.
+
+## 0.44.0: weapons, items, carried props, calmer infected (2026-12-09)
+
+### Added
+- Weapons and items lying in the map, taken with CIRCLE when aimed at within reach ([Bin]
+  player_use_radius 96, z_use_tolerance 0.82). Sources:
+  - weapon_<name>_spawn and weapons placed as themselves.
+  - weapon_spawn ("weapon_selection" groups) and weapon_item_spawn ("itemN" = [Bin] weapon ID N).
+  - weapon_melee_spawn ("any" or a name), weapon_ammo_spawn piles and gas can spawns.
+  - Carried prop_physics, matched by the world model in their script (the c1m2 cola, gas cans,
+    propane, oxygen, fireworks, the gnome).
+- `game/items`, a catalog built from the game's own weapon and melee scripts (slot, viewmodel,
+  world model, ammo type, the gun rules and sounds). It holds the inventory: primary, secondary,
+  throwable, kit, pills and carried slots.
+  - Reserve ammo uses the [Bin] ammo maximums, and ammo piles refill it.
+  - A second pistol makes dual pistols.
+  - Taking a weapon puts the old one down where the new one lay.
+  - Host test: `items_test`.
+- Every gun fires with its own script (damage, spread, cycle, pellets, clip, penetration, sound,
+  muzzle flash), and reloads draw from the reserve.
+- Melee weapons and the chainsaw kill commons in the shove's cone ([Bin] melee_range 70).
+- First aid kit: hold R for 5 s to heal 80% of missing health and clear black-and-white.
+- Pills (+50) and adrenaline (+25) give temporary health.
+- Carried props: hold R at a point_prop_use_target for 2 s. This fires OnUseStarted, then
+  OnUseFinished; letting go fires OnUseCancelled. The c1m2 cola can now be delivered to the gun
+  shop door. Pressing R elsewhere puts the prop down.
+- D-pad left/right switch between carried weapons and items.
+- HUD: reserve ammo beside the clip, and filled kit, pills and throwable slots.
+- chrconv `--weapons view|world` converts every viewmodel, the arms (per survivor) and the
+  weapon scripts with an index, or the world models and the maps' ammo piles. It replaces the
+  converter window's "Pistol and arms" step with "Weapons and arms" and "Weapons and items in
+  the world".
+
+### Changed
+- The arms match the chosen survivor ([Data] CharacterViewmodelAddon). Before, they were always
+  Nick's.
+- Infected perception:
+  - Walking and crouching are no longer heard; only running (over 150 units/s) is.
+  - An infected that was alerted from afar calms down (ACT_TERROR_ALERT_TO_NEUTRAL) once it
+    loses sight of the survivor, unless it was alerted close by ([Data] acquire range) or by
+    gunfire. Vision while alert uses [Bin] z_vision_range_alert 1500.
+- Character textures: when GPU memory runs low, a model's later skin variants share the first
+  one instead of failing to load, and a failed texture falls back to a loaded variant instead of
+  white. This targets the white infected on No Mercy; it is not yet confirmed on that map.
+
+### Added (second pass)
+- Molotovs, pipe bombs and bile jars:
+  - Hold R to pull the pin, release to throw. The throw is the game's grenade throw: speed
+    (90 − pitch) × 6, up to 750, plus your own velocity.
+  - A molotov bursts into a spreading fire (`game/inferno`, host-tested). [Bin] inferno cvars:
+    up to 32 flames, 50 apart, lasting about 15 s each, spreading at most four steps from the
+    first. Commons that walk into it catch fire and burn to death ([Bin] inferno_damage 40 a
+    second), and standing in it burns you.
+  - A pipe bomb beeps faster and faster ([Bin] 0.5 s down to 0.1 s), draws commons within 1500
+    to claw at it, and blows up after [Bin] 6 s. It kills within 180 and knocks down within 250
+    ([Bin] grenade launcher radii, [Ours] used for every blast).
+  - A bile jar covers the commons within [Bin] 110 for 20 s. The others come for them and tear
+    them apart.
+- Carried props (gas cans, propane, oxygen, fireworks, the cola, the gnome) are thrown with R
+  instead of put down. Shooting a gas can or fireworks crate starts a fire; shooting a propane or
+  oxygen tank sets off a blast.
+- Upgrade packs: hold R for [Bin] 1.9 s to set the box down. Use it to load the primary with a
+  clip's worth of incendiary rounds (they set the hit common alight) or explosive rounds (they
+  knock down the commons near the hit).
+- Chainsaw: [Bin] 100 damage every 0.1 s within 50 units and a 30° cone. Its noise draws the
+  commons. It burns a unit of its 30 fuel each second of revving ([Ours] rate). When empty it is
+  dropped and the pistol comes back.
+- Item thinning by the director, [Bin] rules:
+  - Item spawns within director_item_cluster_range 50 of each other form a cluster. Each cluster
+    holds one item, or three on a finale map.
+  - Each kind of item gets director_*_density 6.48 per 100 yards square (the pistol's 4), from
+    the map's walkable nav area.
+- Reload, pump and deploy sounds for every gun come from its viewmodel's own sound events. The
+  pistol keeps its survivor-gesture sounds.
+- HUD: each weapon and item slot shows its own icon from the weapon scripts' TextureData. The
+  chainsaw shows its fuel.
+- Converter:
+  - hudconv converts every weapon icon the scripts name.
+  - sndconv converts every sound in scripts/game_sounds_weapons.txt, plus pickup, pill, melee
+    and explosion sounds.
+  - pcfconv adds every gun's muzzle flash and the fire, blast, fuse and bile effects.
+  - chrconv `--weapons world` adds the upgrade boxes.
+
+### Not done yet
+- The defibrillator can be carried, but there are no other survivors to revive.
+- Burning and biled commons have no fire or bile effect on their bodies yet. The ground fire,
+  bursts and blasts do have effects.
+- Oxygen tanks go off at once, without the game's hiss first.
+
+## 0.51.4
+
+### Added (host-tested; not yet on the Vita, FTP was off)
+The rest of the loading screen ([Data] loadingprogress.res; [Bin] gameui.dll's LoadingProgress, poster type):
+- The CampaignFooter band: black at alpha 175 from r60 to the bottom, across the screen. It is drawn over the poster and under the bar.
+- The WorkingAnim spinner (common/l4d_spinner -> engine/l4d_spinner, 10 frames): 45 units square in the top right, its corner at W - 85 - 22, 70 - 22. It steps one frame per progress update at most every 0.1 s, the first 0.2 s after the screen opens. hudconv writes each frame as textures/vgui/l4d_spinner_<n>.vtex.
+- "Joining a Campaign game." (#L4D360UI_Loading_GameMode_coop, DefaultLarge) at 22, r55, and "Starring: " (DefaultMedium) at 22, r39, in Label.TextColor.
+- No names follow "Starring: ", as on the PC: the game puts the names in a dialog variable, but the PlayerNames label has no text token to show it.
+- The campaign title and tagline only appear in languages other than English, so they are not drawn.
+- My own choices: the game mode is always coop (our menu only starts campaigns), and the spinner wraps around its 10 frames.
+
+## 0.51.3
+
+### Added (host-tested; uploaded, not yet verified on the Vita)
+- Each campaign's own loading screen ([Data] resource/ui/l4d360ui/loadingprogress.res; [Bin] gameui.dll's LoadingProgress):
+  - The poster is the mission's "poster" key. A 16:9 screen with "fullscreen" set shows posterImage_widescreen stretched over the whole screen (the game switches to it at 1.5999:1 or wider). A map in no mission uses loadingposterdefault.res.
+  - The base game's bar sits in the bottom-right corner (r158 r45, 135 x 33 in the res file's 480-tall units). vgui/loadingbar is drawn up to the progress, with vgui/loadingbar_bg over the whole bar.
+  - "Loading" (#L4D360UI_Loading, DefaultBold, OffWhite) is right-aligned above the bar.
+  - hudconv converts all 14 campaigns' posters, the default poster, both bar textures and the DefaultBold font, and lists the posters in resource/menu_missions.txt. The Windows converter is rebuilt.
+  - The bar's steps are my own (0, 0.6 after the map, 0.7 after sounds, then 0.8, 0.9, 1). The game's come from its engine's load stages.
+- Map-placed Witches ([Data] c6m1's bride): info_gamemode fires OnCoop and OnCoopPostIO as the map starts. info_zombie_spawn's SpawnZombie places a Witch of population "witch" or "witch_bride" at its origin and angles ([Bin]). StartleZombie startles her, and the spawner's OnStartled fires once she is startled (c6m1: the panic event and the storm relay).
+- The wandering Witch ([Bin] WitchWander). Witches wander when the map's worldspawn "timeofday" is 2-4 (morning to dusk, e.g. c1m1 3, c4m1 4) or witch_force_wander is set:
+  - She walks at 35 on ACT_TERROR_WITCH_WANDER_WALK to a random point in the middle half of a nav area. The area is within 960 units, at least 36 x 36, within 120 units of her height, and not NOTHREAT.
+  - Between walks she plays ACT_TERROR_WITCH_WANDER_IDLE. A failed path waits 3-6 s; being stuck drops the path and waits 1-2 s. Alone, she says WanderWitchZombie.Despair every 4-6 s.
+  - A survivor within z_witch_wander_personal_space (240) starts z_witch_wander_personal_time (10 s). Meanwhile she growls every 1-2 s by the time left: GrowlLow, GrowlMedium under half, GrowlHigh under a quarter.
+  - When it runs out: ACT_TERROR_WITCH_WANDER_ACQUIRE and WitchZombie.Scream, then the attack.
+- The Tanks' victory ([Bin] mission_lost): once no survivor is left standing, every living Tank on the ground plays ACT_TERROR_HULK_VICTORY. A second Tank plays ACT_TERROR_HULK_VICTORY_B.
+
+### Changed to the game's rules ([Bin] server.dll)
+- The Witch's attack: she keeps running at her victim (ACT_TERROR_RUN_INTENSE, or ACT_TERROR_RUN_ON_FIRE_INTENSE when burning). Within 1.5 x z_witch_attack_range of a victim she can see, she swings ACT_TERROR_ATTACK as a gesture over the run. Before, she stopped for a full-body ACT_TERROR_ATTACK_CONTINUOUSLY, which was my own choice.
+- Looked at: the aim within cos 0.98 of her eye, her hull's centre or her feet (CTerrorPlayer's IsLookingAt). Before, one point 40 units up.
+- Set on fire, a Witch goes straight for the survivor who lit her (WitchBurn).
+- A burning Tank says HulkZombie.PainFire every 3-5 s instead of its mood lines. (0.51.2 wrongly said agents did not burn; molotov fire has burned them since 0.44.)
+
+### Host tests
+- witch_swings_over_her_run: gesture, never leaves the run, hits land.
+- wandering_witch_walks_then_attacks_who_stays_close: GrowlLow at once, GrowlHigh at 8.9 s, Scream at 10 s, then the attack. The walking itself is not covered: the test world has no nav mesh.
+- tanks_celebrate_a_lost_mission.
+- info_gamemode_spawns_the_zombie_and_startle_reaches_it.
+- menu_test now checks every campaign's poster, the default poster and the bar textures.
+
+### Still my own choices / not done
+- Wandering: "within 960" is a straight line (the game measures along the mesh), and the path cost is ours (the game uses WanderingWitchPathCost). Her proximity music (z_witch_wander_music_*) and head turning are not done. Only the player counts for her personal space.
+- A crouched Witch's ACT_TERROR_CROUCH_RUN_INTENSE: our infected never crouch.
+- Tank: what sets its "engaged" mood; escape Tanks; the downed survivor's pound; rock-throw details; ledge climbing.
+- Flashlight: shadows; traces that stop at characters; phong on models.
+
+## 0.51.2
+
+### Fixed (uploaded, not yet verified on the Vita)
+- Characters, pickups and the viewmodel vanished in 0.51.1: the per-vertex flashlight edits broke the character shader. Reverted; the flashlight on characters is now its own pass (below).
+- Commons missing ("no usable animation library ... skipped"): the animation library table had room for 16 and was full. It holds 32 now, and libraries no loaded model uses are released when a map loads and when the special variants are set.
+- Shooting made no sound, fired no bullets and broke no glass on a map whose commons all failed to load: the whole block hung on "the crowd has models". It now hangs on the crowd's renderer being ready.
+
+### Changed: the flashlight, 1:1 with the game (replaces 0.51.1's own choices)
+- Where it sits ([Bin] client.dll's flashlight update): from the viewmodel's "flashlight" attachment when holding a primary or secondary weapon (r_flashlight_attach_to_viewmodel 1), otherwise 5 right and 5 down from the eye, and always the offset on a ladder. A 2-unit box swept from the eye to that point stops it at walls. The beam is swept 1.5 units wide along the view (out to 32 units, 80 through water). Near a wall the light pulls back by the hit distance, eased 0.2 a frame, and the near plane moves to 4 + 0.3 of that distance.
+- Brightness ([Bin] stdshader_dx9.dll): r_flashlightbrightness 0.25 with HDR, 2.0 without. We draw LDR, so 2.0.
+- The cookie is projected with the game's texture coordinates ([SDK] 0.5, -0.5 plus 0.5). The falloff is saturate(constant + linear/d + quadratic/d²) faded from 0.6 of the far distance, times N·L.
+- Characters: a skinned additive pass with the same cookie, falloff and N·L, culled against the light's frustum.
+- Props: lit with their own normals. vmap version 12 stores a normal per prop vertex. Version 11 maps still load, with props unlit by the flashlight until reconverted.
+
+### Witches ([Bin] server.dll's Witch behaviours)
+- Firing a weapon within half a second makes the player hostile to her, at any range (the game's weapon-fired timer). Before, only the flashlight and personal space did.
+- Her victim incapacitated, she says WitchZombie.RageBeforeKillingFrenzy and plays ACT_TERROR_WITCH_KILL_DISPLAY through where she stands. Then ACT_TERROR_WITCH_KILL_LOOP with WitchZombie.Scream, and WitchZombie.KillingFrenzy after 1 s, then every 0.5-1 s. The victim moving more than 60 units from where they lay ends the kill.
+- Retreat: ACT_TERROR_WITCH_IDLE_PRE_RETREAT first, then ACT_TERROR_WITCH_RETREAT. WitchZombie.RetreatHorror plays at once and every 1.5-2.5 s. She is removed only after z_witch_retreat_min_duration (10 s) with no survivor within z_witch_retreat_exit_range (1000), unseen for z_witch_retreat_exit_hidden_duration (10 s).
+
+### Tanks ([Bin] server.dll's special-infected voice and mood)
+- Mood is checked every 0.25 s. Normal turns alert on sight within the last 1 s, or when the survivor is more than 45 degrees below it. Alert goes back to normal after 5 s unseen. Engaged goes back to normal after 25 s.
+- Voice: HulkZombie.Yell on turning alert (next line 3-5 s later), then Yell every 4-6 s. While normal: HulkZombie.Growl one time in four, otherwise HulkZombie.Breathe, every 1-2 s. HulkZombie.Die on death. This replaces 0.51.0's own Yell/Growl choice.
+
+### Host tests
+- the_flashlight_sits_beside_the_eye_in_the_open and the_flashlight_pulls_back_from_a_near_wall: the pull-back lands at 13.5.
+- witch_kills_her_downed_victim_in_order: display and rage together; loop and scream at 3.4 s; frenzy 0.97 s later.
+- tank_yells_on_sight_then_every_few_seconds.
+
+### Not done yet
+- Flashlight shadows (r_flashlightdepthtexture 1, 1024²): not drawn. Flashlight traces do not stop at characters. No phong on models under the flashlight.
+- The Tank: HulkZombie.PainFire (agents do not burn yet); what sets "engaged"; escape Tanks; the incapacitated punch's pound; rock-throw details; the victory clip; ledge climbing.
+- The Witch: wandering Witches, WitchBurn, the bride from the spawnflag, attack range x1.5, and the point she checks for being looked at (pos + 40, my own).
+- The Windows converter needs rebuilding for vmap 12.
+
+## 0.51.1
+
+### Added (host-tested; uploaded, not yet verified on the Vita)
+- Third person while held by a Hunter, Smoker, Jockey or Charger. The camera sits [Bin] cam_idealdist 150 units behind the view (client.dll's cvars; cam_collision 1, stopped by the world with a 14-unit box, [SDK, from memory] CAM_HULL_OFFSET). Your own survivor is drawn, playing [Data] the held clip:
+  - Hunter: ACT_IDLE_POUNCED.
+  - Smoker: ACT_TERROR_DRAGGING_FROM_TONGUE while pulled, ACT_TERROR_STANDING_CHOKE_FROM_TONGUE once choked, ACT_TERROR_HANGING_FROM_TONGUE off the ground.
+  - Jockey: ACT_TERROR_JOCKEY_RIDDEN. Charger: ACT_TERROR_CARRIED, then ACT_TERROR_CHARGER_POUNDED.
+  - The bots play the same clips when held (before, they only slid along).
+  - The Boomer does not hold anyone, so its vomit stays first person.
+- The Tank's punch throws a standing survivor ([Bin] server.dll's punch handler): away from the Tank along the ground with 0.2 up (normalised), at z_tank_throw_force (800), first lifted 18 units. You have no control in the air, then get up for the length of [Data] ACT_TERROR_TANKPUNCH_LAND. Bots are thrown the same way, playing ACT_TERROR_IDLE_FALL_FROM_TANKPUNCH and then the landing clip. A survivor already down is not thrown (HulkZombie.PunchIncap).
+- The Witch's voice and pose follow the game's rules ([Bin] her behaviour's growl function, replacing my own guesses):
+  - Calm: WitchZombie.Despair every 4-6 s.
+  - Angry: WitchZombie.GrowlLow below anger 0.3, GrowlMedium below 0.6, GrowlHigh above. The next growl comes 0.75-1.5 s later (1.5-2 s from 0.6 up), or at once when the anger crosses up into a higher band.
+  - Her pose is ACT_TERROR_WITCH_ANGRY below anger 0.54 and ACT_TERROR_WITCH_ANGRY_HIGH from 0.54 (before: my own switch at 0.5).
+  - Someone stepping into her personal space (100) in sight: WitchZombie.Surprised, then her first growl a second later.
+  - Attacking: WitchZombie.Rage every 1-2 s. Her victim down: RageBeforeKillingFrenzy once, then the kill loop. Running off: RetreatHorror.
+- The other Witches and Tanks: [Data] each chapter's missions keys TankVariant, WitchVariant, HunterVariant, SmokerVariant and BoomerVariant pick the models:
+  - hulk_l4d1 and the L4D1 Hunter, Smoker and Boomer on the L4D1 campaigns.
+  - hulk_dlc3 on c7m1, and witch_bride on c6m1.
+  - hudconv writes the keys into resource/menu_missions.txt; the runtime swaps the special's model when a map loads (if the model was converted). The converter script and the Windows converter now also convert these six models.
+- The flashlight (D-pad up; SELECT + up now switches vsync). Values from [Bin] client.dll's cvars: r_flashlightfov 53, near 4, far 750, constant 0, linear 100, quadratic 0, offset 5 right and 5 down from the eye. Sounds are [Data] Player.FlashlightOn and Player.FlashlightOff.
+  - The world and static props get an extra additive pass: the base texture times the [Data] effects/flashlight001 cookie projected from the light, times the falloff ([SDK, from memory] saturate(constant + linear/d + quadratic/d²), fading out from 0.6 of the far distance), times N·L, faded by the fog.
+  - Characters get it per vertex.
+  - The Witch counts a flashlight aimed at her (within cos 0.98) from within 400 units, in sight, as hostile ([Bin]).
+  - hudconv converts the cookie into textures/effects/flashlight001.vtex.
+- The converter keeps the survivors' held, thrown and getting-up clips (ACT_IDLE_POUNCED, ACT_TERROR_*TONGUE*, ACT_TERROR_JOCKEY_RIDDEN, ACT_TERROR_CARRIED, ACT_TERROR_CHARGER_*, ACT_TERROR_HIT_BY_*, ACT_TERROR_IDLE_FALL_FROM_*, ACT_TERROR_TANKPUNCH_LAND, ACT_TERROR_TANKROCK_TO_STAND).
+- Host tests: a_tank_punch_throws_the_survivor (784 across and 157 up; lands about 390 units away) and witch_growls_and_poses_by_her_anger (GrowlLow at once, GrowlMedium at 1.5 s, the high pose at 2.7 s, GrowlHigh at 3 s, Rage at 5 s, standing 200 units off).
+
+### Still my own choices
+- Which held clip plays when (above), and the camera in third person going straight back along the view.
+- The flashlight on characters has no cookie: per vertex, a cone the size of its frustum. It does not swing behind the view (r_swingflashlight) and comes from the eye even in third person.
+- The flashlight on props takes them as facing the light (props have no normals here).
+- KillingFrenzy plays as her kill loop starts.
+- Thrown by a punch, the view stays first person.
+
+### Not done yet
+- The Witch's Agitated_Idlenoise layers, wandering Witches (witch_force_wander), escape Tanks, and the bride from a witch entity's spawnflag (0x1000) rather than the missions file.
+- The Tank's first-person arms variants (TankArmsVariant), only needed when playing as a Tank.
+- Bots do not use flashlights.
+
+## 0.51.0
+
+### Added (host-tested; uploaded, not yet verified on the Vita)
+- The Tank ([Data] models/infected/hulk.mdl, anim_hulk; [Bin] server.dll):
+  - Health: z_tank_health 4000, times 0.75 on Easy, 1 on Normal and 2 on Advanced and Expert (ZombieTankHealth). Speed z_tank_speed 210.
+  - Punches a survivor within tank_attack_range (50), on its own clip's hit event. The punch reaches tank_swing_range (56) within tank_swing_arc (180 degrees). Next punch after tank_swing_interval (1.5 s), or tank_swing_miss_interval (1 s) after a miss. A survivor on the ground gets the low punch.
+  - Damage per hit in co-op: 24 on Easy and Normal, 33 on Advanced, 100 on Expert.
+  - Throws a rock (models/props_debris/concrete_chunk01a) at a survivor farther than tank_throw_allow_range (250) and in sight, every z_tank_throw_interval (5 s). The rock leaves at z_tank_throw_force (800), aimed tank_throw_lead_time_factor (0.5) of its flight ahead and lofted at most 30 degrees. It bursts on a survivor within z_tank_rock_radius (100), with the same damage, or on the world (tank_rock_throw_impact).
+  - Cannot be shoved, ignores pipe bombs, and burns to death in tank_burn_duration (75/75/80/85 s).
+  - Its music (Event.Tank) plays while it lives; voices are HulkZombie.*.
+- The Witch ([Data] models/infected/witch.mdl, anim_witch; [Bin] server.dll):
+  - Sits crying (WitchZombie.Despair). Health z_witch_health 1000.
+  - Anger rises at z_witch_anger_rate (0.2/s) while a survivor is within z_witch_threat_normal_range (300), falling off linearly to z_witch_threat_hostile_range (600).
+  - A survivor within z_witch_personal_space (100) is hostile and counts to 650. A hostile survivor looking at her (aim within cos 0.98) counts z_witch_hostile_at_me_anger (x2); one not looking counts x1.
+  - The anger rate is halved on Easy. With no threat, anger falls at z_witch_relax_rate (0.05/s).
+  - At full anger, or when hurt or shoved, she runs at the survivor (z_witch_speed 300) and slashes within z_witch_attack_range (60) on her clip's hit events. Each slash does z_witch_damage (100), or z_witch_damage_per_kill_hit (30) to a downed survivor.
+  - Once her victim is dead she runs off (ACT_TERROR_WITCH_RETREAT, at least z_witch_min_retreat_range 750) and is gone past z_witch_retreat_exit_range (1000).
+  - Burns to death in z_witch_burn_time (15 s).
+- The director's bosses, from server.dll (co-op uses the versus boss plan):
+  - At map start it rolls a Witch, then a Tank: 75% on a middle map, 30% on the first map, 10% on the finale. On the first map or the finale, a Witch means no Tank.
+  - Each is placed at a flow fraction in versus_boss_flow_min..max: 0.25..0.9, intro 0.5..0.75, finale 0.25..0.6. When both come they are at least 0.1..0.3 of the flow apart.
+  - When the survivors' flow + versus_boss_buffer (2200) reaches that point, the boss goes in on the nav area at that flow + 2200, in the first spot within 120 units that no survivor sees, facing a random way.
+  - With no hidden spot, the boss moves to 0.1 past the survivors. None before leaving the start area, during a finale, with ProhibitBosses, or while a Tank lives.
+- Finale Tanks: the classic finale's halftime and final boss stages each place a Tank near the survivors and wait for it to die. A custom finale's TANK stage places its value's count of Tanks and ends when they are dead. A stopped gauntlet now goes through the final Tank before the escape.
+- Converter: chrconv's infected step also converts hulk.mdl, witch.mdl and the rock; pcfconv adds tank_rock_throw_impact.
+
+### Fixed (host-tested; uploaded, not yet verified on the Vita)
+- The L4D1 commons were drawn white. Their material ([Data] common_infected_shared.vmt) sets $disablevariation 1: the texture is already coloured and must not be tinted. chrconv now keeps it as it is.
+
+### Still my own choices ([Ours])
+- The Witch needs a line of sight to count a survivor as a threat. Her clips are picked by anger (the high agitated clip past half anger). She is gone at the exit range without the game's 10 s out of sight.
+- The rock is released above the Tank's head and falls at sv_gravity; it is drawn tumbling, without its dust trail.
+- A boss with no hidden spot retries every 0.5 s.
+
+### Not done yet
+- The Tank's punch does not send a survivor flying.
+- No flashlight exists, so it cannot startle the Witch.
+- No wandering Witches on daytime maps, no Witch bride (c6m1), no L4D1 Tank model on L4D1 maps, and no escape Tanks.
+- The Tank does not knock props or cars.
+
+## 0.50.1
+
+### Fixed (host-tested; uploaded, not yet verified on the Vita)
+- Special infected pacing, from server.dll: the director holds at least 3 special "slots"; a special only spawns from a free slot whose countdown is over, and a death restarts its slot's countdown (SpecialRespawnInterval, 45 s). Before, only the class waited, so another class came straight away.
+- The desert rifle (SCAR) fires 3-round bursts, from server.dll: a pull fires 3 shots one CycleTime (0.07 s) apart even if let go; the next burst no sooner than 0.35 s after the first shot.
+- The end saferoom: trigger_changelevel (c4m4) ends a chapter like info_changelevel; the chapter ends only with the door shut, every living survivor wholly inside and no infected inside.
+- Bots walk all the way into the end saferoom once the player is in, each to its own spot.
+- Bots ride moving brushes (elevators, lifts) as the player does (Coach sank through c1m1's elevator).
+- The chapter's end: static instead of a fade to black, Event.SafeRoom, then a report of each survivor's kills, special infected kills and headshots (5 s, or X).
+
+### Added (host-tested; not yet on the Vita)
+- Dismemberment and wounds on the common infected ([Data] scripts/damagecutout*.txt; [Bin] server.dll's rules, game/cutouts.h): a hit with wound ammo (magnum, rifles, shotguns, snipers, M60, minigun; not the pistol or SMGs) picks a gunshot wound listed for the hitbox hit (fatal ones only on a killing hit; the hunting and sniper rifles take the whole head); at most two, with each wound's exclusions; an explosion kill picks one of the explosion wounds. The body inside the wound's ellipsoids is cut away in the shader and the wound's model fills the hole; one of its limb gibs flies off (300-500 units/s, cl_ragdoll_gravity 386, at most 30) and its gore particle plays. Lists by model: female, L4D1, L4D1 female, CEDA and riot have their own; Jimmy Gibbs and the patient none. [Ours] the L4D1 models are told by their expression animations; no ragged edge texture; gibs stop where they land.
+- Every common now wears one of its model's heads and upper bodies, picked at spawn ([Bin] z_randombodygroups 1); chrconv keeps all of a common's sub-models (about 5x the file size).
+
+### Fixed (host-tested; not yet on the Vita)
+- Decals no longer hang into the air past a surface's edge: each is clipped to the face of the brush it hit.
+
+### Added (host-tested; uploaded, not yet verified on the Vita)
+- Decals: bullet holes on the world by the surface's game material, and blood behind shot infected ([SDK] TraceBleed: up to 172 units along the shot, 1, 2 or 4 traces by damage). [Data] scripts/decals_subrect.txt (pcfconv writes particles/decals.txt and the decal sheets), maps/<name>.vsurf (mapconv: each collision plane's VMT $surfaceprop "gamematerial"; `--surf-only` writes just it). DecalModulate decals multiply the surface (x2); the others are alpha blended and lit by the model lighting. [Ours] squares not clipped to the surface's edges, at most 512 (the oldest goes first), none on moving brushes.
+
+## 0.50.0
+
+### Fixed (host-tested; Vita build only, not yet verified on the Vita)
+- Viewmodels: an additive "_layer" sequence now plays over the idle, not over the bare motion (every move was played twice: v_smg's reload took the left hand 36 units off the gun, the real motion 17). Melee swings and draws, additive themselves, also go over the idle (the right swing put the bat ~100 units off).
+- Dual pistols fire right, left, right (fire_right / fire_left, and the matching dry fire), with the flash on the gun that fired.
+- Muzzle flashes for every gun: pcfconv listed only the last game folder's weapon scripts, so only the pistol's flash was converted (reconvert particles).
+- Melee damage by victim, from server.dll: common 175; Smoker, Boomer, Hunter, Spitter, Jockey their remaining health (one hit, as in the game); Charger 0.65 of max (two hits).
+- Fall damage, from server.dll: (landing speed - 580) x 100/520 x 1.25 for the player and the bots everywhere; above 200 it kills.
+- No attacking or using items while pinned; the player stands still while a bot heals them ("BEING HEALED" bar).
+- Survivors are staggered: within 130 of a bursting Boomer, and knocked aside within 120 of a Charger's impact (push speeds and times [Ours]).
+- Pickup glow outline: 2 draws per mesh with its own small shader (the 9-draw version ran the GPU's frame memory out at c1m2's gun rack).
+
+
+### Added (host-tested; Vita build only, not yet verified on the Vita)
+- Model lighting: maps write maps/<name>.vlgt (light cubes per leaf from the map's own light); characters, pickups, props and the viewmodel are lit by it. `mapconv --light-only` writes just that file.
+- Special infected: Smoker, Boomer, Hunter, Spitter, Jockey and Charger, paced by the director to the game's limits (initial delay 30-60 s, 45 s respawn, one of each class, at most two pinning), with their abilities, pins and damage at the game's rates. Bots shoot and shove pinning specials. Effects come from the game's particle files; the Smoker's tongue is a plain line [Ours].
+- The converter's Infected step converts all six specials.
+- First aid kit: a "HEALING YOURSELF" / "HEALING TEAMMATE" bar, the bandaging sound, standing still while healing, and L trigger heals a hurt teammate you are looking at.
+- Item glow on pickups, using client.dll's cl_glow_item settings (near/far colour, 100-1500 range, 0.5 s fade with line of sight).
+
+
+Your reports of 10 December (screenshots, the PC references and the director brief). Built for the Vita and uploaded with the survivors' converted models. Host suite 32/32. **Nothing below has been checked on the physical Vita yet**; the numbers are from host tests.
+
+- **Names over the teammates' heads.** [Obs] As in the PC game, each bot's name floats over its head in light blue ([Data] clientscheme "Blue" 138 182 219; PlayerDisplayName is Trade Gothic Bold 14, the converted "uidefault"). It shows while the bot is in sight; walls hide it. (app/game_feed.*, app/main.cpp)
+- **Event notices, top left.** [Data] HudDeathNotice holds at most 6 notices in the "Default" font. The texts are the game's own strings (left4dead2_english.txt, now copied by hudconv and read at run time, never built in).
+  - **Layout.** [Obs] From the reference screenshots: white text from about 38% of the screen height, near the left edge. A special infected's kill is red on a dark red box, ready for when specials exist. [Ours] A notice stays 6 s, fading over its last second.
+  - **What raises one now:**
+    - "X protected Y" (L4D_OnAwardProtector): an infected killed while attacking a different survivor. The crowd now records each infected's attacker and victim (InfectedCrowd::set_attacker / take_protects).
+    - "X healed Y" (L4D_OnAwardMedic), when a bot heals you.
+    - "X gave health to Y" (L4D_OnAwardSharing), when a bot gives you pills.
+  - **Test:** the_feed_notices_read_the_game_strings ("Coach protected Nick").
+- **Bots circling one that jumps.** A bot fetching a pickup it could not reach (high on the gun-shop rack, behind a counter) gave up after 10 s, then chose the same item again the next frame. The bots circled under it for good, and the stuck one jumped every second.
+  - **Pickup reach.** [Bin] A pickup is taken within player_use_radius 96 of the bot's eye, as the player's use works, not of its feet.
+  - **[Ours]** An item given up on is not tried again for 30 s. One bot fetches a given item at a time, and bots look for items twice a second instead of every frame.
+  - (app/survivor_bots.*)
+- **Director population for the Vita** (your brief).
+  - **Audit.**
+    - **Already true:** the common cap was global. Mobs, panic batches and wanderers each fill only up to the limit minus the living commons. A panic wave (z_mega_mob_size 50) came in batches of up to 10 a second while room was free. Mobs take wanderers first, so nothing was counted twice. The normal mob minimum was z_mob_spawn_min_size 10.
+    - **Changed:** the game's numbers allowed 30 living (z_common_limit) and mobs up to 30 (z_mob_spawn_max_size). Some maps' scripts also ask for CommonLimit 30 (c3m1_barge, c6m3_port).
+  - **Change.** [Ours, Vita] A hard cap of 25 living commons over every layer (cvar, map scripts, finale stages, the escape's limit). Lower limits from scripts still stand (c1m4's 15, quiet scripts' 0), and mobs are no bigger than 25. The cvars keep the game's own values; the cap sits on top (Tuning::vita_common_cap).
+  - **Test:** the_vita_cap_holds_over_every_layer. A panic wave placed all 50, never more than 25 living.
+  - **Special infected:** not changed. They do not exist yet (no Smoker, Boomer, Hunter, Spitter, Jockey or Charger AI or spawning), so the 3-special and 2-dominator targets are not implemented.
+  - **Not done:** none of the brief's Vita measurements (peaks, spawn timing, frame times) have been taken on the hardware yet.
+- **Tanker debris "white".** Not a missing texture: the debris loads concrete/concrete_ext_02, a near-white world texture (0 failures in log57). The world darkens it with lightmaps, but models get a fixed 0.45-1.0 light, so the concrete glows at dusk. The fix is to light models from the map's own stored lighting at their position; not done yet.
+
+## 0.49.0
+
+- Guns: the view model finds each gun's draw, fire, reload and shove animations under the game's own names (family suffixes such as _SNIPER and _PAINPILLS, fire layers, and the DEPLOY/DRAW, RELOAD_EMPTY/RELOAD aliases).
+- Bots' guns: bones a world gun has that the survivor does not (clips, bolts, extra roots) now follow their parent instead of sitting at the feet.
+- HUD: teammate panels for up to four bots (portrait, health bar, name, and throwable, kit and pills icons), laid out from teammatepanel.res. Rerun hudconv to get the teammate background (vgui/hud/healthbar_bg_1); until then they use the player's.
+- Bot legs: BattleStations (finale and crescendo arenas) and CoverOrphan (going back for a teammate who is cut off), with new nav flags FINALE, BATTLEFIELD, BATTLESTATION and RESCUE_VEHICLE. On a finale map with no end saferoom, the bots head for the rescue area.
+- Bots no longer copy where the player looks. When idle they glance at the player's face or around them, every 2 to 4 s ([Ours]).
+- Fix: running out of memory between chapters (the menu bounce) and in play (the shotgun crash). The whole .vmap stayed in the heap all map long, but 29 of c1m2's 35 MB was prop and world geometry already copied to the GPU. Maps are now read without those five sections, which the world renderer streams from the file into GPU buffers through a 1 MB window. What stays in memory: c1m1 3.9 MB instead of 26 MB, c1m2 4.8 MB instead of 34.6 MB (measured on the PC; vmap_compact_test). The streamed indices are checked the way the parser checked them. No reconversion is needed. (An earlier attempt in this version reserved a block the size of the largest map at startup: 54 MB on the card. That took most of the heap, and the shotgun's view model then failed to load and the game crashed. It is gone.) Files: source/shared/vmap_compact.h, vmap_reader.h (gpu_streamed), platform/file.* (FileWindow), render/world_renderer.*, app/main.cpp. Not yet verified on the Vita.
+- Memory: character models share textures by name, with reference counts (render::acquire_vtex/release_vtex in texture_cache.*, character_renderer.*). The 0.49 log showed 39 duplicate uploads (6.6 MB), e.g. the bald head uploaded once per model that uses it. Saving not yet measured on the Vita.
+- Bots fire at what the game's bots fire at [Bin]: a threat dangerous to the bot or to a teammate who can see it. An infected after the survivors counts at any range. A calm one counts within 300, or out to 600 when 3 or more other infected are within 250 of it. Before, the rule was a guess using only the bot's own distance: 600 alerted, 300 calm. Files: source/game/survivor_bot.*, app/survivor_bots.cpp, docs/SPEC_survivor_bots.md; survivor_bot_test (host). Not yet tried on the Vita.
+- Hitch log lines now say where the slow frame's CPU time went (update, world, infected, bots, character drawing, viewmodel, effects, HUD) and its GPU time, and texture loads note when a texture didn't fit in VRAM. This is to find the c1m3 corpse-pile slowdown. Files: source/app/main.cpp, render/texture_cache.cpp.
+- Fix: white survivors, weapons and props on the second chapter. vitaGL frees deleted textures and buffers only some frames later. The next map loaded with no frame in between, so leaving c1m1 got back only 53 of 83 MB of VRAM and 34 of 58 MB of vitaGL's RAM pool. c1m2 then ran out of both (13 KB and 38 KB left), and every texture after that failed and drew white [Vita log]. Leaving a map now waits for the GPU and empties vitaGL's purge lists at once (`drain_garbage_collector`). Files: source/app/main.cpp. Verified on the Vita (log51): c1m1 to c1m4 in one run, no failed textures, 72 MB of VRAM free after each map was left.
+- Infected skins are coloured by the GPU, as the game's Infected shader does. The converter writes each outfit's skin once, as a DXT5 "tint base" (skin mask in colour, luminance in alpha), plus its gradient palette. The character and prop shaders look up the palette rows. This replaces one baked DXT1 texture per colour pair: on c1m1, 72 baked corpse-pile textures (12.3 MB) and 48 commons variants (8.2 MB) become 18 bases (about 6 MB). Quality goes up: against the exact colours, 44.2 dB PSNR versus 38.6 dB for the old baked textures (measured on the PC over six commons materials, 24 variants). The DXT5 colour block skips the 1/16 endpoint inset, so skin and clothing don't bleed. Old converted files still load. **Rerun chrconv (commons, population) and mapconv to get it.** Files: source/shared/infected_tint.h, vchr_format.h (VCHRM_TINTED), vmap_format.h (MAT_TINTED), tools/l4d2conv/src/infected_material.*, chr_writer.* (DXT5), chrconv_main.cpp, assets.*, mapconv_main.cpp, vmap_writer.cpp, render/character_renderer.*, world_renderer.*, texture_cache.* (palette size from the registry); tests/host/tint_test.cpp. Not yet seen on the Vita.
+- docs/AUDIT_vram.md: the memory audit from the 0.49 Vita log, with ranked next steps.
+- **Reflections** (cube maps), as the original draws them on glass, tiles and metal. [Data] VBSP stores each map's `env_cubemap` faces in the map's pakfile (32×32 on c1m3) and points every reflecting brush material at its nearest cube. mapconv writes these to a new `maps/<map>.venv` beside the `.vmap`, which stays as it was: the faces decoded to RGB, and per material its cube, `$envmaptint`, mask, `$fresnelreflection`, `$envmapcontrast` and `$envmapsaturation`. It also converts the mask textures (`$envmapmask`, or the `$bumpmap` alpha with `$normalmapalphaenvmapmask`).
+  - **How it's drawn.** Lightmapped faces whose material reflects draw with a new pair of programs, following [SDK] LightmappedGeneric. The lit base gets the cube colour added, times tint, mask and fresnel. `$basealphaenvmapmask` masks by 1 minus the base alpha. Contrast and saturation are applied as the SDK does.
+  - **c1m3 [PC]:** 172 reflecting materials, 21 cubes, 17 mask textures (all found), 395 KB file.
+  - **Known limits:**
+    - no reflections on blended (two-texture) faces or props;
+    - a moving brush reflects as if it were at its spawn position;
+    - no cube mips.
+  - **Rerun mapconv to get it**; maps without a `.venv` draw as before.
+  - Files: source/shared/venv_format.h, tools/l4d2conv/src/envmap.*, vtf.* (decode_face), mapconv_main.cpp, render/world_renderer.*, app/main.cpp; tests/host/envmap_test.cpp.
+  - Not yet seen on the Vita.
+- **VRAM, phases 2–9** of the optimisation brief (docs/AUDIT_vram.md section 10). All host-tested only. **Not verified on the Vita**, and the savings below are measured on the PC from the converted files.
+  - **A map's textures load before its geometry.** Prop vertex, index and colour buffers were filling VRAM before the textures loaded, so c1m1 put 8 MB of textures in the RAM pool. Now the textures get VRAM first, and the geometry (still `GL_STATIC_DRAW`) goes into VRAM while it fits and the RAM pool after that. The log has a new "geometry memory" line.
+    - First tried: all prop geometry in the RAM pool (`GL_DYNAMIC_DRAW`). [Vita log] All of c1m1's textures then fit in VRAM (55.9 MB, 0 in RAM), but the GPU took about 18 ms on views that had taken about 10 ms. So it was replaced.
+  - **Identical prop colour buffers are shared.** On c1m3, 573 KB of colours are not uploaded.
+  - **[Vita log] Measured:**
+    - c1m1 left 15.5 MB of VRAM free after loading (largest block 15.5 MB);
+    - 643 KB of prop colours weren't uploaded;
+    - 2.3 MB of lightmaps saved as RGB;
+    - 3 textures shared by identical contents;
+    - after leaving c1m2, 58 MB of the RAM pool was free but the largest block was only 28 MB (fragmentation).
+  - **Every texture goes through one registry.** World, model, particle, HUD, health panel and menu textures are shared by name, filter and wrap mode, and also by identical file contents (64-bit hash). Each is reference-counted, so a texture both a model and the map use is uploaded once.
+  - **Lightmaps and RGBA8 textures with no used alpha are stored as 3-byte RGB**, which is lossless. That saves 25% of them: 1.25 MB of c1m1's lightmaps.
+  - **New memory log lines:**
+    - system memory before vitaGL starts;
+    - every vitaGL pool's total and free space after init (the framebuffer accounting);
+    - the largest block still allocatable in VRAM and in the RAM pool, at every load point;
+    - the lowest free VRAM during play.
+  - **Atlasing was assessed and not done:** world textures tile, and texture binds were not a measured cost.
+  - **Per-map particle sheets were measured (4 MB) and not done yet.**
+  - Files: render/texture_cache.*, world_renderer.*, particle_renderer.cpp, hud_draw.cpp, app/health_panel.cpp, menu_draw.cpp, main.cpp.
+- **Fixes from the first Vita log of these changes** (c1m1 to c1m3). That run averaged 15–20 fps where log51 averaged 40–60.
+  - **Bots spent about 45 ms a frame choosing a target.** Line-of-sight traces to infected they couldn't see didn't count against the cap of 8: on c1m1 that meant about 230 calm wanderers behind walls, traced by three bots, every frame.
+    - Fix: a budget of 12 traces per bot per frame.
+    - A calm infected farther than 600 from every survivor can never count (the game's rule), so it is skipped before any trace.
+  - **A 55–230 ms stall every 5 s.** The new "memory in play" line called `mallinfo()`, which walks the whole heap. It is gone, and the line now reports how long the diagnostics took. Free VRAM is sampled every 30 frames instead of every frame.
+  - **c1m3's `concrete/concrete_floor_10` failed to load** (GL error 0x0501). vitaGL refuses a mipmapped 3-byte linear texture, so RGB storage is now used only for single-level textures (the lightmaps).
+  - **Reflections had no fog variant.** Its vertex shader declared a variable with the same name as the fog code's. With fog on, reflecting faces drew without reflections.
+  - **Texture loading was about 2 s slower on c1m1.** The content hash now works 4 bytes at a time with 32-bit arithmetic.
+  - **The posing benchmark never ran when the population file was present** (the normal case), so a validated CPU3 worker was used without being measured. It now runs once at the first map, when a CPU3 worker exists.
+  - Extra hitch sections: entities, talk, prop animations, player, pickups.
+  - [Vita log] The CPU3 worker started on CPU 3 under CapUnlocker, with mask 0x80000 confirmed. The main thread sat at 91–97% of core 0, while the posing workers did about 30 ms of work every 5 s. The game is held back by the main thread, not by posing.
+  - Files: app/survivor_bots.cpp, main.cpp, infected_crowd.*, render/texture_cache.cpp, world_renderer.cpp.
+  - Not yet run on the Vita.
+- **Infected AI runs on every core** (phase 10). [Vita log] The main thread held 91–97% of core 0, and each awake common cost about 1.15 ms of AI: about 30 ms of a frame at 25–30.
+  - **How the update is split.** It is now three passes:
+    1. Main thread: removals, burning, and each infected's target, with the target's position copied.
+    2. All cores, through the job system: each infected's behaviour or ragdoll step.
+    3. Main thread, in the old order: hits, deaths and counts.
+  - **Scratch space per thread.** The collision world's trace stamps and the nav mesh's A* arrays (including two function-level statics in `find_path`) are now kept per thread slot (`source/game/thread_slot.h`). The job system tells them which worker is running; anything else is slot 0.
+  - **Same behaviour as before,** except that a common chasing a biled one aims at where it stood at the start of the frame.
+  - Files: game/thread_slot.h, collision.*, navmesh.*, platform/jobs.*, app/infected_crowd.*.
+  - Test: `paths_and_traces_from_four_threads_match_one` (infected_test), with four real threads doing 3,000 path searches and traces each, all matching the single-thread result. The host suite passes (32/32).
+  - Not yet run on the Vita.
+- **Fixes from the Vita logs of 10 December (log56) and your reports.** None of these has run on the Vita yet; the host suite passes (32/32).
+  - **PVS turned off by accident.** SELECT + d-pad down (next to crouch) toggles PVS culling, and the setting carried over to every later map. In log56 it went off at 228 s, so c1m2 and c1m3 drew about 1,000 draw calls and 360,000 triangles where PVS would have drawn a fraction. Every map now starts with PVS on. (app/main.cpp)
+  - **Infected AI split only when worth it.** Handing a few calm infected to the worker cores cost 3–4 ms of waiting against 0.6 ms on one core (the workers share cores 1 and 2 with audio). The pass now goes to the workers only when last frame's work came to 2 ms or more. [Ours] (app/infected_crowd.*)
+  - **Audio mixer.** Positions in fixed point, and the stream ring index carried along, instead of doubles and 64-bit modulo per sample (the Vita has no hardware divide). The thread report had the mixer at 41–56% of a core. A looping wave now blends its last frame into the loop start. Clean under ASan and UBSan. (game/sound.cpp)
+  - **Bots spinning on the spot.** [Bin] One test decides both entering CoverFriendInCombat (from StayClose or MoveOn) and leaving it as "in position": the friend within sb_neighbor_range, the bot seeing a threat while the friend fights, and the friend in sight. Ours used 36 units to enter and 300 to leave, so bots flipped every frame (530 times in log56). (game/survivor_legs.cpp; test updated)
+  - **Bots placed inside furniture.** A bot is only placed at an info_survivor_position where its standing hull is clear. Otherwise it goes to the first clear spot within reach in rings around the player. (app/main.cpp)
+  - **First-person reload, deploy and pump sounds.** [Data] Each viewmodel sequence comes twice: the bare motion, and a "_layer" copy with the look-pose layer and the sound events (AK47.ClipOut ..., Shotgun.LoadShell, Shotgun.Pump, SMG.Deploy). The viewmodel now plays the "_layer" sequence. (app/viewmodel.*)
+  - **Bot gesture sounds.** The bots' reload, pump and holster gestures play their AE_CL_PLAYSOUND / 5004 events at the bot. (app/survivor_bots.*)
+  - **Map sound scripts keep their position.** An ambient_generic naming a sound script plays from the entity with the script's level, even when flagged "play everywhere". The c1m3 alarm (Objects.emergency_alarm_loop, SNDLVL_150dB) is meant to stay nearly as loud everywhere, but it now has a direction. [SDK, from memory]
+- **Auto shotgun reload, guns on tables, flies, mixer levels** (your reports of 10 December). Uploaded to the Vita; not yet played there. The host suite passes (32/32).
+  - **Auto shotgun reload vanishing.** [Data] v_autoshotgun's bare reload, reload_loop and reload_end hold only the reference pose, which is off-screen. The motion is in the "_layer" copies. Its deploy, fire and melee "_layer" copies are instead additive (STUDIO_DELTA) and need the bare motion under them. The viewmodel now plays a full "_layer" in place of the bare sequence, and puts a delta one on top of it as a gesture. (app/viewmodel.*)
+  - **Guns standing up on tables and pointing every way on the gun-shop rack.** [Data] A w_ weapon's idle (sequence 0) turns its root bone a quarter turn, so the barrel lies along +X. The maps' angles (e.g. roll -90 to lie a gun on its side) assume that pose. Pickups were drawn in the bind pose, with the barrel along -Y. Each pickup model is now drawn in its own sequence 0, which is the engine's default. This is computed once per model. (app/pickups.*)
+  - **Flies everywhere.** [Bin client.dll] A playsoundscape's "positionoverride" sets both the position override and the ambient override. A sound with no position of its own takes the ambient override. c1m2's store places "urban.flies" (a 50 dB loop) at position 0 this way; ours ignored the override for position-less sounds, so the loop played at full volume everywhere. Also: a playsoundscape's "position" offsets its sounds' positions, "ambientpositionoverride" sets only the ambient override, an outer override wins, and "attenuation" a gives the level 50 + 20/a dB. Test: position_override_places_the_ambient_sounds. (game/soundscape.*)
+  - **The mixer's "level" column.** [Bin engine.dll] soundmixers.txt rows are volume, level, dsp, solo, mute. "level" multiplies the sound's whole-dB level for distance fall-off. Default_Mix gives teammates' voices (globalSurvivorVO) 1.35 and the player's own (localSurvivorVO) 1.7, so the survivors' lines carry much farther than before (75 dB becomes 101). Every other group is 1.0. Test added to mix_groups_set_the_volumes. (game/soundmix.*, game/sound.cpp)
+- **Survivors' eyes** (your report: empty eyes you could see through). Needs the survivors converted again (chrconv --survivors, or the converter window); dist/L4D2VitaConverter.zip is rebuilt. The host suite passes (32/32); not yet seen on the Vita.
+  - **Cause.** The eyes use the EyeRefract shader, which has no $basetexture, so the converter left them undrawn.
+  - **The projection.** [SDK] The eye shaders ignore the eye mesh's own texture coordinates and project the iris texture flat along the eye's forward axis. That axis is turned outward by the eyeball's zoffset and centred on the eye. The converter now reads each sub-model's mstudioeyeball_t records (bone, origin, up, forward, zoffset, iris_scale) and the meshes marked as eyeballs (materialtype 1). It bakes the projected coordinates into those vertices and draws them with $Iris, a texture that holds the whole eye: the white and the iris.
+  - **[Ours]** The texture spans 2 / iris_scale units, fitted so the irises come out at about 45% of the eye's width. Coordinates are held within the texture: six of Zoey's left-eye vertices sit at her right eye, and our textures repeat. The cornea, reflection and ambient occlusion are not drawn.
+  - **Test:** survivor_eyes_get_projected_iris_coordinates (all eight survivors). (tools/l4d2conv: mdl.*, chrconv_main.cpp)
+- **Bot threat scan every 0.2 s, diagnostics every 30 s.** [Vita logs 54/55]
+  - **CPU3 comparison.** On c1m1 with 15+ infected, CPU3 on averaged 29.6 fps (40.0 ms of CPU per frame); CPU3 off averaged 28.6 fps (39.0 ms). That is no gain from CPU3. In play the CPU3 worker took 2–4 times longer per item than core 0, so it is off by default (no `cpu3.txt`).
+  - **Bot targeting.** The bots' threat scan cost 16–41 ms in hitch frames. Each bot now scans every 0.2 s, the three bots staggered, and keeps its target in between, followed by its stable id (`InfectedCrowd::uid`). It scans again at once if the target dies. [Ours]
+  - **Diagnostics.** The thread and memory report took 10–19 ms every 5 s, showing as "pre-ents" hitches. It now runs every 30 s, and the hitch line has a separate "report" lap.
+  - Files: app/survivor_bots.*, app/infected_crowd.h, app/main.cpp. The host suite passes; not yet run on the Vita.
+- **CPU3, the fourth core** (phase 10). A `cpu3.txt` file in ux0:data/l4d2vita asks for a fourth posing worker on CPU3 (affinity mask 0x80000). CPU3 is free to games only with a plugin such as CapUnlocker.
+  - **The worker is validated before use.** It is kept only if the kernel accepts the mask, reports it back (`sceKernelGetThreadCpuAffinityMask`), and the thread is then seen running on CPU 3 (`sceKernelGetCpuId`). Otherwise it is removed and the work stays on cores 0–2.
+  - **The benchmark still has the last word.** The posing benchmark (run once at the first map) keeps the worker in play only if it is measured faster on average and no worse at its worst.
+  - **Off by default.** Without the file, nothing changes. 0.23.0 saw the whole system slow down for minutes after core 3 was used [Obs].
+  - **New diagnostics,** logged with the periodic stats:
+    - run time, affinity, last CPU and priority for the main, job and audio threads;
+    - per-core load of the game's pinned threads;
+    - job-system calls, queue depth, items and busy time per worker;
+    - how long the main thread waited for the workers.
+  - **Audio stays where it was.**
+  - Files: platform/jobs.*, platform/audio.h, app/infected_crowd.*, main.cpp.
+  - Not yet run on the Vita.
+- Bot healing follows the game's thresholds. Temporary health counts half. A bot heals the player below 30 when it is safe (no Tank, no fight, within 400), gives the player its pills below 50, heals itself below 30, and takes pills below 50.
+
+## 0.48.0
+
+The first step of the 1:1 clean-room AI (docs/PLAN_ai_1to1.md): the survivor bots' movement.
+Code only: **no reconvert needed**. Not yet tried on the Vita.
+
+- **The bots move the way the game's bots do.** Their old follow rule is gone. Each bot now
+  runs the game's movement behaviours, rebuilt from facts read in server.dll and written as our
+  own code (docs/SPEC_survivor_bots.md):
+  - **StayClose:** a bot stands still while you're near. It sets off to **regroup** once you
+    are more than 200 units away, plus 10 for each survivor character number, so the bots
+    leave one after another. It walks back until it is in range and can see you.
+  - **CoverFriendInCombat:** while you fight and a bot doesn't, it comes to within 300 of you.
+  - **Retreat:** a bot backs away from a rushing common within 36 units when five or more are
+    about.
+  - **MoveOn:** once you or a bot are within 1500 flow of the end saferoom, the bots head for
+    it. They never walk ahead of you: a bot in front stops for 1 to 2 s.
+- **Legs log.** The log names each change and its reason, e.g. "Coach legs StayClose ->
+  Regroup (I'm too far away from the closest human survivor)".
+- New host tests: survivor_legs_test (6 cases).
+
+## 0.47.0
+
+Fixes from play on the Vita. Code only: **no reconvert needed**. Not yet tried on the Vita.
+
+- **Finishing a chapter loads the next one.** Leaving a map now also unloads the bots'
+  models and animations, so the next map's file has its memory back. They stayed loaded, the
+  second chapter's map could not be read, and the game fell back to the main menu. The map
+  name match ignores case, and a load that fails logs why.
+- **The team keeps its gear into the next chapter** ([Obs]): weapons, ammo, items and health,
+  for you and the bots. [Ours] a carried prop (gas can and so on) stays behind; temporary
+  health is not kept; a survivor down or dead at the end starts the chapter fresh.
+- **Shotguns reload shell by shell**, as their scripts say ([Data] `ReloadDuration`: pump
+  and chrome 0.473 s a shell, auto and SPAS 0.396 s). They play the start, the shell loop
+  (one cycle per shell) and the end. Fire while loading stops after the shell going in. Before,
+  only the start played. Guns no longer force their idle the moment the ammo is in, so a
+  reload always plays to its end.
+- **Melee swings come from the weapon's script** ([Data] `primaryattacks`). Each weapon's
+  own swings play in turn (the bat: HITCENTER, HITLEFT, HITRIGHT, 0.9 s each), back to the
+  first after [Bin] `melee_combo_reset_time` 1.2 s. The hit lands at the swing's `starttime`.
+  Every swing used to be the slow strong attack. Holding fire keeps swinging ([Ours]).
+- **Bots follow properly.**
+  - Long nav paths are no longer cut off. Past 48 waypoints the path used to end in a straight
+    line to you through the walls, and past 256 areas it started part way along.
+  - Bots path over rises a jump clears ([Ours] up to 48 units) and jump at them. Before, any
+    step over 18 units cut them off from you.
+  - A bot that makes no headway for 2 s counts as stuck, and a stuck bot more than [Bin]
+    `sb_max_battlestation_range_from_human` 750 away and out of your sight for [Bin]
+    `sb_enforce_proximity_lookat_timeout` 10 s is brought back. Its jump used to reset that
+    timer, so only bots beyond 1500 units ever came back.
+- **Survivors talk** through the game's own response rules ([Data] scripts/talker), you and
+  the bots:
+  - `PlayerIncapacitated` when downed, `PlayerReviveFriend` starting a revive, and
+    `RevivedByFriend` when helped up.
+  - `PlayerFriendlyFire` when shot by you.
+  - `PlayerReloading`, in a fight ([Bin] `z_reload_chatter_intensity` 0.25) with a friend within
+    [Bin] `z_reload_chatter_nearby_friend_range` 600.
+  - `EatPills`, `SurvivorDied` from one of the others, and `PlayerThanks` after a bot heals you.
+  - Bots can answer each other's follow-ups.
+  - Fixed: the facts said `Team` "2" where the rules test "Survivor", so no survivor-only rule
+    could ever match.
+- **The c1m1 intro**, from the map's own entities ([Data] `relay_intro_*`):
+  - Your view goes through your survivor's `point_viewcontrol_survivor`, riding
+    `ghostanim_intro`'s `Attachment_1` through its `c1m1_intro` animation beside the
+    helicopter, at the camera's fov 35.
+  - At `StartMovement` it eases into your eyes ([Ours] 1.5 s) and the fov returns to 90.
+  - You and the bots are held in place from `ForceSurvivorPositions` to
+    `ReleaseSurvivorPositions`. The HUD and gun are hidden while the camera is out.
+  - [Ours] the ghostanim camera rigs are not drawn.
+  - Not done: the opening fade (`env_fade`), and the survivors' own intro animations
+    (`SurvivorIntroSequence`).
+
+## 0.46.0
+
+The rest of 0.45's list. **Reconvert** (the Survivors step and the menu step changed).
+
+- **Effects on bodies.** A burning common carries [Data] `burning_character` and a biled one
+  `boomer_vomit_infected` (particles/*.pcf), following it until the fire or bile wears off or
+  it dies.
+- **Survivors are solid.** Bots step out of each other's hulls and yours, and you step out of
+  theirs ([SDK] player hulls block each other), as far as the world allows.
+- **Friendly fire.** Your bullets stop at a bot like any other body and use up a penetration
+  layer. They do [Bin] survivor_friendly_fire_factor_easy 0 / normal 0.1 / hard 0.3 /
+  expert 0.5 of the damage at that range. [Bin] sb_friendlyfire 0: the bots' own shots never
+  hurt the team.
+- **The L4D1 survivors.** A campaign whose missions file has "survivor_set" "1" (c7 The
+  Sacrifice, c8–c12 and c14) is played by Bill (NamVet), Zoey (TeenGirl),
+  Louis (Manager) and Francis (Biker). The menu's character choice maps onto the same places.
+  hudconv writes the set into resource/menu_missions.txt.
+- **The menu's character list follows the campaign.** On a "survivor_set" 1 campaign it shows
+  [Data] L4D360UI_NamVet/TeenGirl/Manager/Biker (Bill, Zoey, Louis, Francis) and their
+  s_panel_* portraits; hudconv now converts those four portraits.
+- **The health panel shows your survivor.** Its portrait is materials/vgui/s_panel_<name>
+  (and _incap when down) of the survivor you play, not always Nick's; hudconv converts all eight.
+- **Francis's and Louis's models now convert.** One sequence each (InjuredIdlenoise,
+  Idlenoise) has an empty 0x0 blend grid; it is kept as a sequence that adds nothing.
+- **Bots use items** ([Bin] values):
+  - They take a gun of a higher "Tier" than theirs, a first aid kit, pills or adrenaline into
+    an empty slot, and ammo when their primary is below half its reserve. They only go for items
+    they can see within sb_neighbor_range 300 and within sb_max_battlestation_range_from_human
+    750 of you, and only while no infected threatens. sb_max_team_melee_weapons 0: no melee.
+  - With their health below survivor_limp_health 40 they use a kit on themselves
+    (first_aid_kit_use_duration 5 s, first_aid_heal_percent 0.8 of what is missing) when no
+    threat is near. Failing a kit, they take pills (pain_pills_health_value 50 temporary) or
+    adrenaline (adrenaline_health_buffer 25).
+  - When you are below 40 and they have a kit, they come and heal you (within
+    player_use_radius 96). Any threat interrupts it.
+  - Each gun fires with its own [Data] script (damage, rate, pellets, spread, range) and sound,
+    and reloads from its own reserve; the pistol never runs out. A primary out of ammo falls
+    back to the pistol. Incapacitated, they use the pistol.
+  - Animation follows the gun's PlayerAnimationExtension: the RIFLE, SMG, SHOTGUN,
+    PUMPSHOTGUN, SNIPER and PISTOL/ELITES activity sets. Shotguns reload shell by shell
+    (_START, _LOOP per shell, _END), and a gun's world model is bone-merged into the hand.
+- The converter now keeps the sniper sets for the survivors (not the zoomed ones).
+
+### Still my own choices ([Ours])
+- A bot gives up on an item after 10 s (the proximity timeout's value).
+- A bot's reload lasts its third-person reload gesture.
+- The flames and bile sit 36 units above the feet.
+
+## 0.45.0: survivor bots, the game's own item numbers (2026-12-09)
+
+### Changed: values I had picked myself now come from the game
+- **Pipe bomb lure.** Before: commons within 1500 [Ours]. Now: each beep is a sound whose
+  GameData says Reaction "SeekAndDestroy" ([Data] PipeBomb.TimerBeep). [Bin] the infected
+  hear such a sound within z_force_attack_from_sound_range 750 and go for its source. Commons
+  that hear a beep run to the bomb until it goes off.
+- **Bile jar.** Before: commons within 1500 [Ours] came. Now: [Bin] the splash places an
+  info_goal_infected_chase. Its InfectedChaseGoal.Attract sound has Reaction
+  "ChaseFromAnywhere" ([Data]), so every common comes, however far away. Their hits on a biled
+  common deal [Bin] z_attack_infected_it_damage 10 (it was 25 [Ours]).
+- **Chainsaw.** [Bin] it burns one unit of fuel per second of revving and none while idling,
+  which matches what we had. Idling or revving, it draws the commons within
+  chainsaw_attract_distance 500 once a second. Before, it used the gunshot hearing rule, and
+  only while revving.
+- **Thrown carried props** (gas cans, propane, oxygen, fireworks, the cola, the gnome).
+  Before: 400 units/s [Ours]. Now: [Bin] the drop aims at a point gascan_throw_force 32 units
+  ahead of the eye. [SDK] Weapon_Drop starts the prop 10 units ahead of the shoot position and
+  lobs it there with VecCheckToss (apex at most 0.2 of the distance, sv_gravity 800). That is
+  a short lob, as in the game. Host-tested (`survivor_bot_test`).
+- **Exploding props**, per [Data] scripts/propdata.txt "explosion_type":
+  - the gas can is "molotov" (a fire);
+  - the fireworks crate is "fireworks";
+  - the propane and oxygen tanks are "grenade": the grenade launcher's blast, [Bin] kill
+    radius 180 and stumble radius 250.
+- **Oxygen tank hiss.** A shot oxygen tank now hisses before it blows up: [Data]
+  Metal.OxygenTank "explosion_delay" 2 with "explosion_buildup" OxygenTank.Whine. The hiss
+  also has Reaction "SeekAndDestroy", so commons within 750 run to the tank.
+- **Burning commons.** They burn for [Bin] z_burning_lifetime 30 s (it was "until dead").
+
+### Added: survivor bots
+- The other three survivors play alongside you as bots. Each is a full survivor with the same
+  hull, movement, health, incapacitation and death rules as the player
+  (`app/survivor_bots`, `game/survivor_bot`). Their rules come from server.dll's own sb_*
+  defaults:
+  - **Following.** A bot sets off once you are farther than sb_neighbor_range 300 ("How
+    close a friend needs to be to feel safe"). It stops inside sb_separation_range 200
+    ("Desired distance between Survivors"). It walks the nav mesh and steers to the farthest
+    waypoint within sb_path_lookahead_range 200 that it can see.
+  - **Shooting.** A bot shoots an infected that is after the survivors within
+    sb_threat_far_range 600, or any infected within sb_threat_medium_range 300 ("Too close
+    for comfort, even when neutral"). It turns its aim at sb_combat_saccade_speed 1000 degrees
+    a second (sb_normal_saccade_speed 350 otherwise). It fires after
+    sb_min_attention_notice_time 0.5 s, once the aim is on the target. Bots use the pistol's
+    own script: damage, cycle time, clip, spread, range. Hits deal the difficulty's non-head
+    factor. Their gunfire is heard by the infected like yours.
+  - **Shoving.** A bot shoves an attacking common within z_gun_range 75, every
+    z_gun_swing_interval 0.7 s.
+  - **Reviving.** A bot goes to an incapacitated survivor (you first) and revives them within
+    sb_revive_friend_distance 125 over survivor_revive_duration 5 s. The revived survivor
+    gets 1 health plus survivor_revive_health 30 temporary.
+  - **Down.** A downed bot keeps shooting, at the incapacitated rate (at least
+    survivor_incapacitated_cycle_time 0.3), with accuracy penalty 0.4 and reload multiplier
+    1.25.
+  - **Falling behind.** A bot farther than sb_enforce_proximity_range 1500, out of your sight
+    for sb_enforce_proximity_lookat_timeout 10 s, is brought back to you.
+- **Infected target the bots.** Each common goes for whichever survivor is nearest ([Obs]),
+  you or a bot. Their claws do the same damage to bots as to you.
+- **You can help the bots.**
+  - Hold CIRCLE on a downed bot within player_use_radius 96 for 5 s to revive them.
+  - A defibrillator held on a dead bot for defibrillator_use_duration 3 s brings them back
+    with z_survivor_respawn_health 50.
+- **Models and animation.** The bots use the game's survivor models and animations, with
+  move_x/move_y blending from their velocity ([SDK] multiplayer anim state). They play the
+  shoot, reload, incap, revive and death activities, and their pistol is bone-merged into the
+  hand.
+- **Where they start.** Bots spawn at the map's info_survivor_position spots nearest your own,
+  or beside you if there are none.
+- **Converter.** `chrconv --survivors` converts the eight survivors. The converter window has
+  a new "Survivors" step. Each survivor's animation library holds about 800 sequences
+  (10 MB); the converter keeps only the gun, incap, revive, heal, shove, ladder and death
+  sequences, plus whatever their layers use (about 4.5 MB each). The data kept is unchanged.
+
+### Still my own choices ([Ours]), for lack of a game value
+- Up to 4 fires burn at once. This is a Vita memory budget.
+- A bot repaths every 0.5 s (the infected's period), counts a waypoint reached within 24
+  units, and jumps after 1 s without progress.
+- A shot hits the head when it lands in the top 8 units of the common's hull.
+- Without info_survivor_position spots, bots stand 40 units apart beside you.
+- Commons pick the nearest survivor; I haven't found the game's exact choice yet.
+
+### Not done yet
+- Bots don't throw molotovs, pipe bombs or bile, carry props, use upgrade packs or defibs.
+- None of this has been run on the Vita yet.
+
+## 0.51.5
+
+### Added
+- Loading screen: "Starring:" is followed by the cast. The player's slot shows the Vita's user name with the character played ("<name> as Coach", #L4D360UI_Loading_As_*). The bots show "<Name> as Himself" or "as Herself" ([Bin] client.dll's outro cast lines). The order comes from the poster's character_order ([Data] the mission file; hudconv writes it as field 8 of the campaign line). It wraps onto a second line at ", ".
+- C1M4 gas cans ([Data] c1m4_atrium_finale.nut, clean-room):
+  - Pouring a gas can into the car fires info_director's OnTeamScored ([Bin]). This runs GasCanPoured() and the gascan branch.
+  - Picking a can up from its spawn fires OnItemPickedUp, which runs GasCanTouched().
+  - The 4th can touched or poured ends the first stage. A pour, or two of either, during a delay aborts the delay.
+  - The 8th pour (single player) triggers relay_car_ready: the escape trigger, the car's glow and the "escape ready" line. c6m3 uses the same rules with 10 cans.
+- Survivor bots:
+  - Elevators ([Bin] SurvivorLegsApproachElevator): when you stand on a func_elevator's platform, each bot walks to you until it stands on the same elevator.
+  - Helping a pinned teammate ([Bin] SurvivorDislodgeVictim): a bot walks to the nearest survivor a special is holding (you or another bot) until it is within shove range. Its existing shove and shots then go for the special.
+
+### Changed
+- trigger_multiple's OnEntireTeamStartTouch / EndTouch ([Data] entireteam): these fire only once the player and every living bot are inside. C1M1's elevator button unlocks this way. Before, the player alone counted.
+- Bot paths ([SDK] NextBot PathFollower): a bot now skips ahead only to a path point its own hull can reach in a straight line, not one it can merely see. This stops bots cutting corners into door frames and railings. A bot stuck for a second now plans a fresh path as well as jumping.
+
+### Fixed
+- mapconv kept no collision for props that start disabled ([SDK] Disable only hides a prop_dynamic). C1M3's escalators (prop_dynamic "-lift", StartDisabled 1, enabled on the escalator relays) had no floor, so you fell through them. Maps converted before this keep the hole until reconverted.
+
+### Not done yet
+- Title and tagline: the game draws them only in languages other than English. In English they are painted into each poster's art, so nothing more is drawn.
+- Bots do not yet open or close doors, and do not walk all the way into a room unless it is the end saferoom or an elevator.
+- Which bot revives: all free bots still go to a downed survivor. In the game, one revives and the others cover.
+
+## 0.51.6
+
+### Added
+- Main menu music ([Bin] engine.dll): the track "music/l4d2/l4d2_c<N>", where N (1-5) is the menu background number. The engine picks N once per launch from the clock. The PC plays the _pc.mp3; we play the same track's .wav that sits beside it, because the sound bank holds no MP3. It plays once and fades out when a map starts.
+- Menu sounds ([SDK] PlayUISound; [Bin] gameui.dll's wave names): UI/menu_focus when the selection moves, menu_accept on confirm, menu_back on back, menu_invalid on a "Coming soon" row.
+- The carried-prop use bar ([Data]): "POURING FUEL" (#L4D_progress_using_gas_can), or the cola bottles' line, filled over the 2 s hold.
+- Pour sounds and lines: Player.UsingGasCan when the pour starts and Player.UsingGasCanStop when it is cancelled ([Data] game_sounds_player.txt). The survivor speaks PlayerPourStarted / PlayerPourFinished / PlayerPourCancelled ([Bin] server.dll's concepts). The cola uses Player.UsingColaBottles.
+- sndconv adds those sounds and the five menu tracks to the bank. The sound bank needs reconverting.
+
+### Changed
+- A pour under way keeps going while fire is held and the target is in range. Only starting one needs the aim [Ours]. The device log showed a pour restarting a dozen times as the aim drifted.
+- Bots on elevators: "on the elevator" is now the point under the centre of a survivor's feet (the game decides by nav area), not the edge of its hull. Bots used to stop in the doorway as soon as their edge touched the platform.
+
+### Fixed
+- func_door's "spawnpos" ([SDK] CBaseDoor m_eSpawnPosition): 1 now spawns the door open. C1M4's elevator doors (door_elevator_top, door_elevator_inside) start open this way. They stayed shut before, so the elevator could not be entered or started. Checked with a host probe on c1m4: a player hull now passes into the elevator, where the door blocked it before.
+- Gas cans glow orange-gold ([Bin] server.dll's CGasCan sets its glow colour override to 0x0080FF, red 255 green 128 blue 0). Before, they used the white-blue item colour.
+- The frame-rate collapse (about 2 fps after a few minutes in C1M4): every memory card access took 0.4-1 s. The 3 GB sound bank had been uploaded in two pieces after the first upload ran out of card space; reading the far end of a split file that size stalls the card. It is re-uploaded in one piece. No game code caused it.
+
+### Changed (app)
+- The LiveArea uses the new background (bg0.png) and the logo (frame1.png); tapping the logo starts the game, so there is no gate image.
+- The boot image (pic0.png) and the loading screen before the menu are the game's own start-up screen: [Data] materials/console/background01_widescreen.vtf filling the screen, with materials/console/startup_loading.vtf ("Loading...") at half size in the bottom-right corner [Obs]. tools/make_boot_images_from_game.py makes them (assets/app/pic0.png and assets/app/loading.rgba, full colour); they are Valve art, so not committed. Without them the VPK uses the project's own images.
+- vitaGL is built without its 3D splash screen (NO_SPLASHSCREEN=1 in tools/vita-deps/build_vita_deps.sh). It played inside vglInit, before the loading screen; now the loading screen is the first thing drawn and stays up until the menu.
+
+### Changed (bots)
+- The elevator approach now comes before item collecting and the legs [Ours]. A bot that was off collecting items kept the elevator waiting. The log says when a bot starts approaching the leader's elevator and when it is on.
+
+### Found
+- C1M4's elevator: the trigger that unlocks the button covers the inside of the elevator ([Data] trigger *1, entireteam 2, allowincap 0). With the doors now open, step in; the bots follow you on, and the button unlocks.
+- In C1M4 a can was poured before the finale had started (the elevator had not gone down). GasCanPoured does nothing until the finale starts, as in the game script.
+
+### Not done
+- There is no first-person pour animation to play: the game has no ACT_VM_ pour activity. The third-person ACT_TERROR_USE_GAS_CAN is for other players' view of you.

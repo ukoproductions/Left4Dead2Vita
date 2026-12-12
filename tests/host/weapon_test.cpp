@@ -106,4 +106,90 @@ TEST(shove_waits_its_interval_and_spread_grows_and_decays) {
     CHECK(std::fabs(weapon::damage_at(w, 500.f) - w.damage * w.range_modifier) < 1e-3f);
 }
 
+// v0.47: a shotgun loads shell by shell: the start, one ReloadDuration per shell, the end; fire
+// pressed while loading stops after the shell going in.
+TEST(shotgun_reloads_shell_by_shell_and_fire_cuts_it_short) {
+    weapon::Script w;
+    w.clip_size = 8;
+    w.reload_duration = 0.473f;  // [Data] weapon_pumpshotgun.txt
+    w.semi_auto = false;
+    w.cycle_time = 0.5f;
+    weapon::State s;
+    weapon::Events ev;
+    weapon::deploy(&s, w, &ev);
+    s.reserve = 56;
+    s.clip = 2;
+    s.reload_start_time = 0.475f;
+    s.reload_end_time = 0.6f;
+    const weapon::ShoveTuning st;
+    weapon::Input in;
+    const float dt = 1.f / 120.f;
+    for (int i = 0; i < 200; ++i) weapon::update(&s, w, st, in, dt, &ev);  // deploy over
+    in.reload = true;
+    weapon::update(&s, w, st, in, dt, &ev);
+    in.reload = false;
+    CHECK(ev.anim == weapon::Anim::Reload && s.shell_phase == 1);
+    bool loop = false, end = false;
+    float t = 0;
+    while (weapon::reloading(s) && t < 10.f) {
+        weapon::update(&s, w, st, in, dt, &ev);
+        t += dt;
+        loop |= ev.anim == weapon::Anim::ReloadLoop;
+        end |= ev.anim == weapon::Anim::ReloadEnd;
+    }
+    std::printf("    6 shells in %.2f s (start 0.475 + 6 x 0.473 + end 0.6 = %.2f)\n", t, 0.475f + 6 * 0.473f + 0.6f);
+    CHECK(loop && end && s.clip == 8 && s.reserve == 50);
+    CHECK(std::fabs(t - (0.475f + 6 * 0.473f + 0.6f)) < 0.05f);
+    // Again from 2, with fire pressed after the second shell.
+    s.clip = 2;
+    in.reload = true;
+    weapon::update(&s, w, st, in, dt, &ev);
+    in.reload = false;
+    t = 0;
+    while (t < 0.475f + 1.5f * 0.473f) {
+        weapon::update(&s, w, st, in, dt, &ev);
+        t += dt;
+    }
+    in.fire = true;
+    weapon::update(&s, w, st, in, dt, &ev);
+    in.fire = false;
+    while (weapon::reloading(s)) weapon::update(&s, w, st, in, dt, &ev);
+    std::printf("    cut short at %d shells\n", s.clip);
+    CHECK(s.clip == 4);
+}
+
+// v0.50.1 [Bin] the desert rifle: a tap fires 3 shots one CycleTime apart; holding fires a
+// burst every 0.35 s.
+TEST(desert_rifle_fires_three_round_bursts) {
+    weapon::Script w;
+    w.semi_auto = false;
+    w.burst = 3;
+    w.cycle_time = 0.07f;
+    w.clip_size = 60;
+    const weapon::ShoveTuning st;
+    weapon::State s;
+    weapon::Events ev;
+    weapon::deploy(&s, w, &ev);
+    const float dt = 1.f / 120.f;
+    weapon::Input in;
+    for (int i = 0; i < 120; ++i) weapon::update(&s, w, st, in, dt, &ev);  // deploy over
+    // One tap of a single frame: still three shots.
+    int shots = 0;
+    for (int i = 0; i < 120; ++i) {
+        in.fire = i == 0;
+        weapon::update(&s, w, st, in, dt, &ev);
+        shots += ev.shots;
+    }
+    CHECK_EQ(shots, 3);
+    // Held for 1.05 s: bursts start at 0, 0.35, 0.70 (and 1.05 at the edge): 9 to 12 shots.
+    shots = 0;
+    in.fire = true;
+    for (int i = 0; i < 126; ++i) {
+        weapon::update(&s, w, st, in, dt, &ev);
+        shots += ev.shots;
+    }
+    std::printf("    %d shots held for 1.05 s\n", shots);
+    CHECK(shots >= 9 && shots <= 12);
+}
+
 TEST_MAIN()

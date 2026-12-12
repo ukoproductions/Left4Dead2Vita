@@ -55,7 +55,7 @@ Rule rule_for(const std::string& ext) {
         {"ani", {Action::Pending, "models"}},    {"vtf", {Action::Pending, "textures"}},
         {"wav", {Action::Pending, "sound"}},     {"mp3", {Action::Pending, "sound"}},
         {"pcf", {Action::Pending, "particles"}},
-        {"nuc", {Action::Excluded, "encrypted script, not decrypted (user decision)"}},
+        {"nuc", {Action::Excluded, "encrypted script; the runtime has clean-room versions (game/director_scripts)"}},
         {"dll", {Action::Excluded, "program code"}}, {"exe", {Action::Excluded, "program code"}},
         {"vcs", {Action::Excluded, "compiled Direct3D shaders"}},
         {"so", {Action::Excluded, "program code"}},  {"dylib", {Action::Excluded, "program code"}},

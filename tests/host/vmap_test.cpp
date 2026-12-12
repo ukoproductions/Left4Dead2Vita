@@ -9,6 +9,7 @@
 #include "synth.h"
 #include "test.h"
 #include "vmap_reader.h"
+#include "vlgt_format.h"
 #include "vmap_writer.h"
 #include "vmf.h"
 
@@ -621,3 +622,41 @@ TEST(c1m1_boxes_follow_the_pvs) {
 }
 
 TEST_MAIN()
+
+// v0.50: the model lighting file. A point's cube is its leaf's samples blended by inverse
+// squared distance, in shader units (byte / 255 x 2); a leaf without samples gives none, and a
+// file whose leaf table points past its samples is refused.
+TEST(model_light_cubes_blend_the_leaf_samples) {
+    struct File {
+        vlgtfmt::Header h;
+        vlgtfmt::Leaf l[2];
+        vlgtfmt::Sample s[2];
+    } f{};
+    memcpy(f.h.magic, vlgtfmt::kMagic, 4);
+    f.h.version = vlgtfmt::kVersion;
+    f.h.leaf_count = 2;
+    f.h.sample_count = 2;
+    f.l[0] = {0, 2};
+    f.l[1] = {2, 0};
+    f.s[0].pos[0] = 0;
+    f.s[1].pos[0] = 100;
+    for (int k = 0; k < 6; ++k)
+        for (int c = 0; c < 3; ++c) {
+            f.s[0].cube[k][c] = 51;   // 0.4
+            f.s[1].cube[k][c] = 204;  // 1.6
+        }
+    vlgtfmt::View v;
+    const char* err = nullptr;
+    CHECK(vlgtfmt::parse(&f, sizeof f, &v, &err));
+    float out[6][3];
+    const float at0[3] = {0, 0, 0}, mid[3] = {50, 0, 0};
+    CHECK(vlgtfmt::cube_at(v, 0, at0, out));
+    CHECK_NEAR(out[0][0], 0.4f, 0.01f);  // the nearer sample weighs almost all
+    CHECK(vlgtfmt::cube_at(v, 0, mid, out));
+    CHECK_NEAR(out[4][1], 1.0f, 0.01f);  // halfway: the mean
+    CHECK(!vlgtfmt::cube_at(v, 1, mid, out));
+    CHECK(!vlgtfmt::cube_at(v, 2, mid, out));
+    f.l[1] = {2, 1};
+    CHECK(!vlgtfmt::parse(&f, sizeof f, &v, &err));
+    CHECK(!vlgtfmt::parse(&f, sizeof f - 1, &v, &err));
+}

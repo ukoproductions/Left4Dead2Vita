@@ -50,4 +50,42 @@ bool read_file(const char* path, FileData* out, int* err_code) {
     return true;
 }
 
+bool FileWindow::open(const char* path) {
+    close();
+    const SceUID f = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (f < 0) return false;
+    fd = f;
+    return true;
+}
+
+const uint8_t* FileWindow::get(uint64_t offset, size_t bytes) {
+    if (fd < 0) return nullptr;
+    if (buf && offset >= start && offset + bytes <= start + len) return buf + (offset - start);
+    constexpr size_t kWindow = 1024 * 1024;
+    const size_t want = bytes > kWindow ? bytes : kWindow;
+    if (want > cap) {
+        free(buf);
+        buf = static_cast<uint8_t*>(memalign(16, want));
+        cap = buf ? want : 0;
+        len = 0;
+        if (!buf) return nullptr;
+    }
+    const int r = sceIoPread(fd, buf, static_cast<SceSize>(want), static_cast<SceOff>(offset));
+    if (r < 0 || static_cast<size_t>(r) < bytes) {
+        len = 0;
+        return nullptr;
+    }
+    start = offset;
+    len = static_cast<size_t>(r);
+    return buf;
+}
+
+void FileWindow::close() {
+    if (fd >= 0) sceIoClose(fd);
+    fd = -1;
+    free(buf);
+    buf = nullptr;
+    cap = len = 0;
+}
+
 }  // namespace plat

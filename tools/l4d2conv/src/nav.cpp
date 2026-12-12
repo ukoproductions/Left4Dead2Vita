@@ -87,7 +87,7 @@ bool parse(const std::vector<uint8_t>& bytes, Mesh* out, std::string* err) {
             const uint8_t spots = r.get<uint8_t>();
             r.skip(size_t(spots) * 5);
         }
-        r.get<uint16_t>();  // place
+        a.place = r.get<uint16_t>();
         for (int d = 0; d < 2; ++d) {
             const uint32_t c = r.get<uint32_t>();
             if (c > 4096) return fail("nav: bad ladder connection count");
@@ -194,11 +194,27 @@ bool build_vnav(const Mesh& m, const std::optional<vmf::Bounds>& box, float marg
     h.areas = {static_cast<uint32_t>(sizeof h), static_cast<uint32_t>(areas.size())};
     const uint32_t conn_off = static_cast<uint32_t>(sizeof h + areas.size() * sizeof(vnavfmt::VnavArea));
     h.connections = {conns.empty() ? 0u : conn_off, static_cast<uint32_t>(conns.size())};
-    h.file_size = conn_off + static_cast<uint32_t>(conns.size() * sizeof(vnavfmt::VnavConnection));
-    out.resize(h.file_size);
+    uint32_t end = conn_off + static_cast<uint32_t>(conns.size() * sizeof(vnavfmt::VnavConnection));
+    // v0.43: places (population sets are chosen by them).
+    std::vector<uint16_t> aplace;
+    for (size_t i : kept) aplace.push_back(m.areas[i].place <= m.places.size() ? m.areas[i].place : 0);
+    std::string names = m.region_name + std::string(1, '\0');
+    for (const std::string& pn : m.places) names += pn + std::string(1, '\0');
+    const uint32_t ap_off = end;
+    end += static_cast<uint32_t>(aplace.size() * 2);
+    end = (end + 3u) & ~3u;
+    const uint32_t pn_off = end;
+    end += static_cast<uint32_t>(names.size());
+    end = (end + 3u) & ~3u;
+    h.area_places = {ap_off, static_cast<uint32_t>(aplace.size())};
+    h.place_names = {pn_off, static_cast<uint32_t>(names.size())};
+    h.file_size = end;
+    out.assign(h.file_size, 0);
     std::memcpy(out.data(), &h, sizeof h);
     std::memcpy(out.data() + sizeof h, areas.data(), areas.size() * sizeof(vnavfmt::VnavArea));
     if (!conns.empty()) std::memcpy(out.data() + conn_off, conns.data(), conns.size() * sizeof(vnavfmt::VnavConnection));
+    std::memcpy(out.data() + ap_off, aplace.data(), aplace.size() * 2);
+    std::memcpy(out.data() + pn_off, names.data(), names.size());
     if (st) *st = s;
     return true;
 }

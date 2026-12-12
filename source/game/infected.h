@@ -13,11 +13,13 @@
 #include "animator.h"
 #include "collision.h"
 #include "navmesh.h"
+#include "special_class.h"
 #include "vmap_format.h"
 
 namespace infected {
 
-enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, Climb, Shoved, Dead, kCount };
+// v0.50: Ability is a special infected using its ability or holding a survivor (Agent::phase).
+enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, Climb, Shoved, Dead, Ability, kCount };
 const char* state_name(State s);
 
 // Tuning. Values tagged [Bin] are the game's own defaults, read from its server binary as data
@@ -30,7 +32,17 @@ struct Tuning {
     float hear_runner_near = 500.f;    // [Bin] z_hear_runner_near_range: a moving survivor is heard
     float hear_runner_far = 750.f;     // [Bin] z_hear_runner_far_range: ...if coming straight at us
     float hear_toward_dot = -0.9396f;  // [Bin] "straight at us": cos of about 20 degrees
-    float hear_min_speed = 2.f;        // [Bin] survivor speed that counts as moving
+    // v0.43.3: [Bin] the hearing ranges are named for a *runner* (z_hear_runner_*). [Ours] a
+    // runner moves faster than this: walking (the stick part way) and crouching (75, [Bin]
+    // survivor_crouch_speed) are not heard; running (220) is.
+    float hear_min_speed = 150.f;
+    float vision_range_alert = 1500.f; // [Bin] z_vision_range_alert: how far an alerted infected sees
+    // Noise (v0.43): [Bin] z_hear_gunfire_range / z_force_attack_from_sound_range. [Ours] rule:
+    // a gunshot is heard within the force range when nothing solid lies between the agent's ear
+    // and the shot, and within the gunfire range even through walls. Footsteps (a moving
+    // survivor, above) are heard through walls only within the gunfire range too.
+    float hear_gunfire_range = 200.f;
+    float force_attack_sound_range = 750.f;
     float attention_sitting = 0.35f;   // [Bin] z_attention_range_sitting_modifier
     float attention_lying = 0.15f;     // [Bin] z_attention_range_lying_modifier
     float perception_period = 0.25f;   // [Ours] seconds between checks (staggered per agent)
@@ -71,6 +83,119 @@ struct Tuning {
     // Corpses (task 19b) are kept until far ([Bin] z_ragdoll_discard_range 2000) or their slot
     // is needed ([Bin] the ragdoll manager retires the oldest past sv_ragdoll_maxcount_generic 45).
     float corpse_discard_range = 2000.f;
+
+    // v0.50 special infected. [Bin] the game's cvar defaults (name in the comment); [Ours] marked.
+    struct Special {
+        float health[special::kClassCount] = {0, 250.f, 50.f, 250.f, 100.f, 325.f, 600.f, 4000.f, 1000.f};  // z_gas_health,
+                                            // z_exploding_health, z_hunter_health, z_spitter_health, z_jockey_health,
+                                            // z_charger_health, z_tank_health, z_witch_health
+        float speed[special::kClassCount] = {0, 210.f, 175.f, 300.f, 210.f, 250.f, 250.f, 210.f, 300.f};  // z_gas_speed,
+                                            // z_exploding_speed, z_hunter_speed, z_spitter_speed, z_jockey_speed; the
+                                            // Charger's [Ours] (z_speed); z_tank_speed, z_witch_speed
+        float gravity = 800.f;              // [SDK] sv_gravity: specials are players and fly as players do
+        float head_factor = 4.f;            // [Ours] a head hit on a special: no instant kill, x4
+        // Hunter.
+        float pounce_ready_range = 500.f;   // hunter_pounce_ready_range
+        float pounce_crouch = 1.f;          // z_pounce_crouch_delay: crouched before the lunge
+        float pounce_speed = 700.f;         // hunter_pounce_air_speed
+        float pounce_max_loft = 45.f;       // hunter_pounce_max_loft_angle (degrees)
+        float pounce_damage = 5.f;          // z_pounce_damage, every
+        float pounce_interval = 0.5f;       // z_pounce_damage_interval, after
+        float pounce_delay = 1.f;           // z_pounce_damage_delay
+        float pounce_stagger = 0.5f;        // z_max_hunter_pounce_stagger_duration: knocked off
+        float lunge_again = 1.f;            // [Ours] after a missed lunge
+        // Smoker.
+        float tongue_range = 750.f;         // tongue_range
+        float tongue_speed = 1000.f;        // tongue_fly_speed
+        float tongue_pull = 175.f;          // tongue_victim_max_speed
+        float tongue_drag_damage = 3.f;     // tongue_drag_damage_amount ([Ours] each second while dragged)
+        float tongue_choke_damage = 10.f;   // tongue_choke_damage_amount, every
+        float tongue_choke_interval = 1.f;  // tongue_choke_damage_interval
+        float tongue_break_damage = 50.f;   // tongue_break_from_damage_amount: damage to the Smoker that frees
+        float tongue_no_progress = 25.f;    // tongue_no_progress_tolerance: dragged less than this ...
+        float tongue_no_progress_time = 1.5f;  // tongue_no_progress_choke_early_delay ... this long: choked where they are
+        float tongue_los_forgive = 1.f;     // tongue_los_forgiveness_time
+        float tongue_miss_delay = 15.f;     // tongue_miss_delay
+        float tongue_hit_delay = 20.f;      // tongue_hit_delay: after a pull ends
+        float choke_range = 60.f;           // [Ours] reeled in this close: choked
+        // Boomer.
+        float vomit_range = 300.f;          // z_vomit_range
+        float vomit_delay = 1.f;            // boomer_vomit_delay
+        float vomit_duration = 1.5f;        // z_vomit_duration
+        float vomit_interval = 30.f;        // z_vomit_interval
+        float vomit_yaw = 10.f;             // z_vomit_hit_yaw_max (degrees either side)
+        float vomit_pitch = 15.f;           // z_vomit_hit_pitch_max
+        float bile_time = 10.f;             // z_vomit_fade_start + z_vomit_fade_duration ([Ours] reading)
+        float splat_radius = 200.f;         // z_exploding_splat_radius: biled when it bursts
+        // Spitter.
+        float spit_range = 850.f;           // z_spitter_range
+        float spit_latency = 0.3f;          // z_spit_latency
+        float spit_velocity = 900.f;        // z_spit_velocity
+        float spit_interval = 20.f;         // z_spit_interval
+        // Jockey.
+        float leap_range = 200.f;           // z_jockey_leap_range
+        float leap_speed = 700.f;           // jockey_pounce_air_speed
+        float leap_again = 5.f;             // z_jockey_leap_again_timer
+        float ride_damage = 4.f;            // z_jockey_ride_damage, every
+        float ride_interval = 1.f;          // z_jockey_ride_damage_interval, after
+        float ride_delay = 1.f;             // z_jockey_ride_damage_delay
+        float ride_speed = 0.6f;            // z_jockey_min_mounted_speed: of the survivor's speed
+        // Charger.
+        float charge_range = 500.f;         // [Ours] starts a charge this close with a clear line
+        float charge_warmup = 0.5f;         // z_charge_warmup
+        float charge_start_speed = 250.f;   // z_charge_start_speed
+        float charge_max_speed = 500.f;     // z_charge_max_speed
+        float charge_duration = 2.5f;       // z_charge_duration
+        float charge_interval = 12.f;       // z_charge_interval
+        float charge_impact_radius = 120.f; // z_charge_impact_radius: survivors knocked aside
+        float charge_impact_damage = 10.f;  // z_charge_max_damage
+        float pound_damage = 15.f;          // z_charger_pound_dmg, each slam
+        float pound_interval = 1.5f;        // [Ours] when the pound clip has no hit events
+        // v0.51 Tank. [Bin] ZombieTankHealth: z_tank_health x 0.75 on Easy, x 1 on Normal, x 2 on
+        // Advanced and Expert (the crowd sets the factor from the difficulty).
+        float tank_health_scale = 1.f;
+        float tank_swing_range = 56.f;      // tank_swing_range: a punch reaches this far
+        float tank_attack_range = 50.f;     // tank_attack_range: starts a punch this close (hull to hull)
+        float tank_swing_arc = 180.f;       // tank_swing_arc (degrees, centred on its facing)
+        float tank_swing_interval = 1.5f;   // tank_swing_interval: after a punch that hit
+        float tank_swing_miss = 1.f;        // tank_swing_miss_interval: after one that missed
+        float tank_throw_range = 250.f;     // tank_throw_allow_range: throws only at survivors farther than this
+        float tank_throw_interval = 5.f;    // z_tank_throw_interval
+        float tank_throw_force = 800.f;     // z_tank_throw_force: the rock's speed
+        float tank_throw_lead = 0.5f;       // tank_throw_lead_time_factor
+        float tank_throw_loft_max = 30.f;   // tank_throw_max_loft_angle (degrees)
+        float tank_rock_radius = 100.f;     // z_tank_rock_radius ([Ours] reading: hits a survivor this close)
+        float tank_burn_time[4] = {75.f, 75.f, 80.f, 85.f};  // tank_burn_duration(_hard/_expert): burns to death in
+        // Witch. [Bin] the witch's anger: from 0 to 1 at z_witch_anger_rate a second, scaled by
+        // the threat (below); at 1 she attacks it. With no threat it falls at z_witch_relax_rate.
+        float witch_anger_rate = 0.2f;      // z_witch_anger_rate
+        float witch_relax_rate = 0.05f;     // z_witch_relax_rate
+        float witch_normal_range = 300.f;   // z_witch_threat_normal_range: full rate within, none past the hostile range
+        float witch_hostile_range = 600.f;  // z_witch_threat_hostile_range: a hostile survivor counts this far (+50)
+        float witch_personal_space = 100.f; // z_witch_personal_space: closer than this is hostile
+        float witch_at_me_anger = 2.f;      // z_witch_hostile_at_me_anger: a hostile survivor looking at her (half if not)
+        float witch_attack_range = 60.f;    // z_witch_attack_range
+        float witch_damage = 100.f;         // z_witch_damage, each slash
+        float witch_kill_hit = 30.f;        // z_witch_damage_per_kill_hit: slashes at a downed victim
+        float witch_retreat_min = 750.f;    // z_witch_min_retreat_range
+        float witch_retreat_exit = 1000.f;  // z_witch_retreat_exit_range: gone once this far from the survivors
+        float witch_retreat_min_time = 10.f;     // z_witch_retreat_min_duration
+        // v0.51.3 the wandering Witch ([Bin] WitchWander).
+        float witch_wander_personal_space = 240.f;  // z_witch_wander_personal_space
+        float witch_wander_personal_time = 10.f;    // z_witch_wander_personal_time
+        float witch_wander_speed = 35.f;            // her walk's desired speed
+        float witch_wander_area_range = 960.f;      // where she picks her next area
+        float witch_retreat_hidden_time = 10.f;  // z_witch_retreat_exit_hidden_duration
+        float witch_burn_time = 15.f;       // z_witch_burn_time
+        float witch_easy_factor = 1.f;      // [Bin] the anger rate is halved on Easy (the crowd sets it)
+        // v0.51.1 [Bin] her voice and pose by anger: GrowlLow below 0.3, GrowlMedium below 0.6,
+        // GrowlHigh above, the next one 0.75-1.5 s later (1.5-2 s from 0.6 up), at once when the
+        // level rises; ACT_TERROR_WITCH_ANGRY below 0.54, ANGRY_HIGH from it. Calm: Despair
+        // every 4-6 s. Attacking: Rage every 1-2 s.
+        float witch_growl_low = 0.3f, witch_growl_medium = 0.6f, witch_angry_high = 0.54f;
+        // [Bin] a flashlight on her: hostile within 400 units, aimed within cos 0.98.
+        float witch_flashlight_range = 400.f;
+    } sp;
 };
 
 // What blocks infected: Source MASK_NPCSOLID without the runtime-only MONSTER bit.
@@ -88,7 +213,19 @@ struct Context {
     const float* player_vel = nullptr;  // units/s (null: standing still)
     float player_eye_height = 64.f;
     bool player_down = false;  // incapacitated (or dead): punched low
+    // v0.50: the survivor is held by another special (no other pins them).
+    bool player_pinned = false;
+    // v0.51 the Witch: the target is hostile ([Bin] within z_witch_personal_space, ...) and looking
+    // at her (the player's aim within cos 0.98 of her).
+    const float* player_look = nullptr;  // unit view direction (null: not known)
+    bool player_flashlight = false;      // v0.51.1: the player's flashlight is on
+    float player_fired_ago = 1e9f;       // v0.51.2: seconds since the player last fired a weapon
 };
+
+// v0.50: what a special is doing (Agent::phase).
+enum class Phase : uint8_t { None, Windup, Fly, Pin, Recover, Punch, Throw };
+// What a pinning special does to its survivor (Agent::pin).
+enum class Pin : uint8_t { None, Pounce, Tongue, Choke, Ride, Carry, Pound };
 
 struct Agent : anim::EventSink {
     const anim::Rig* rig = nullptr;
@@ -103,6 +240,7 @@ struct Agent : anim::EventSink {
     State after_land = State::Idle;
     State reacted_from = State::Idle;
     float timer = 0;           // state timer (meaning per state)
+    bool alert_close = false;  // React: alerted within z_acquire_near_range (commits to the attack)
     float perceive_in = 0;     // seconds to the next perception check
     float repath_in = 0;
     float no_path_for = 0;
@@ -137,6 +275,56 @@ struct Agent : anim::EventSink {
     const char* death_tag = "";  // Dead: the AE_HIT_* tag the death clip was chosen by ("" none)
     int model = 0;             // owner's bookkeeping
     uint32_t variant = 0;
+    uint32_t body = 0;  // v0.50.2: sub-model per body part, 4 bits each (CharacterRenderer::draw)
+    int wound[2] = {-1, -1};  // v0.50.2: cutout indices in its model's list (game/cutouts.h)
+    // v0.50 special infected (cls None: a common).
+    special::Class cls = special::Class::None;
+    Phase phase = Phase::None;
+    Pin pin = Pin::None;
+    float phase_t = 0;         // seconds in the phase
+    float cooldown = 0;        // until the ability may be used again
+    float fly[3] = {0, 0, 0};  // velocity in a lunge, leap or charge
+    float aim[3] = {0, 0, 0};  // where the ability goes (the survivor at its start)
+    float tick = 0;            // pin damage timer
+    float pin_damage = 0;      // damage to the held survivor this step (the crowd applies it)
+    float pin_from[3] = {0, 0, 0};  // the Smoker: where the survivor's drag stood a moment ago
+    float progress_t = 0;      // the Smoker: dragging without getting closer
+    float los_lost = 0;        // the Smoker: seconds without sight of the survivor
+    float hurt_in_pin = 0;     // damage taken while holding (the Smoker's tongue breaks)
+    int8_t victim = -2;        // the survivor it locked on to (-1 the player, 0.. a bot; -2 none)
+    uint8_t shots = 0;         // this step: 1 spit launched, 2 vomiting, 4 charge hit someone
+    float ride_dir[2] = {1, 0};// the Jockey: where it steers (the crowd sets it)
+    // v0.51 bosses. The Tank's punch timer and thrown rock (the crowd takes `rock_out`); the
+    // Witch's anger (0..1) and whether her current target is hostile ([Bin] see Tuning).
+    float swing_in = 0;
+    bool rock_out = false;
+    float rock_from[3] = {0, 0, 0}, rock_vel[3] = {0, 0, 0};
+    float anger = 0;
+    bool startled = false;     // the Witch has attacked (never calms down again)
+    bool retreating = false;   // the Witch: her victim is dead; she runs off
+    // v0.51.1 the Witch's voice ([Bin] see Tuning): the line to start this step (the caller
+    // plays it) and its timer.
+    const char* say = nullptr;
+    float say_in = 0;
+    bool frenzy = false;       // RageBeforeKillingFrenzy said (her victim is down)
+    // v0.51.2 [Bin] the Witch's kill (0: none, 1: ACT_TERROR_WITCH_KILL_DISPLAY, 2: the kill loop),
+    // its KillingFrenzy timer and where the victim lay; her retreat's time and time unseen.
+    uint8_t kill_phase = 0;
+    // v0.51.2 [Bin] a special's mood (0 normal, 1 alert, 2 engaged), re-checked every 0.25 s; the
+    // time since it last saw a survivor; the Tank's next voice line.
+    uint8_t mood = 0;
+    // v0.51.3 [Bin] WitchWander: she walks the map ([Data] worldspawn "timeofday" 2-4, or
+    // witch_force_wander); her personal-space timer (< 0: not running), next-area and growl
+    // timers, failed path count, where she stood last tick, and the survivor she will attack.
+    bool wander = false, provoked = false;
+    bool burning = false;  // v0.51.3: on fire (the crowd sets it before each update)
+    // v0.51.3 [Bin] the mission is lost: a Tank plays its victory clip (0 none, 1 VICTORY, 2 VICTORY_B).
+    uint8_t victory = 0;
+    float personal_left = -1, wander_in = 0, growl_in = 2.f, last_pos[3] = {0, 0, 0};
+    int wander_fails = 0;
+    float mood_check = 0, seen_ago = 1e9f, voice_in = 0;
+    float kill_t = 0, kill_at[2] = {0, 0};
+    float retreat_t = 0, unseen_t = 0;
 
     void on_event(const char* name, int32_t id, const char* options) override;
     void model_matrix(float m[12]) const;
@@ -158,15 +346,25 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
 // A shove from `from`: the stagger clip for the push direction relative to the agent's facing
 // (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead.
 void shove(Agent* a, const float from[3], const Tuning& t);
+// v0.50: makes a spawned agent a special infected of class `c` (health and speed), rushing.
+void make_special(Agent* a, special::Class c, const Tuning& t);
+// v0.50: drops the survivor it holds, if any (back to chasing; knocked off: staggered first).
+void release(Agent* a, bool knocked, const Tuning& t);
 // A mob member: spawned already after the survivors, it starts chasing at once ([Obs] the
 // director's mobs rush in).
 void rush(Agent* a, const Tuning& t);
+// True in the unalerted states (idle, wandering, shambling, sitting, lying).
+bool is_calm(State s);
+// A noise (gunshot) at `src`: a calm agent that hears it (Tuning: hear_gunfire_range,
+// force_attack_sound_range) reacts as on noticing the survivor. Returns true when it reacted.
+bool hear_noise(Agent* a, const float src[3], const coll::World& w, const Tuning& t);
 bool alive(const Agent* a);
 // [SDK] hitboxes: the ray a + t*d (t in [0, tmax]) against the body's hitbox set (oriented
 // boxes on their bones), with `skin` the body's skinning matrices (3x4 per bone: world x
 // pose_to_bone, as anim::skin_matrices makes them). Returns the nearest entry t and its hit
 // group (1 = head), or -1.
-float ray_hitboxes(const vchrfmt::VchrView& body, const float* skin, const float a[3], const float d[3], float tmax, int* group);
+float ray_hitboxes(const vchrfmt::VchrView& body, const float* skin, const float a[3], const float d[3], float tmax, int* group,
+                   int* hitbox = nullptr);
 // The AE_HIT_* tag for a hit on `group` from `from` against an agent facing `yaw_deg` at
 // `pos` ([Ours] mapping by the tags' names: front or back by the side the shot came from).
 const char* hit_tag(int group, const float pos[3], float yaw_deg, const float from[3]);

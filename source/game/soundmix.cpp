@@ -2,6 +2,7 @@
 #include "soundmix.h"
 
 #include <ctype.h>
+#include <algorithm>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -71,7 +72,11 @@ bool SoundMixers::load(const char* text, size_t size, const char* mixer) {
     std::string top, sub;
     int depth = 0;
     std::string pending;  // a lone token waiting for its "{"
-    std::vector<std::pair<std::string, float>> vols;
+    struct MixerRow {
+        std::string group;
+        float vol, level;
+    };
+    std::vector<MixerRow> vols;
     for (const Line& l : ls) {
         if (l.open) {
             ++depth;
@@ -102,16 +107,23 @@ bool SoundMixers::load(const char* text, size_t size, const char* mixer) {
             rules_.push_back(r);
         } else if (depth == 2 && strcasecmp(top.c_str(), "SoundMixers") == 0 && strcasecmp(sub.c_str(), mixer) == 0 &&
                    l.tok.size() >= 2) {
-            vols.emplace_back(l.tok[0], static_cast<float>(atof(l.tok[1].c_str())));
+            // [Bin engine.dll] the columns are volume, level, dsp, solo, mute; each read value
+            // below 0 counts as 0, a missing one as 1.
+            auto col = [&](size_t k) { return l.tok.size() > k ? std::max(0.f, static_cast<float>(atof(l.tok[k].c_str()))) : 1.f; };
+            vols.push_back({l.tok[0], col(1), col(2)});
         }
     }
     for (Rule& r : rules_)
         for (const auto& v : vols)
-            if (strcasecmp(v.first.c_str(), r.group.c_str()) == 0) r.vol = v.second;
+            if (strcasecmp(v.group.c_str(), r.group.c_str()) == 0) {
+                r.vol = v.vol;
+                r.level = v.level;
+            }
     return !rules_.empty();
 }
 
-float SoundMixers::volume(const MixSource& s) const {
+float SoundMixers::volume(const MixSource& s, float* level) const {
+    if (level) *level = 1.f;
     for (const Rule& r : rules_) {
         if (r.vol < 0.f) continue;  // a group the active mixer does not set
         if (!contains_nocase(s.wave, r.wave)) continue;
@@ -125,6 +137,7 @@ float SoundMixers::volume(const MixSource& s) const {
         if (!r.channel.empty() && atoi(r.channel.c_str()) != s.channel) continue;
         if (r.lvl_min >= 0.f && s.soundlevel < r.lvl_min) continue;
         if (r.lvl_max >= 0.f && s.soundlevel > r.lvl_max) continue;
+        if (level) *level = r.level;
         return r.vol;
     }
     return 1.f;

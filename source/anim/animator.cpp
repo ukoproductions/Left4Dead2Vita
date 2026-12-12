@@ -2,6 +2,8 @@
 
 #include <math.h>
 #include <string.h>
+#include <strings.h>
+#include <stdio.h>
 
 namespace anim {
 
@@ -93,6 +95,82 @@ SeqRef find_sequence(const Rig& rig, const char* label) {
             }
     }
     return SeqRef();
+}
+
+namespace {
+
+SeqRef from_layer(const Rig& rig, const char* activity) {
+    char want[96];
+    snprintf(want, sizeof want, "%s_LAYER", activity);
+    for (int l = 0; l < rig.lib_count; ++l) {
+        const vchrfmt::VanmView& v = *rig.lib[l];
+        for (uint32_t s = 0; s < v.header->sequences.count; ++s) {
+            if (strcmp(v.str(v.sequences[s].activity), want) != 0) continue;
+            const char* label = v.str(v.sequences[s].label);
+            const size_t n = strlen(label);
+            if (n <= 6 || strcasecmp(label + n - 6, "_layer") != 0) continue;
+            char base[96];
+            snprintf(base, sizeof base, "%.*s", static_cast<int>(n - 6), label);
+            for (int l2 = 0; l2 < rig.lib_count; ++l2) {
+                const vchrfmt::VanmView& v2 = *rig.lib[l2];
+                for (uint32_t s2 = 0; s2 < v2.header->sequences.count; ++s2)
+                    if (strcasecmp(v2.str(v2.sequences[s2].label), base) == 0) {
+                        SeqRef r;
+                        r.lib = static_cast<int8_t>(l2);
+                        r.seq = static_cast<int16_t>(s2);
+                        return r;
+                    }
+            }
+        }
+    }
+    return SeqRef();
+}
+
+SeqRef select_named(const Rig& rig, const char* activity, const char* family, uint32_t* rng) {
+    SeqRef r = select_weighted(rig, activity, rng);
+    if (r.valid()) return r;
+    char suffixed[96];
+    if (family && family[0]) {
+        snprintf(suffixed, sizeof suffixed, "%s%s", activity, family);
+        r = select_weighted(rig, suffixed, rng);
+        if (r.valid()) return r;
+    }
+    r = from_layer(rig, activity);
+    if (r.valid()) return r;
+    if (family && family[0]) r = from_layer(rig, suffixed);
+    return r;
+}
+
+}  // namespace
+
+SeqRef select_viewmodel(const Rig& rig, const char* activity, const char* family, uint32_t* rng) {
+    SeqRef r = select_named(rig, activity, family, rng);
+    if (r.valid()) return r;
+    static const char* const kAlias[][2] = {
+        {"ACT_VM_DEPLOY", "ACT_VM_DRAW"},
+        {"ACT_VM_DRAW", "ACT_VM_DEPLOY"},
+        {"ACT_VM_MELEE", "ACT_VM_SECONDARYATTACK"},
+        {"ACT_VM_RELOAD_EMPTY", "ACT_VM_RELOAD"},
+        {"ACT_VM_DRYFIRE", "ACT_VM_PRIMARYATTACK"},
+    };
+    for (const auto& a : kAlias)
+        if (strcmp(activity, a[0]) == 0) return select_named(rig, a[1], family, rng);
+    return r;
+}
+
+void viewmodel_family(const Rig& rig, char* out, size_t n) {
+    if (n) out[0] = 0;
+    uint32_t rng = 1;
+    if (select_weighted(rig, "ACT_VM_IDLE", &rng).valid()) return;
+    for (int l = 0; l < rig.lib_count; ++l) {
+        const vchrfmt::VanmView& v = *rig.lib[l];
+        for (uint32_t s = 0; s < v.header->sequences.count; ++s) {
+            const char* a = v.str(v.sequences[s].activity);
+            if (strncmp(a, "ACT_VM_IDLE_", 12) != 0 || strstr(a, "_LAYER")) continue;
+            snprintf(out, n, "%s", a + 11);  // "_SNIPER"
+            return;
+        }
+    }
 }
 
 float ground_speed(const Rig& rig, SeqRef s, const float* params) {

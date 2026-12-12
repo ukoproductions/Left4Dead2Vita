@@ -57,7 +57,14 @@ private:
     };
     const kvt::Node* find(const std::string& name) const;
     void start(const Emitter& em, Sounds& s);
-    void collect(const kvt::Node& def, float vol, const Emitter& em, int pos_override, int depth, float fade);
+    // [Bin client.dll] a playsoundscape's "position" offsets its sounds' position numbers;
+    // "positionoverride" sets both overrides, "ambientpositionoverride" the ambient one only, and
+    // an outer override wins. A sound with a position takes the override, one without takes the
+    // ambient override ("random" stays random).
+    struct PosRule {
+        int base = 0, over = -1, ambient = -1;
+    };
+    void collect(const kvt::Node& def, float vol, const Emitter& em, PosRule pr, int depth, float fade);
     float rnd();
 
     std::vector<kvt::Node> defs_;

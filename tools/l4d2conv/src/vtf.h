@@ -51,6 +51,8 @@ bool parse(std::vector<uint8_t> bytes, Texture& out, std::string* error);
 
 // Decodes one mip (frame 0, face 0, slice 0) to RGBA8, rows top to bottom.
 bool decode_mip(const Texture& t, int level, std::vector<uint8_t>& rgba, std::string* error);
+// v0.49: one face of a cube map (0..5: right, left, back, front, up, down; [SDK] CubeMapFaceIndex_t).
+bool decode_face(const Texture& t, int level, int face, std::vector<uint8_t>& rgba, std::string* error);
 
 // Block decoders (exposed for tests). Each writes a 4x4 RGBA block (64 bytes, row-major).
 void decode_dxt1_block(const uint8_t* block, uint8_t out[64], bool one_bit_alpha);

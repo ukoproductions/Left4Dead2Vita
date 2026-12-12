@@ -114,6 +114,7 @@ Surface Surfaces::get(const std::string& name) const {
     if (const std::string* v = key("elasticity")) s.elasticity = static_cast<float>(std::atof(v->c_str()));
     if (const std::string* v = key("friction")) s.friction = static_cast<float>(std::atof(v->c_str()));
     if (const std::string* v = key("break")) s.break_sound = *v;
+    if (const std::string* v = key("gamematerial"); v && !v->empty()) s.game_material = (*v)[0];
     return s;
 }
 

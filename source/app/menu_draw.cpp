@@ -118,7 +118,7 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
             case kRowMission: if (cp) { v = s.get(cp->title.c_str()); avail = cp->available(); } break;
             case kRowChapter: if (ch) { v = s.get(ch->name.c_str()); avail = ch->available; } break;
             case kRowDifficulty: v = s.get(kDifficulties[m.difficulty()]); break;
-            case kRowCharacter: v = s.get(kCharacters[m.character()]); break;
+            case kRowCharacter: v = s.get(m.character_token(m.character())); break;
             default: break;
         }
         render::hud_text(a.large, L.c(-250 + 160), text_y(a.large, L.y(r.y), L.y(20)), avail ? (f ? kWhite : kOffWhite) : kGray, v, true);
@@ -167,7 +167,7 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
                 case kRowMission: t = s.get(m.campaigns[static_cast<size_t>(i)].title.c_str()); avail = m.campaigns[static_cast<size_t>(i)].available(); break;
                 case kRowChapter: if (cp) { t = s.get(cp->chapters[static_cast<size_t>(i)].name.c_str()); avail = cp->chapters[static_cast<size_t>(i)].available; } break;
                 case kRowDifficulty: t = s.get(kDifficulties[i]); break;
-                case kRowCharacter: t = s.get(kCharacters[i]); break;
+                case kRowCharacter: t = s.get(m.character_token(i)); break;
                 default: break;
             }
             const float iy = L.y(top + i * ih);
@@ -176,8 +176,8 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
             render::hud_text(a.large, L.c(fx + 8), text_y(a.large, iy, L.y(ih)), !avail ? kGray : hi ? kWhite : kOffWhite, t, true);
         }
         // [Data] dropdowncharacters.res HeroPortrait: the highlighted survivor's picture.
-        if (m.flyout() == kRowCharacter && kCharacterPortraits[m.flyout_item()][0])
-            image(a.image(kCharacterPortraits[m.flyout_item()]), L.c(fx + fw + 8), L.y(top - 4), L.x(64), L.y(64));
+        if (m.flyout() == kRowCharacter && m.character_portrait(m.flyout_item())[0])
+            image(a.image(m.character_portrait(m.flyout_item())), L.c(fx + fw + 8), L.y(top - 4), L.x(64), L.y(64));
         if (m.flyout() == kRowDifficulty) {
             snprintf(line, sizeof line, "%s  (%s)", s.get(kDifficultyTips[m.flyout_item()]), kComingSoon);
             render::hud_rect(L.c(-252), L.y(243), L.x(560), L.y(18), 0x000000A0u);
@@ -220,7 +220,7 @@ bool Art::load(const char* data_dir) {
 unsigned Art::image(const std::string& name) {
     auto it = tex_.find(name);
     if (it != tex_.end()) return it->second;
-    const unsigned t = render::load_vtex_file(dir_.c_str(), name.c_str(), render::TexFilter::Bilinear);
+    const unsigned t = render::acquire_vtex(dir_.c_str(), name.c_str(), render::TexFilter::Bilinear);
     tex_[name] = t;  // misses are remembered too (logged once)
     return t;
 }

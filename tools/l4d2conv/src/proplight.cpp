@@ -229,6 +229,19 @@ bool Lighting::vertex_light(const std::string& classname, const std::string& mod
     return true;
 }
 
+bool Lighting::light_cube(const vmf::Vec3& p, float cube[6][3]) {
+    float probe[6][3];
+    if (!bsp::ambient_cube(bm_, p, probe)) return false;
+    static const vmf::Vec3 axes[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    const std::vector<vmf::Vec3> pos(6, p), nrm(axes, axes + 6);
+    std::vector<std::array<float, 3>> out;
+    engine_light(p, pos, nrm, out);
+    const float k = static_cast<float>(match_scale(p));
+    for (int f = 0; f < 6; ++f)
+        for (int c = 0; c < 3; ++c) cube[f][c] = out[static_cast<size_t>(f)][static_cast<size_t>(c)] * k;
+    return true;
+}
+
 void Lighting::engine_light(const vmf::Vec3& centre, const std::vector<vmf::Vec3>& pos, const std::vector<vmf::Vec3>& nrm,
                             std::vector<std::array<float, 3>>& out) {
     out.assign(pos.size(), {0, 0, 0});

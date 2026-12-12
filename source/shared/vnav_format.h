@@ -23,7 +23,11 @@ struct VnavHeader {
     float    bounds_max[3];
     Section  areas;            // VnavArea
     Section  connections;      // VnavConnection, grouped per area
-    uint32_t reserved[4];
+    // v0.43 (zero in older files): per area its place (uint16, parallel to areas; 0 = none, k =
+    // name k), and the names as '\0'-terminated strings, count = bytes: name 0 is the .nav's
+    // region name (L4D2 header string, e.g. "c1streets"), names 1.. its place table.
+    Section  area_places;
+    Section  place_names;
 };
 
 // Directions as in the .nav file (Source NavDirType).

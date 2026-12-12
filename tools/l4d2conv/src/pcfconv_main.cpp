@@ -5,11 +5,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "bsp.h"
 #include "gamefs.h"
+#include "kv.h"
+#include "vmt.h"
 #include "pcf_convert.h"
 #include "vmap_writer.h"
 #include "vtf.h"
@@ -52,11 +56,48 @@ int main(int argc, char** argv) {
     // a bullet hits (blood_impact_infected_01_shotgun for buckshot) and blood_impact_headshot_01
     // on some killing headshots.
     for (const char* n : {"weapon_muzzle_flash_pistol_FP", "blood_impact_infected_01", "blood_impact_headshot_01"}) names.push_back(n);
+    // v0.44: every gun's first-person muzzle flash ([Data] the weapon scripts'
+    // MuzzleFlashEffect_1stPerson) and the throwables' and fire's effects ([Bin] server.dll and
+    // client.dll name them): the molotov's flight, burst and ground fire, the pipe bomb's fuse,
+    // light and blast, the bile jar's splash and biled infected, burning infected, and carried
+    // props blowing up.
+    for (const char* n : {"molotov_explosion", "molotov_groundfire", "fire_small_01", "weapon_molotov_thrown", "weapon_pipebomb",
+                          "weapon_pipebomb_blinking_light", "weapon_pipebomb_fuse", "vomit_jar", "boomer_vomit_infected",
+                          "burning_character", "gas_explosion_pump", "explosion_huge"})
+        names.push_back(n);
+    // v0.50: the special infected's effects ([Data] particles/boomer_fx, spitter_fx, smoker_fx,
+    // hunter_fx, charger_fx): the vomit spray and burst, the spit in flight, its splash and the
+    // acid pool, the Smoker's death cloud.
+    for (const char* n : {"boomer_vomit", "boomer_explode", "spitter_projectile", "spitter_projectile_explode", "spitter_areaofdenial",
+                          "smoker_smokecloud", "hunter_leap_dust", "charger_wall_impact"})
+        names.push_back(n);
+    // v0.51 [Data] particles/tank_fx: the rock's burst ([Bin] CTankRock names it).
+    for (const char* n : {"tank_rock_throw_impact"}) names.push_back(n);
     gamefs::GameFS fs;
     std::string err;
     if (!fs.mount_gameinfo(game_dir, mod, &err)) {
         std::fprintf(stderr, "game filesystem: %s\n", err.c_str());
         return 2;
+    }
+    {
+        // v0.50: every mount's files (list() replaces its output: only the last mount's were
+        // seen, which left every gun but the pistol without its muzzle flash).
+        std::vector<std::string> paths, one;
+        for (size_t mi = 0; mi < fs.mounts().size(); ++mi) {
+            fs.list(mi, &one);
+            paths.insert(paths.end(), one.begin(), one.end());
+        }
+        for (std::string p : paths) {
+            for (char& c : p) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (p.rfind("scripts/weapon_", 0) != 0 || p.find('/', 8) != std::string::npos || p.size() < 5) continue;
+            std::vector<uint8_t> b;
+            if (!fs.read(p, b)) continue;
+            const std::string t(b.begin(), b.end());
+            const size_t k = t.find("\"MuzzleFlashEffect_1stPerson\"");
+            if (k == std::string::npos) continue;
+            const size_t q0 = t.find('"', k + 30), q1 = q0 == std::string::npos ? q0 : t.find('"', q0 + 1);
+            if (q1 != std::string::npos && q1 > q0 + 1) names.push_back(t.substr(q0 + 1, q1 - q0 - 1));
+        }
     }
     // The maps' info_particle_system effects (the entity lump with the map's lump files, as
     // mapconv reads it).
@@ -114,6 +155,89 @@ int main(int argc, char** argv) {
             continue;
         }
         std::printf("texture   %s %dx%d (%s)\n", t.c_str(), tx.width, tx.height, vtf::format_name(tx.format));
+    }
+    // v0.50.1: the impact and blood decals ([Data] scripts/decals_subrect.txt): each group's
+    // decals (a rectangle of a sheet texture, its scale and the scale's variation, its weight),
+    // the game-material letter to group table, and the sheets' textures, as particles/decals.txt:
+    //   sheet <index> <texture> <width> <height> <mode: alpha | mod2x>
+    //   decal <group> <sheet> <x> <y> <w> <h> <decalscale> <variation> <weight>
+    //   map <letter> <group>
+    {
+        std::vector<uint8_t> db;
+        if (!fs.read("scripts/decals_subrect.txt", db)) {
+            std::printf("decals    no scripts/decals_subrect.txt\n");
+        } else {
+            kv::Document d = kv::parse(std::string(db.begin(), db.end()));
+            vmt::Loader vl;
+            vl.fs = &fs;
+            std::ostringstream o;
+            std::map<std::string, int> sheet_of;  // texture -> index
+            int sheets = 0, decals = 0;
+            auto sheet = [&](const std::string& material, int* w, int* h) -> int {
+                const vmt::Material sm = vl.load(material);
+                const std::string tex = sm.basetexture();
+                if (!sm.found || tex.empty()) return -1;
+                auto it = sheet_of.find(tex);
+                std::vector<uint8_t> vb, ob;
+                vtf::Texture tx;
+                if (!fs.read("materials/" + tex + ".vtf", vb) || !vtf::parse(vb, tx, &err)) return -1;
+                *w = tx.width;
+                *h = tx.height;
+                if (it != sheet_of.end()) return it->second;
+                if (!vmapw::build_vtex(tx, tex_max, ob, &err) || !write_file(out / "textures" / (tex + ".vtex"), ob)) {
+                    ++failed;
+                    return -1;
+                }
+                const int idx = sheets++;
+                sheet_of[tex] = idx;
+                const bool mod2x = sm.shader == "decalmodulate";
+                o << "sheet " << idx << " " << tex << " " << tx.width << " " << tx.height << " " << (mod2x ? "mod2x" : "alpha") << "\n";
+                std::printf("decal tex %s %dx%d (%s)\n", tex.c_str(), tx.width, tx.height, mod2x ? "modulate x2" : "alpha");
+                return idx;
+            };
+            for (const kv::Node& g : d.root.children) {
+                if (!g.is_block) continue;
+                if (kv::iequals(g.key, "Models")) continue;  // decals on models: not used
+                if (kv::iequals(g.key, "TranslationData")) {
+                    for (const kv::Node& t : g.children)
+                        if (!t.is_block && !t.key.empty() && !t.value.empty()) o << "map " << t.key[0] << " " << t.value << "\n";
+                    continue;
+                }
+                for (const kv::Node& e : g.children) {
+                    if (e.is_block) continue;
+                    const std::string mname = vmt::normalize_material(e.key);
+                    const vmt::Material m = vl.load(mname);
+                    if (!m.found) {
+                        std::printf("warning   decal %s: no material\n", mname.c_str());
+                        continue;
+                    }
+                    auto par = [&](const char* k, const char* def) {
+                        auto it = m.params.find(k);
+                        return it == m.params.end() ? std::string(def) : it->second;
+                    };
+                    int w = 0, h = 0, x = 0, y = 0, rw = 0, rh = 0, sh = -1;
+                    if (m.shader == "subrect") {
+                        sh = sheet(vmt::normalize_material(par("$material", "")), &w, &h);
+                        std::sscanf(par("$pos", "0 0").c_str(), "%d %d", &x, &y);
+                        std::sscanf(par("$size", "0 0").c_str(), "%d %d", &rw, &rh);
+                    } else {
+                        sh = sheet(mname, &w, &h);
+                        rw = w;
+                        rh = h;
+                    }
+                    if (sh < 0 || rw <= 0 || rh <= 0) {
+                        std::printf("warning   decal %s: no sheet texture\n", mname.c_str());
+                        continue;
+                    }
+                    o << "decal " << g.key << " " << sh << " " << x << " " << y << " " << rw << " " << rh << " " << par("$decalscale", "1") << " "
+                      << par("$decalscalevariation", "0") << " " << e.value << "\n";
+                    ++decals;
+                }
+            }
+            const std::string txt = o.str();
+            if (!write_file(out / "particles/decals.txt", std::vector<uint8_t>(txt.begin(), txt.end()))) ++failed;
+            std::printf("decals    %d decals on %d sheets -> particles/decals.txt\n", decals, sheets);
+        }
     }
     return failed ? 4 : 0;
 }

@@ -6,6 +6,9 @@
 // (cl_viewmodelfovsurvivor, [Bin] client default 51) over the world.
 #pragma once
 
+#include <stdio.h>
+#include <string.h>
+
 #include "../anim/animator.h"
 #include "../anim/pose.h"
 #include "../render/character_renderer.h"
@@ -20,9 +23,26 @@ public:
     bool active() const { return ok_; }
     // Starts the sequence labelled `label` if given and present, else the one tagged
     // `activity`; false if neither exists.
-    bool play(const char* activity, const char* label = nullptr);
+    // `rate`: the playback rate (v0.47: a shotgun's shell loop is played one cycle per shell).
+    bool play(const char* activity, const char* label = nullptr, float rate = 1.f);
+    // v0.44: what a finished one-shot falls back to ([Data] the pills' own ACT_VM_IDLE_PAINPILLS).
+    void set_idle(const char* activity) {
+        if (strcmp(idle_, activity) != 0) idle_base_ = false;  // the next action starts the new idle under it
+        snprintf(idle_, sizeof idle_, "%s", activity);
+    }
+    // v0.44: the sounds the playing sequence's events asked for since the last call ([SDK]
+    // AE_CL_PLAYSOUND, event 5004 in old models: its options are a sound script name; the
+    // viewmodels' reload, pump and deploy sounds). Valid until the next update().
+    int take_sounds(const char* const** names) {
+        *names = sink_.ptr;
+        const int n = sink_.n;
+        sink_.n = 0;
+        return n;
+    }
     // Advances the animation; a finished one-shot falls back to ACT_VM_IDLE.
     void update(float dt);
+    // v0.50: an action is playing (not just the idle).
+    bool busy() const;
     // Duration in seconds of the sequence tagged `activity` (0 if none).
     float duration(const char* activity) const;
     // Draws at the eye (`eye`, basis fwd/right/up) with `proj` (the viewmodel projection) and
@@ -33,6 +53,10 @@ public:
     // The weapon's attachment `name` in world space as of the last draw(): position and axes
     // (forward, left, up = the attachment matrix's columns). False if absent or not drawn yet.
     bool attachment(const char* name, float pos[3], float axis[3][3]) const;
+    // v0.51.2: the same, placed relative to the eye as of the last draw and carried to this eye
+    // and basis (the weapon rides at the eye: [SDK] the viewmodel's origin is the eye).
+    bool attachment_at(const char* name, const float eye[3], const float fwd[3], const float right[3], const float up[3],
+                       float pos[3], float axis[3][3]) const;
 
 private:
     render::CharacterRenderer renderer_;
@@ -44,10 +68,28 @@ private:
     int16_t arms_map_[render::kMaxSkinBones] = {};  // arms bone -> gun bone (-1: own bind pose)
     float gun_skin_[render::kMaxSkinBones * 12] = {};
     float arms_skin_[render::kMaxSkinBones * 12] = {};
-    float gun_world_[render::kMaxSkinBones * 12] = {};  // the weapon's bones in world space (last draw)
+    float gun_world_[render::kMaxSkinBones * 12] = {};
+    float model_[12] = {};  // v0.51.2: the last draw's eye frame  // the weapon's bones in world space (last draw)
     anim::Pose pose_;
     anim::PoseScratch scratch_;
     bool ok_ = false, arms_ok_ = false, posed_ = false;
+    bool idle_base_ = false;  // v0.50: the main sequence is the idle (the layers go over it)
+    bool is_idle(const char* activity) const;
+    char idle_[48] = "ACT_VM_IDLE";
+    char family_[24] = "";  // v0.48: [Data] the activities' family suffix ("_SNIPER"), "" if none
+    anim::SeqRef layered(const char* activity, uint32_t* rng) const;
+    struct SoundSink : anim::EventSink {
+        char names[8][64];
+        const char* ptr[8];
+        int n = 0;
+        void on_event(const char* name, int32_t id, const char* options) override {
+            const bool sound = id == 5004 || (name && (strcmp(name, "AE_CL_PLAYSOUND") == 0 || strcmp(name, "AE_SV_PLAYSOUND") == 0));
+            if (!sound || !options || !options[0] || n >= 8) return;
+            snprintf(names[n], sizeof names[n], "%s", options);
+            ptr[n] = names[n];
+            ++n;
+        }
+    } sink_;
 };
 
 }  // namespace demo

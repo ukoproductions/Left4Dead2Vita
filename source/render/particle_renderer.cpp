@@ -128,13 +128,9 @@ void ParticleRenderer::load(const char* data_dir, const vpcf::View& v) {
             tex_[i] = tex_[same];
             continue;
         }
-        tex_[i] = load_vtex_file(data_dir, name, TexFilter::Bilinear);
-        if (tex_[i]) {
-            // Sheet frames reach the texture's edges: no wrapping into the opposite side.
-            glBindTexture(GL_TEXTURE_2D, tex_[i]);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        }
+        // Sheet frames reach the texture's edges: no wrapping into the opposite side (a
+        // clamped texture is its own entry in the shared registry).
+        tex_[i] = acquire_vtex(data_dir, name, TexFilter::Bilinear, nullptr, nullptr, nullptr, nullptr, nullptr, true);
         LOGI("particles: material %s -> %s %s", v.str(v.materials[i].name), name, tex_[i] ? "loaded" : "MISSING");
     }
     glBindTexture(GL_TEXTURE_2D, 0);

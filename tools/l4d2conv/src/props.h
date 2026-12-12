@@ -30,7 +30,7 @@ struct Options {
     // Entity classes to place.
     std::set<std::string> classes = {"prop_static", "prop_dynamic", "prop_dynamic_override", "prop_physics",
                                      "prop_physics_override", "prop_physics_multiplayer", "prop_door_rotating",
-                                     "prop_door_rotating_checkpoint"};
+                                     "prop_door_rotating_checkpoint", "trigger_finale"};
     // Collect collision hulls from each placed prop's .phy (see add_props).
     bool collision = true;
     // Physics props are placed where the mapper left them, often hovering a little; in the game
@@ -64,6 +64,7 @@ struct InstModel {
     std::string key;  // "<model>#<skin>"
     std::vector<vmf::Vec3> pos;
     std::vector<std::array<float, 2>> uv;
+    std::vector<vmf::Vec3> normal;  // v0.51.2 (vmap v12): the model's vertex normals
     struct Part {
         uint32_t material = 0;  // index into the mesh's materials
         std::vector<uint32_t> idx;  // triangles, model vertex indices

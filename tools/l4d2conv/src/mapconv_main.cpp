@@ -17,13 +17,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "assets.h"
+#include "envmap.h"
 #include "bsp.h"
 #include "bspmesh.h"
 #include "gamefs.h"
@@ -32,6 +35,9 @@
 #include "proplight.h"
 #include <memory>
 #include "vmap_reader.h"
+#include "vlgt_format.h"
+#include "vsurf_format.h"
+#include "breakmodels.h"
 #include "fog.h"
 #include "nav.h"
 #include "spawnpick.h"
@@ -57,6 +63,8 @@ void usage() {
     std::fprintf(stderr,
                  "usage: mapconv <map name | path/to/map.bsp> [options]\n"
                  "  --bbox x0,y0,z0,x1,y1,z1  only this region (debugging; default: whole map)\n"
+                 "  --light-only              only the model lighting file (maps/NAME.vlgt) for a map converted before\n"
+                 "  --surf-only               only the surface materials file (maps/NAME.vsurf, impact decals)\n"
                  "  --name NAME               output name (default: the map name)\n"
                  "  -o OUTDIR                 output root (default " L4D2CONV_DEFAULT_OUT_DIR ")\n"
                  "  --game-dir DIR            game root (default $L4D2_GAME_DIR or the build default)\n"
@@ -115,6 +123,8 @@ int main(int argc, char** argv) {
     bool with_props = true;
     bool baked_props = false;
     bool lightmaps = true;
+    bool light_only = false;  // v0.50: only maps/<name>.vlgt
+    bool surf_only = false;   // v0.50.1: only maps/<name>.vsurf
     bool use_nav = true;
     bool addons = false;
     bool lump_files = true;
@@ -147,6 +157,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-fog") fog = false;
         else if (a == "--no-lightmaps") lightmaps = false;
         else if (a == "--no-props") with_props = false;
+        else if (a == "--light-only") light_only = true;
+        else if (a == "--surf-only") surf_only = true;
         else if (a == "--baked-props") baked_props = true;
         else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--no-collision") vopt.collision = false;
@@ -289,6 +301,71 @@ int main(int argc, char** argv) {
         lm_exposure = ls.exposure;
         if (lightmaps && textures && gfs_ok) prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
     }
+    // v0.50: model lighting (maps/<name>.vlgt): every leaf ambient sample with the world lights
+    // folded in, at the map's exposure, for characters and animated props.
+    // v0.50 --light-only writes just this file.
+    auto write_vlgt = [&]() -> int {
+        std::string err;
+        const fs::path vlgt_path = fs::path(out_dir) / "maps" / (name + ".vlgt");
+        const auto tl0 = std::chrono::steady_clock::now();
+        std::vector<vlgtfmt::Leaf> leaves;
+        std::vector<vlgtfmt::Sample> samples;
+        size_t outside = 0;
+        if (prop_lighting && bsp::cluster_count(bmap) > 0 && bmap.leaf_cluster.size() == bmap.leaf_ambient.size()) {
+            leaves.resize(bmap.leaf_ambient.size());
+            for (size_t li = 0; li < bmap.leaf_ambient.size(); ++li) {
+                vlgtfmt::Leaf& L = leaves[li];
+                L.first = static_cast<uint32_t>(samples.size());
+                const auto& ia = bmap.leaf_ambient[li];
+                for (uint32_t k = 0; k < ia[0] && ia[1] + k < bmap.ambient_samples.size(); ++k) {
+                    const vmf::Vec3 p = bmap.ambient_samples[ia[1] + k].pos;
+                    if (bopt.bbox && (p.x < bopt.bbox->lo.x - 256 || p.y < bopt.bbox->lo.y - 256 || p.z < bopt.bbox->lo.z - 256 ||
+                                      p.x > bopt.bbox->hi.x + 256 || p.y > bopt.bbox->hi.y + 256 || p.z > bopt.bbox->hi.z + 256)) {
+                        ++outside;
+                        continue;
+                    }
+                    // The cube at the sample's own position (its leaf: the sample alone weighs
+                    // most there) with the lights it sees.
+                    float cube[6][3];
+                    if (!prop_lighting->light_cube(p, cube)) continue;
+                    vlgtfmt::Sample sm{};
+                    sm.pos[0] = static_cast<int16_t>(std::lround(std::clamp(p.x, -32768.0, 32767.0)));
+                    sm.pos[1] = static_cast<int16_t>(std::lround(std::clamp(p.y, -32768.0, 32767.0)));
+                    sm.pos[2] = static_cast<int16_t>(std::lround(std::clamp(p.z, -32768.0, 32767.0)));
+                    for (int f = 0; f < 6; ++f)
+                        for (int c = 0; c < 3; ++c) sm.cube[f][c] = bspmesh::tonemap(cube[f][c] * lm_exposure);
+                    samples.push_back(sm);
+                }
+                L.count = static_cast<uint32_t>(samples.size()) - L.first;
+            }
+        }
+        if (samples.empty()) {
+            fs::remove(vlgt_path, fec);
+            std::printf("model lighting  none\n");
+        } else {
+            std::vector<uint8_t> b(sizeof(vlgtfmt::Header) + leaves.size() * sizeof(vlgtfmt::Leaf) + samples.size() * sizeof(vlgtfmt::Sample));
+            vlgtfmt::Header hd{};
+            std::memcpy(hd.magic, vlgtfmt::kMagic, 4);
+            hd.version = vlgtfmt::kVersion;
+            hd.leaf_count = static_cast<uint32_t>(leaves.size());
+            hd.sample_count = static_cast<uint32_t>(samples.size());
+            std::memcpy(b.data(), &hd, sizeof hd);
+            std::memcpy(b.data() + sizeof hd, leaves.data(), leaves.size() * sizeof(vlgtfmt::Leaf));
+            std::memcpy(b.data() + sizeof hd + leaves.size() * sizeof(vlgtfmt::Leaf), samples.data(), samples.size() * sizeof(vlgtfmt::Sample));
+            vlgtfmt::View lv;
+            const char* lerr = nullptr;
+            if (!vlgtfmt::parse(b.data(), b.size(), &lv, &lerr)) {
+                std::fprintf(stderr, "internal error: written .vlgt fails validation: %s\n", lerr);
+                return 3;
+            }
+            if (!write_file(vlgt_path, b, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+            std::printf("model lighting  %zu light samples in %zu leaves (%zu outside the region), %zu bytes, %.1f s\n", samples.size(),
+                        leaves.size(), outside, b.size(),
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count());
+        }
+        return 0;
+    };
+    if (light_only) return write_vlgt();
     std::vector<props::CollisionHull> prop_hulls;
     props::Instances prop_instances;
     if (with_props && textures && gfs_ok) {
@@ -507,10 +584,51 @@ int main(int argc, char** argv) {
     }
     vopt.include_entities = bopt.include_entities;
     vopt.clip_overlapping = bopt.clip_overlapping;
+    // v0.50.1: each brush side's game material, for the impact decals (maps/<name>.vsurf).
+    std::vector<uint8_t> texinfo_gm;
+    if (gfs_ok) {
+        breakmodels::Surfaces surfs;
+        if (surfs.load(gfs)) {
+            vmt::Loader vl;
+            vl.fs = &gfs;
+            std::map<std::string, uint8_t> cache;
+            texinfo_gm.resize(bmap.texinfo_material.size(), 0);
+            for (size_t i = 0; i < bmap.texinfo_material.size(); ++i) {
+                const std::string& mn = bmap.texinfo_material[i];
+                auto it = cache.find(mn);
+                if (it == cache.end()) {
+                    const vmt::Material mt = vl.load(mn);
+                    uint8_t g = 0;
+                    if (mt.found) {
+                        auto sp = mt.params.find("$surfaceprop");
+                        g = static_cast<uint8_t>(surfs.get(sp == mt.params.end() ? std::string("default") : sp->second).game_material);
+                    }
+                    it = cache.emplace(mn, g).first;
+                }
+                texinfo_gm[i] = it->second;
+            }
+            vin.texinfo_gamematerial = &texinfo_gm;
+        }
+    }
     std::vector<uint8_t> bytes;
     vmapw::Stats vst;
     std::string err;
     if (!vmapw::build_vmap(vin, vopt, bytes, &vst, &err)) { std::fprintf(stderr, "build: %s\n", err.c_str()); return 3; }
+    {
+        const fs::path vs_path = fs::path(out_dir) / "maps" / (name + ".vsurf");
+        std::vector<uint8_t> vb(sizeof(vsurffmt::Header) + vst.plane_materials.size());
+        vsurffmt::Header hd{};
+        std::memcpy(hd.magic, vsurffmt::kMagic, 4);
+        hd.version = vsurffmt::kVersion;
+        hd.plane_count = static_cast<uint32_t>(vst.plane_materials.size());
+        std::memcpy(vb.data(), &hd, sizeof hd);
+        if (!vst.plane_materials.empty()) std::memcpy(vb.data() + sizeof hd, vst.plane_materials.data(), vst.plane_materials.size());
+        size_t known = 0;
+        for (uint8_t g : vst.plane_materials) known += g != 0;
+        if (!write_file(vs_path, vb, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+        std::printf("surfaces        %zu of %zu collision planes with a game material, %zu bytes\n", known, vst.plane_materials.size(), vb.size());
+        if (surf_only) return 0;
+    }
 
     // Self-check with the same reader the Vita uses.
     vmapfmt::VmapView view;
@@ -521,6 +639,35 @@ int main(int argc, char** argv) {
     }
     const fs::path vmap_path = fs::path(out_dir) / "maps" / (name + ".vmap");
     if (!write_file(vmap_path, bytes, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+
+    // v0.49: environment reflections (cubemaps from the pakfile), maps/<name>.venv.
+    if (textures) {
+        std::vector<const vmt::Material*> vm(lib.materials.size(), nullptr);
+        for (size_t i = 0; i < lib.materials.size(); ++i) vm[i] = &lib.materials[i].vmt;
+        std::vector<uint8_t> venv;
+        envmap::Stats es;
+        const fs::path venv_path = fs::path(out_dir) / "maps" / (name + ".venv");
+        std::vector<envmap::MaskTexture> masks;
+        envmap::build(gfs, vm, base, venv, &masks, &es, &err);
+        for (const envmap::MaskTexture& mt : masks) {
+            std::vector<uint8_t> vt;
+            if (!vmapw::build_vtex(mt.vtf, tex_max, vt, &err) ||
+                !write_file(fs::path(out_dir) / "textures" / (mt.name + ".vtex"), vt, &err)) {
+                std::fprintf(stderr, "envmap mask %s: %s\n", mt.name.c_str(), err.c_str());
+                return 3;
+            }
+        }
+        if (venv.empty()) {
+            fs::remove(venv_path, fec);
+            std::printf("reflections     none\n");
+        } else {
+            if (!write_file(venv_path, venv, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+            std::printf("reflections     %zu materials, %zu cubemaps (%zu failed), %zu mask textures, %zu with a mask not carried, %zu bytes\n",
+                        es.materials, es.cubes, es.cubes_failed, es.mask_textures, es.masks_unsupported, es.bytes);
+        }
+    }
+
+    if (const int rc = write_vlgt()) return rc;
 
     // Task 14e: the map's navigation mesh, cropped to the region, as <name>.vnav.
     if (use_nav && gfs_ok) {
@@ -554,10 +701,13 @@ int main(int argc, char** argv) {
     for (const auto& t : lib.textures) {
         if (!t.ok) continue;
         std::vector<uint8_t> vt;
-        if (!t.baked.empty()) {  // an Infected-shader texture coloured offline (assets.cpp)
+        if (!t.baked.empty() && t.bake_as == assets::TextureImage::Bake::Rgba8) {  // v0.49: an infected palette
+            if (!vmapw::build_vtex_rgba(t.baked_w, t.baked_h, t.baked, vt)) { std::fprintf(stderr, "vtex %s: bad palette\n", t.name.c_str()); return 3; }
+        } else if (!t.baked.empty()) {  // an Infected-shader texture prepared offline (assets.cpp)
             std::vector<infmat::Image> chain = infmat::mip_chain({t.baked_w, t.baked_h, t.baked});
             while (chain.size() > 1 && (chain[0].w > tex_max || chain[0].h > tex_max)) chain.erase(chain.begin());
-            if (!chrw::build_vtex_dxt1(chain, vt, &err)) { std::fprintf(stderr, "vtex %s: %s\n", t.name.c_str(), err.c_str()); return 3; }
+            const bool ok = t.bake_as == assets::TextureImage::Bake::Dxt5 ? chrw::build_vtex_dxt5(chain, vt, &err) : chrw::build_vtex_dxt1(chain, vt, &err);
+            if (!ok) { std::fprintf(stderr, "vtex %s: %s\n", t.name.c_str(), err.c_str()); return 3; }
         } else if (!vmapw::build_vtex(t.vtf, tex_max, vt, &err)) { std::fprintf(stderr, "vtex %s: %s\n", t.name.c_str(), err.c_str()); return 3; }
         vmapfmt::VtexView tv;
         if (!vmapfmt::parse_vtex(vt.data(), vt.size(), &tv, &perr)) {

@@ -29,7 +29,17 @@ constexpr const char* kGameSounds[] = {
     "Zombie.BecomeEnraged", "Zombie.Rage", "Zombie.RageAtVictim", "Zombie.Shoved", "Zombie.Shot", "Zombie.Die",
     "Zombie.IgniteScream", "Zombie.HeadlessCough", "Zombie.AttackMiss", "Zombie.BulletImpact", "Zombie.ClawScrape",
     "Zombie.Punch", "Pistol.ClipOut", "Pistol.ClipIn", "Pistol.ClipLocked", "Pistol.Slideback", "Pistol.SlideForward",
-    "Survivor.Unholster_Pistol", "Player.JumpLand"};
+    "Survivor.Unholster_Pistol", "Player.JumpLand",
+    // v0.44 ([Data] the sound scripts): pickups, pills, melee, carried props blowing up, bile.
+    // sndconv also converts every sound in scripts/game_sounds_weapons.txt.
+    "Player.PickupWeapon", "BaseCombatCharacter.AmmoPickup", "PainPills.Use", "Melee.Hit", "Melee.HitWorld", "Melee.Miss",
+    "PropaneTank.Burst", "OxygenTank.Whine", "FireworksCrate.Start", "Defibrillator.Use", "Defibrillator.UseStart", "Weapon.HitInfected",
+    // v0.51.6 ([Data] game_sounds_player.txt) pouring and delivering carried props; ([Bin]
+    // gameui.dll) the menu's interface sounds; ([Bin] engine.dll) the main menu music, the
+    // console .wav of each of the five tracks ("*" streams, "#" is music).
+    "Player.UsingGasCan", "Player.UsingGasCanStop", "Player.UsingColaBottles", "UI/menu_focus.wav", "UI/menu_accept.wav",
+    "UI/menu_back.wav", "UI/menu_invalid.wav", "*#music/l4d2/l4d2_c1.wav", "*#music/l4d2/l4d2_c2.wav", "*#music/l4d2/l4d2_c3.wav",
+    "*#music/l4d2/l4d2_c4.wav", "*#music/l4d2/l4d2_c5.wav"};
 constexpr uint32_t kVersion = 1;
 
 struct Header {

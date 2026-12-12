@@ -29,12 +29,21 @@ struct TextureImage {
     // with the material's own palette rows, full size, RGBA. When set, it replaces `vtf`.
     std::vector<uint8_t> baked;
     int baked_w = 0, baked_h = 0;
+    // v0.49: how `baked` is written: DXT1 with mips (a colour bake), DXT5 with mips (an
+    // infected tint base, see source/shared/infected_tint.h), or RGBA8, one level (a palette).
+    enum class Bake : int { Dxt1, Dxt5, Rgba8 };
+    Bake bake_as = Bake::Dxt1;
 };
 
 struct MaterialEntry {
     vmt::Material vmt;
     int texture = -1;   // index into Library::textures, -1 if none
     int texture2 = -1;  // WorldVertexTransition $basetexture2, -1 if none
+    // v0.49: an Infected-shader material: `texture` is its tint base and `palette` the
+    // gradient palette (both in Library::textures); its rows: skin (0-based) and cloth
+    // (0-based within the clothing half).
+    int palette = -1;
+    int tint_skin = 0, tint_cloth = 0;
 };
 
 struct Library {

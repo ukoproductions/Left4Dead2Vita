@@ -118,12 +118,12 @@ inline bool parse_vchr(const void* data, size_t size, VchrView* v, const char** 
     for (uint32_t m = 0; m < h->meshes.count; ++m) {
         const VchrMesh& me = v->meshes[m];
         if (!detail::range(me.index_start, me.index_count, h->indices.count) || me.index_count % 3 != 0 ||
-            me.material >= h->materials.count || me.bones > kMaxWeights)
+            me.material >= h->materials.count || mesh_bones(me) > kMaxWeights)
             return (*err = "vchr: bad mesh", false);
         // A mesh drawn with fewer bones must not have vertices that need more.
-        if (me.bones)
+        if (mesh_bones(me))
             for (uint32_t i = me.index_start; i < me.index_start + me.index_count; ++i)
-                for (uint32_t k = me.bones; k < kMaxWeights; ++k)
+                for (uint32_t k = mesh_bones(me); k < kMaxWeights; ++k)
                     if (v->vertices[v->indices[i]].weight[k]) return (*err = "vchr: mesh vertex needs more bones", false);
     }
     for (uint32_t m = 0; m < h->materials.count; ++m)

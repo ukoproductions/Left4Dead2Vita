@@ -33,6 +33,8 @@
 #include "vmap_writer.h"
 #include "vmf.h"
 
+#include "thread_slot.h"
+
 namespace {
 
 bool have_game() { return std::filesystem::exists(std::string(L4D2_GAME_DIR) + "/left4dead2/pak01_dir.vpk"); }
@@ -70,7 +72,7 @@ Character& load_character(const char* model, const char* library) {
     in.name = "body";
     in.model = &m;
     in.hitboxes = meta.hitboxes;
-    in.materials = {{"a", "ta", 0}};
+    in.materials = {{"a", "ta", 0, ""}};
     in.mesh_material.assign(m.meshes.size(), 0);
     // The ragdoll as chrconv takes it: the model's .phy, else the library's.
     for (const char* pp : {model, library}) {
@@ -512,6 +514,43 @@ TEST(path_goes_through_the_gap) {
     CHECK(std::fabs(path.pts[1][0] - 16.f) < 1e-3f && path.pts[1][1] >= 313.f && path.pts[1][1] <= 499.f);
 }
 
+// v0.49 (phase 10): four threads searching paths and tracing at once, each in its own slot
+// (game/thread_slot.h), get exactly the single-threaded answers.
+thread_local int t_slot = 0;
+int test_slot() { return t_slot; }
+
+TEST(paths_and_traces_from_four_threads_match_one) {
+    SplitPen& p = split_pen();
+    CHECK(p.ok);
+    if (!p.ok) return;
+    const float from[3] = {-300, -300, 0}, to[3] = {300, -300, 0};
+    navm::Path ref;
+    CHECK(p.nav.find_path(from, to, 18.f, 13.f, &ref));
+    const float a[3] = {-300, 0, 32}, b[3] = {300, 0, 32}, zero[3] = {0, 0, 0};
+    coll::Trace rt;
+    p.tw.world.trace(a, b, zero, zero, vmapfmt::MASK_SOLID, &rt);
+    par::set_slot_fn(test_slot);
+    std::atomic<int> bad{0};
+    std::vector<std::thread> th;
+    for (int k = 0; k < par::kSlots; ++k)
+        th.emplace_back([&, k] {
+            t_slot = k;
+            for (int r = 0; r < 3000; ++r) {
+                navm::Path q;
+                if (!p.nav.find_path(from, to, 18.f, 13.f, &q) || q.count != ref.count ||
+                    memcmp(q.pts, ref.pts, sizeof(float) * 3 * static_cast<size_t>(q.count)) != 0)
+                    ++bad;
+                coll::Trace t;
+                p.tw.world.trace(a, b, zero, zero, vmapfmt::MASK_SOLID, &t);
+                if (t.fraction != rt.fraction) ++bad;
+            }
+        });
+    for (std::thread& t : th) t.join();
+    par::set_slot_fn(nullptr);
+    CHECK_EQ(bad.load(), 0);
+    CHECK(rt.fraction < 1.f);  // the wall is in the way
+}
+
 TEST(infected_notice_react_chase_around_the_wall_and_attack) {
     if (!have_game()) return;
     SplitPen& p = split_pen();
@@ -558,6 +597,61 @@ TEST(infected_notice_react_chase_around_the_wall_and_attack) {
         for (int i = 0; i < 30; ++i) infected::update(&a, dt, ctx, t);
         CHECK(a.state == infected::State::Attack);
         CHECK(std::fabs(std::remainder(std::atan2(far_side[1] - a.pos[1], far_side[0] - a.pos[0]) * 57.29578f - a.yaw_deg, 360.f)) < 10.f);
+    }
+}
+
+TEST(walking_is_not_heard_running_is_and_a_far_alert_calms_down) {
+    if (!have_game()) return;
+    SplitPen& p = split_pen();
+    if (!p.ok || !commons().ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    const float dt = 1.f / 30.f;
+    const float start[3] = {-300, -300, 0};
+    infected::Context ctx;
+    ctx.world = &p.tw.world;
+    ctx.nav = &p.nav;
+    // 250 units to the north, outside the field of view (facing east), in the open.
+    const float beside[3] = {-300, -50, 0};
+    ctx.player = beside;
+    const float walk[3] = {100, 0, 0}, run[3] = {220, 0, 0};
+    {
+        infected::Agent a;
+        CHECK(infected::spawn(&a, &commons().rig, start, 0.f, 5, t));
+        ctx.player_vel = walk;
+        bool noticed = false;
+        for (int i = 0; i < 60; ++i) {
+            infected::update(&a, dt, ctx, t);
+            noticed = noticed || !(a.state == infected::State::Idle || a.state == infected::State::Wander || a.state == infected::State::Shamble);
+            if (a.state == infected::State::Wander) break;  // walked off: facing changes
+        }
+        CHECK(!noticed);  // walking past, unseen
+        infected::Agent b;
+        CHECK(infected::spawn(&b, &commons().rig, start, 0.f, 5, t));
+        ctx.player_vel = run;
+        for (int i = 0; i < 30 && b.state != infected::State::React; ++i) infected::update(&b, dt, ctx, t);
+        CHECK(b.state == infected::State::React);  // a runner within z_hear_runner_near_range
+    }
+    {
+        // Seen standing 240 units ahead (beyond z_acquire_near_range), then gone behind the wall:
+        // at the end of the alert time it calms down instead of chasing.
+        infected::Agent a;
+        CHECK(infected::spawn(&a, &commons().rig, start, 0.f, 5, t));
+        const float ahead[3] = {-60, -300, 0}, gone[3] = {300, -300, 0};
+        ctx.player = ahead;
+        ctx.player_vel = nullptr;
+        bool reacted = false, chased = false;
+        for (int i = 0; i < 30 * 4; ++i) {
+            infected::update(&a, dt, ctx, t);
+            if (a.state == infected::State::React && !reacted) {
+                reacted = true;
+                ctx.player = gone;
+            }
+            chased = chased || a.state == infected::State::Chase;
+        }
+        std::printf("    far alert: reacted %d, chased %d, now %s\n", reacted, chased, infected::state_name(a.state));
+        CHECK(reacted);
+        CHECK(!chased);
     }
 }
 
@@ -985,6 +1079,296 @@ TEST(hunter_claws_with_its_gesture_over_the_idle) {
     CHECK(bones > 30.f);
 }
 
+// v0.50: the special infected against a survivor standing still in the pen. Each uses its
+// ability from its own model's clips; the pinning ones hold the survivor and hurt them at the
+// game's rates.
+namespace {
+struct SpecialRun {
+    bool pinned = false, ability = false;
+    infected::Pin first_pin = infected::Pin::None, last_pin = infected::Pin::None;
+    float damage = 0, pin_time = 0;
+    int shots = 0;
+};
+SpecialRun run_special(const char* name, special::Class cls, float from_x, float seconds, infected::Agent* out = nullptr) {
+    SpecialRun r;
+    TestWorld& w = pen();
+    const std::string mdl = std::string("models/infected/") + name + ".mdl", lib = std::string("models/infected/anim_") + name + ".mdl";
+    Character& c = load_character(mdl.c_str(), lib.c_str());
+    if (!c.ok) return r;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {from_x, 0, 0}, player[3] = {200, 0, 0};
+    if (!infected::spawn(&a, &c.rig, start, 0.f, 11, t)) return r;
+    infected::make_special(&a, cls, t);
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    for (int i = 0; i < static_cast<int>(seconds * 30); ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        if (a.state == infected::State::Ability) r.ability = true;
+        if (a.pin != infected::Pin::None) {
+            if (!r.pinned) r.first_pin = a.pin;
+            r.pinned = true;
+            r.last_pin = a.pin;
+            r.pin_time += 1.f / 30.f;
+        }
+        r.damage += a.pin_damage;
+        if (a.shots) ++r.shots;
+    }
+    if (out) *out = a;
+    return r;
+}
+}  // namespace
+
+TEST(hunter_pounces_and_shreds_at_the_game_rate) {
+    if (!have_game()) return;
+    infected::Agent a;
+    const SpecialRun r = run_special("hunter", special::Class::Hunter, -250, 8, &a);
+    std::printf("    hunter: pinned %d (%.1f s), damage %.0f\n", r.pinned, r.pin_time, r.damage);
+    CHECK(r.pinned && r.first_pin == infected::Pin::Pounce);
+    // [Bin] z_pounce_damage 5 every 0.5 s after a 1 s delay.
+    CHECK(std::fabs(r.damage - 10.f * (r.pin_time - 1.f)) <= 10.f);
+    // A teammate's shove knocks it off.
+    infected::Tuning t;
+    const float from[3] = {300, 0, 0};
+    infected::shove(&a, from, t);
+    CHECK(a.pin == infected::Pin::None);
+}
+
+TEST(smoker_tongue_drags_then_chokes) {
+    if (!have_game()) return;
+    const SpecialRun r = run_special("smoker", special::Class::Smoker, -450, 8);
+    std::printf("    smoker: pinned %d (%.1f s), first %d last %d, damage %.0f\n", r.pinned, r.pin_time, int(r.first_pin),
+                int(r.last_pin), r.damage);
+    CHECK(r.pinned && r.first_pin == infected::Pin::Tongue);
+    CHECK(r.last_pin == infected::Pin::Choke);  // the survivor does not move: choked where they stand
+    CHECK(r.damage > 10.f);
+}
+
+TEST(boomer_and_spitter_use_their_attacks) {
+    if (!have_game()) return;
+    const SpecialRun b = run_special("boomer", special::Class::Boomer, -50, 6);
+    const SpecialRun s = run_special("spitter", special::Class::Spitter, -450, 6);
+    std::printf("    boomer: vomit steps %d; spitter: spits %d\n", b.shots, s.shots);
+    CHECK(b.shots >= 30 && b.shots <= 50);  // [Bin] 1.5 s of spray at 30 steps a second
+    CHECK(s.shots == 1);                    // one spit, then z_spit_interval
+}
+
+// v0.51.1 [Bin] the Witch's voice and pose by her anger: a survivor standing 200 units off
+// (in the normal threat range, not hostile) raises it 0.2 a second.
+TEST(witch_growls_and_poses_by_her_anger) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/witch.mdl", "models/infected/anim_witch.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Agent a;
+    const float start[3] = {0, 0, 0}, player[3] = {200, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::make_special(&a, special::Class::Witch, t);
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    float low_at = -1, medium_at = -1, high_at = -1, pose_high_at = -1, rage_at = -1;
+    for (int i = 0; i < 6 * 30 && rage_at < 0; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        const float now = (i + 1) / 30.f;
+        if (a.say && std::strcmp(a.say, "WitchZombie.GrowlLow") == 0 && low_at < 0) low_at = now;
+        if (a.say && std::strcmp(a.say, "WitchZombie.GrowlMedium") == 0 && medium_at < 0) medium_at = now;
+        if (a.say && std::strcmp(a.say, "WitchZombie.GrowlHigh") == 0 && high_at < 0) high_at = now;
+        if (a.say && std::strcmp(a.say, "WitchZombie.Rage") == 0 && rage_at < 0) rage_at = now;
+        if (std::strcmp(a.activity, "ACT_TERROR_WITCH_ANGRY_HIGH") == 0 && pose_high_at < 0) pose_high_at = now;
+    }
+    std::printf("    witch: GrowlLow %.2f s, GrowlMedium %.2f s, high pose %.2f s, GrowlHigh %.2f s, Rage %.2f s\n", low_at, medium_at,
+                pose_high_at, high_at, rage_at);
+    CHECK(low_at >= 0 && low_at < 0.2f);                       // the first growl at once
+    CHECK(std::fabs(medium_at - 1.5f) < 0.1f);                 // anger 0.3, at once
+    CHECK(std::fabs(pose_high_at - 2.7f) < 0.2f);              // anger 0.54
+    CHECK(std::fabs(high_at - 3.f) < 0.1f);                    // anger 0.6, at once
+    CHECK(std::fabs(rage_at - 5.f) < 0.15f && a.startled);     // anger 1: she attacks
+}
+
+// v0.51.2 [Bin] WitchAttack -> WitchKillIncapVictim: on her downed victim, RageBeforeKillingFrenzy
+// and ACT_TERROR_WITCH_KILL_DISPLAY played through, then the kill loop with Scream and
+// KillingFrenzy 1 s later.
+TEST(witch_kills_her_downed_victim_in_order) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/witch.mdl", "models/infected/anim_witch.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Agent a;
+    const float start[3] = {0, 0, 0}, player[3] = {30, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::make_special(&a, special::Class::Witch, t);
+    a.startled = true;
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    ctx.player_down = true;
+    float rage_at = -1, display_at = -1, loop_at = -1, scream_at = -1, frenzy_at = -1;
+    for (int i = 0; i < 10 * 30 && frenzy_at < 0; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        const float now = (i + 1) / 30.f;
+        if (a.say && std::strcmp(a.say, "WitchZombie.RageBeforeKillingFrenzy") == 0 && rage_at < 0) rage_at = now;
+        if (a.say && std::strcmp(a.say, "WitchZombie.Scream") == 0 && scream_at < 0) scream_at = now;
+        if (a.say && std::strcmp(a.say, "WitchZombie.KillingFrenzy") == 0 && frenzy_at < 0) frenzy_at = now;
+        if (std::strcmp(a.activity, "ACT_TERROR_WITCH_KILL_DISPLAY") == 0 && display_at < 0) display_at = now;
+        if (std::strcmp(a.activity, "ACT_TERROR_WITCH_KILL_LOOP") == 0 && loop_at < 0) loop_at = now;
+    }
+    std::printf("    witch kill: rage %.2f, display %.2f, loop %.2f, scream %.2f, frenzy %.2f s\n", rage_at, display_at, loop_at, scream_at,
+                frenzy_at);
+    CHECK(rage_at >= 0 && display_at >= 0 && std::fabs(rage_at - display_at) < 0.05f);
+    CHECK(loop_at > display_at && std::fabs(scream_at - loop_at) < 0.05f);
+    CHECK(std::fabs(frenzy_at - loop_at - 1.f) < 0.1f);
+}
+
+// v0.51.3 [Bin] WitchAttack: she keeps running at a standing victim and swings ACT_TERROR_ATTACK
+// as a gesture over the run; its hit events land.
+TEST(witch_swings_over_her_run) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/witch.mdl", "models/infected/anim_witch.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Agent a;
+    const float start[3] = {0, 0, 0}, player[3] = {150, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::make_special(&a, special::Class::Witch, t);
+    a.startled = true;
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    int hits = 0;
+    bool swung = false, stopped = false;
+    for (int i = 0; i < 4 * 30; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        swung = swung || a.anim.gesture_active();
+        stopped = stopped || std::strcmp(a.activity, "ACT_TERROR_RUN_INTENSE") != 0;
+        hits += a.hits_on_player;
+        a.hits_on_player = 0;
+    }
+    std::printf("    witch swing: gesture %d, left the run %d, hits %d\n", swung, stopped, hits);
+    CHECK(swung && !stopped && hits > 0);
+}
+
+// v0.51.3 [Bin] WitchWander: walking about at 35 on her wander clips; a survivor staying
+// within 240 for 10 s gets growls by the time left, then ACT_TERROR_WITCH_WANDER_ACQUIRE and
+// WitchZombie.Scream, then her attack.
+TEST(wandering_witch_walks_then_attacks_who_stays_close) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/witch.mdl", "models/infected/anim_witch.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Agent a;
+    const float start[3] = {0, 0, 0}, far_away[3] = {5000, 0, 0}, close[3] = {200, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::make_special(&a, special::Class::Witch, t);
+    a.wander = true;
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = far_away;
+    bool walked = false, despair = false;
+    float top = 0;
+    for (int i = 0; i < 8 * 30; ++i) {
+        const float before[3] = {a.pos[0], a.pos[1], a.pos[2]};
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        if (std::strcmp(a.activity, "ACT_TERROR_WITCH_WANDER_WALK") == 0) {
+            walked = true;
+            const float v = std::sqrt((a.pos[0] - before[0]) * (a.pos[0] - before[0]) + (a.pos[1] - before[1]) * (a.pos[1] - before[1])) * 30.f;
+            if (v > top) top = v;
+        }
+        despair = despair || (a.say && std::strcmp(a.say, "WanderWitchZombie.Despair") == 0);
+    }
+    ctx.player = close;
+    float low = -1, high = -1, scream = -1, attack = -1;
+    for (int i = 0; i < 16 * 30 && attack < 0; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        const float now = (i + 1) / 30.f;
+        if (a.say && std::strcmp(a.say, "WitchZombie.GrowlLow") == 0 && low < 0) low = now;
+        if (a.say && std::strcmp(a.say, "WitchZombie.GrowlHigh") == 0 && high < 0) high = now;
+        if (a.say && std::strcmp(a.say, "WitchZombie.Scream") == 0 && scream < 0) scream = now;
+        if (a.startled && attack < 0) attack = now;
+    }
+    std::printf("    wander: walked %d (top %.0f/s, nav %d), despair %d; close: GrowlLow %.2f, GrowlHigh %.2f, Scream %.2f, attack %.2f s\n",
+                walked, top, ctx.nav != nullptr, despair, low, high, scream, attack);
+    CHECK(despair);
+    CHECK(!ctx.nav || (walked && top < 36.f));
+    CHECK(low > 0 && low < 2.2f && high > 7.4f && high < 9.6f);
+    CHECK(std::fabs(scream - 10.f) < 0.1f && attack > scream);
+}
+
+// v0.51.3 [Bin] mission lost: the Tank plays ACT_TERROR_HULK_VICTORY where it stands, a second
+// Tank ACT_TERROR_HULK_VICTORY_B.
+TEST(tanks_celebrate_a_lost_mission) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/hulk.mdl", "models/infected/anim_hulk.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Agent a, b;
+    const float s0[3] = {0, 0, 0}, s1[3] = {100, 0, 0}, player[3] = {300, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, s0, 0.f, 11, t) && infected::spawn(&b, &c.rig, s1, 0.f, 12, t));
+    infected::make_special(&a, special::Class::Tank, t);
+    infected::make_special(&b, special::Class::Tank, t);
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    ctx.player_down = true;
+    a.victory = 1;
+    b.victory = 2;
+    const float before[3] = {a.pos[0], a.pos[1], a.pos[2]};
+    for (int i = 0; i < 60; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        infected::update(&b, 1.f / 30.f, ctx, t);
+    }
+    std::printf("    tanks: %s / %s, moved %.1f\n", a.activity, b.activity, std::fabs(a.pos[0] - before[0]));
+    CHECK(std::strcmp(a.activity, "ACT_TERROR_HULK_VICTORY") == 0 && std::strcmp(b.activity, "ACT_TERROR_HULK_VICTORY_B") == 0);
+    CHECK(std::fabs(a.pos[0] - before[0]) < 1.f && a.hits_on_player == 0);
+}
+
+// v0.51.2 [Bin] the Tank's voice: Yell on first sight, then Yell every 4-6 s while alert.
+TEST(tank_yells_on_sight_then_every_few_seconds) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/hulk.mdl", "models/infected/anim_hulk.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Agent a;
+    const float start[3] = {0, 0, 0}, player[3] = {400, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::make_special(&a, special::Class::Tank, t);
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    float yells[8];
+    int n = 0, other = 0;
+    for (int i = 0; i < 16 * 30; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        if (!a.say) continue;
+        if (std::strcmp(a.say, "HulkZombie.Yell") == 0 && n < 8) yells[n++] = (i + 1) / 30.f;
+        else if (std::strcmp(a.say, "HulkZombie.Yell") != 0) ++other;
+    }
+    std::printf("    tank: %d yells, first %.2f s, other lines %d\n", n, n ? yells[0] : -1.f, other);
+    CHECK(n >= 3 && yells[0] < 0.3f);
+    CHECK(other == 0);
+    for (int k = 1; k < n; ++k) CHECK(yells[k] - yells[k - 1] >= (k == 1 ? 2.95f : 3.95f) && yells[k] - yells[k - 1] <= 6.05f);
+}
+
+TEST(jockey_rides_and_charger_carries_then_pounds) {
+    if (!have_game()) return;
+    const SpecialRun j = run_special("jockey", special::Class::Jockey, -100, 6);
+    const SpecialRun c = run_special("charger", special::Class::Charger, -250, 8);
+    std::printf("    jockey: pinned %d, damage %.0f; charger: first %d last %d, damage %.0f\n", j.pinned, j.damage, int(c.first_pin),
+                int(c.last_pin), c.damage);
+    CHECK(j.pinned && j.first_pin == infected::Pin::Ride);
+    CHECK(j.damage >= 4.f);
+    CHECK(c.first_pin == infected::Pin::Carry && c.last_pin == infected::Pin::Pound);
+    CHECK(c.damage >= 15.f);
+}
+
 TEST(climb_clips_carry_their_rise_in_the_root_motion) {
     if (!have_game() || !commons().ok) return;
     const anim::Rig& rig = commons().rig;
@@ -1267,6 +1651,39 @@ TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
     const int off_end = out_of_limits(r, ref);
     std::printf("    at rest: %d joint axes out of limits (5 degrees slack)\n", off_end);
     CHECK(off_end == 0);
+}
+
+
+// v0.43: animated prop_dynamic models through the runtime animation path (PropAnims): c1m1's
+// rescue helicopter flies its intro sequence once (non-looping, so OnAnimationDone fires),
+// and c1m2's gun shop door opens.
+TEST(prop_sequences_play_and_finish) {
+    struct Case { const char* model; const char* seq; };
+    const Case cases[] = {{"models/props_vehicles/helicopter_rescue.mdl", "c1m1_intro_chopper"},
+                          {"models/props_doors/gun_store_door.mdl", "gun_store_door_open"},
+                          {"models/destruction_tanker/destruction_tanker_debris_1.mdl", "debris"}};
+    for (const Case& k : cases) {
+        Character& c = load_character(k.model, k.model);
+        CHECK(c.ok);
+        if (!c.ok) continue;
+        const anim::SeqRef s = anim::find_sequence(c.rig, k.seq);
+        std::printf("  %s: %u bones, %s %s\n", k.model, c.body.header->bones.count, k.seq, s.valid() ? "found" : "MISSING");
+        CHECK(s.valid());
+        if (!s.valid()) continue;
+        anim::Animator a;
+        a.reset(&c.rig);
+        a.play(s);
+        CHECK(!a.looping());
+        static anim::Pose p0, p1;
+        a.advance(0.05f, nullptr);
+        a.pose(&p0);
+        float t = 0.05f;
+        while (!a.finished() && t < 120.f) a.advance(0.1f, nullptr), t += 0.1f;
+        a.pose(&p1);
+        std::printf("    finished after %.1f s, largest bone change %.1f\n", t, std::max(pose_diff(p0, p1, c.body.header->bones.count), pose_delta(p0, p1, c.body.header->bones.count)));
+        CHECK(a.finished());
+        CHECK(std::max(pose_diff(p0, p1, c.body.header->bones.count), pose_delta(p0, p1, c.body.header->bones.count)) > 1.f);
+    }
 }
 
 TEST_MAIN()

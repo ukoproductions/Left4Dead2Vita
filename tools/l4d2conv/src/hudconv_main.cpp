@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@
 #include "ttf.h"
 #include "vfnt_format.h"
 #include "vmap_writer.h"
+#include "vmt.h"
 #include "vtf.h"
 
 namespace {
@@ -100,7 +102,13 @@ int main(int argc, char** argv) {
     // overlay.
     for (const char* sheet : {"vgui/hud/iconsheet", "vgui/hud/healthbar_bg_player", "vgui/hud/healthbar_withglow_green",
                               "vgui/hud/healthbar_withglow_orange", "vgui/hud/healthbar_withglow_red", "vgui/hud/healthbar_withglow_white",
-                              "vgui/s_panel_gambler", "vgui/s_panel_gambler_incap", "vgui/hud/overlay_dead", "vgui/hud/icon_pistol"}) {
+                              "vgui/s_panel_gambler", "vgui/s_panel_gambler_incap", "vgui/hud/overlay_dead", "vgui/hud/icon_pistol",
+                              // v0.46: every survivor's portrait and its incapacitated one (the panel shows the player's).
+                              "vgui/s_panel_producer_incap", "vgui/s_panel_coach_incap", "vgui/s_panel_mechanic_incap",
+                              "vgui/s_panel_namvet_incap", "vgui/s_panel_teenangst_incap", "vgui/s_panel_manager_incap",
+                              "vgui/s_panel_biker_incap",
+                              // v0.48: the teammates' panels (resource/ui/hud/teammatepanel.res BackgroundImage).
+                              "vgui/hud/healthbar_bg_1"}) {
         std::vector<uint8_t> vb, ob;
         vtf::Texture t;
         if (!fs.read(std::string("materials/") + sheet + ".vtf", vb) || !vtf::parse(vb, t, &err) || !vmapw::build_vtex(t, 0, ob, &err)) {
@@ -112,13 +120,55 @@ int main(int argc, char** argv) {
         std::printf("icons     %s %dx%d (%s) -> textures/%s.vtex\n", sheet, t.width, t.height, vtf::format_name(t.format), sheet);
     }
 
+    // v0.44: every weapon's and item's HUD icon ([Data] the weapon and melee scripts' TextureData
+    // "file" values under vgui/hud/icon_).
+    {
+        std::set<std::string> icons;
+        for (size_t mi = 0; mi < fs.mounts().size(); ++mi) {
+            std::vector<std::string> paths;
+            fs.list(mi, &paths);
+            for (std::string p : paths) {
+                for (char& c : p) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const bool script = (p.rfind("scripts/weapon_", 0) == 0 && p.find('/', 8) == std::string::npos) || p.rfind("scripts/melee/", 0) == 0;
+                if (!script || p.size() < 5 || p.compare(p.size() - 4, 4, ".txt") != 0) continue;
+                std::vector<uint8_t> b;
+                if (!fs.read(p, b)) continue;
+                const std::string text(b.begin(), b.end());
+                for (size_t at = text.find("vgui/hud/icon_"); at != std::string::npos; at = text.find("vgui/hud/icon_", at + 1)) {
+                    const size_t e = text.find('"', at);
+                    if (e == std::string::npos) break;
+                    // only values that are a texture's "file" (not commented out)
+                    const size_t ls = text.rfind('\n', at);
+                    const std::string line = text.substr(ls == std::string::npos ? 0 : ls + 1, at - (ls == std::string::npos ? 0 : ls + 1));
+                    if (line.find("//") != std::string::npos || line.find("\"file\"") == std::string::npos) continue;
+                    icons.insert(text.substr(at, e - at));
+                }
+            }
+        }
+        int made = 0;
+        for (const std::string& icon : icons) {
+            std::vector<uint8_t> vb, ob;
+            vtf::Texture t;
+            if (!fs.read("materials/" + icon + ".vtf", vb) || !vtf::parse(vb, t, &err) || !vmapw::build_vtex(t, 0, ob, &err)) {
+                std::fprintf(stderr, "weapon icon %s: missing or unreadable\n", icon.c_str());
+                continue;
+            }
+            std::string low = icon;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            write_file(out / "textures" / (low + ".vtex"), ob);
+            ++made;
+        }
+        std::printf("icons     %d weapon icons of %zu named by the weapon scripts\n", made, icons.size());
+    }
+
     // Main menu (the game's own 360 UI: resource/ui/l4d360ui/mainmenu.res, gamesettings.res,
     // ingamemainmenu.res and the dropdowns): its strings, its images, and the campaigns'
     // chapter list and pictures.
     {
         // The base strings, and the update's (loose in update/resource: the mutations, The
         // Last Stand), which the runtime reads after them.
-        for (const char* sf : {"resource/l4d360ui_english.txt", "resource/l4d360ui_tu_english.txt"}) {
+        // v0.50: and the game's own strings (left4dead2_english.txt: the HUD's notices).
+        for (const char* sf : {"resource/l4d360ui_english.txt", "resource/l4d360ui_tu_english.txt", "resource/left4dead2_english.txt"}) {
             std::vector<uint8_t> ui;
             if (fs.read(sf, ui)) {
                 write_file(out / sf, ui);
@@ -134,11 +184,48 @@ int main(int argc, char** argv) {
             "vgui/menu_mode_realismversus", "vgui/menu_mode_survival", "vgui/menu_mode_versussurvival",
             "vgui/menu_mode_scavenge", "vgui/menu_mode_singleplayer", "vgui/menu_mode_border", "vgui/arrow_left",
             "vgui/arrow_right", "vgui/campaignframe", "vgui/icon_button_arrow_left", "vgui/icon_button_arrow_right",
-            "vgui/s_panel_producer", "vgui/s_panel_coach", "vgui/s_panel_mechanic", "vgui/maps/any"};
+            "vgui/s_panel_producer", "vgui/s_panel_coach", "vgui/s_panel_mechanic", "vgui/maps/any",
+            // v0.46: the L4D1 survivors, shown on the campaigns with "survivor_set" 1.
+            "vgui/s_panel_namvet", "vgui/s_panel_teenangst", "vgui/s_panel_manager", "vgui/s_panel_biker",
+            // v0.51.1: the flashlight's cookie ([Bin] client.dll's effects/flashlight001).
+            "effects/flashlight001",
+            // v0.51.3: the loading screen's progress bar ([Bin] gameui.dll's vgui/loadingbar and
+            // vgui/loadingbar_bg; their materials' $basetexture is the same name).
+            "vgui/loadingbar", "vgui/loadingbar_bg"};
+        // v0.51.3: [Data] a loading poster's material -> its $basetexture ("LoadingScreen_Campaign1"
+        // -> vgui/loadingscreen_campaign1), converted with the menu's images.
+        const vmt::Loader vl{&fs};
+        auto poster_texture = [&](const std::string& material) -> std::string {
+            if (material.empty()) return {};
+            const vmt::Material pm = vl.load("vgui/" + lower(material));
+            const std::string bt = pm.found ? vmt::normalize_texture(pm.basetexture()) : std::string();
+            if (bt.empty()) {
+                std::fprintf(stderr, "menu: poster material vgui/%s not found\n", material.c_str());
+                ++failed;
+                return {};
+            }
+            images.push_back(bt);
+            return bt;
+        };
         // [Data] missions/campaignN.txt (the coop chapters): written as one line per campaign
         // and chapter for the runtime: "campaign<TAB>title token<TAB>image" then
         // "chapter<TAB>map<TAB>name token<TAB>image".
         std::string list = "// hudconv: the campaigns of missions/campaign*.txt (coop)\n";
+        // v0.51.3: [Data] resource/ui/l4d360ui/loadingposterdefault.res: the poster of a map in no
+        // mission ([Bin] gameui.dll's DefaultPosterData), as "default_poster<TAB>texture".
+        {
+            std::vector<uint8_t> b;
+            if (fs.read("resource/ui/l4d360ui/loadingposterdefault.res", b)) {
+                try {
+                    const kv::Document d = kv::parse(std::string(b.begin(), b.end()));
+                    const kv::Node* p = d.root.find("poster");
+                    const std::string t = poster_texture(p ? std::string(p->get("posterImage")) : std::string());
+                    if (!t.empty()) list += "default_poster\t" + t + "\n";
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "menu: loadingposterdefault.res: %s\n", e.what());
+                }
+            }
+        }
         int campaigns = 0, chapters = 0;
         for (int c = 1; c <= 64; ++c) {
             std::vector<uint8_t> b;
@@ -150,14 +237,39 @@ int main(int argc, char** argv) {
                 const kv::Node* coop = modes ? modes->find("coop") : nullptr;
                 if (!m || !coop) continue;
                 const std::string img(m->get("Image"));
-                list += "campaign\t" + std::string(m->get("DisplayTitle")) + "\t" + img + "\n";
+                // v0.45: [Data] "survivor_set" (1 = the L4D1 survivors, 2 = L4D2; default 2).
+                std::string set(m->get("survivor_set"));
+                if (set.empty()) set = "2";
+                // v0.51.3: [Data] the mission's "poster": posterImage, posterImage_widescreen and
+                // "fullscreen", as three more fields (textures under materials/).
+                const kv::Node* pn = m->find("poster");
+                const std::string pi = poster_texture(pn ? std::string(pn->get("posterImage")) : std::string());
+                const std::string pw = poster_texture(pn ? std::string(pn->get("posterImage_widescreen")) : std::string());
+                const std::string fs_flag = pn && std::atoi(std::string(pn->get("fullscreen")).c_str()) != 0 ? "1" : "0";
+                // v0.51.5: [Data] poster "character_order" ("coach;mechanic;gambler;producer"), the
+                // order of the loading screen's names ([Bin] gameui.dll SetPosterData).
+                const std::string order = pn ? std::string(pn->get("character_order")) : std::string();
+                list += "campaign\t" + std::string(m->get("DisplayTitle")) + "\t" + img + "\t" + set + "\t" + pi + "\t" + pw + "\t" +
+                        fs_flag + "\t" + order + "\n";
                 if (!img.empty()) images.push_back("vgui/" + lower(img));
                 ++campaigns;
                 for (int n = 1; n <= 32; ++n) {
                     const kv::Node* ch = coop->find(std::to_string(n));
                     if (!ch) break;
                     const std::string ci(ch->get("Image"));
-                    list += "chapter\t" + lower(std::string(ch->get("Map"))) + "\t" + std::string(ch->get("DisplayName")) + "\t" + ci + "\n";
+                    // v0.51.1: [Data] the chapter's special infected models ("TankVariant",
+                    // "WitchVariant", ... "models/infected/hulk_l4d1.mdl"), as "Tank=hulk_l4d1,...".
+                    std::string var;
+                    for (const char* cls : {"Tank", "Witch", "Hunter", "Smoker", "Boomer", "Spitter", "Jockey", "Charger"}) {
+                        std::string v = lower(std::string(ch->get((std::string(cls) + "Variant").c_str())));
+                        if (v.empty()) continue;
+                        const size_t sl = v.find_last_of("/\\");
+                        if (sl != std::string::npos) v = v.substr(sl + 1);
+                        if (v.size() > 4 && v.compare(v.size() - 4, 4, ".mdl") == 0) v.resize(v.size() - 4);
+                        var += (var.empty() ? "" : ",") + std::string(cls) + "=" + v;
+                    }
+                    list += "chapter\t" + lower(std::string(ch->get("Map"))) + "\t" + std::string(ch->get("DisplayName")) + "\t" + ci +
+                            (var.empty() ? "" : "\t" + var) + "\n";
                     if (!ci.empty()) images.push_back("vgui/" + lower(ci));
                     ++chapters;
                 }
@@ -180,6 +292,33 @@ int main(int argc, char** argv) {
             ++made;
         }
         std::printf("menu      %d of %zu images -> textures/\n", made, images.size());
+        // v0.51.4: the loading screen's WorkingAnim spinner ([Data] loadingprogress.res image
+        // common/l4d_spinner -> its material's $basetexture engine/l4d_spinner, an animated
+        // texture). Each frame of the top mip is written as textures/vgui/l4d_spinner_<n>.vtex.
+        {
+            const vmt::Material sm = vl.load("vgui/common/l4d_spinner");
+            const std::string bt = sm.found ? vmt::normalize_texture(sm.basetexture()) : std::string();
+            std::vector<uint8_t> vb;
+            vtf::Texture t;
+            int frames = 0;
+            if (!bt.empty() && fs.read("materials/" + bt + ".vtf", vb) && vtf::parse(vb, t, &err)) {
+                for (int f = 0; f < t.frames; ++f) {
+                    vtf::Texture one = t;  // the frame alone: frames lie together within a mip
+                    one.frames = 1;
+                    one.mip_count = 1;
+                    one.hires_offset = t.mip_offset(0) + static_cast<size_t>(f) * t.mip_size(0);
+                    std::vector<uint8_t> ob;
+                    if (!vmapw::build_vtex(one, 0, ob, &err)) break;
+                    write_file(out / "textures/vgui" / ("l4d_spinner_" + std::to_string(f) + ".vtex"), ob);
+                    ++frames;
+                }
+            }
+            if (!frames) {
+                std::fprintf(stderr, "menu: spinner vgui/common/l4d_spinner: %s\n", bt.empty() ? "material not found" : err.c_str());
+                ++failed;
+            }
+            std::printf("menu      spinner %d frames -> textures/vgui/l4d_spinner_*.vtex\n", frames);
+        }
     }
 
     // Font.
@@ -218,6 +357,8 @@ int main(int argc, char** argv) {
                           {"MainBold", "mainbold", "Trade Gothic Bold", 20.f},
                           {"DefaultLarge", "defaultlarge", "Trade Gothic Bold", 18.f},
                           {"DefaultMedium", "defaultmedium", "Trade Gothic Bold", 16.f},
+                          // v0.51.3: the loading screen's "Loading" (loadingprogress.res LoadingText).
+                          {"DefaultBold", "defaultbold", "Trade Gothic Bold", 18.f},
                           {"Default", "uidefault", "Trade Gothic Bold", 14.f},
                           {"FrameTitle", "frametitle", "Trade Gothic Bold", 24.f}};
     for (const Want& w : wants) {

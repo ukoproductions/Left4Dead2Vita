@@ -1,6 +1,7 @@
 #include "player.h"
 
 #include <math.h>
+#include <string.h>
 
 namespace player {
 
@@ -120,6 +121,32 @@ Result take_damage(Player& p, const dmg::Info& d) {
     return r;
 }
 
+void fling(Player& p, const float from[3], float force, float getup, const coll::World& w) {
+    float d[3] = {p.mv.pos[0] - from[0], p.mv.pos[1] - from[1], 0};
+    float l = sqrtf(d[0] * d[0] + d[1] * d[1]);
+    if (l < 1e-3f) {
+        const float yr = p.yaw * 3.14159265f / 180.f;  // straight under it: backwards
+        d[0] = -cosf(yr);
+        d[1] = -sinf(yr);
+        l = 1;
+    }
+    d[0] /= l;
+    d[1] /= l;
+    d[2] = 0.2f;
+    l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    for (int k = 0; k < 3; ++k) p.mv.vel[k] = d[k] / l * force;
+    coll::Trace tr;
+    const float up[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 18.f};
+    const float hmax[3] = {p.mp.hull_maxs[0], p.mp.hull_maxs[1], move::hull_height(p.mv, p.mp)};
+    w.trace(p.mv.pos, up, p.mp.hull_mins, hmax, p.mp.mask, &tr);
+    if (!tr.start_solid && tr.fraction >= 1.f) memcpy(p.mv.pos, tr.end, sizeof tr.end);
+    p.mv.on_ground = false;
+    p.flung = true;
+    p.getup = getup;
+}
+
+bool controlled(const Player& p) { return !p.flung && p.getup <= 0; }
+
 void update(Player& p, const Input& in, float dt, const coll::World& w) {
     // Looking (the same rates as the fly camera).
     p.yaw -= in.look_x * 150.f * dt;
@@ -140,9 +167,11 @@ void update(Player& p, const Input& in, float dt, const coll::World& w) {
     if (p.slow_for > 0) p.slow_for -= dt;
     if (p.flash > 0) p.flash -= dt;
 
-    // Moving: down or dead survivors only fall.
+    // Moving: down or dead survivors only fall; v0.51.1 nor do the flung, nor while getting up.
     move::Input mi;
-    if (p.life == Life::Alive) {
+    if (p.flung && p.mv.on_ground && p.mv.vel[2] <= 0) p.flung = false;  // landed: getting up
+    else if (!p.flung && p.getup > 0) p.getup -= dt;
+    if (p.life == Life::Alive && controlled(p)) {
         mi.forward = in.forward;
         mi.right = in.right;
         mi.jump = in.jump;
@@ -155,8 +184,24 @@ void update(Player& p, const Input& in, float dt, const coll::World& w) {
         mi.ladder_count = in.ladder_count;
     }
     p.mp.max_speed = current_max_speed(p);
+    const bool airborne = !p.mv.on_ground && p.mv.ladder < 0;
+    const float fall_speed = -p.mv.vel[2];
     move::update(p.mv, mi, dt, w, p.mp);
     if (p.life != Life::Alive) p.mv.vel[0] = p.mv.vel[1] = 0;
+    if (!p.flung && p.getup > 0 && p.mv.on_ground) p.mv.vel[0] = p.mv.vel[1] = 0;  // getting up: still
+    // v0.50 [Bin] the game rules' fall damage: landing faster than 580 units/s costs
+    // (speed - 580) * 100 / 520 * 1.25 health ([SDK] the speed is the downward speed at the
+    // moment of landing). A survivor alive or down takes it as fall damage (above
+    // survivor_incap_max_fall_damage it kills: take_damage).
+    p.fell = 0;
+    if (airborne && p.mv.on_ground && p.life != Life::Dead && fall_speed > 580.f) {
+        dmg::Info d;
+        d.amount = (fall_speed - 580.f) * (100.f / 520.f) * 1.25f;
+        d.type = dmg::kFall;
+        d.attacker = dmg::Attacker::World;
+        p.fell = take_damage(p, d).taken;
+        if (p.fell <= 0) p.fell = 0.001f;
+    }
 
     // View punch spring ([SDK] DecayPunchAngle, in our words): damp the velocity, pull back
     // toward zero, integrate.
@@ -167,6 +212,23 @@ void update(Player& p, const Input& in, float dt, const coll::World& w) {
         p.punch_vel[k] -= p.punch[k] * p.punch_tune.spring * dt;
         p.punch[k] += p.punch_vel[k] * dt;
     }
+}
+
+void revive(Player& p) {
+    if (p.life != Life::Incapacitated) return;
+    p.life = Life::Alive;
+    p.health = 1.f;
+    p.temp_health = p.tune.revive_health;
+    p.incap_health = 0;
+}
+
+void defibrillate(Player& p) {
+    if (p.life != Life::Dead) return;
+    p.life = Life::Alive;
+    p.health = 50.f;
+    p.temp_health = 0;
+    p.incap_health = 0;
+    p.incap_count = 0;
 }
 
 }  // namespace player

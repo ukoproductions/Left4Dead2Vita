@@ -4,8 +4,10 @@ Status: **direction approved by the user (2026-12-02)**. Each task still needs a
 it starts. Decisions:
 - Pipeline: **B, convert assets and keep the tree** (section 2).
 - Maps: **read the user's own `.bsp`** and remove the decompiled-map submodule.
-- Encrypted `.nuc` scripts: **not decrypted**. Plain `.nut` only; where the game's own behaviour
-  lives in `.nuc`, reproduce it clean-room from [Bin] facts and observation.
+- Encrypted `.nuc` scripts: **decrypted locally for reading only** (user decision, 2026-12-08,
+  replacing "not decrypted"). Nothing from them is shipped or copied: each script the campaigns
+  use has a clean-room version in our own code (`source/game/director_scripts.cpp`), its values
+  cited [Data].
 
 The user's goals, in their words:
 - "make reference of the exact mechanic the game is using for every step of development and
@@ -42,8 +44,8 @@ climb trigger, ...). Each gets checked against [Bin]/[SDK] and replaced, or kept
 - Open-source dependencies only with the user's approval. Likely: Squirrel 3 (MIT; the
   scripting language L4D2's VScripts use), an MP3/WAV decoder (e.g. dr_libs, public domain).
 - **Encrypted scripts (`.nuc`):** some of Valve's own VScripts and a few add-ons ship encrypted.
-  Decrypting them would use a key from the game's binary, which may count as circumventing a
-  protection. Decided: not decrypted; plain `.nut` only.
+  Decided (2026-12-08): decrypted in the scratchpad to read what they do; clean-room versions in
+  our code, nothing from them shipped.
 
 ## 2. Conversion and mod architecture
 

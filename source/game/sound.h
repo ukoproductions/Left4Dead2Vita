@@ -118,6 +118,7 @@ private:
     std::vector<uint8_t> table_;
     vsnd::View v_;
     FILE* f_ = nullptr;
+    int fd_ = -1;  // Vita: the same file for 64-bit positioned reads
     uint32_t samples_offset_ = 0;
     std::vector<Clip> clips_;          // per wave
     std::vector<Stream> streams_;

@@ -29,10 +29,7 @@ void NavMesh::clear() {
     view_ = vnavfmt::VnavView();
     grid_start_.clear();
     grid_items_.clear();
-    g_.clear();
-    parent_.clear();
-    stamp_.clear();
-    heap_.clear();
+    for (Scratch& sc : scratch_) sc = Scratch();
     gw_ = gh_ = 0;
 }
 
@@ -69,10 +66,14 @@ void NavMesh::init(const vnavfmt::VnavView& v) {
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x) grid_items_[fill[static_cast<size_t>(y) * gw_ + x]++] = i;
     }
-    g_.assign(n, 0);
-    parent_.assign(n, -1);
-    stamp_.assign(n, 0);
-    heap_.reserve(n);
+    for (Scratch& sc : scratch_) {  // all slots now: no allocation on a worker
+        sc.g.assign(n, 0);
+        sc.f.assign(n, 0);
+        sc.parent.assign(n, -1);
+        sc.stamp.assign(n, 0);
+        sc.heap.reserve(n);
+        sc.chain.reserve(256);
+    }
 }
 
 float NavMesh::height(int i, float x, float y) const {
@@ -169,7 +170,8 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
     out->count = 0;
     memset(out->climb, 0, sizeof out->climb);
     out->goal_area = -1;
-    last_expanded_ = 0;
+    Scratch& S = scratch_[par::slot()];
+    S.last_expanded = 0;
     const int start = find_area(from), goal = find_area(to);
     if (start < 0 || goal < 0) return false;
     out->goal_area = goal;
@@ -178,10 +180,10 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
         out->count = 1;
         return true;
     }
-    ++search_;
-    if (search_ == 0) {  // wrapped: reset stamps
-        std::fill(stamp_.begin(), stamp_.end(), 0u);
-        search_ = 1;
+    ++S.search;
+    if (S.search == 0) {  // wrapped: reset stamps
+        std::fill(S.stamp.begin(), S.stamp.end(), 0u);
+        S.search = 1;
     }
     float gc[2];
     center(view_.areas[goal], gc);
@@ -191,21 +193,20 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
         return sqrtf((c[0] - gc[0]) * (c[0] - gc[0]) + (c[1] - gc[1]) * (c[1] - gc[1]));
     };
     // Open list: binary heap of (f, area) packed as indices with f in a side table.
-    static std::vector<float> f;
-    if (f.size() < view_.area_count()) f.resize(view_.area_count());
+    std::vector<float>& f = S.f;
     auto cmp = [&](int32_t a, int32_t b) { return f[a] > f[b]; };
-    heap_.clear();
-    stamp_[start] = search_;
-    g_[start] = 0;
-    parent_[start] = -1;
+    S.heap.clear();
+    S.stamp[start] = S.search;
+    S.g[start] = 0;
+    S.parent[start] = -1;
     f[start] = h(start);
-    heap_.push_back(start);
+    S.heap.push_back(start);
     bool found = false;
-    while (!heap_.empty()) {
-        std::pop_heap(heap_.begin(), heap_.end(), cmp);
-        const int cur = heap_.back();
-        heap_.pop_back();
-        ++last_expanded_;
+    while (!S.heap.empty()) {
+        std::pop_heap(S.heap.begin(), S.heap.end(), cmp);
+        const int cur = S.heap.back();
+        S.heap.pop_back();
+        ++S.last_expanded;
         if (cur == goal) {
             found = true;
             break;
@@ -226,22 +227,25 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
             const float step = sqrtf((ca[0] - mx) * (ca[0] - mx) + (ca[1] - my) * (ca[1] - my)) +
                                sqrtf((cb[0] - mx) * (cb[0] - mx) + (cb[1] - my) * (cb[1] - my)) +
                                (up > max_step ? 2.f * up : 0.f);  // [Ours] a climb costs its height twice
-            const float ng = g_[cur] + step;
-            if (stamp_[nb] == search_ && ng >= g_[nb]) continue;
-            stamp_[nb] = search_;
-            g_[nb] = ng;
-            parent_[nb] = cur;
+            const float ng = S.g[cur] + step;
+            if (S.stamp[nb] == S.search && ng >= S.g[nb]) continue;
+            S.stamp[nb] = S.search;
+            S.g[nb] = ng;
+            S.parent[nb] = cur;
             f[nb] = ng + h(nb);
-            heap_.push_back(nb);
-            std::push_heap(heap_.begin(), heap_.end(), cmp);
+            S.heap.push_back(nb);
+            std::push_heap(S.heap.begin(), S.heap.end(), cmp);
         }
     }
     if (!found) return false;
-    // Area chain, start .. goal.
-    int chain[256];
-    int n = 0;
-    for (int i = goal; i >= 0 && n < 256; i = parent_[i]) chain[n++] = i;
-    std::reverse(chain, chain + n);
+    // Area chain, start .. goal. v0.47: the whole chain (it was cut at 256 areas from the goal
+    // end, so a long path began part way along).
+    std::vector<int>& chain_v = S.chain;
+    chain_v.clear();
+    for (int i = goal; i >= 0; i = S.parent[i]) chain_v.push_back(i);
+    std::reverse(chain_v.begin(), chain_v.end());
+    const int* chain = chain_v.data();
+    const int n = static_cast<int>(chain_v.size());
     // Waypoints: on each portal, the point nearest the line from the previous waypoint to the
     // next area's centre, kept a hull radius inside the edge when it is wide enough.
     float prev[3] = {from[0], from[1], from[2]};
@@ -279,7 +283,9 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
         out->climb[wi] = w[2] - height(chain[k], w[0], w[1]) > max_step ? 1 : 0;
         memcpy(prev, w, 12);
     }
-    memcpy(out->pts[out->count++], to, 12);
+    // v0.47: a path longer than kMaxPathPoints stops at its last portal (the walker asks again
+    // on the way); before, the goal itself followed, a straight line through the walls between.
+    if (out->count < kMaxPathPoints - 1 || n <= kMaxPathPoints) memcpy(out->pts[out->count++], to, 12);
     return true;
 }
 

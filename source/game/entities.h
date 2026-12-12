@@ -79,6 +79,12 @@ struct PlayerView {
     float fwd[3] = {1, 0, 0};      // view direction, unit
     bool use = false;              // the use button was pressed this tick
     int ground_model = -1;         // brush model the player stands on (move::State::ground_model)
+    // v0.50.1: the rest of the team (living bots' feet, 3 floats each) and living infected
+    // (feet, 3 floats each), for the end saferoom's rule. Owned by the app for the tick.
+    const float* team = nullptr;
+    int team_count = 0;
+    const float* infected = nullptr;
+    int infected_count = 0;
 };
 
 // What the entities did to the survivor this tick; the app applies it.
@@ -120,6 +126,47 @@ struct SoundCommand {
     float fade = 0;                 // seconds (Play: fade in; Stop: fade out)
 };
 
+// What info_director and trigger_finale ask of the AI Director (game/director.h); the app
+// applies them and reports back with fire_director / fire_finale.
+struct DirectorCommand {
+    enum Kind : uint8_t {
+        Panic, ForcePanic, ScriptedPanic, BeginScript, EndScript, RunScript, EndCustomStage,  // info_director
+        FinaleStart, GauntletStopPanic, EscapeFinished, AdvanceFinale,                        // trigger_finale
+        // v0.47: info_director's intro inputs ([Data] c1m1 relay_intro_start / _finished).
+        ForceSurvivorPositions, ReleaseSurvivorPositions, StartIntro, FinishIntro,
+        // v0.51.3: info_zombie_spawn's SpawnZombie / StartleZombie (value: the entity).
+        SpawnZombie, StartleZombie,
+    };
+    Kind kind = Panic;
+    std::string param;   // the script name or code
+    int value = 0;       // FinaleStart: the trigger_finale's "type"
+};
+
+// v0.43: SpeakResponseConcept: an entity (or the player, entity kPlayer) is asked to speak a
+// concept through the response system (game/talker.h); the app answers.
+struct TalkCommand {
+    int speaker = -1;       // entity index, or kPlayerEntity
+    std::string param;      // "<concept> [key:value ...]" as the map wrote it
+    int activator = -1;     // who caused it (kPlayerEntity for the survivor)
+};
+
+// v0.43: prop_dynamic animation inputs, for the app's animated props (app/prop_anims.h).
+struct AnimCommand {
+    enum Kind : uint8_t { Set, SetDefault, Rate };
+    Kind kind = Set;
+    int entity = -1;
+    std::string param;  // the sequence name, or the rate
+};
+
+// v0.47: the intro cameras ([Data] c1m1's relay_intro_*): point_viewcontrol_survivor
+// SetParentAttachment / StartMovement and info_survivor_position SetViewControl, for the app.
+struct ViewCommand {
+    enum Kind : uint8_t { ParentAttachment, ViewControl, StartMovement };
+    Kind kind = ParentAttachment;
+    int entity = -1;    // the camera (ParentAttachment, StartMovement) or the position (ViewControl)
+    std::string param;  // the attachment's name, or the camera's targetname
+};
+
 struct Stats {
     uint32_t entities = 0, outputs = 0, unspawned = 0;
     uint32_t events_fired = 0;     // inputs delivered
@@ -141,6 +188,9 @@ public:
 
     const ModelState* model_states() const { return models_.empty() ? nullptr : models_.data(); }
     uint32_t model_count() const { return static_cast<uint32_t>(models_.size()); }
+    // v0.50.1: how far the spot `p` on brush model `m` moved during the last update (zero if
+    // it did not move). Moving platforms carry the bots with this, as the player is carried.
+    void model_carry(int m, const float p[3], float out[3]) const;
     const PropState* prop_states() const { return props_.empty() ? nullptr : props_.data(); }
     uint32_t prop_count() const { return static_cast<uint32_t>(props_.size()); }
     const Stats& stats() const { return stats_; }
@@ -195,6 +245,29 @@ public:
     std::vector<ParticleCommand>& particle_commands() { return particle_cmds_; }
     // ambient_generic plays and stops since the last call.
     std::vector<SoundCommand>& sound_commands() { return sound_cmds_; }
+    // info_director / trigger_finale requests since the last call.
+    std::vector<DirectorCommand>& director_commands() { return director_cmds_; }
+    std::vector<TalkCommand>& talk_commands() { return talk_cmds_; }
+    std::vector<AnimCommand>& anim_commands() { return anim_cmds_; }
+    std::vector<ViewCommand>& view_commands() { return view_cmds_; }
+    // v0.43: animated props. prop_dynamic entities with a "DefaultAnim" or named by a
+    // SetAnimation / SetDefaultAnimation output (template ones included).
+    std::vector<int> animated_props() const;
+    // While the app draws an entity skinned, its baked prop instances are hidden.
+    void set_anim_drawn(int e, bool on);
+    bool drawn(int e) const;                 // spawned, not killed, not disabled
+    const Xf& transform(int e) const;        // spawn space -> where it is now
+    void animation_done(int e);              // [SDK] fires OnAnimationDone
+    // v0.44: a carried prop (prop_physics with a carryable model) was picked up: removed, with
+    // its baked instances and collision.
+    void kill_entity(int e);
+    // v0.44: fires output `output` of entity e with the survivor as activator (point_prop_use_target's
+    // OnUseStarted / OnUseFinished / OnUseCancelled).
+    void fire_output(int e, const char* output);
+    // Fires an output of every info_director (OnPanicEventFinished, ...).
+    void fire_director(const char* output);
+    // Fires an output of the finale that has started (FinaleEscapeStarted, FinaleWon, ...).
+    void fire_finale(const char* output);
     // The end of the chapter: the map an info_changelevel names, once the player stands in its
     // volume with the saferoom door beside it closed; "" otherwise. Reported once.
     std::string take_level_change() { std::string m; m.swap(level_change_); return m; }
@@ -204,7 +277,8 @@ private:
         Other, LogicAuto, LogicRelay, LogicTimer, LogicCase, MathCounter, DirectorQuery, PointTemplate,
         Button, MoveLinear, Door, Elevator, Brush, WallToggle, Illusionary, Breakable, PropDoor, DoorRotating, EventProxy,
         TriggerOnce, TriggerMultiple, TriggerHurt, TriggerPush, PropDynamic, FilterTeam, ParticleSystem,
-        AmbientGeneric, ChangeLevel,
+        AmbientGeneric, ChangeLevel, InfoDirector, TriggerFinale,
+        InfoGamemode, InfoZombieSpawn,  // v0.51.3
     };
     struct KV {
         Str key, value;
@@ -238,6 +312,7 @@ private:
         bool visible = true;             // drawn (when spawned)
         bool solid = true;
         bool touching = false;           // trigger: the player is inside
+        bool team_touching = false;      // v0.51.5: trigger: every living survivor is inside
         // Movement: own offset from the spawn origin (before the parent's).
         float pos[3] = {0, 0, 0};
         float world[3] = {0, 0, 0};      // how far the origin has moved (parents included)
@@ -248,6 +323,7 @@ private:
         int opendir = 0;
         bool glow = false;
         bool render_none = false;        // rendermode 10: not drawn (a glow can still show)
+        bool anim_drawn = false;         // v0.43: drawn skinned by the app; baked instances hidden
         // Linear movers (movelinear, door): offset = pos1 + (pos2 - pos1) * frac.
         float pos1[3] = {0, 0, 0}, pos2[3] = {0, 0, 0};
         float frac = 0, target_frac = 0, speed = 0, travel = 0;
@@ -267,6 +343,9 @@ private:
         uint32_t damage_type = 0;
         int filter = -1;
         float health = 0;                // task 19: breakable props (prop_data health), 0 = not
+        // trigger_finale.
+        int uses = 0;
+        bool finale_started = false;
     };
 
     Str key(int e, const char* k) const;
@@ -302,6 +381,9 @@ private:
     int find_use_target(const PlayerView& pv) const;
     void open_door(int e, bool toward_forward);
     void open_away(int e, const float from[3]);
+    void start_finale(int e, int activator);
+    void use_finale(int e, int activator);
+    bool has_output(int e, const char* name) const;
 
     std::vector<Entity> ents_;
     std::vector<KV> keys_;
@@ -315,7 +397,9 @@ private:
     std::vector<int> changelevels_;
     std::string level_change_;
     bool seen_player_ = false;  // check_level_change has seen the player once
+    bool blocked_said_ = false;  // v0.50.1: "infected inside" logged once
     std::vector<ModelState> models_;
+    std::vector<Xf> models_before_;  // v0.50.1: each model's transform at the start of update
     std::vector<PropState> props_;
     std::vector<int> model_entity_;   // brush model -> entity
     const vmapfmt::BrushModel* bm_ = nullptr;
@@ -354,6 +438,10 @@ private:
     std::vector<GameEvent> events_;
     std::vector<ParticleCommand> particle_cmds_;
     std::vector<SoundCommand> sound_cmds_;
+    std::vector<DirectorCommand> director_cmds_;
+    std::vector<TalkCommand> talk_cmds_;
+    std::vector<AnimCommand> anim_cmds_;
+    std::vector<ViewCommand> view_cmds_;
 };
 
 }  // namespace ent

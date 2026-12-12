@@ -22,6 +22,7 @@ struct CharacterInput {
         std::string name;        // source material
         std::string texture;     // output texture base name
         uint32_t flags = 0;      // vchrfmt::VchrMaterialFlags
+        std::string palette;     // v0.49: VCHRM_TINTED: the palette texture's name
     };
     std::vector<Material> materials;
     std::vector<int> mesh_material;  // per model mesh: index into materials
@@ -53,8 +54,12 @@ struct VanmStats {
 bool build_vanm(const studio::Library& lib, std::vector<uint8_t>& out, std::string* err, VanmStats* stats = nullptr);
 
 // DXT1 (BC1, opaque) encoding of a 4x4 RGBA block (row-major, 64 bytes) -> 8 bytes.
-void encode_dxt1_block(const uint8_t rgba[64], uint8_t out[8]);
+void encode_dxt1_block(const uint8_t rgba[64], uint8_t out[8], bool inset_box = true);
+// v0.49: a DXT5 block (alpha: min/max endpoints, eight levels; colour as encode_dxt1_block).
+void encode_dxt5_block(const uint8_t rgba[64], uint8_t out[16]);
 // .vtex from an RGBA mip chain (as infmat::mip_chain), DXT1, mips down to 4x4.
 bool build_vtex_dxt1(const std::vector<infmat::Image>& mips, std::vector<uint8_t>& out, std::string* err);
+// v0.49: the same with DXT5 blocks (the runtime-tinted infected bases).
+bool build_vtex_dxt5(const std::vector<infmat::Image>& mips, std::vector<uint8_t>& out, std::string* err);
 
 }  // namespace chrw

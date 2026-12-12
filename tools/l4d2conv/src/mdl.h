@@ -57,6 +57,18 @@ struct Mesh {
     // lighting (.vhv) is a colour stream for this vertex buffer, not for the model's vertices.
     std::vector<uint32_t> tri_hw;
     int ordinal = -1;             // mesh ordinal (see Vertex::mesh_ordinal)
+    int eyeball = -1;             // mstudiomesh materialtype 1: index into Model::eyeballs
+    int body_part = -1, submodel = -1;  // v0.50.2: set when every sub-model was loaded (body -1)
+};
+
+// mstudioeyeball_t: where an eye sits, in its bone's space. The eye shaders do not use the
+// mesh's texture coordinates; they project the iris texture along the eye's forward axis.
+struct Eyeball {
+    int bone = 0;
+    Vec3 org, up, forward;
+    float zoffset = 0;     // tan of the outward angle (the QC's eyeball angle)
+    float radius = 0;
+    float iris_scale = 1;  // 1 / the QC's iris size
 };
 
 struct Model {
@@ -75,6 +87,7 @@ struct Model {
     std::vector<Mesh> meshes;
     std::vector<int> mesh_vertex_counts;  // per mesh ordinal: mstudiomesh numvertices
     std::vector<Bone> bones;
+    std::vector<Eyeball> eyeballs;  // of the drawn sub-models, in order (Mesh::eyeball indexes it)
     // Body parts: name and sub-model count (the sub-model drawn is `body[part]`, default 0).
     struct BodyPart {
         std::string name;
@@ -88,12 +101,18 @@ struct Model {
 
 // Parses the three files. Throws nothing; returns false with *err on malformed data.
 // `lod` selects the level of detail (clamped to the levels the file has).
-// `body` (optional): sub-model index per body part (missing entries = 0).
+// `body` (optional): sub-model index per body part (missing entries = 0; -1 = every sub-model).
 bool parse(const std::vector<uint8_t>& mdl, const std::vector<uint8_t>& vvd, const std::vector<uint8_t>& vtx, Model* out,
            std::string* err, int lod = 0, const std::vector<int>* body = nullptr);
 
 // Skeleton only (mstudiobone_t), from a .mdl's bytes; used for animation-only models.
 bool parse_bones(const std::vector<uint8_t>& mdl, std::vector<Bone>* out, std::string* err);
+
+// Gives every eyeball mesh's vertices the iris texture's coordinates, as the eye shaders
+// project it: flat along the eye's forward axis (turned outward by zoffset), centred on the
+// eye. [Ours, fitted] the texture spans twice the QC's iris size (2 / iris_scale), which puts
+// the survivors' irises at about 45% of the eye's width. Returns the vertices changed.
+int eyeball_uvs(Model* m);
 
 // Loads "models/....mdl" and its .vvd / .dx90.vtx through the game filesystem.
 bool load(const gamefs::GameFS& fs, const std::string& mdl_path, Model* out, std::string* err, int lod = 0,

@@ -56,50 +56,77 @@ Library resolve(const gamefs::GameFS& fs, const std::vector<std::string>& names,
     // Infected-shader materials [Data]: the base texture is luminance (alpha) + skin mask (blue),
     // coloured by $gradienttexture rows. Props name their rows: $skintintgradient (a skin row,
     // 0..h/2-1) and $colortintgradient (a clothing row, h/2..h-1, as the materials give them:
-    // 8..15 of bp_gradient_palette's 16). Baked once per (base texture, rows).
-    auto infected_texture = [&](const vmt::Material& m) -> int {
-        const std::string bt = m.basetexture();
+    // 8..15 of bp_gradient_palette's 16). v0.49: written once per base as a tint base, with the
+    // palette, and coloured by the GPU (source/shared/infected_tint.h).
+    auto infected_texture = [&](MaterialEntry& me) {
+        const vmt::Material& m = me.vmt;
+        const std::string bt = vmt::normalize_texture(m.basetexture());
         auto num = [&](const char* k, int d) {
             auto it = m.params.find(k);
             return it == m.params.end() ? d : std::atoi(it->second.c_str());
         };
         infmat::Palette pal;
         std::string err;
-        TextureImage ti;
-        ti.error.clear();
         if (!infmat::load_palette(fs, m, &pal, &err)) {
+            TextureImage ti;
             ti.name = bt;
             ti.error = err;
-        } else {
-            const int skin = num("$skintintgradient", 0);
-            int cloth = num("$colortintgradient", pal.skin_rows());
-            if (cloth >= pal.skin_rows()) cloth -= pal.skin_rows();
-            ti.name = bt + "_tint" + std::to_string(skin) + "_" + std::to_string(cloth);
-            auto it = tex_index.find(ti.name);
-            if (it != tex_index.end()) return it->second;
-            infmat::Image base;
-            if (!infmat::load_texture(fs, bt, 0, &base, &err)) {
-                ti.error = err;
-            } else {
-                const infmat::Image img = infmat::bake(base, pal, skin, cloth);
-                ti.ok = true;
-                ti.full_w = ti.baked_w = ti.w = img.w;
-                ti.full_h = ti.baked_h = ti.h = img.h;
-                ti.baked = img.rgba;
-                if (opt.decode) ti.rgba = img.rgba;
-                ti.source = "baked from " + bt;
-            }
+            me.texture = static_cast<int>(lib.textures.size());
+            lib.textures.push_back(std::move(ti));
+            return;
         }
-        const int idx = static_cast<int>(lib.textures.size());
-        tex_index.emplace(ti.name, idx);
+        me.tint_skin = num("$skintintgradient", 0);
+        int cloth = num("$colortintgradient", pal.skin_rows());
+        if (cloth >= pal.skin_rows()) cloth -= pal.skin_rows();
+        me.tint_cloth = cloth;
+        // The palette, once.
+        auto pit = tex_index.find(pal.name);
+        if (pit != tex_index.end()) {
+            me.palette = pit->second;
+        } else {
+            TextureImage pi;
+            pi.name = pal.name;
+            pi.ok = true;
+            pi.full_w = pi.baked_w = pi.w = pal.img.w;
+            pi.full_h = pi.baked_h = pi.h = pal.img.h;
+            pi.baked = pal.img.rgba;
+            pi.bake_as = TextureImage::Bake::Rgba8;
+            pi.source = "palette";
+            me.palette = static_cast<int>(lib.textures.size());
+            tex_index.emplace(pi.name, me.palette);
+            lib.textures.push_back(std::move(pi));
+        }
+        // The tint base, once.
+        const std::string tn = bt + "_tintbase";
+        auto it = tex_index.find(tn);
+        if (it != tex_index.end()) {
+            me.texture = it->second;
+            return;
+        }
+        TextureImage ti;
+        ti.name = tn;
+        infmat::Image base;
+        if (!infmat::load_texture(fs, bt, 0, &base, &err)) {
+            ti.error = err;
+        } else {
+            const infmat::Image img = infmat::tint_base(base);
+            ti.ok = true;
+            ti.full_w = ti.baked_w = ti.w = img.w;
+            ti.full_h = ti.baked_h = ti.h = img.h;
+            ti.baked = img.rgba;
+            ti.bake_as = TextureImage::Bake::Dxt5;
+            if (opt.decode) ti.rgba = img.rgba;
+            ti.source = "tint base from " + bt;
+        }
+        me.texture = static_cast<int>(lib.textures.size());
+        tex_index.emplace(ti.name, me.texture);
         lib.textures.push_back(std::move(ti));
-        return idx;
     };
     for (const std::string& n : names) {
         MaterialEntry me;
         me.vmt = loader.load(n);
         if (me.vmt.found && infmat::is_infected(me.vmt) && !me.vmt.basetexture().empty()) {
-            me.texture = infected_texture(me.vmt);
+            infected_texture(me);
         } else if (me.vmt.found) {
             const std::string bt = me.vmt.basetexture();
             if (!bt.empty()) me.texture = texture(bt);

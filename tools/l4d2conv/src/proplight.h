@@ -36,6 +36,11 @@ public:
     bool vertex_light(const std::string& classname, const std::string& model, const vmf::Vec3& origin, const double rot[3][3],
                       const vmf::Vec3& centre, const mdl::Model& md, std::vector<std::vector<std::array<float, 3>>>& out);
 
+    // v0.50: the light cube a model at p gets ([SDK] the leaf ambient cube with the world lights
+    // it sees folded in, each adding to a face by the cosine to the face's axis), linear, with
+    // the same neighbour scale as engine-lit props. False when p's leaf has no samples.
+    bool light_cube(const vmf::Vec3& p, float cube[6][3]);
+
     // Scale applied to .vhv colours (see calibrate_baked) and the props it was measured on.
     double baked_scale() const { return baked_scale_; }
     size_t baked_calibration_props() const { return baked_calibration_props_; }

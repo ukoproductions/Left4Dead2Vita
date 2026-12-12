@@ -210,7 +210,8 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         return str_at[s] = o;
     };
     std::vector<vsnd::Wave> waves;
-    std::vector<int16_t> samples;
+    std::vector<int16_t>& samples = out->samples;
+    samples.clear();
     std::map<std::string, int> wave_index;
     // A wave by its script spelling ("^)weapons/x.wav"): index into waves, -1 if unusable.
     auto wave = [&](std::string spelled) -> int {
@@ -243,6 +244,7 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             samples.insert(samples.end(), pcm.samples.begin(), pcm.samples.end());
             idx = static_cast<int>(waves.size());
             waves.push_back(w);
+            if (out->progress && waves.size() % 500 == 0) out->progress(static_cast<int>(waves.size()), samples.size() * 2);
         }
         return wave_index[path] = idx;
     };
@@ -368,14 +370,33 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     h.strings = put(strings.data(), strings.size(), strings.size());
     h.scripts = put(list.data(), list.size() * sizeof(vsnd::Script), list.size());
     h.waves = put(ordered.data(), ordered.size() * sizeof(vsnd::Wave), ordered.size());
-    h.samples = put(samples.data(), samples.size() * sizeof(int16_t), samples.size());
     while (b.size() % vmapfmt::kSectionAlign) b.push_back(0);
-    h.file_size = static_cast<uint32_t>(b.size());
+    h.samples = {samples.empty() ? 0u : static_cast<uint32_t>(b.size()), static_cast<uint32_t>(samples.size())};
+    uint64_t total = b.size() + samples.size() * sizeof(int16_t);
+    while (total % vmapfmt::kSectionAlign) samples.push_back(0), total += 2;  // pad: whole samples
+    if (total > 0xFFFFFFFFull) {
+        if (err) *err = "sound bank over 4 GB";
+        return false;
+    }
+    h.file_size = static_cast<uint32_t>(total);
     std::memcpy(b.data(), &h, sizeof h);
     out->scripts = static_cast<int>(list.size());
     out->waves = static_cast<int>(waves.size());
     out->sample_bytes = samples.size() * 2;
     return true;
+}
+
+bool Result::write(std::ostream& o) const {
+    o.write(reinterpret_cast<const char*>(vsnd.data()), static_cast<std::streamsize>(vsnd.size()));
+    const char* p = reinterpret_cast<const char*>(samples.data());
+    size_t left = samples.size() * sizeof(int16_t);
+    while (left && o) {  // in pieces: some streams take at most 2 GB per write
+        const size_t n = left < (size_t(64) << 20) ? left : (size_t(64) << 20);
+        o.write(p, static_cast<std::streamsize>(n));
+        p += n;
+        left -= n;
+    }
+    return static_cast<bool>(o);
 }
 
 }  // namespace sndc

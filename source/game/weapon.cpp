@@ -26,6 +26,13 @@ bool parse_script(const char* text, size_t size, Script* out) {
         else if (!strcasecmp(key, "Range")) out->range = f;
         else if (!strcasecmp(key, "RangeModifier")) out->range_modifier = f;
         else if (!strcasecmp(key, "Bullets")) out->bullets = atoi(k.value.c_str());
+        else if (!strcasecmp(key, "primary_ammo")) {
+            static const char* const kWound[] = {"AMMO_TYPE_PISTOL_MAGNUM", "AMMO_TYPE_ASSAULTRIFLE", "AMMO_TYPE_MINIGUN", "AMMO_TYPE_M60",
+                                                 "AMMO_TYPE_SHOTGUN", "AMMO_TYPE_AUTOSHOTGUN", "AMMO_TYPE_HUNTINGRIFLE", "AMMO_TYPE_SNIPERRIFLE"};
+            out->wound_ammo = false;
+            for (const char* w : kWound) out->wound_ammo = out->wound_ammo || !strcasecmp(k.value.c_str(), w);
+            out->sniper_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_HUNTINGRIFLE") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_SNIPERRIFLE");
+        }
         else if (!strcasecmp(key, "GainRange")) out->gain_range = f;
         else if (!strcasecmp(key, "PenetrationNumLayers")) out->penetration_layers = atoi(k.value.c_str());
         else if (!strcasecmp(key, "PenetrationPower")) out->penetration_power = f;
@@ -33,6 +40,7 @@ bool parse_script(const char* text, size_t size, Script* out) {
         else if (!strcasecmp(key, "CharacterPenetrationMaxDistance")) out->character_penetration_max_distance = f;
         else if (!strcasecmp(key, "CycleTime")) out->cycle_time = f;
         else if (!strcasecmp(key, "clip_size")) out->clip_size = atoi(k.value.c_str());
+        else if (!strcasecmp(key, "ReloadDuration")) out->reload_duration = f > 0 ? f : 0;
         else if (!strcasecmp(key, "DeployDuration")) out->deploy = f;
         else if (!strcasecmp(key, "VerticalPunch")) out->vertical_punch = f;
         else if (!strcasecmp(key, "SpreadPerShot")) out->spread_per_shot = f;
@@ -60,6 +68,8 @@ const char* anim_activity(Anim a) {
         case Anim::Reload: return "ACT_VM_RELOAD";
         case Anim::ReloadEmpty: return "ACT_VM_RELOAD_EMPTY";
         case Anim::Shove: return "ACT_VM_MELEE";
+        case Anim::ReloadLoop: return "ACT_VM_RELOAD_LOOP";
+        case Anim::ReloadEnd: return "ACT_VM_RELOAD_END";
         case Anim::None: break;
     }
     return "";
@@ -67,10 +77,15 @@ const char* anim_activity(Anim a) {
 
 bool reloading(const State& s) { return s.reload_done >= 0; }
 
+int clip_cap(const State& s, const Script& w) { return w.clip_size * (s.dual ? 2 : 1); }
+
 void deploy(State* s, const Script& w, Events* ev) {
     *ev = Events();
-    s->clip = w.clip_size;
+    if (s->clip < 0) s->clip = clip_cap(*s, w);  // [Ours] a gun keeps its clip when put away
     s->reload_done = -1;
+    s->shell_phase = 0;
+    s->shell_cancel = false;
+    s->burst_left = 0;  // [Bin] putting the gun away ends a burst
     s->next_attack = s->now + w.deploy;
     s->next_shove = s->now + w.deploy;
     s->spread = w.min_standing;
@@ -103,11 +118,39 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
         s->spread = rest;
     }
 
-    // Reload finishing.
+    // Reload finishing. [SDK] the next attack waits for the reload sequence; the viewmodel then
+    // goes back to its idle by itself once the sequence has played to its end (v0.47: no idle
+    // is forced here, which could cut the end of the reload short).
     if (reloading(*s) && s->now >= s->reload_done) {
-        s->clip = w.clip_size;
-        s->reload_done = -1;
-        ev->anim = Anim::Idle;
+        const int cap = clip_cap(*s, w);
+        if (s->shell_phase == 0) {
+            // v0.44: from the reserve ([Bin] ammo_*_max; -2 never runs out).
+            int need = cap - s->clip;
+            if (s->reserve >= 0 && need > s->reserve) need = s->reserve;
+            s->clip += need > 0 ? need : 0;
+            if (s->reserve >= 0) s->reserve -= need > 0 ? need : 0;
+            s->reload_done = -1;
+        } else if (s->shell_phase == 1) {  // the start is over: the first shell goes in
+            s->shell_phase = 2;
+            s->reload_done = s->now + w.reload_duration;
+            ev->anim = Anim::ReloadLoop;
+        } else if (s->shell_phase == 2) {  // a shell is in
+            if (s->clip < cap && s->reserve != 0) {
+                ++s->clip;
+                if (s->reserve > 0) --s->reserve;
+            }
+            if (s->clip >= cap || s->reserve == 0 || s->shell_cancel) {
+                s->shell_phase = 3;
+                s->reload_done = s->now + s->reload_end_time;
+                ev->anim = Anim::ReloadEnd;
+            } else {
+                s->reload_done += w.reload_duration;
+            }
+        } else {  // the end is over
+            s->shell_phase = 0;
+            s->shell_cancel = false;
+            s->reload_done = -1;
+        }
     }
 
     // Shove (allowed during a reload, which carries on [Ours]).
@@ -124,7 +167,24 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
     const bool press = in.fire && !s->fire_was_down;
     s->fire_was_down = in.fire;
     const bool want = w.semi_auto ? press : in.fire;
-    if (want && !reloading(*s) && s->now >= s->next_attack && s->clip > 0) {
+    // v0.47: [SDK] fire during a shotgun's reload, with shells in it, ends the reload after the
+    // shell being loaded (its end sequence, then the shot).
+    if (press && s->shell_phase == 2 && s->clip > 0) s->shell_cancel = true;
+    // v0.50.1 [Bin] a burst gun: a pull starts a burst (not before burst_next); its other shots
+    // follow by themselves. A reload or the clip running dry ends it.
+    bool go = want;
+    if (w.burst > 0) {
+        if (reloading(*s) || s->clip <= 0) s->burst_left = 0;
+        go = s->burst_left > 0 || (in.fire && s->now >= s->burst_next);
+    }
+    if (go && !reloading(*s) && s->now >= s->next_attack && s->clip > 0) {
+        if (w.burst > 0) {
+            if (s->burst_left <= 0) {
+                s->burst_left = w.burst;
+                s->burst_next = s->now + kBurstInterval;
+            }
+            --s->burst_left;
+        }
         --s->clip;
         s->next_attack = s->now + w.cycle_time;
         ev->shots = w.bullets;
@@ -137,12 +197,45 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
 
     // Reload: on request with a part-used clip, or by itself once the clip is empty and the last
     // shot's cycle is over [Ours: the game reloads an empty gun automatically].
-    const bool want_reload = (in.reload && s->clip < w.clip_size) || (s->clip == 0 && s->now >= s->next_attack);
-    if (want_reload && !reloading(*s) && s->now >= s->next_attack) {
+    const bool has_ammo = s->reserve != 0;
+    const bool want_reload = (in.reload && s->clip < clip_cap(*s, w)) || (s->clip == 0 && s->now >= s->next_attack);
+    if (want_reload && has_ammo && w.clip_size > 0 && !reloading(*s) && s->now >= s->next_attack) {
         const bool empty = s->clip == 0;
-        s->reload_done = s->now + (empty ? s->reload_empty_time : s->reload_time);
-        ev->anim = empty ? Anim::ReloadEmpty : Anim::Reload;
+        if (w.reload_duration > 0) {
+            s->shell_phase = 1;
+            s->shell_cancel = false;
+            s->reload_done = s->now + s->reload_start_time;
+            ev->anim = Anim::Reload;
+        } else {
+            s->reload_done = s->now + (empty ? s->reload_empty_time : s->reload_time);
+            ev->anim = empty ? Anim::ReloadEmpty : Anim::Reload;
+        }
     }
+}
+
+bool check_toss(const float from[3], const float to[3], float height_ratio, float gravity, TraceFn trace, void* ctx, float vel[3]) {
+    vel[0] = vel[1] = vel[2] = 0;
+    if (to[2] - from[2] > 500.f) return false;  // too high
+    // The midpoint, raised to the ceiling above it (at most 500), then capped by the ratio.
+    float mid[3] = {(from[0] + to[0]) * 0.5f, (from[1] + to[1]) * 0.5f, (from[2] + to[2]) * 0.5f};
+    const float up[3] = {mid[0], mid[1], mid[2] + 500.f};
+    float end[3];
+    const float f = trace ? trace(ctx, mid, up, end) : 1.f;
+    if (trace) memcpy(mid, end, sizeof mid);
+    else mid[2] = up[2];  // no world: open sky
+    if (f < 1.f) mid[2] -= 15.f;  // under the ceiling
+    const float dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
+    const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+    const float high = from[2] > to[2] ? from[2] : to[2];
+    if (height_ratio >= 0 && mid[2] - high > height_ratio * len) mid[2] = high + height_ratio * len;
+    if (mid[2] < from[2] || mid[2] < to[2]) return false;
+    const float t1 = sqrtf((mid[2] - from[2]) / (0.5f * gravity));
+    const float t2 = sqrtf((mid[2] - to[2]) / (0.5f * gravity));
+    if (t1 < 0.1f) return false;  // too close
+    vel[0] = dx / (t1 + t2);
+    vel[1] = dy / (t1 + t2);
+    vel[2] = gravity * t1;
+    return true;
 }
 
 }  // namespace weapon

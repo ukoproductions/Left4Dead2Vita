@@ -5,7 +5,8 @@
 #   tools/vita-deps/build_vita_deps.sh            # build everything
 #   tools/vita-deps/build_vita_deps.sh clean      # remove build/deps and the prefix
 #
-# Extra vitaGL make flags can be passed via VITAGL_FLAGS, e.g.
+# vitaGL is always built with NO_SPLASHSCREEN=1: its 3D logo would show during vglInit, before
+# the game's own loading screen. Extra vitaGL make flags can be passed via VITAGL_FLAGS, e.g.
 #   VITAGL_FLAGS="HAVE_VITA3K_SUPPORT=1" tools/vita-deps/build_vita_deps.sh
 set -euo pipefail
 
@@ -62,7 +63,8 @@ make -s -C "$TP/vitaShaRK" -j"$JOBS" "$CC_OVERRIDE" >/dev/null
 cp "$TP/vitaShaRK/libvitashark.a" "$PREFIX/lib/"
 cp "$TP/vitaShaRK/source/vitashark.h" "$PREFIX/include/"
 
-echo "== vitaGL ${VITAGL_FLAGS:-}"
+VITAGL_FLAGS="NO_SPLASHSCREEN=1 ${VITAGL_FLAGS:-}"
+echo "== vitaGL ${VITAGL_FLAGS}"
 # shellcheck disable=SC2086
 make -s -C "$TP/vitaGL" -j"$JOBS" "$CC_OVERRIDE" ${VITAGL_FLAGS:-} >/dev/null
 cp "$TP/vitaGL/libvitaGL.a" "$PREFIX/lib/"

@@ -155,7 +155,7 @@ TEST(vchr_round_trip_keeps_mesh_skeleton_and_weights) {
     chrw::CharacterInput in;
     in.name = "models/infected/common_male_tshirt_cargos.mdl";
     in.model = &m;
-    in.materials = {{"a", "ta", 1}, {"b", "tb", 1}};
+    in.materials = {{"a", "ta", 1, ""}, {"b", "tb", 1, ""}};
     for (size_t i = 0; i < m.meshes.size(); ++i) in.mesh_material.push_back(int(i % 2));
     in.anim_libs = {"anim_common"};
     in.variant_count = 4;
@@ -180,6 +180,43 @@ TEST(vchr_round_trip_keeps_mesh_skeleton_and_weights) {
     for (uint32_t b = 0; b < v.header->bones.count; ++b) {
         CHECK_EQ(std::string(v.str(v.bones[b].name)), m.bones[b].name);
         CHECK_EQ(v.bones[b].parent, m.bones[b].parent);
+    }
+}
+
+// [SDK] eyes: the eight survivors' eyeball meshes get the iris texture by projection. Each eye's
+// vertex nearest the texture centre is near it (the eye's front), and every coordinate stays
+// within the texture.
+TEST(survivor_eyes_get_projected_iris_coordinates) {
+    if (!have_game()) return;
+    for (const char* who : {"coach", "gambler", "mechanic", "producer", "namvet", "teenangst", "biker", "manager"}) {
+        mdl::Model m;
+        std::string err;
+        CHECK(mdl::load(gfs(), std::string("models/survivors/survivor_") + who + ".mdl", &m, &err));
+        CHECK_EQ(m.eyeballs.size(), size_t(2));
+        const int n = mdl::eyeball_uvs(&m);
+        CHECK(n > 0);
+        for (size_t e = 0; e < m.eyeballs.size(); ++e) {
+            int ordinal = -1;
+            for (const mdl::Mesh& me : m.meshes)
+                if (me.eyeball == static_cast<int>(e)) ordinal = me.ordinal;
+            CHECK(ordinal >= 0);
+            float lo = 1e9f, hi = -1e9f, du = 1, dv = 1;
+            double best = -1e9;
+            for (const mdl::Vertex& v : m.verts) {
+                if (v.mesh_ordinal != ordinal) continue;
+                lo = std::min({lo, v.u, v.v});
+                hi = std::max({hi, v.u, v.v});
+                const double c = std::fabs(v.u - 0.5f) + std::fabs(v.v - 0.5f);
+                if (-c > best) {
+                    best = -c;
+                    du = v.u - 0.5f;
+                    dv = v.v - 0.5f;
+                }
+            }
+            std::printf("  %-9s eye %zu: uv %.2f..%.2f, nearest the centre %+.2f %+.2f\n", who, e, lo, hi, du, dv);
+            CHECK(lo >= 0.f && hi <= 1.f);
+            CHECK(std::fabs(du) < 0.1f && std::fabs(dv) < 0.1f);
+        }
     }
 }
 
@@ -219,7 +256,7 @@ TEST(vchr_meshes_in_vertex_cache_order_keep_every_triangle) {
         chrw::CharacterInput in;
         in.name = path;
         in.model = &m;
-        in.materials = {{"a", "ta", 1}};
+        in.materials = {{"a", "ta", 1, ""}};
         in.mesh_material.assign(m.meshes.size(), 0);
         std::vector<uint8_t> bytes;
         CHECK(chrw::build_vchr(in, bytes, &err));
@@ -270,7 +307,7 @@ TEST(runtime_pose_matches_converter_skinning) {
     chrw::CharacterInput in;
     in.name = "body";
     in.model = &m;
-    in.materials = {{"a", "ta", 0}};
+    in.materials = {{"a", "ta", 0, ""}};
     in.mesh_material.assign(m.meshes.size(), 0);
     std::vector<uint8_t> vb, ab;
     CHECK(chrw::build_vchr(in, vb, &err));
@@ -356,7 +393,7 @@ TEST(layered_sequences_compose_like_the_engine) {
     chrw::CharacterInput in;
     in.name = "hunter";
     in.model = &m;
-    in.materials = {{"a", "ta", 0}};
+    in.materials = {{"a", "ta", 0, ""}};
     in.mesh_material.assign(m.meshes.size(), 0);
     std::vector<uint8_t> vb, ab;
     CHECK(chrw::build_vchr(in, vb, &err));
@@ -428,7 +465,7 @@ TEST(layers_apply_on_top_of_the_base_pose) {
     chrw::CharacterInput in;
     in.name = "body";
     in.model = &m;
-    in.materials = {{"a", "ta", 0}};
+    in.materials = {{"a", "ta", 0, ""}};
     in.mesh_material.assign(m.meshes.size(), 0);
     std::vector<uint8_t> vb, ab;
     CHECK(chrw::build_vchr(in, vb, &err));

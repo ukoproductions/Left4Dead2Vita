@@ -49,6 +49,22 @@ SeqRef select_weighted(const Rig& rig, const char* activity, uint32_t* rng);
 SeqRef select_weighted_tagged(const Rig& rig, const char* activity, const char* tag, uint32_t* rng);
 // Sequence by label (first library that has it).
 SeqRef find_sequence(const Rig& rig, const char* label);
+// v0.48: a viewmodel's sequence for a generic activity. [Data] the game's viewmodels name the
+// same moves differently:
+// - with a family suffix: v_huntingrifle's ACT_VM_PRIMARYATTACK_SNIPER, v_painpills'
+//   ACT_VM_DEPLOY_PAINPILLS;
+// - as the melee weapons' ACT_VM_DRAW (deploy) and ACT_VM_SECONDARYATTACK (shove);
+// - with only the layered copy tagged: v_sniper_military's "fire" sequence has no activity,
+//   its "fire_layer" has ACT_VM_PRIMARYATTACK_LAYER.
+// Tries, in order:
+// 1. the activity as named, then with `family` appended ("" for none);
+// 2. the same with its alias (DEPLOY/DRAW, MELEE/SECONDARYATTACK, RELOAD_EMPTY/RELOAD,
+//    DRYFIRE/PRIMARYATTACK);
+// 3. the full sequence that a tagged "<label>_layer" was made from.
+SeqRef select_viewmodel(const Rig& rig, const char* activity, const char* family, uint32_t* rng);
+// [Data] the family suffix of a viewmodel without a plain ACT_VM_IDLE ("_SNIPER" for
+// ACT_VM_IDLE_SNIPER); empty when it has one.
+void viewmodel_family(const Rig& rig, char* out, size_t n);
 
 // Root motion of a single-animation sequence at `cycle` (model space, units; +X forward): the
 // animation's movement pieces, each interpolated with its start and end speeds (the engine's

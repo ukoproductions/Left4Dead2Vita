@@ -17,6 +17,9 @@ public:
     bool init(snd::Sounds* sounds);
     void shutdown();
     int port() const { return port_; }
+    // v0.49 diagnostics: the mixer and loader threads.
+    SceUID out_thread() const { return out_; }
+    SceUID load_thread() const { return load_; }
 
 private:
     static int out_entry(SceSize, void* argp);

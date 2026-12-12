@@ -1,6 +1,10 @@
 // Task 26: see sound.h.
 #include "sound.h"
 
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+#endif
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +33,9 @@ float distance_gain(float soundlevel, float dist) {
 Sounds::~Sounds() {
     for (Clip& c : clips_) free(c.data);
     if (f_) fclose(f_);
+#ifdef __vita__
+    if (fd_ >= 0) sceIoClose(fd_);
+#endif
 }
 
 bool Sounds::open(const char* path, const char** err) {
@@ -80,6 +87,12 @@ bool Sounds::open(const char* path, const char** err) {
     v_.header = hh;
     samples_offset_ = h.samples.offset;
     f_ = f;
+#ifdef __vita__
+    // v0.43: the bank passes 2 GB with the voice lines; newlib's fseek takes a 32-bit long, so
+    // waves are read with sceIoPread's 64-bit offset.
+    if (fd_ >= 0) sceIoClose(fd_);
+    fd_ = sceIoOpen(path, SCE_O_RDONLY, 0);
+#endif
     clips_.assign(hh->waves.count, Clip());
     streams_.assign(kMaxStreams, Stream());
     return true;
@@ -144,9 +157,14 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
 bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) {
     std::lock_guard<std::mutex> fl(fm_);
     const vsnd::Wave& w = v_.waves[wave];
-    const long off = static_cast<long>(samples_offset_ + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u);
-    if (fseek(f_, off, SEEK_SET) != 0) return false;
-    return fread(out, 2, size_t(frames) * w.channels, f_) == size_t(frames) * w.channels;
+    const uint64_t off = samples_offset_ + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u;
+    const size_t bytes = size_t(frames) * w.channels * 2u;
+#ifdef __vita__
+    if (fd_ >= 0) return sceIoPread(fd_, out, bytes, static_cast<SceOff>(off)) == static_cast<int>(bytes);
+    if (off > 0x7fffffffu) return false;
+#endif
+    if (fseeko(f_, static_cast<off_t>(off), SEEK_SET) != 0) return false;
+    return fread(out, 1, bytes, f_) == bytes;
 }
 
 void Sounds::gains(Voice& v) const {
@@ -224,7 +242,11 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
         ms.local_player = p.local_player;
         ms.channel = chan;
         ms.soundlevel = lvl;
-        v->mix = mixers_->volume(ms);
+        float lv = 1.f;
+        v->mix = mixers_->volume(ms, &lv);
+        // [Bin engine.dll] the group's level factor on the whole-dB sound level, for fall-off
+        // only (0, "everywhere", stays 0).
+        if (lvl > 0.f && lv != 1.f) v->soundlevel = static_cast<float>(static_cast<int>(static_cast<float>(static_cast<int>(lvl)) * lv));
     }
     v->step = double(w.rate) * pitch / 100.0 / kRate;
     v->stream = si;
@@ -388,25 +410,67 @@ void Sounds::mix(int16_t* out, int frames) {
                 c.last_use = tick_;
             }
             const float dl = (v.tl - v.gl) / float(frames), dr = (v.tr - v.gr) / float(frames);
-            for (int i = 0; i < frames; ++i) {
-                const uint64_t i0 = uint64_t(v.t);
-                const float fr = float(v.t - double(i0));
-                float s0[2], s1[2];
-                if (data) {
-                    if (i0 + 1 >= w.frames) {
-                        if (w.loop_start >= 0 && i0 < w.frames) {
-                            v.t -= double(w.frames - uint32_t(w.loop_start));
-                            --i;
+            // v0.49 hardware fix: the position in 32.32 fixed point and the stream ring index
+            // carried along, so no doubles or 64-bit divides (a library call on the Vita's
+            // cores) per sample; the thread report had audio_out at 41-56% of a core. [Ours]
+            constexpr double kOne = 4294967296.0;
+            constexpr float kInvOne = 1.f / 4294967296.f;
+            uint64_t pos = uint64_t(v.t * kOne);
+            const uint64_t stepq = uint64_t(v.step * kOne);
+            float gl = v.gl, gr = v.gr, fade = v.fade;
+            const float fade_rate = v.fade_rate;
+            if (data) {
+                const uint32_t nf = w.frames;
+                for (int i = 0; i < frames;) {
+                    const uint32_t i0 = uint32_t(pos >> 32);
+                    if (i0 >= nf) {  // past the end: loop back, or finished
+                        if (w.loop_start >= 0 && uint32_t(w.loop_start) < nf) {
+                            pos -= uint64_t(nf - uint32_t(w.loop_start)) << 32;
                             continue;
                         }
                         v.done = true;
                         break;
                     }
-                    for (int c = 0; c < ch; ++c) {
-                        s0[c] = data[i0 * ch + c];
-                        s1[c] = data[(i0 + 1) * ch + c];
+                    uint32_t i1 = i0 + 1;  // the next frame: the loop start after the last
+                    if (i1 >= nf) {
+                        if (w.loop_start < 0) {
+                            v.done = true;
+                            break;
+                        }
+                        i1 = uint32_t(w.loop_start);
                     }
-                } else {
+                    const float fr = float(uint32_t(pos)) * kInvOne;
+                    const float g0 = gl * fade, g1 = gr * fade;
+                    if (ch == 1) {
+                        const float s0 = data[i0], smp = s0 + (float(data[i1]) - s0) * fr;
+                        acc[2 * i] += smp * g0;
+                        acc[2 * i + 1] += smp * g1;
+                    } else {
+                        const int16_t* d = data + size_t(i0) * 2;
+                        const int16_t* e = data + size_t(i1) * 2;
+                        const float l0 = d[0], r0 = d[1];
+                        acc[2 * i] += (l0 + (float(e[0]) - l0) * fr) * g0;
+                        acc[2 * i + 1] += (r0 + (float(e[1]) - r0) * fr) * g1;
+                    }
+                    gl += dl;
+                    gr += dr;
+                    pos += stepq;
+                    if (fade_rate > 0.f) {
+                        fade -= fade_rate;
+                        if (fade <= 0.f) {
+                            v.done = true;
+                            break;
+                        }
+                    }
+                    ++i;
+                }
+            } else {
+                const uint32_t cap = st->cap;
+                const int16_t* ring = st->ring.data();
+                uint64_t last = pos >> 32;
+                uint32_t ra = uint32_t(last % cap);  // once per voice
+                for (int i = 0; i < frames; ++i) {
+                    const uint64_t i0 = pos >> 32;
                     if (i0 + 1 >= st->end) {
                         v.done = true;
                         break;
@@ -415,32 +479,35 @@ void Sounds::mix(int16_t* out, int frames) {
                         ++st_.underruns;
                         break;
                     }
-                    const uint64_t a = (i0 % st->cap) * ch, b = ((i0 + 1) % st->cap) * ch;
-                    for (int c = 0; c < ch; ++c) {
-                        s0[c] = st->ring[a + c];
-                        s1[c] = st->ring[b + c];
+                    ra += uint32_t(i0 - last);
+                    last = i0;
+                    while (ra >= cap) ra -= cap;
+                    const uint32_t rb = ra + 1 == cap ? 0 : ra + 1;
+                    const float fr = float(uint32_t(pos)) * kInvOne;
+                    const float g0 = gl * fade, g1 = gr * fade;
+                    if (ch == 1) {
+                        const float s0 = ring[ra], smp = s0 + (float(ring[rb]) - s0) * fr;
+                        acc[2 * i] += smp * g0;
+                        acc[2 * i + 1] += smp * g1;
+                    } else {
+                        const float l0 = ring[2 * ra], r0 = ring[2 * ra + 1];
+                        acc[2 * i] += (l0 + (float(ring[2 * rb]) - l0) * fr) * g0;
+                        acc[2 * i + 1] += (r0 + (float(ring[2 * rb + 1]) - r0) * fr) * g1;
                     }
-                }
-                const float gl = v.gl * v.fade, gr = v.gr * v.fade;
-                if (ch == 1) {
-                    const float s = s0[0] + (s1[0] - s0[0]) * fr;
-                    acc[2 * i] += s * gl;
-                    acc[2 * i + 1] += s * gr;
-                } else {
-                    acc[2 * i] += (s0[0] + (s1[0] - s0[0]) * fr) * gl;
-                    acc[2 * i + 1] += (s0[1] + (s1[1] - s0[1]) * fr) * gr;
-                }
-                v.gl += dl;
-                v.gr += dr;
-                v.t += v.step;
-                if (v.fade_rate > 0.f) {
-                    v.fade -= v.fade_rate;
-                    if (v.fade <= 0.f) {
-                        v.done = true;
-                        break;
+                    gl += dl;
+                    gr += dr;
+                    pos += stepq;
+                    if (fade_rate > 0.f) {
+                        fade -= fade_rate;
+                        if (fade <= 0.f) {
+                            v.done = true;
+                            break;
+                        }
                     }
                 }
             }
+            v.t = double(pos) / kOne;
+            v.fade = fade;
             v.gl = v.tl;
             v.gr = v.tr;
             if (v.done) release(v);

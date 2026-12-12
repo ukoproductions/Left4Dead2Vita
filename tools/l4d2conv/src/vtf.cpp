@@ -182,10 +182,16 @@ void decode_dxt5_block(const uint8_t* block, uint8_t out[64]) {
     for (int p = 0; p < 16; ++p) out[p * 4 + 3] = static_cast<uint8_t>(pal[(bits >> (3 * p)) & 7]);
 }
 
-bool decode_mip(const Texture& t, int level, std::vector<uint8_t>& rgba, std::string* err) {
+bool decode_mip(const Texture& t, int level, std::vector<uint8_t>& rgba, std::string* err) { return decode_face(t, level, 0, rgba, err); }
+
+bool decode_face(const Texture& t, int level, int face, std::vector<uint8_t>& rgba, std::string* err) {
     if (level < 0 || level >= t.mip_count) { if (err) *err = "bad mip level"; return false; }
+    if (face < 0 || face >= t.faces) { if (err) *err = "bad face"; return false; }
     const int w = t.mip_width(level), h = t.mip_height(level);
-    const uint8_t* src = t.bytes.data() + t.mip_offset(level);
+    // [SDK] within a mip: frames, then faces, then slices (frame 0, slice 0 here).
+    const size_t off = t.mip_offset(level) + static_cast<size_t>(face) * image_size(t.format, w, h);
+    if (off + image_size(t.format, w, h) > t.bytes.size()) { if (err) *err = "face outside the file"; return false; }
+    const uint8_t* src = t.bytes.data() + off;
     rgba.assign(static_cast<size_t>(w) * h * 4, 255);
     if (is_block_compressed(t.format)) {
         uint8_t blk[64];

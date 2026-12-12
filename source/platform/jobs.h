@@ -6,6 +6,7 @@
 #pragma once
 
 #include <psp2/types.h>
+#include <stdint.h>
 
 namespace plat {
 
@@ -22,8 +23,29 @@ public:
     bool has_system_core() const { return system_core_; }
 
     // Starts the workers; false if no thread could be created (parallel_for then runs
-    // everything on the caller).
-    bool init();
+    // everything on the caller). v0.49 (phase 10): with `core3`, also a worker on CPU3
+    // (SCE_KERNEL_CPU_MASK_SYSTEM, 0x80000: free to games only with a plugin such as
+    // CapUnlocker). It is kept only if the kernel accepts the mask and the thread is then seen
+    // running on CPU 3; otherwise it is removed and the work stays on cores 0-2. core3_note()
+    // says what happened.
+    bool init(bool core3 = false);
+    const char* core3_note() const { return core3_note_; }
+    // The CPU each worker last reported running on (-1: not seen); 0 is the caller.
+    int worker_cpu(int w) const { return w > 0 && w < kMaxWorkers ? cpu_[w] : -1; }
+    SceUID worker_thread(int w) const { return w > 0 && w <= thread_count_ ? thread_[w - 1] : -1; }
+
+    // v0.49 diagnostics since the last take_stats(): calls, items, the largest call (queue
+    // depth), items and busy microseconds per worker, and how long the caller waited for the
+    // workers after finishing its own share (sync wait).
+    struct Stats {
+        uint32_t calls = 0, items = 0, max_items = 0;
+        uint32_t worker_items[kMaxWorkers] = {};
+        uint64_t worker_busy_us[kMaxWorkers] = {};
+        uint64_t wait_us = 0, max_wait_us = 0;
+    };
+    Stats take_stats();
+    // v0.49: 1..workers()-1 on a worker thread, 0 on any other thread.
+    int current_worker() const;
     void shutdown();
     int workers() const { return 1 + thread_count_; }
 
@@ -37,6 +59,9 @@ private:
     SceUID start_[kMaxWorkers - 1] = {-1, -1, -1};
     int active_ = 0;
     bool system_core_ = false;
+    const char* core3_note_ = "not requested";
+    volatile int cpu_[kMaxWorkers] = {-1, -1, -1, -1};
+    Stats stats_;
     SceUID done_ = -1;
     int thread_count_ = 0;
     volatile bool stop_ = false;

@@ -29,6 +29,12 @@ const char* const kCharacters[kCharacterCount] = {"#L4D360UI_Gambler", "#L4D360U
                                                   "#L4D360UI_Random"};
 const char* const kCharacterPortraits[kCharacterCount] = {"vgui/s_panel_gambler", "vgui/s_panel_producer", "vgui/s_panel_coach",
                                                           "vgui/s_panel_mechanic", ""};
+// v0.46: [Data] l4d360ui_english.txt L4D360UI_NamVet "Bill", _TeenGirl "Zoey", _Manager "Louis",
+// _Biker "Francis"; materials/vgui/s_panel_<namvet|teenangst|manager|biker>.
+const char* const kCharactersL4D1[kCharacterCount] = {"#L4D360UI_NamVet", "#L4D360UI_TeenGirl", "#L4D360UI_Manager", "#L4D360UI_Biker",
+                                                      "#L4D360UI_Random"};
+const char* const kCharacterPortraitsL4D1[kCharacterCount] = {"vgui/s_panel_namvet", "vgui/s_panel_teenangst", "vgui/s_panel_manager",
+                                                              "vgui/s_panel_biker", ""};
 
 namespace {
 
@@ -181,6 +187,16 @@ bool Campaign::available() const {
     return false;
 }
 
+const char* Menu::character_token(int i) const {
+    const bool l4d1 = campaign_ >= 0 && static_cast<size_t>(campaign_) < campaigns.size() && campaigns[static_cast<size_t>(campaign_)].survivor_set == 1;
+    return (l4d1 ? kCharactersL4D1 : kCharacters)[i];
+}
+
+const char* Menu::character_portrait(int i) const {
+    const bool l4d1 = campaign_ >= 0 && static_cast<size_t>(campaign_) < campaigns.size() && campaigns[static_cast<size_t>(campaign_)].survivor_set == 1;
+    return (l4d1 ? kCharacterPortraitsL4D1 : kCharacterPortraits)[i];
+}
+
 std::vector<Campaign> parse_missions(const char* text, size_t size) {
     std::vector<Campaign> out;
     size_t i = 0;
@@ -200,17 +216,38 @@ std::vector<Campaign> parse_missions(const char* text, size_t size) {
             Campaign c;
             c.title = f[1];
             c.image = f[2];
+            if (f.size() >= 4 && f[3] == "1") c.survivor_set = 1;
+            if (f.size() >= 7) {
+                c.poster = f[4];
+                c.poster_wide = f[5];
+                c.poster_fullscreen = f[6] == "1";
+                if (f.size() >= 8) c.character_order = f[7];
+            }
             out.push_back(c);
         } else if (f.size() >= 4 && f[0] == "chapter" && !out.empty()) {
             Chapter c;
             c.map = f[1];
             c.name = f[2];
             c.image = f[3];
+            if (f.size() >= 5) c.variants = f[4];
             out.back().chapters.push_back(c);
         }
         i = e + 1;
     }
     return out;
+}
+
+std::string parse_default_poster(const char* text, size_t size) {
+    static const char kKey[] = "default_poster\t";
+    const size_t n = sizeof kKey - 1;
+    for (size_t i = 0; i + n <= size; ++i) {
+        if ((i == 0 || text[i - 1] == '\n') && memcmp(text + i, kKey, n) == 0) {
+            size_t e = i + n;
+            while (e < size && text[e] != '\n' && text[e] != '\r') ++e;
+            return std::string(text + i + n, e - i - n);
+        }
+    }
+    return {};
 }
 
 void Menu::open(Screen s) {
@@ -264,7 +301,35 @@ int Menu::flyout_count(int row) const {
     }
 }
 
+const char* ui_sound_wave(UISound s) {
+    switch (s) {
+        case UISound::Focus: return "UI/menu_focus.wav";
+        case UISound::Accept: return "UI/menu_accept.wav";
+        case UISound::Back: return "UI/menu_back.wav";
+        case UISound::Invalid: return "UI/menu_invalid.wav";
+        default: return nullptr;
+    }
+}
+
 Action Menu::update(const Input& in, float dt) {
+    // [Ours] which input made which sound: a move that changed the selection is a focus, a
+    // confirm that did something an accept (a "Coming soon" notice: invalid), a back that left
+    // a screen or dropdown a back.
+    const Screen s0 = screen_;
+    const int st0[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_};
+    const Action a = update_inner(in, dt);
+    const int st1[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_};
+    bool changed = screen_ != s0;
+    for (size_t k = 0; k < sizeof st0 / sizeof st0[0]; ++k) changed |= st0[k] != st1[k];
+    ui_sound_ = UISound::None;
+    if (in.back && (changed || a != Action::None)) ui_sound_ = UISound::Back;
+    else if (in.confirm && notice_ >= 2.f) ui_sound_ = UISound::Invalid;  // just set
+    else if ((in.confirm || in.start) && (changed || a != Action::None)) ui_sound_ = UISound::Accept;
+    else if ((in.up || in.down || in.left || in.right) && changed) ui_sound_ = UISound::Focus;
+    return a;
+}
+
+Action Menu::update_inner(const Input& in, float dt) {
     if (notice_ > 0) notice_ -= dt;
     auto step = [](int v, int d, int n) { return n > 0 ? (v + d + n) % n : 0; };
     const int vert = (in.down ? 1 : 0) - (in.up ? 1 : 0);

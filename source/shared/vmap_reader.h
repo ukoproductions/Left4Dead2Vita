@@ -90,7 +90,11 @@ inline bool str_ok(uint32_t off, uint32_t size, const char* s) {
 // Validates every section bound and every cross-reference (material/texture indices,
 // string offsets, draw ranges, chunk-relative indices, plane ranges). On failure returns
 // false and sets *err to a static message.
-inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** err) {
+// v0.49 `gpu_streamed`: the buffer holds the file without its GPU-only sections (vertices,
+// indices, prop_vertices, prop_indices, prop_colors: offsets 0, counts kept), which the
+// loader streams to the GPU from the file; their pointers stay null, the checks that read
+// them are left to that loader, and file_size is the original file's.
+inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** err, bool gpu_streamed = false) {
     static const char* dummy;
     if (!err) err = &dummy;
     *v = VmapView();
@@ -99,12 +103,12 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
     if (reinterpret_cast<uintptr_t>(data) % 4 != 0) { *err = "buffer not 4-byte aligned"; return false; }
     const VmapHeader* h = static_cast<const VmapHeader*>(data);
     if (memcmp(h->magic, kVmapMagic, 4) != 0) { *err = "bad magic"; return false; }
-    if (h->version != kVmapVersion) { *err = "unsupported version"; return false; }
-    if (h->file_size != size) { *err = "file_size mismatch"; return false; }
+    if (h->version < kVmapOldestVersion || h->version > kVmapVersion) { *err = "unsupported version"; return false; }
+    if (!gpu_streamed && h->file_size != size) { *err = "file_size mismatch"; return false; }
     v->header = h;
     using namespace detail;
-    if (!section(base, size, h->vertices, &v->vertices, err, "vertices out of range")) return false;
-    if (!section(base, size, h->indices, &v->indices, err, "indices out of range")) return false;
+    if (!gpu_streamed && !section(base, size, h->vertices, &v->vertices, err, "vertices out of range")) return false;
+    if (!gpu_streamed && !section(base, size, h->indices, &v->indices, err, "indices out of range")) return false;
     if (!section(base, size, h->draws, &v->draws, err, "draws out of range")) return false;
     if (!section(base, size, h->chunks, &v->chunks, err, "chunks out of range")) return false;
     if (!section(base, size, h->materials, &v->materials, err, "materials out of range")) return false;
@@ -156,7 +160,7 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
             return false;
         }
         if (uint64_t(ch.first_draw) + ch.draw_count > h->draws.count) { *err = "chunk draws out of range"; return false; }
-        for (uint32_t k = 0; k < ch.draw_count; ++k) {
+        for (uint32_t k = 0; k < ch.draw_count && v->indices; ++k) {
             const Draw& d = v->draws[ch.first_draw + k];
             for (uint32_t i = 0; i < d.index_count; ++i)
                 if (v->indices[d.first_index + i] >= ch.vertex_count) { *err = "index outside its chunk"; return false; }
@@ -215,8 +219,15 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
             if (v->chunk_clusters[i] >= h->cluster_count) { *err = "chunk cluster out of range"; return false; }
     }
     // ---- instanced props (v9) ----
-    if (!section(base, size, h->prop_vertices, &v->prop_vertices, err, "prop vertices out of range")) return false;
-    if (h->prop_indices.count) {
+    if (!gpu_streamed && h->prop_vertices.count) {  // v12: the size depends on the version
+        const uint64_t bytes = uint64_t(h->prop_vertices.count) * prop_vertex_size(h->version);
+        if (h->prop_vertices.offset % 4 != 0 || uint64_t(h->prop_vertices.offset) + bytes > size) {
+            *err = "prop vertices out of range";
+            return false;
+        }
+        v->prop_vertices = reinterpret_cast<const PropVertex*>(base + h->prop_vertices.offset);  // read with prop_vertex_size
+    }
+    if (h->prop_indices.count && !gpu_streamed) {
         if (h->prop_indices.offset % 2 || uint64_t(h->prop_indices.offset) + uint64_t(h->prop_indices.count) * 2 > size) {
             *err = "prop indices out of range";
             return false;
@@ -226,7 +237,7 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
     if (!section(base, size, h->prop_draws, &v->prop_draws, err, "prop draws out of range")) return false;
     if (!section(base, size, h->prop_models, &v->prop_models, err, "prop models out of range")) return false;
     if (!section(base, size, h->prop_instances, &v->prop_instances, err, "prop instances out of range")) return false;
-    if (h->prop_colors.count) {
+    if (h->prop_colors.count && !gpu_streamed) {
         if (uint64_t(h->prop_colors.offset) + uint64_t(h->prop_colors.count) * 4 > size) { *err = "prop colours out of range"; return false; }
         v->prop_colors = base + h->prop_colors.offset;
     }
@@ -246,7 +257,7 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
             return false;
         }
         if (uint64_t(pm.first_draw) + pm.draw_count > h->prop_draws.count) { *err = "prop model draws out of range"; return false; }
-        for (uint32_t k = 0; k < pm.draw_count; ++k) {
+        for (uint32_t k = 0; k < pm.draw_count && v->prop_indices; ++k) {
             const Draw& d = v->prop_draws[pm.first_draw + k];
             for (uint32_t i = 0; i < d.index_count; ++i)
                 if (v->prop_indices[d.first_index + i] >= pm.vertex_count) { *err = "prop index outside its model"; return false; }
@@ -284,6 +295,32 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
         }
     }
     return true;
+}
+
+// v0.49: the GPU-only sections, in the header order the loader streams them (see parse_vmap).
+inline void gpu_sections(VmapHeader* h, Section** out5) {
+    out5[0] = &h->vertices;
+    out5[1] = &h->indices;
+    out5[2] = &h->prop_vertices;
+    out5[3] = &h->prop_indices;
+    out5[4] = &h->prop_colors;
+}
+inline void gpu_section_sizes(uint32_t out5[5], uint32_t version = kVmapVersion) {
+    out5[0] = sizeof(Vertex);
+    out5[1] = sizeof(uint16_t);
+    out5[2] = prop_vertex_size(version);
+    out5[3] = sizeof(uint16_t);
+    out5[4] = 4;
+}
+// Every section of the header (22), for offset rewriting.
+inline int all_sections(VmapHeader* h, Section** out) {
+    Section* l[] = {&h->vertices, &h->indices, &h->draws, &h->chunks, &h->materials, &h->textures, &h->coll_brushes,
+                    &h->coll_planes, &h->strings, &h->vis_nodes, &h->vis_leaves, &h->pvs, &h->chunk_clusters,
+                    &h->prop_vertices, &h->prop_indices, &h->prop_draws, &h->prop_models, &h->prop_instances,
+                    &h->prop_colors, &h->entities, &h->brush_models, &h->prop_breaks};
+    const int n = static_cast<int>(sizeof l / sizeof l[0]);
+    for (int i = 0; i < n; ++i) out[i] = l[i];
+    return n;
 }
 
 // ---- visibility queries over a parsed .vmap (v8) ----

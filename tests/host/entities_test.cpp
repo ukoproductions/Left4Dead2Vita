@@ -210,6 +210,72 @@ TEST(templates_spawn_on_force_spawn_and_relay_refire_waits) {
     CHECK(!s.alive(two));
 }
 
+// v0.51.3 [Data] c6m1's bride: info_gamemode OnCoop -> info_zombie_spawn SpawnZombie (population
+// witch_bride); a button's StartleZombie; the spawner's own OnStartled output.
+TEST(info_gamemode_spawns_the_zombie_and_startle_reaches_it) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"info_gamemode\"\n" + out("OnCoop", "bridewitch", "SpawnZombie", "", 0) +
+         out("OnVersus", "versus_only", "Kill", "", 0) + "}\n";
+    t += "{\n\"classname\" \"info_zombie_spawn\"\n\"targetname\" \"bridewitch\"\n\"population\" \"witch_bride\"\n"
+         "\"origin\" \"-1341 -371 657\"\n" + out("Onstartled", "after", "Kill", "", 0) + "}\n";
+    for (const char* n : {"versus_only", "after"}) t += std::string("{\n\"classname\" \"info_target\"\n\"targetname\" \"") + n + "\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    tick(s, 0.1f);
+    std::vector<ent::DirectorCommand>& c = s.director_commands();
+    CHECK(c.size() == 1 && c[0].kind == ent::DirectorCommand::SpawnZombie && c[0].param == "witch_bride");
+    const int sp = c.empty() ? -1 : c[0].value;
+    CHECK(sp == s.find("bridewitch") && s.find("versus_only") >= 0);
+    c.clear();
+    s.post("bridewitch", "StartleZombie", "", 0);
+    tick(s, 0.1f);
+    CHECK(c.size() == 1 && c[0].kind == ent::DirectorCommand::StartleZombie && c[0].value == sp);
+    s.fire_output(sp, "OnStartled");  // what main does once the crowd reports her startled
+    tick(s, 0.1f);
+    CHECK(s.find("after") < 0);
+}
+
+TEST(info_director_and_trigger_finale_talk_to_the_director) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"info_director\"\n\"targetname\" \"director\"\n" + out("OnGameplayStart", "started", "Kill", "", 0) +
+         out("OnPanicEventFinished", "after_panic", "Kill", "", 0) + "}\n";
+    t += "{\n\"classname\" \"logic_relay\"\n\"targetname\" \"relay\"\n" + out("OnTrigger", "director", "BeginScript", "c2m3_coaster_onslaught", 0) +
+         out("OnTrigger", "director", "PanicEvent", "", 0.5f) + out("OnTrigger", "director", "RunScriptCode", "Foo()", 0) + "}\n";
+    t += "{\n\"classname\" \"trigger_finale\"\n\"targetname\" \"radio\"\n\"type\" \"2\"\n" + out("FinaleStart", "on_start", "Kill", "", 0) +
+         out("FinaleEscapeStarted", "on_escape", "Kill", "", 0) + "}\n";
+    for (const char* n : {"started", "after_panic", "on_start", "on_escape"})
+        t += std::string("{\n\"classname\" \"info_target\"\n\"targetname\" \"") + n + "\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    tick(s, 0.1f);
+    CHECK(s.find("started") < 0);  // OnGameplayStart fires with the map
+    s.post("relay", "Trigger", "", 0);
+    tick(s, 1.f);
+    std::vector<ent::DirectorCommand>& c = s.director_commands();
+    CHECK_EQ(c.size(), size_t(3));
+    CHECK(c[0].kind == ent::DirectorCommand::BeginScript && c[0].param == "c2m3_coaster_onslaught");
+    CHECK(c[1].kind == ent::DirectorCommand::RunScript && c[1].param == "Foo()");
+    CHECK(c[2].kind == ent::DirectorCommand::Panic);
+    c.clear();
+    // The director reports back.
+    s.fire_director("OnPanicEventFinished");
+    tick(s, 0.1f);
+    CHECK(s.find("after_panic") < 0);
+    s.fire_finale("FinaleEscapeStarted");  // no finale started yet: nothing
+    tick(s, 0.1f);
+    CHECK(s.find("on_escape") >= 0);
+    s.post("radio", "ForceFinaleStart", "", 0);
+    tick(s, 0.1f);
+    CHECK(s.find("on_start") < 0);
+    CHECK_EQ(c.size(), size_t(1));
+    CHECK(c[0].kind == ent::DirectorCommand::FinaleStart && c[0].value == 2);
+    s.fire_finale("FinaleEscapeStarted");
+    tick(s, 0.1f);
+    CHECK(s.find("on_escape") < 0);
+}
+
 TEST(add_output_fire_user_and_classname_targets) {
     std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
     t += "{\n\"classname\" \"logic_relay\"\n\"targetname\" \"r\"\n}\n";
@@ -958,4 +1024,75 @@ TEST(c1m2_start_saferoom_changelevel_does_not_fire) {
     const std::string next = s.take_level_change();
     std::printf("  from the end saferoom: \"%s\"\n", next.c_str());
     CHECK(next == "c1m3_mall");
+}
+
+// v0.43 (hardware report): after the store doors open, a survivor walks into the store; and
+// the gun shop's intercom opens the gun shop door.
+TEST(c1m2_store_doorway_is_open_and_intercom_opens_the_gunshop) {
+    const std::string path = std::string(L4D2VITA_ROOT) + "/assets/converted/maps/c1m2_streets.vmap";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::printf("  SKIP: no converted c1m2_streets.vmap\n"); return; }
+    std::fseek(f, 0, SEEK_END);
+    const size_t n = static_cast<size_t>(std::ftell(f));
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint32_t> buf((n + 3) / 4);
+    CHECK(std::fread(buf.data(), 1, n, f) == n);
+    std::fclose(f);
+    vmapfmt::VmapView v;
+    const char* perr = nullptr;
+    CHECK(vmapfmt::parse_vmap(buf.data(), n, &v, &perr));
+    coll::World world;
+    world.init(v);
+    ent::System s;
+    s.log = [](const char* line) { std::printf("  %s\n", line); };
+    CHECK(s.init(v, &world));
+    s.trace_io = std::getenv("ENT_TRACE") != nullptr;
+    ent::PlayerView pv;
+    auto run = [&](float secs) {
+        for (int i = 0; i < static_cast<int>(secs * 60); ++i) {
+            ent::Effects fx;
+            s.update(1.f / 60.f, pv, &fx);
+        }
+    };
+    run(0.5f);
+    auto blocker = [&](const float a[3], const float b[3], uint32_t mask) {
+        const float mn[3] = {-16, -16, 0}, mx[3] = {16, 16, 71};
+        coll::Trace tr;
+        world.trace(a, b, mn, mx, mask, &tr);
+        char cls[64] = "world";
+        int ent_i = -1;
+        if (tr.model >= 0) {
+            ent_i = static_cast<int>(v.brush_models[tr.model].entity);
+            s.classname(ent_i, cls, sizeof cls);
+        }
+        char tn[64] = "";
+        if (ent_i >= 0) s.targetname(ent_i, tn, sizeof tn);
+        if (tr.brush >= 0) {
+            const vmapfmt::CollisionBrush& cb = v.coll_brushes[tr.brush];
+            std::printf("    brush %d of %u: (%.0f %.0f %.0f)-(%.0f %.0f %.0f) planes %u\n", tr.brush, v.header->coll_brushes.count, cb.bounds_min[0],
+                        cb.bounds_min[1], cb.bounds_min[2], cb.bounds_max[0], cb.bounds_max[1], cb.bounds_max[2], cb.plane_count);
+        }
+        std::printf("    hull (%.0f %.0f %.0f)->(%.0f %.0f %.0f): fraction %.2f start_solid %d contents 0x%x model %d %s '%s' at (%.0f %.0f %.0f)\n", a[0],
+                    a[1], a[2], b[0], b[1], b[2], tr.fraction, tr.start_solid, tr.contents, tr.model, cls, tn, tr.end[0], tr.end[1], tr.end[2]);
+        return tr.fraction;
+    };
+    // The store doors at x -6648, y -2550..-2442; outside is +x.
+    const float out_p[3] = {-6560, -2496, 394}, in_p[3] = {-6760, -2496, 394};
+    std::printf("  closed:\n");
+    blocker(out_p, in_p, vmapfmt::MASK_PLAYERSOLID);
+    s.post("store_doors", "Open", "", 0);
+    run(3.f);
+    std::printf("  store doors open (%.0f, %.0f degrees):\n", s.door_angle(s.find("store_doors")), 0.f);
+    const float fr = blocker(out_p, in_p, vmapfmt::MASK_PLAYERSOLID);
+    blocker(out_p, in_p, vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP);
+    CHECK(fr > 0.99f);
+    // The intercom.
+    const int door = s.find("gunshop_door_01");
+    CHECK(door >= 0);
+    CHECK(s.locked(door));
+    s.post("gunshop_door_button", "Press", "", 0);
+    run(47.f);  // [Data] the lump patch's fallback: relay_gunshop_door after 45 s
+    std::printf("  gunshop door: locked %d angle %.1f\n", s.locked(door), s.door_angle(door));
+    CHECK(!s.locked(door));
+    CHECK(std::fabs(s.door_angle(door)) > 45.f);
 }

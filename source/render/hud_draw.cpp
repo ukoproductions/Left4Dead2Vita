@@ -74,7 +74,7 @@ bool hud_load_font(const char* data_dir, const char* name, HudFont* out) {
         out->glyphs.resize(out->h.glyph_count);
         memcpy(out->glyphs.data(), f.data + sizeof(vfnt::Header), out->h.glyph_count * sizeof(vfnt::Glyph));
         out->h.texture[sizeof out->h.texture - 1] = 0;
-        out->tex = load_vtex_file(data_dir, out->h.texture, TexFilter::Bilinear);
+        out->tex = acquire_vtex(data_dir, out->h.texture, TexFilter::Bilinear);
         ok = out->tex != 0;
     }
     f.release();
@@ -125,7 +125,7 @@ bool HudIcons::find(const char* name, HudIcon* out) {
             std::string f = e.file;
             for (char& c : f) c = c == '\\' ? '/' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
             uint32_t w = 0, h = 0;
-            s.tex = load_vtex_file(dir_.c_str(), f.c_str(), TexFilter::Bilinear, nullptr, nullptr, &w, &h);
+            s.tex = acquire_vtex(dir_.c_str(), f.c_str(), TexFilter::Bilinear, nullptr, nullptr, &w, &h);
             s.w = static_cast<float>(w ? w : 1);
             s.h = static_cast<float>(h ? h : 1);
             LOGI("hud: sheet %s %s (%.0fx%.0f)", f.c_str(), s.tex ? "loaded" : "MISSING", s.w, s.h);
@@ -187,7 +187,8 @@ void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float
     g_b[g_nb - 1].count += 6;
 }
 
-void hud_rect(float x, float y, float w, float h, uint32_t c) {
+namespace {
+unsigned white_texture() {
     static unsigned white = 0;
     if (!white) {
         const uint8_t px[4 * 4] = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
@@ -198,7 +199,16 @@ void hud_rect(float x, float y, float w, float h, uint32_t c) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
         glBindTexture(GL_TEXTURE_2D, 0);
     }
-    hud_image(white, x, y, w, h, 0, 0, 1, 1, c);
+    return white;
+}
+}  // namespace
+
+void hud_rect(float x, float y, float w, float h, uint32_t c) { hud_image(white_texture(), x, y, w, h, 0, 0, 1, 1, c); }
+
+void hud_line(float x0, float y0, float x1, float y1, float width, uint32_t c) {
+    const float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.5f) return;
+    hud_image(white_texture(), (x0 + x1) * 0.5f - len * 0.5f, (y0 + y1) * 0.5f - width * 0.5f, len, width, 0, 0, 1, 1, c, atan2f(dy, dx));
 }
 
 void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t c, float angle) {

@@ -20,7 +20,7 @@ void World::clear() {
     brush_count_ = 0;
     cell_start_.clear();
     cell_items_.clear();
-    stamp_.clear();
+    for (auto& st : stamp_) st.clear();
     models_.clear();
     model_of_.clear();
     moving_.clear();
@@ -33,7 +33,10 @@ void World::init(const vmapfmt::VmapView& v, float cell_size) {
     planes_ = v.coll_planes;
     brush_count_ = v.header->coll_brushes.count;
     cell_ = cell_size;
-    stamp_.assign(brush_count_, 0);
+    for (int k = 0; k < par::kSlots; ++k) {
+        stamp_[k].assign(brush_count_, 0);
+        trace_id_[k] = 0;
+    }
     if (!brush_count_) return;
     // Brush models: their brushes stay in the grid at their spawn position until they move
     // (most never do); trigger volumes are never in it.
@@ -151,18 +154,24 @@ void World::trace_planes(const vmapfmt::Plane* planes, uint32_t count, uint32_t 
         tr->normal[2] = lead->n[2];
         tr->contents = contents;
         tr->brush = static_cast<int>(bi);
+        // v0.50.1: which of the brush's planes was hit (the .vsurf material of that side).
+        tr->plane = bi < brush_count_ ? static_cast<int>(brushes_[bi].first_plane + static_cast<uint32_t>(lead - planes)) : -1;
     }
 }
 
 void World::trace(const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
                   Trace* tr) const {
     *tr = Trace();
-    last_tests_ = 0;
+    const int sl = par::slot();
+    std::vector<uint32_t>& stamp = stamp_[sl];
+    uint32_t& trace_id = trace_id_[sl];
+    uint32_t& last_tests = last_tests_[sl];
+    last_tests = 0;
     if (brush_count_) {
-        ++trace_id_;
-        if (trace_id_ == 0) {  // wrapped: reset stamps
-            stamp_.assign(brush_count_, 0);
-            trace_id_ = 1;
+        ++trace_id;
+        if (trace_id == 0) {  // wrapped: reset stamps
+            stamp.assign(brush_count_, 0);
+            trace_id = 1;
         }
         // Swept AABB of the box.
         float lo[3], hi[3];
@@ -183,8 +192,8 @@ void World::trace(const float start[3], const float end[3], const float mins[3],
                     const size_t c = (static_cast<size_t>(z) * dims_[1] + y) * dims_[0] + x;
                     for (uint32_t i = cell_start_[c]; i < cell_start_[c + 1]; ++i) {
                         const uint32_t b = cell_items_[i];
-                        if (stamp_[b] == trace_id_) continue;
-                        stamp_[b] = trace_id_;
+                        if (stamp[b] == trace_id) continue;
+                        stamp[b] = trace_id;
                         const vmapfmt::CollisionBrush& br = brushes_[b];
                         if (!(br.contents & mask)) continue;
                         const int mi = model_of_[b];
@@ -192,7 +201,7 @@ void World::trace(const float start[3], const float end[3], const float mins[3],
                         if (br.bounds_max[0] < lo[0] || br.bounds_min[0] > hi[0] || br.bounds_max[1] < lo[1] ||
                             br.bounds_min[1] > hi[1] || br.bounds_max[2] < lo[2] || br.bounds_min[2] > hi[2])
                             continue;
-                        ++last_tests_;
+                        ++last_tests;
                         trace_brush(b, start, end, mins, maxs, tr);
                         if (tr->all_solid) goto done;
                     }
@@ -211,6 +220,7 @@ done:
 void World::trace_moved(uint32_t mi, const float start[3], const float end[3], const float mins[3], const float maxs[3],
                         uint32_t mask, bool any_contents, Trace* tr) const {
     const Model& md = models_[mi];
+    uint32_t& last_tests = last_tests_[par::slot()];
     float lo[3], hi[3];
     for (int a = 0; a < 3; ++a) {
         lo[a] = (start[a] < end[a] ? start[a] : end[a]) + mins[a] - 1.f;
@@ -223,7 +233,7 @@ void World::trace_moved(uint32_t mi, const float start[3], const float end[3], c
         const float* bmn = &md.bmn[3 * k];
         const float* bmx = &md.bmx[3 * k];
         if (bmx[0] < lo[0] || bmn[0] > hi[0] || bmx[1] < lo[1] || bmn[1] > hi[1] || bmx[2] < lo[2] || bmn[2] > hi[2]) continue;
-        ++last_tests_;
+        ++last_tests;
         trace_planes(md.planes.data() + md.first_plane[k], brushes_[b].plane_count, brushes_[b].contents, b, start, end, mins, maxs, tr);
         if (tr->all_solid) return;
     }

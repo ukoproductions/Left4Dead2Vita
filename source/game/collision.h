@@ -7,6 +7,8 @@
 // Bevel planes in the data make box corners stop correctly at brush edges.
 #pragma once
 
+#include "thread_slot.h"
+
 #include <stdint.h>
 
 #include <vector>
@@ -22,6 +24,7 @@ struct Trace {
     uint32_t contents = 0;      // contents of the brush hit
     int brush = -1;
     int model = -1;             // brush model of the brush hit (task 24), -1 = static world
+    int plane = -1;             // v0.50.1: the collision plane hit (VmapHeader::coll_planes index)
     bool start_solid = false;   // started inside a brush
     bool all_solid = false;     // never left it
 };
@@ -38,6 +41,12 @@ public:
                Trace* tr) const;
 
     uint32_t brush_count() const { return brush_count_; }
+    // v0.50.2: brush `b`'s planes (the static world's position), for clipping decals to its sides.
+    const vmapfmt::Plane* brush_planes(int b, uint32_t* count) const {
+        if (b < 0 || static_cast<uint32_t>(b) >= brush_count_) return *count = 0, nullptr;
+        *count = brushes_[b].plane_count;
+        return planes_ + brushes_[b].first_plane;
+    }
 
     // Task 24: brush models (VmapView::brush_models). Their brushes are traced at the model's
     // offset from its spawn position, and only while solid; triggers never block traces.
@@ -53,7 +62,7 @@ public:
     // Current world bounds of model m's brushes.
     void model_bounds(uint32_t m, float mn[3], float mx[3]) const;
     // Number of brush tests done by the last trace (broadphase effectiveness, for stats).
-    uint32_t last_tests() const { return last_tests_; }
+    uint32_t last_tests() const { return last_tests_[par::slot()]; }
 
 private:
     void trace_brush(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3],
@@ -88,9 +97,10 @@ private:
     int dims_[3] = {0, 0, 0};
     std::vector<uint32_t> cell_start_;  // size cells + 1
     std::vector<uint32_t> cell_items_;
-    mutable std::vector<uint32_t> stamp_;  // per brush: last trace id that tested it
-    mutable uint32_t trace_id_ = 0;
-    mutable uint32_t last_tests_ = 0;
+    // v0.49: per thread slot (thread_slot.h), so workers can trace at the same time.
+    mutable std::vector<uint32_t> stamp_[par::kSlots];  // per brush: last trace id that tested it
+    mutable uint32_t trace_id_[par::kSlots] = {};
+    mutable uint32_t last_tests_[par::kSlots] = {};
 };
 
 }  // namespace coll

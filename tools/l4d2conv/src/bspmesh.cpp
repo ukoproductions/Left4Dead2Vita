@@ -30,10 +30,45 @@ struct BrushModelRef {
 
 }  // namespace
 
+namespace {
+// [SDK] Whether a brush entity's brushes block a survivor when the map starts.
+//  - func_brush: "Solidity" 0 = toggles with the entity (solid unless StartDisabled), 1 = never,
+//    2 = always.
+//  - func_wall, func_lod, func_detail, movers, breakables, buttons, physboxes: solid.
+//  - func_illusionary, func_clip_vphysics (physics objects only), func_playerinfected_clip and
+//    func_playerghostinfected_clip (the infected team only), func_block_charge (chargers only),
+//    func_nav_* / func_detail_blocker / func_precipitation* / fog_volume / func_simpleladder and
+//    every trigger: not solid.
+//  - func_movelinear with spawnflag 8, func_rotating with spawnflag 64, func_tracktrain with
+//    spawnflag 8: passable.
+bool solid_to_survivors(const vmf::Entity& e) {
+    const std::string& c = e.classname;
+    auto sf = [&]() { return std::atoi(std::string(e.get("spawnflags")).c_str()); };
+    if (c == "func_brush") {
+        const int solidity = std::atoi(std::string(e.get("Solidity")).c_str());
+        if (solidity == 1) return false;
+        if (solidity == 2) return true;
+        return std::atoi(std::string(e.get("StartDisabled")).c_str()) == 0;
+    }
+    if (c == "func_movelinear") return (sf() & 8) == 0;
+    if (c == "func_rotating") return (sf() & 64) == 0;
+    if (c == "func_tracktrain") return (sf() & 8) == 0;
+    if (c == "func_wall_toggle") return (sf() & 1) == 0;
+    static const char* const kSolid[] = {"func_wall", "func_lod", "func_detail", "func_door", "func_door_rotating", "func_button",
+                                         "func_rot_button", "momentary_rot_button", "func_breakable", "func_breakable_surf",
+                                         "func_physbox", "func_physbox_multiplayer", "func_elevator", "func_monitor",
+                                         "func_reflective_glass"};
+    for (const char* k : kSolid)
+        if (c == k) return true;
+    return false;
+}
+}  // namespace
+
 std::vector<BrushEntity> brush_entities(const bsp::Map& bm) {
     static const char* const kMovers[] = {"func_button", "func_movelinear", "func_door", "func_door_rotating", "func_elevator",
                                           "func_rotating", "func_tracktrain", "func_breakable", "func_breakable_surf",
-                                          "func_physbox", "func_wall_toggle"};
+                                          "func_physbox", "func_physbox_multiplayer", "func_wall_toggle", "func_rot_button",
+                                          "momentary_rot_button"};
     std::vector<BrushEntity> out;
     const std::vector<vmf::Entity> ents = bsp::parse_entities(bm.entities);
     for (size_t i = 0; i < ents.size(); ++i) {
@@ -55,6 +90,7 @@ std::vector<BrushEntity> brush_entities(const bsp::Map& bm) {
         const bool static_class = vmf::is_static_brush_class(e.classname);
         b.separate = b.mover || b.trigger || (static_class && named);
         b.merged = static_class && !b.separate;
+        b.solid = solid_to_survivors(e);
         out.push_back(std::move(b));
     }
     return out;

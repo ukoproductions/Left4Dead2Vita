@@ -42,14 +42,24 @@ bool condition_holds(const char* cond);
 struct Chapter {
     std::string map, name, image;  // name: string token; image: under materials/vgui/
     bool available = false;        // its .vmap is on the memory card
+    std::string variants;          // v0.51.1 [Data] "Tank=hulk_l4d1,Witch=witch_bride" (missions *Variant)
 };
 struct Campaign {
     std::string title, image;
+    // v0.51.3 [Data] the mission's "poster": posterImage and posterImage_widescreen (textures
+    // under materials/) and "fullscreen".
+    std::string poster, poster_wide;
+    bool poster_fullscreen = false;
+    // v0.51.5 [Data] poster "character_order" (empty: the set's own order).
+    std::string character_order;
+    int survivor_set = 2;  // v0.45: [Data] missions "survivor_set": 1 the L4D1 four, 2 the L4D2 four
     std::vector<Chapter> chapters;
     bool available() const;
 };
 // hudconv's resource/menu_missions.txt.
 std::vector<Campaign> parse_missions(const char* text, size_t size);
+// v0.51.3: its "default_poster" line (loadingposterdefault.res), or empty.
+std::string parse_default_poster(const char* text, size_t size);
 
 // [Data] mainmenu.res BtnGameModes, in its order. Single Player is the entry the update's file
 // comments out (BtnPlaySolo, vgui/menu_mode_singleplayer, "SoloPlay").
@@ -71,9 +81,16 @@ extern const char* const kDifficultyTips[kDifficultyCount];
 constexpr int kCharacterCount = 5;
 extern const char* const kCharacters[kCharacterCount];  // tokens: Nick, Rochelle, Coach, Ellis, Random
 extern const char* const kCharacterPortraits[kCharacterCount];  // vgui/s_panel_*, "" for Random
+extern const char* const kCharactersL4D1[kCharacterCount];       // v0.46: Bill, Zoey, Louis, Francis, Random
+extern const char* const kCharacterPortraitsL4D1[kCharacterCount];
 
 enum class Screen { None, Main, Solo, Pause };
 enum class Action { None, StartMap, Resume, ExitToMain, Quit };
+// v0.51.6 [SDK] the menu's interface sounds (Alien Swarm's CBaseModPanel::PlayUISound, the
+// same L4D360UI code; [Bin] gameui.dll holds these wave names): focus moved, accepted, back,
+// refused.
+enum class UISound { None, Focus, Accept, Back, Invalid };
+const char* ui_sound_wave(UISound s);  // "UI/menu_focus.wav" ...; nullptr for None
 
 struct Input {
     bool up = false, down = false, left = false, right = false;
@@ -98,6 +115,8 @@ public:
     bool active() const { return screen_ != Screen::None; }
     // One frame of input. On Action::StartMap, start_map() names the chapter.
     Action update(const Input& in, float dt);
+    // The interface sound the last update() asks for.
+    UISound ui_sound() const { return ui_sound_; }
     const char* start_map() const;
 
     // State, for drawing.
@@ -107,6 +126,10 @@ public:
     int chapter() const { return chapter_; }
     int difficulty() const { return difficulty_; }
     int character() const { return character_; }
+    // v0.46: the character list's name token and portrait for the selected campaign's
+    // [Data] "survivor_set" (1: Bill, Zoey, Louis, Francis in Nick's .. Ellis's places).
+    const char* character_token(int i) const;
+    const char* character_portrait(int i) const;
     // The dropdown open on the game settings screen (-1: none) and its highlighted item.
     int flyout() const { return flyout_; }
     int flyout_item() const { return fly_item_; }
@@ -119,6 +142,8 @@ public:
 
 private:
     void pick_first_available_chapter();
+    Action update_inner(const Input& in, float dt);
+    UISound ui_sound_ = UISound::None;
     Screen screen_ = Screen::None;
     int focus_ = 0;
     int mode_ = kSinglePlayerMode;

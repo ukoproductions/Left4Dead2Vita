@@ -57,6 +57,8 @@ void hud_begin(int screen_w, int screen_h);
 void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t rgba, float angle = 0);
 // A flat rectangle of colour `rgba` (vgui FillRect).
 void hud_rect(float x, float y, float w, float h, uint32_t rgba);
+// v0.50: a solid line from (x0, y0) to (x1, y1), `width` pixels wide.
+void hud_line(float x0, float y0, float x1, float y1, float width, uint32_t rgba);
 void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t rgba, float angle = 0);
 // Text with its cell top at y; a 1-pixel drop shadow when `shadow` (vgui "dropshadow").
 // Returns the pen x after the text.

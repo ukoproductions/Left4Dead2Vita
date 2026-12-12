@@ -37,17 +37,29 @@ add_executable(l4d2vita
   platform/input.cpp
   platform/input_common.cpp
   platform/file.cpp
+  platform/user.cpp
   platform/audio.cpp
   render/debug_draw.cpp
   render/hud_draw.cpp
   render/world_renderer.cpp
   render/particle_renderer.cpp
+  render/decals.cpp
   render/texture_cache.cpp
   render/sky_renderer.cpp
   render/character_renderer.cpp
+  render/model_light.cpp
   anim/pose.cpp
   anim/animator.cpp
   game/director.cpp
+  game/director_scripts.cpp
+  game/talker.cpp
+  game/population.cpp
+  game/cutouts.cpp
+  game/wanderers.cpp
+  game/items.cpp
+  game/survivor_bot.cpp
+  game/survivor_legs.cpp
+  game/inferno.cpp
   game/infected.cpp
   game/ragdoll.cpp
   game/particles.cpp
@@ -57,13 +69,18 @@ add_executable(l4d2vita
   game/navmesh.cpp
   app/bench.cpp
   app/infected_crowd.cpp
+  app/prop_anims.cpp
+  app/pickups.cpp
+  app/survivor_bots.cpp
   app/viewmodel.cpp
   app/health_panel.cpp
+  app/game_feed.cpp
   app/menu.cpp
   app/menu_draw.cpp
   game/collision.cpp
   game/movement.cpp
   game/player.cpp
+  game/flashlight_aim.cpp
   game/entities.cpp
   game/weapon.cpp
   game/instructor.cpp
@@ -75,7 +92,7 @@ target_compile_options(l4d2vita PRIVATE -Wall -Wextra -O2 -mtune=cortex-a9 -mfpu
 target_link_libraries(l4d2vita
   vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
-  SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub stdc++ m c)
+  SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAppUtil_stub stdc++ m c)
 
 # vita-elf-create appends about 3.3 KB of module data after the code segment and fails with
 # "segment 1 overlaps" when the data segment starts closer than that. The SDK's default linker
@@ -105,12 +122,25 @@ else()
 endif()
 
 vita_create_self(eboot.bin l4d2vita)
-# The app's icon, boot image and LiveArea (tools/app_images/make_app_images.py), and the
-# in-game loading screen.
+# The app's icon, boot image and LiveArea (tools/app_images/make_app_images.py, bg0.png and
+# frame1.png by hand), and the in-game loading screen. The boot image and the loading screen: the game's own start-up screen
+# (tools/make_boot_images_from_game.py, not committed) when it has been made, else the
+# project's own. The LiveArea has no gate: tapping the logo (frame1.png) starts the game.
+if(EXISTS ${REPO_ROOT}/assets/app/pic0.png)
+  set(LIVEAREA_PIC0 ${REPO_ROOT}/assets/app/pic0.png)
+else()
+  set(LIVEAREA_PIC0 ${REPO_ROOT}/sce_sys/pic0.png)
+endif()
+if(EXISTS ${REPO_ROOT}/assets/app/loading.rgba)
+  set(BOOT_LOADING FILE ${REPO_ROOT}/assets/app/loading.rgba loading.rgba)
+else()
+  set(BOOT_LOADING)
+endif()
 vita_create_vpk(l4d2vita.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
   FILE ${REPO_ROOT}/sce_sys/icon0.png sce_sys/icon0.png
-  FILE ${REPO_ROOT}/sce_sys/pic0.png sce_sys/pic0.png
-  FILE ${REPO_ROOT}/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
-  FILE ${REPO_ROOT}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+  FILE ${LIVEAREA_PIC0} sce_sys/pic0.png
+  FILE ${REPO_ROOT}/sce_sys/livearea/contents/bg0.png sce_sys/livearea/contents/bg0.png
+  FILE ${REPO_ROOT}/sce_sys/livearea/contents/frame1.png sce_sys/livearea/contents/frame1.png
   FILE ${REPO_ROOT}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
-  FILE ${REPO_ROOT}/assets/app/loading.rgb565 loading.rgb565)
+  FILE ${REPO_ROOT}/assets/app/loading.rgb565 loading.rgb565
+  ${BOOT_LOADING})

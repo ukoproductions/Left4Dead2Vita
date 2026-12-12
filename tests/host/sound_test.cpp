@@ -39,7 +39,7 @@ Fixture& fixture() {
     }
     sndc::Result r;
     if (!sndc::convert(fs, {"Pistol.Fire", "Zombie.Rage", "Zombie.Die", "c1m1.Fireloop02", "Event.MissionStart_Mall",
-                                  "(ambient/fire/Interior_Fire02_stereo.wav", "ambient/Random_Amb_sounds/ThinWindGust_01.wav"}, &r, &err)) {
+                                  "(ambient/fire/Interior_Fire02_stereo.wav", "ambient/Random_Amb_sounds/ThinWindGust_01.wav", "ambient/creatures/housefly_loop_01.wav"}, &r, &err)) {
         std::printf("  convert: %s\n", err.c_str());
         return f;
     }
@@ -48,6 +48,7 @@ Fixture& fixture() {
     FILE* o = std::fopen(f.path.c_str(), "wb");
     if (!o) return f;
     std::fwrite(r.vsnd.data(), 1, r.vsnd.size(), o);
+    std::fwrite(r.samples.data(), 2, r.samples.size(), o);
     std::fclose(o);
     std::printf("  bank: %d scripts, %d waves, %zu KB of samples\n", r.scripts, r.waves, r.sample_bytes / 1024);
     f.ok = true;
@@ -238,6 +239,20 @@ TEST(mix_groups_set_the_volumes) {
     CHECK(std::fabs(vol("npc/infected/action/rageat/rage_at_victim01.wav", false, "infected") - 0.98f) < 1e-5f);  // InfectedRageAt
     CHECK(std::fabs(vol("doors/door_squeek1.wav") - 0.7f) < 1e-5f);              // Doors
     CHECK(std::fabs(vol("nothing/known.wav") - 0.7f) < 1e-5f);                   // All
+    // [Bin engine.dll] the level column: a teammate's voice (globalSurvivorVO, 1.35) and the
+    // player's own (localSurvivorVO, 1.7) carry farther; other groups keep their level (1.0).
+    auto level = [&](const char* wave, bool local) {
+        snd::MixSource ms;
+        ms.wave = wave;
+        ms.local_player = local;
+        ms.soundlevel = 75;
+        float lv = 0;
+        m.volume(ms, &lv);
+        return lv;
+    };
+    CHECK(std::fabs(level("player/survivor/voice/gambler/reloading01.wav", false) - 1.35f) < 1e-5f);
+    CHECK(std::fabs(level("player/survivor/voice/gambler/reloading01.wav", true) - 1.7f) < 1e-5f);
+    CHECK(std::fabs(level("ambient/ambience/tunnel_tone_loop.wav", false) - 1.f) < 1e-5f);
 
     // In the mixer: the same music voice peaks lower with the mixers set.
     Fixture& f = fixture();
@@ -305,6 +320,41 @@ TEST(soundscapes_fade_loops_and_play_randoms) {
     }
     run(s, snd::kRate * 12);  // gusts in flight end (the wave is 10.6 s)
     CHECK_EQ(s.stats().voices, 0);
+}
+
+// [Bin client.dll] "positionoverride" on a playsoundscape places its sub-soundscape's
+// position-less sounds at that position (c1m2's store: "urban.flies" at position 0), so a loop
+// far from the listener is quiet where an unplaced one would play everywhere.
+TEST(position_override_places_the_ambient_sounds) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    const char* text =
+        "\"store\" { \"fadetime\" \"0.1\" \"playsoundscape\" { \"positionoverride\" \"0\" \"name\" \"flies\" } }\n"
+        "\"flies\" { \"playlooping\" { \"volume\" \"0.7\" \"soundlevel\" \"SNDLVL_50dB\" \"wave\" \"ambient/creatures/housefly_loop_01.wav\" } }\n";
+    auto peak = [&](bool placed) {
+        snd::Sounds s;
+        CHECK(s.open(f.path.c_str(), nullptr));
+        snd::Soundscapes ss;
+        CHECK(ss.load(text, std::strlen(text)));
+        std::vector<snd::Soundscapes::Emitter> ems(1);
+        ems[0].radius = -1;
+        ems[0].soundscape = "store";
+        ems[0].has_position[0] = placed;
+        ems[0].positions[0][0] = 1500;  // far: a 50 dB sound is gone by then
+        ss.set_emitters(ems);
+        auto see = [](const float*, const float*) { return true; };
+        const float at[3] = {0, 0, 0};
+        float l = 0;
+        for (int i = 0; i < 10; ++i) {
+            ss.update(0.1f, s, at, see);
+            run(s, snd::kRate / 10, &l);
+        }
+        return l;
+    };
+    const float everywhere = peak(false), placed = peak(true);
+    std::printf("  flies peak: %.0f unplaced, %.0f at position 0\n", everywhere, placed);
+    CHECK(everywhere > 0);
+    CHECK(placed < everywhere * 0.1f);
 }
 
 TEST_MAIN()

@@ -127,6 +127,7 @@ void System::clear() {
     events_.clear();
     particle_cmds_.clear();
     sound_cmds_.clear();
+    view_cmds_.clear();
     bm_ = nullptr;
     world_ = nullptr;
     time_ = 0;
@@ -212,11 +213,13 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
         {"func_door", Cls::Door}, {"func_elevator", Cls::Elevator}, {"func_brush", Cls::Brush},
         {"func_wall_toggle", Cls::WallToggle}, {"func_illusionary", Cls::Illusionary}, {"func_breakable", Cls::Breakable},
         {"func_breakable_surf", Cls::Breakable}, {"trigger_once", Cls::TriggerOnce}, {"trigger_multiple", Cls::TriggerMultiple},
-        {"trigger_hurt", Cls::TriggerHurt}, {"trigger_push", Cls::TriggerPush}, {"info_changelevel", Cls::ChangeLevel}, {"prop_dynamic", Cls::PropDynamic},
+        {"trigger_hurt", Cls::TriggerHurt}, {"trigger_push", Cls::TriggerPush}, {"info_changelevel", Cls::ChangeLevel}, {"trigger_changelevel", Cls::ChangeLevel}, {"prop_dynamic", Cls::PropDynamic},
         {"prop_dynamic_override", Cls::PropDynamic}, {"filter_activator_team", Cls::FilterTeam},
         {"prop_door_rotating", Cls::PropDoor}, {"prop_door_rotating_checkpoint", Cls::PropDoor},
         {"func_door_rotating", Cls::DoorRotating}, {"info_game_event_proxy", Cls::EventProxy},
         {"info_particle_system", Cls::ParticleSystem}, {"ambient_generic", Cls::AmbientGeneric},
+        {"info_director", Cls::InfoDirector}, {"trigger_finale", Cls::TriggerFinale},
+        {"info_gamemode", Cls::InfoGamemode}, {"info_zombie_spawn", Cls::InfoZombieSpawn},
     };
     for (size_t i = 0; i < ents_.size(); ++i) {
         const int e = static_cast<int>(i);
@@ -233,7 +236,13 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
             if (ieq(en.classname, c.name)) en.cls = c.cls;
         for (uint32_t k = 0; k < en.key_count; ++k) {
             const KV& kv = keys_[en.first_key + k];
-            if (!(istarts(kv.key, "On") || istarts(kv.key, "Out"))) continue;
+            // [SDK] trigger_finale's outputs are not named On*.
+            static const char* const kFinaleOuts[] = {"FinaleStart", "FirstUseStart", "UseStart", "FinalePause", "FinaleEscapeStarted",
+                                                      "FinaleWon", "FinaleLost", "EscapeVehicleLeaving"};
+            bool finale_out = false;
+            if (en.cls == Cls::TriggerFinale)
+                for (const char* n : kFinaleOuts) finale_out = finale_out || ieq(kv.key, n);
+            if (!(istarts(kv.key, "On") || istarts(kv.key, "Out") || finale_out)) continue;
             // Fields separated by ESC (compiled L4D2 lumps) or commas. [SDK]
             char sep = 0;
             int seps = 0;
@@ -379,6 +388,10 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
                 en.maxv = keyf(e, "max", 0);
                 en.value = keyf(e, "startvalue", 0);
                 break;
+            case Cls::TriggerFinale:
+                // Used to start (radio finales); a scavenge finale (type 4) is started by the map.
+                if (keyi(e, "type", 0) != 4) usables_.push_back(e);
+                break;
             case Cls::Button:
                 en.wait = keyf(e, "wait", 3);
                 en.locked = (en.spawnflags & 2048) != 0;  // [SDK] SF_BUTTON_LOCKED
@@ -417,6 +430,14 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
                 en.wait = keyf(e, "wait", 4);
                 en.force_closed = keyi(e, "forceclosed", 0) != 0;  // [SDK] m_bForceClosed
                 en.locked = (en.spawnflags & 2048) != 0;
+                // v0.51.6 [SDK] CBaseDoor's "spawnpos" (m_eSpawnPosition): 1 spawns the door at
+                // its open position, open (TS_AT_TOP), so a Close input closes it. [Data] C1M4's
+                // elevator doors (door_elevator_top, door_elevator_inside) start open this way;
+                // without it they stayed shut and the elevator could not be entered.
+                if (keyi(e, "spawnpos", 0) == 1) {
+                    en.frac = en.target_frac = 1.f;
+                    for (int a = 0; a < 3; ++a) en.pos[a] = en.pos2[a];
+                }
                 if (en.spawnflags & 256) usables_.push_back(e);  // [SDK] SF_DOOR_PUSE
                 movers_.push_back(e);
                 break;
@@ -476,6 +497,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world) {
                 break;
             case Cls::PropDynamic:
                 if (!en.enabled) en.visible = false;
+                en.solid = keyi(e, "solid", 6) != 0;  // [SDK] SOLID_NONE = 0
                 en.render_none = keyi(e, "rendermode", 0) == 10;  // [SDK] kRenderNone
                 en.glow = keyi(e, "glowstate", 0) != 0;  // [Ours] any glow state shows the highlight
                 break;
@@ -658,6 +680,54 @@ void System::add_output(int e, const char* spec) {
     outputs_.push_back(o);
 }
 
+bool System::has_output(int e, const char* name) const {
+    for (const Output& o : outputs_)
+        if (o.owner == e && ieq(o.name, name)) return true;
+    return false;
+}
+
+void System::start_finale(int e, int activator) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.finale_started) return;
+    en.finale_started = true;
+    fire(e, "FinaleStart", activator);
+    director_cmds_.push_back({DirectorCommand::FinaleStart, "", keyi(e, "type", 0)});
+}
+
+void System::use_finale(int e, int activator) {
+    // [SDK, from memory] CFinaleTrigger: a finale with FirstUseStart outputs needs a first use
+    // (then FirstUseDelay) and a second; the use that starts it fires UseStart, and the finale
+    // begins UseDelay seconds later.
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (!en.enabled || en.finale_started || time_ < en.next_time) return;
+    ++en.uses;
+    if (en.uses == 1 && has_output(e, "FirstUseStart")) {
+        fire(e, "FirstUseStart", activator);
+        en.next_time = time_ + keyf(e, "FirstUseDelay", 0);
+        return;
+    }
+    fire(e, "UseStart", activator);
+    en.next_time = 1e30f;
+    Event ev;
+    ev.time = time_ + keyf(e, "UseDelay", 0);
+    ev.seq = seq_++;
+    ev.only = e;
+    ev.input = own("_finale");
+    ev.activator = activator;
+    ev.caller = e;
+    queue_.push_back(ev);
+}
+
+void System::fire_director(const char* output) {
+    for (size_t i = 0; i < ents_.size(); ++i)
+        if (ents_[i].cls == Cls::InfoDirector && ents_[i].spawned && !ents_[i].killed) fire(static_cast<int>(i), output, kWorld);
+}
+
+void System::fire_finale(const char* output) {
+    for (size_t i = 0; i < ents_.size(); ++i)
+        if (ents_[i].cls == Cls::TriggerFinale && ents_[i].finale_started) fire(static_cast<int>(i), output, kWorld);
+}
+
 void System::press(int e, int activator) {
     Entity& en = ents_[static_cast<size_t>(e)];
     // [SDK] CBaseButton: "sounds" / "locked_sound" pick Buttons.snd<N> (0 = none).
@@ -688,6 +758,10 @@ void System::start_move(int e, float to) {
 bool System::input(int e, const Str& in, const char* param, int activator, int caller) {
     Entity& en = ents_[static_cast<size_t>(e)];
     // Inputs every entity has. [SDK]
+    if (ieq(in, "SpeakResponseConcept")) {  // v0.43: the response system (game/talker.h)
+        talk_cmds_.push_back({e, param ? param : "", activator});
+        return true;
+    }
     if (ieq(in, "Kill") || ieq(in, "KillHierarchy")) {
         // [SDK, from memory] a removed entity's particle effects end at once.
         if (en.cls == Cls::ParticleSystem && en.enabled) particles(e, ParticleCommand::Destroy);
@@ -709,6 +783,17 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
     }
     if (ieq(in, "AddOutput")) {
         add_output(e, param);
+        return true;
+    }
+    // v0.47: the intro cameras, for the app.
+    if (ieq(in, "SetParentAttachment") || ieq(in, "SetViewControl") || ieq(in, "StartMovement")) {
+        ViewCommand v;
+        v.kind = ieq(in, "SetParentAttachment") ? ViewCommand::ParentAttachment
+                 : ieq(in, "SetViewControl")    ? ViewCommand::ViewControl
+                                                : ViewCommand::StartMovement;
+        v.entity = e;
+        v.param = param ? param : "";
+        view_cmds_.push_back(v);
         return true;
     }
     auto set_enabled = [&](bool on) {
@@ -821,6 +906,50 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
             }
             return true;
         }
+        case Cls::InfoDirector: {
+            DirectorCommand c;
+            if (ieq(in, "PanicEvent")) c.kind = DirectorCommand::Panic;
+            else if (ieq(in, "ForcePanicEvent")) c.kind = DirectorCommand::ForcePanic;
+            else if (ieq(in, "ScriptedPanicEvent")) c.kind = DirectorCommand::ScriptedPanic;
+            else if (ieq(in, "BeginScript")) c.kind = DirectorCommand::BeginScript;
+            else if (ieq(in, "EndScript")) c.kind = DirectorCommand::EndScript;
+            else if (ieq(in, "RunScriptCode") || ieq(in, "RunScriptFile")) c.kind = DirectorCommand::RunScript;
+            else if (ieq(in, "EndCustomScriptedStage")) c.kind = DirectorCommand::EndCustomStage;
+            else if (ieq(in, "ForceSurvivorPositions")) c.kind = DirectorCommand::ForceSurvivorPositions;
+            else if (ieq(in, "ReleaseSurvivorPositions")) c.kind = DirectorCommand::ReleaseSurvivorPositions;
+            else if (ieq(in, "StartIntro")) c.kind = DirectorCommand::StartIntro;
+            else if (ieq(in, "FinishIntro")) c.kind = DirectorCommand::FinishIntro;
+            else break;
+            c.param = param ? param : "";
+            director_cmds_.push_back(c);
+            return true;  // the director logs a script call it has no version of
+        }
+        case Cls::InfoZombieSpawn:
+            // v0.51.3 [Bin] SpawnZombie: one of its "population" at its origin and angles;
+            // StartleZombie: startles the Witch it spawned.
+            if (ieq(in, "SpawnZombie") || ieq(in, "StartleZombie")) {
+                DirectorCommand c;
+                c.kind = ieq(in, "SpawnZombie") ? DirectorCommand::SpawnZombie : DirectorCommand::StartleZombie;
+                c.param = str(key(e, "population"));
+                c.value = e;
+                director_cmds_.push_back(c);
+                return true;
+            }
+            break;
+        case Cls::TriggerFinale:
+            if (ieq(in, "Enable")) { set_enabled(true); return true; }
+            if (ieq(in, "Disable")) { set_enabled(false); return true; }
+            if (ieq(in, "ForceFinaleStart")) { start_finale(e, activator); return true; }
+            if (ieq(in, "GauntletStopPanic")) { director_cmds_.push_back({DirectorCommand::GauntletStopPanic, "", 0}); return true; }
+            if (ieq(in, "FinaleEscapeFinished")) { director_cmds_.push_back({DirectorCommand::EscapeFinished, "", 0}); return true; }
+            if (ieq(in, "AdvanceFinaleState")) {
+                if (!en.enabled) return true;  // [Data] c7m3 enables the trigger around it
+                director_cmds_.push_back({DirectorCommand::AdvanceFinale, "", 0});
+                return true;
+            }
+            // One survivor: nobody else to move into place or wait for.
+            if (ieq(in, "FinaleEscapeForceSurvivorPositions") || ieq(in, "FinaleEscapeVehicleReadyForSurvivors")) return true;
+            break;
         case Cls::DirectorQuery:
             if (ieq(in, "HowAngry")) {
                 // There is no director yet: the low end of the map's range. [Ours]
@@ -924,6 +1053,13 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
             if (ieq(in, "Disable") || ieq(in, "TurnOff")) { en.visible = false; return true; }
             if (ieq(in, "StartGlowing")) { en.glow = true; return true; }
             if (ieq(in, "StopGlowing")) { en.glow = false; return true; }
+            // v0.43: animation, played by the app (prop_anims).
+            if (ieq(in, "SetAnimation") || ieq(in, "SetAnimationNoReset")) { anim_cmds_.push_back({AnimCommand::Set, e, param ? param : ""}); return true; }
+            if (ieq(in, "SetDefaultAnimation")) { anim_cmds_.push_back({AnimCommand::SetDefault, e, param ? param : ""}); return true; }
+            if (ieq(in, "SetPlaybackRate")) { anim_cmds_.push_back({AnimCommand::Rate, e, param ? param : ""}); return true; }
+            // [SDK] collision is switched apart from drawing (Disable only hides).
+            if (ieq(in, "DisableCollision")) { en.solid = false; return true; }
+            if (ieq(in, "EnableCollision")) { en.solid = true; return true; }
             break;
         case Cls::PropDoor:
         case Cls::DoorRotating:
@@ -1096,7 +1232,8 @@ void System::deliver(int e, const Event& ev) {
         say("io %.2f: %s.%s(%s)", time_, e == kPlayer ? "player" : str(ents_[static_cast<size_t>(e)].targetname).c_str(),
             str(ev.input).c_str(), ev.param.c_str());
     if (e == kPlayer) {
-        ignored(e, ev.input);
+        if (ieq(ev.input, "SpeakResponseConcept")) talk_cmds_.push_back({kPlayer, ev.param, ev.activator});
+        else ignored(e, ev.input);
         return;
     }
     if (!input(e, ev.input, ev.param.c_str(), ev.activator, ev.caller)) ignored(e, ev.input);
@@ -1118,6 +1255,7 @@ bool System::passes_filter(int e) const {
 
 bool System::usable(int e) const {
     const Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.cls == Cls::TriggerFinale) return en.spawned && !en.killed && en.enabled && !en.finale_started;
     return en.spawned && !en.killed && en.model >= 0;
 }
 
@@ -1131,7 +1269,7 @@ int System::find_use_target(const PlayerView& pv) const {
     int best = -1;
     float best_f = 2.f;
     for (int e : usables_) {
-        if (!usable(e)) continue;
+        if (!usable(e) || ents_[static_cast<size_t>(e)].model < 0) continue;
         coll::Trace t;
         world_->trace_model(static_cast<uint32_t>(ents_[static_cast<size_t>(e)].model), pv.eye, end, zero, zero, &t);
         if (t.brush < 0 && !t.start_solid) continue;
@@ -1145,7 +1283,14 @@ int System::find_use_target(const PlayerView& pv) const {
     for (int e : usables_) {
         if (!usable(e)) continue;
         float mn[3], mx[3], c[3], d[3];
-        world_->model_bounds(static_cast<uint32_t>(ents_[static_cast<size_t>(e)].model), mn, mx);
+        const Entity& ue = ents_[static_cast<size_t>(e)];
+        if (ue.model >= 0) {
+            world_->model_bounds(static_cast<uint32_t>(ue.model), mn, mx);
+        } else {
+            // A studio-model entity (the finale's radio): a box on its origin. [Ours] size
+            static const float lo[3] = {-16, -16, 0}, hi[3] = {16, 16, 48};
+            for (int a = 0; a < 3; ++a) { mn[a] = ue.origin[a] + ue.world[a] + lo[a]; mx[a] = ue.origin[a] + ue.world[a] + hi[a]; }
+        }
         for (int a = 0; a < 3; ++a) {
             c[a] = (mn[a] + mx[a]) * 0.5f;
             d[a] = c[a] - pv.eye[a];
@@ -1223,6 +1368,8 @@ void System::use(const PlayerView& pv, Effects* fx) {
     Entity& en = ents_[static_cast<size_t>(best)];
     if (en.cls == Cls::Button) {
         press(best, kPlayer);
+    } else if (en.cls == Cls::TriggerFinale) {
+        use_finale(best, kPlayer);
     } else if (en.cls == Cls::Door) {
         if (en.locked) fire(best, "OnLockedUse", kPlayer);
         else start_move(best, en.target_frac > 0.5f ? 0.f : 1.f);
@@ -1257,14 +1404,34 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
             en.touching = true;
             fire(e, "OnStartTouch", kPlayer);
             fire(e, "OnStartTouchAll", kPlayer);
-            // L4D2's "entire team" outputs: the player is the whole team here (no bots yet). [Ours]
-            fire(e, "OnEntireTeamStartTouch", kPlayer);
             if (en.cls == Cls::TriggerHurt) en.next_time = time_;
         } else if (!inside && en.touching) {
             en.touching = false;
             fire(e, "OnEndTouch", kPlayer);
             fire(e, "OnEndTouchAll", kPlayer);
-            fire(e, "OnEntireTeamEndTouch", kPlayer);
+        }
+        // v0.51.5: L4D2's "entire team" outputs fire when every living survivor (the player and
+        // the living bots; [Data] c1m1's elevator trigger has "entireteam" 2, "allowincap" 1)
+        // touches the trigger, and end when one leaves. Before, the player alone was the team.
+        // A bot touches with the player's hull at its feet. [Ours] any "entireteam" value counts
+        // the whole living team (what 1 and 2 tell apart is not decoded).
+        {
+            bool all = inside;
+            for (int i = 0; i < pv.team_count && all; ++i)
+                all = world_ && world_->box_in_model(static_cast<uint32_t>(en.model), pv.team + i * 3, pv.mins, pv.maxs);
+            if (all && !en.team_touching) {
+                en.team_touching = true;
+                if (log && keyi(e, "entireteam", 0)) {
+                    char line[160], tn[64];
+                    targetname(e, tn, sizeof tn);
+                    snprintf(line, sizeof line, "trigger %s (model *%d): the entire team (%d) is inside", tn, en.model, 1 + pv.team_count);
+                    log(line);
+                }
+                fire(e, "OnEntireTeamStartTouch", kPlayer);
+            } else if (!all && en.team_touching) {
+                en.team_touching = false;
+                fire(e, "OnEntireTeamEndTouch", kPlayer);
+            }
         }
         if (!inside) continue;
         switch (en.cls) {
@@ -1506,7 +1673,7 @@ void System::update_world_offsets() {
             PropState& ps = props_[static_cast<size_t>(prop_index_[en.first_prop + k])];
             ps.xf = en.xf;
             const bool live = en.spawned && !en.killed && en.visible;
-            ps.visible = live && !en.render_none;
+            ps.visible = live && !en.render_none && !en.anim_drawn;
             ps.glow = live && en.glow;
         }
     }
@@ -1523,6 +1690,14 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
         for (size_t i = 0; i < ents_.size(); ++i) {
             const int e = static_cast<int>(i);
             if (ents_[i].cls == Cls::LogicRelay) fire(e, "OnSpawn", kWorld);
+            // [Ours] no intro camera or ready-up here: gameplay starts with the map.
+            if (ents_[i].cls == Cls::InfoDirector) fire(e, "OnGameplayStart", kWorld);
+            // v0.51.3 [Data] info_gamemode: OnCoop (and OnCoopPostIO) in co-op, the only mode we
+            // run ([Ours] both as the map starts, with the other start outputs).
+            if (ents_[i].cls == Cls::InfoGamemode) {
+                fire(e, "OnCoop", kWorld);
+                fire(e, "OnCoopPostIO", kWorld);
+            }
             if (ents_[i].cls == Cls::ParticleSystem && ents_[i].spawned && keyi(e, "start_active", 0) != 0)
                 particles(e, ParticleCommand::Start);
             // [SDK] a looped ambient_generic (spawnflags 32 clear) without "start silent" (16)
@@ -1540,6 +1715,8 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
         }
     }
     time_ += dt;
+    models_before_.resize(models_.size());
+    for (size_t i = 0; i < models_.size(); ++i) models_before_[i] = models_[i].xf;
     const bool on_model = pv.ground_model >= 0 && pv.ground_model < static_cast<int>(models_.size());
     const Xf ground_before = on_model ? models_[pv.ground_model].xf : Xf();
 
@@ -1584,7 +1761,9 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
         if (ev.only >= 0) {
             Entity& en = ents_[static_cast<size_t>(ev.only)];
             if (en.killed || !en.spawned) continue;
-            if (ieq(ev.input, "_auto")) {
+            if (ieq(ev.input, "_finale")) {
+                start_finale(ev.only, ev.activator);
+            } else if (ieq(ev.input, "_auto")) {
                 fire(ev.only, "OnMapSpawn", kWorld);
                 fire(ev.only, "OnNewGame", kWorld);
                 fire(ev.only, "OnMultiNewMap", kWorld);
@@ -1615,6 +1794,15 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
 }
 
 // ---- queries --------------------------------------------------------------------------
+
+void System::model_carry(int m, const float p[3], float out[3]) const {
+    out[0] = out[1] = out[2] = 0;
+    if (m < 0 || m >= static_cast<int>(models_.size()) || m >= static_cast<int>(models_before_.size())) return;
+    float local[3], now[3];
+    models_before_[static_cast<size_t>(m)].apply_inverse(p, local);
+    models_[static_cast<size_t>(m)].xf.apply(local, now);
+    for (int a = 0; a < 3; ++a) out[a] = now[a] - p[a];
+}
 
 int System::find(const char* name) const {
     Str q;
@@ -1718,6 +1906,17 @@ int System::trace_breakable(const float a[3], const float b[3], float* frac) con
     }
     if (frac) *frac = best_t;
     return best;
+}
+
+void System::kill_entity(int e) {
+    if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return;
+    ents_[static_cast<size_t>(e)].killed = true;
+    update_world_offsets();
+}
+
+void System::fire_output(int e, const char* output) {
+    if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return;
+    fire(e, output, kPlayer);
 }
 
 bool System::damage(int e, float amount) {
@@ -2042,9 +2241,9 @@ void System::step_pieces(float dt) {
 // The end saferoom. [Data] each chapter's info_changelevel is a volume over the end saferoom
 // naming the next "map" (c1m1: c1m2_streets) and a landmark; spawnflags 1 = it does not fire on
 // touch alone. [Obs] in the game the chapter ends when the survivors are inside and the saferoom
-// door (prop_door_rotating_checkpoint) is shut. [Ours] the volume's doors are the checkpoint
-// doors within 64 units of it; with none, standing inside is enough. The player is the whole
-// team (no bots yet).
+// door (prop_door_rotating_checkpoint) is shut, with every living survivor inside and no
+// infected inside. [Ours] the volume's doors are the checkpoint doors within 64 units of it;
+// with none, standing inside is enough. trigger_changelevel (c4m4) is the same entity.
 void System::check_level_change(const PlayerView& pv) {
     if (!level_change_.empty() || !world_ || !pv.present || !pv.alive) return;
     // [Data] many maps also have an info_changelevel in the start saferoom (c1m2's names
@@ -2075,6 +2274,26 @@ void System::check_level_change(const PlayerView& pv) {
             if (door.moving || fabsf(door.angle) > 1.f) shut = false;
         }
         if (!shut) continue;
+        // v0.50.1 [Obs] every living survivor inside and no infected inside.
+        bool team_in = true;
+        // A bot counts once its whole hull is in: the four corners of its footprint, 8 up. [Ours]
+        static const float kPoint[3] = {0, 0, 0};
+        for (int i = 0; i < pv.team_count && team_in; ++i)
+            for (int c = 0; c < 4 && team_in; ++c) {
+                const float* f = pv.team + i * 3;
+                const float pt[3] = {f[0] + ((c & 1) ? 16.f : -16.f), f[1] + ((c & 2) ? 16.f : -16.f), f[2] + 8.f};
+                if (!world_->box_in_model(m, pt, kPoint, kPoint)) team_in = false;
+            }
+        if (!team_in) continue;
+        bool clear = true;
+        static const float kInfMin[3] = {-16, -16, 0}, kInfMax[3] = {16, 16, 71};
+        for (int i = 0; i < pv.infected_count && clear; ++i)
+            if (world_->box_in_model(m, pv.infected + i * 3, kInfMin, kInfMax)) clear = false;
+        if (!clear) {
+            if (!blocked_said_) say("info_changelevel %d: door shut but infected are inside", e);
+            blocked_said_ = true;
+            continue;
+        }
         const Str mp = key(e, "map");
         if (!mp.n) continue;
         en.value = 1;  // once
@@ -2084,4 +2303,40 @@ void System::check_level_change(const PlayerView& pv) {
         return;
     }
 }
+}  // namespace ent
+
+namespace ent {
+
+std::vector<int> System::animated_props() const {
+    std::vector<int> out;
+    for (size_t i = 0; i < ents_.size(); ++i) {
+        const Entity& en = ents_[i];
+        if (en.cls != Cls::PropDynamic) continue;
+        bool want = key(static_cast<int>(i), "DefaultAnim").n > 0;
+        for (size_t k = 0; !want && k < outputs_.size(); ++k) {
+            const Output& o = outputs_[k];
+            if (!(ieq(o.input, "SetAnimation") || ieq(o.input, "SetDefaultAnimation") || ieq(o.input, "SetAnimationNoReset"))) continue;
+            if (en.targetname.n && names_match(o.target, en.targetname)) want = true;
+        }
+        if (want) out.push_back(static_cast<int>(i));
+    }
+    return out;
+}
+
+void System::set_anim_drawn(int e, bool on) {
+    if (e >= 0 && static_cast<size_t>(e) < ents_.size()) ents_[static_cast<size_t>(e)].anim_drawn = on;
+}
+
+bool System::drawn(int e) const {
+    if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return false;
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    return en.spawned && !en.killed && en.visible && !en.render_none;
+}
+
+const Xf& System::transform(int e) const { return ents_[static_cast<size_t>(e)].xf; }
+
+void System::animation_done(int e) {
+    if (e >= 0 && static_cast<size_t>(e) < ents_.size()) fire(e, "OnAnimationDone", kWorld);
+}
+
 }  // namespace ent

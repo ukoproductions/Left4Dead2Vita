@@ -41,3 +41,5 @@ extern "C" int vanm_first_frame(const void* p, unsigned n, float* rot, float* po
     vchrfmt::sample_frame(v, v.anims[0], 0, rot, pos);
     return 0;
 }
+#include "vlgt_format.h"
+static_assert(sizeof(vlgtfmt::Header) == 16 && sizeof(vlgtfmt::Leaf) == 8 && sizeof(vlgtfmt::Sample) == 24, "vlgt layout");

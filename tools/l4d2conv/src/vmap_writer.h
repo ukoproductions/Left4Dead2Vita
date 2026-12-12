@@ -44,6 +44,10 @@ struct Input {
     const std::vector<props::CollisionHull>* prop_hulls = nullptr;
     // Instanced props (v9, phase B), or none. Their materials are in mesh->materials.
     const props::Instances* instances = nullptr;
+    // v0.50.1: per BSP texinfo, its material's game material ([Data] the VMT's $surfaceprop's
+    // "gamematerial" in surfaceproperties, a letter such as 'C' concrete; 0 unknown). Fills
+    // Stats::plane_materials, one per collision plane.
+    const std::vector<uint8_t>* texinfo_gamematerial = nullptr;
 };
 
 struct Options {
@@ -61,6 +65,7 @@ struct Stats {
     size_t coll_bevel_planes = 0;
     size_t coll_disp_tris = 0, coll_disp_skipped = 0;
     size_t coll_prop_hulls = 0;
+    size_t coll_entity_brushes = 0;  // v0.43: merged solid brush entities' brushes
     // Visibility (v8): BSP nodes and leaves stored, clusters, chunk cluster entries, and
     // chunks drawn always (no cluster information).
     size_t vis_nodes = 0, vis_leaves = 0, clusters = 0, chunk_clusters = 0, chunks_always = 0;
@@ -81,6 +86,7 @@ struct Stats {
     };
     std::vector<LightmapPage> lightmap_pages;
     size_t lightmaps_packed = 0;
+    std::vector<uint8_t> plane_materials;  // v0.50.1: per collision plane, game material or 0
     std::string coll_source;  // "bsp" or "vmf"
     Spawn spawn;
     std::string spawn_source;  // "info_survivor_position", "bounds centre", "override", ...

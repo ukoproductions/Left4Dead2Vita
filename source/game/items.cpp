@@ -1,0 +1,295 @@
+#include "items.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "kv_text.h"
+
+namespace items {
+
+const char* Kind::survivor_suffix(bool dual) const {
+    const std::string& e = anim_ext;
+    if (e == "pistol") return dual ? "ELITES" : "PISTOL";
+    if (e == "mp5") return "SMG";
+    if (e == "m4" || e == "sg552") return "RIFLE";
+    if (e == "xm1014") return "SHOTGUN";
+    if (e == "m3s90") return "PUMPSHOTGUN";
+    if (e == "sg550" || e == "awp" || e == "scout") return "SNIPER";
+    return "PISTOL";
+}
+
+namespace {
+
+// [Bin] the weapon ID table, in order (index = ID).
+const char* const kWeaponIds[] = {
+    "weapon_none", "weapon_pistol", "weapon_smg", "weapon_pumpshotgun", "weapon_autoshotgun", "weapon_rifle",
+    "weapon_hunting_rifle", "weapon_smg_silenced", "weapon_shotgun_chrome", "weapon_rifle_desert", "weapon_sniper_military",
+    "weapon_shotgun_spas", "weapon_first_aid_kit", "weapon_molotov", "weapon_pipe_bomb", "weapon_pain_pills", "weapon_gascan",
+    "weapon_propanetank", "weapon_oxygentank", "weapon_melee", "weapon_chainsaw", "weapon_grenade_launcher", "weapon_ammo_pack",
+    "weapon_adrenaline", "weapon_defibrillator", "weapon_vomitjar", "weapon_rifle_ak47", "weapon_gnome", "weapon_cola_bottles",
+    "weapon_fireworkcrate", "weapon_upgradepack_incendiary", "weapon_upgradepack_explosive", "weapon_pistol_magnum",
+    "weapon_smg_mp5", "weapon_rifle_sg552", "weapon_sniper_awp", "weapon_sniper_scout", "weapon_rifle_m60",
+};
+
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    return s;
+}
+
+// "models/w_models/weapons/w_rifle_m16a2.mdl" -> "w_rifle_m16a2" (lower case, as chrconv names files).
+std::string stem(const std::string& path) {
+    std::string p = lower(path);
+    for (char& c : p)
+        if (c == '\\') c = '/';
+    const size_t s = p.rfind('/');
+    if (s != std::string::npos) p = p.substr(s + 1);
+    if (p.size() > 4 && p.compare(p.size() - 4, 4, ".mdl") == 0) p.resize(p.size() - 4);
+    return p;
+}
+
+}  // namespace
+
+const char* weapon_by_id(int id) {
+    if (id < 0 || id >= static_cast<int>(sizeof kWeaponIds / sizeof kWeaponIds[0])) return "";
+    return kWeaponIds[id];
+}
+
+int ammo_max(const std::string& t) {
+    struct A {
+        const char* type;
+        int max;
+    };
+    static const A kAmmo[] = {
+        {"AMMO_TYPE_ASSAULTRIFLE", 360}, {"AMMO_TYPE_SMG", 650},          {"AMMO_TYPE_SHOTGUN", 72},
+        {"AMMO_TYPE_AUTOSHOTGUN", 90},   {"AMMO_TYPE_HUNTINGRIFLE", 150}, {"AMMO_TYPE_SNIPERRIFLE", 180},
+        {"AMMO_TYPE_GRENADELAUNCHER", 30}, {"AMMO_TYPE_M60", 0},          {"AMMO_TYPE_PISTOL", -2},
+        {"AMMO_TYPE_PISTOL_MAGNUM", -2},
+    };
+    for (const A& a : kAmmo)
+        if (strcasecmp(a.type, t.c_str()) == 0) return a.max;
+    return -1;
+}
+
+bool Catalog::add(const std::string& name, const char* text, size_t size) {
+    std::vector<kvt::Node> root;
+    kvt::KvLexer lx(text, text + size);
+    kvt::parse_block(lx, root, 0);
+    const bool melee = name.rfind("melee/", 0) == 0;
+    const kvt::Node* wd = nullptr;
+    for (const kvt::Node& n : root)
+        if (n.block && (strcasecmp(n.key.c_str(), melee ? "MeleeWeaponData" : "WeaponData") == 0)) wd = &n;
+    if (!wd) return false;
+    Kind k;
+    if (melee) {
+        k.cls = "weapon_melee";
+        k.melee = lower(name.substr(6));
+        k.slot = kSecondary;
+        k.type = "melee";
+    } else {
+        k.cls = lower(name);
+        weapon::parse_script(text, size, &k.gun);
+        // v0.50.1 [Bin] CRifle_Desert (weapon_rifle_desert) fires 3-round bursts.
+        if (k.cls == "weapon_rifle_desert") k.gun.burst = 3;
+    }
+    for (const kvt::Node& n : wd->kids) {
+        const char* key = n.key.c_str();
+        if (n.block) {
+            if (!strcasecmp(key, "CharacterViewmodelAddon"))
+                for (const kvt::Node& a : n.kids)
+                    if (!a.block) k.arms.emplace_back(a.key, stem(a.value));
+            if (!strcasecmp(key, "TextureData"))
+                for (const kvt::Node& t : n.kids) {
+                    if (!t.block || (strcasecmp(t.key.c_str(), "weapon") != 0 && strcasecmp(t.key.c_str(), "sprite_active") != 0)) continue;
+                    for (const kvt::Node& f : t.kids) {
+                        const char* fk = f.key.c_str();
+                        if (!strcasecmp(fk, "file")) k.icon = lower(f.value);
+                        else if (!strcasecmp(fk, "x")) k.icon_x = atoi(f.value.c_str());
+                        else if (!strcasecmp(fk, "y")) k.icon_y = atoi(f.value.c_str());
+                        else if (!strcasecmp(fk, "width")) k.icon_w = atoi(f.value.c_str());
+                        else if (!strcasecmp(fk, "height")) k.icon_h = atoi(f.value.c_str());
+                    }
+                    if (k.icon.rfind("vgui/hud/icon_", 0) != 0) k.icon.clear();  // a shared sheet we do not convert
+                }
+            if (!strcasecmp(key, "primaryattacks"))
+                for (const kvt::Node& a : n.kids) {
+                    if (!a.block) continue;
+                    Kind::Swing sw;
+                    for (const kvt::Node& f : a.kids) {
+                        const char* fk = f.key.c_str();
+                        const float v = static_cast<float>(atof(f.value.c_str()));
+                        if (!strcasecmp(fk, "activity")) sw.activity = f.value;
+                        else if (!strcasecmp(fk, "duration")) sw.duration = v;
+                        else if (!strcasecmp(fk, "starttime")) sw.start = v;
+                        else if (!strcasecmp(fk, "endtime")) sw.end = v;
+                    }
+                    if (!sw.activity.empty()) k.swings.push_back(sw);
+                }
+            if (!strcasecmp(key, "SoundData"))
+                for (const kvt::Node& a : n.kids) {
+                    if (a.block) continue;
+                    if (!strcasecmp(a.key.c_str(), "single_shot")) k.snd_shot = a.value;
+                    else if (!strcasecmp(a.key.c_str(), "melee_hit")) k.snd_hit = a.value;
+                    else if (!strcasecmp(a.key.c_str(), "melee_miss")) k.snd_miss = a.value;
+                }
+            continue;
+        }
+        if (!strcasecmp(key, "bucket") && !melee) k.slot = atoi(n.value.c_str());
+        else if (!strcasecmp(key, "WeaponType")) k.type = lower(n.value);
+        else if (!strcasecmp(key, "playermodel")) k.world = stem(n.value);
+        else if (!strcasecmp(key, "viewmodel")) k.view = stem(n.value);
+        else if (!strcasecmp(key, "viewmodel_dual")) k.view_dual = stem(n.value);
+        else if (!strcasecmp(key, "damage") && melee) k.damage = static_cast<float>(atof(n.value.c_str()));
+        else if (!strcasecmp(key, "primary_ammo")) k.ammo = n.value;
+        else if (!strcasecmp(key, "printname")) k.print = n.value;
+        else if (!strcasecmp(key, "refire_delay")) k.refire = static_cast<float>(atof(n.value.c_str()));
+        else if (!strcasecmp(key, "PlayerAnimationExtension")) k.anim_ext = lower(n.value);
+        else if (!strcasecmp(key, "Tier")) k.tier = atoi(n.value.c_str());
+    }
+    if (k.slot < 0 || k.slot >= kSlots) return false;
+    if (melee && k.print.empty()) k.print = k.melee;
+    // Melee scripts name no arms: the survivors' arms are the same for every weapon ([Data] the
+    // weapon scripts all list the same ones); filled in by the caller from any weapon.
+    for (Kind& o : kinds_)
+        if (o.cls == k.cls && o.melee == k.melee) {
+            o = k;
+            return true;
+        }
+    kinds_.push_back(k);
+    // Whichever comes first, every kind without arms gets the ones a weapon lists.
+    const std::vector<std::pair<std::string, std::string>>* arms = nullptr;
+    for (const Kind& o : kinds_)
+        if (!o.arms.empty()) arms = &o.arms;
+    if (arms) {
+        const auto copy = *arms;
+        for (Kind& o : kinds_)
+            if (o.arms.empty()) o.arms = copy;
+    }
+    return true;
+}
+
+const Kind* Catalog::find(const std::string& cls, const std::string& melee) const {
+    const std::string c = lower(cls), m = lower(melee);
+    for (const Kind& k : kinds_)
+        if (k.cls == c && (m.empty() || k.melee == m)) return &k;
+    return nullptr;
+}
+
+std::vector<const Kind*> Catalog::selection(const std::string& group) const {
+    const std::string g = lower(group);
+    std::vector<const char*> names;
+    static const char* const kTier1[] = {"weapon_smg", "weapon_smg_silenced", "weapon_pumpshotgun", "weapon_shotgun_chrome"};
+    static const char* const kTier2[] = {"weapon_rifle", "weapon_rifle_ak47", "weapon_rifle_desert", "weapon_autoshotgun",
+                                         "weapon_shotgun_spas", "weapon_hunting_rifle", "weapon_sniper_military"};
+    if (g == "tier1_any" || g == "any_primary") names.insert(names.end(), std::begin(kTier1), std::end(kTier1));
+    if (g == "tier2_any" || g == "any_primary") names.insert(names.end(), std::begin(kTier2), std::end(kTier2));
+    if (g == "tier1_shotgun") names = {"weapon_pumpshotgun", "weapon_shotgun_chrome"};
+    if (g == "tier2_shotgun") names = {"weapon_autoshotgun", "weapon_shotgun_spas"};
+    if (g == "any_shotgun") names = {"weapon_pumpshotgun", "weapon_shotgun_chrome", "weapon_autoshotgun", "weapon_shotgun_spas"};
+    if (g == "any_smg") names = {"weapon_smg", "weapon_smg_silenced"};
+    if (g == "any_rifle") names = {"weapon_rifle", "weapon_rifle_ak47", "weapon_rifle_desert"};
+    if (g == "any_sniper_rifle") names = {"weapon_hunting_rifle", "weapon_sniper_military"};
+    if (g == "any_pistol") names = {"weapon_pistol", "weapon_pistol_magnum"};
+    std::vector<const Kind*> out;
+    for (const char* n : names)
+        if (const Kind* k = find(n)) out.push_back(k);
+    if (names.empty())
+        if (const Kind* k = find(g)) out.push_back(k);  // a weapon class
+    return out;
+}
+
+std::vector<const Kind*> Catalog::melee_all() const {
+    std::vector<const Kind*> out;
+    for (const Kind& k : kinds_)
+        if (!k.melee.empty() && k.melee != "knife" && k.melee != "riotshield") out.push_back(&k);  // [Ours] CS-only and unused ones
+    return out;
+}
+
+const Kind* Catalog::carryable_by_model(const std::string& model) const {
+    const std::string s = stem(model);
+    for (const Kind& k : kinds_)
+        if (k.slot == kCarried && k.world == s) return &k;
+    return nullptr;
+}
+
+// ---- inventory --------------------------------------------------------------------------
+
+namespace {
+Held fresh(const Kind* k) {
+    Held h;
+    h.kind = k;
+    h.state.clip = k->gun.clip_size > 0 ? k->gun.clip_size : 1;
+    const int m = ammo_max(k->ammo);
+    h.state.reserve = m == -2 ? -2 : m < 0 ? 0 : m;
+    return h;
+}
+}  // namespace
+
+void Inventory::reset(const Catalog& cat) {
+    for (Held& h : slots_) h = Held();
+    if (const Kind* p = cat.find("weapon_pistol")) slots_[kSecondary] = fresh(p);
+    active_ = last_weapon_ = kSecondary;
+}
+
+bool Inventory::take(const Kind* k, Held* dropped) {
+    *dropped = Held();
+    if (!k) return false;
+    Held& h = slots_[k->slot];
+    if (h.kind == k && k->slot == kSecondary && k->cls == "weapon_pistol" && !h.state.dual) {
+        h.state.dual = true;  // [Obs] a second pistol: two of them, twice the clip
+        h.state.clip = weapon::clip_cap(h.state, k->gun);
+        return true;
+    }
+    if (h.kind == k && k->slot == kPrimary) {
+        const int m = ammo_max(k->ammo);  // [Obs] the same gun again: full ammo
+        if (m >= 0) h.state.reserve = m;
+        h.state.clip = k->gun.clip_size;
+        return true;
+    }
+    if (h.kind == k && k->slot != kPrimary) return false;  // already have one
+    if (h.kind) *dropped = h;
+    if (k->slot == kCarried && active_ != kCarried) last_weapon_ = active_;
+    h = fresh(k);
+    if (k->slot == kCarried || !slots_[active_].kind) active_ = k->slot;
+    return true;
+}
+
+bool Inventory::select(int s, Held* dropped) {
+    *dropped = Held();
+    if (s < 0 || s >= kSlots || !slots_[s].kind) return false;
+    if (s == active_) return false;
+    if (active_ == kCarried && slots_[kCarried].kind) {
+        *dropped = slots_[kCarried];  // [Obs] switching weapons puts the carried prop down
+        slots_[kCarried] = Held();
+    }
+    active_ = s;
+    if (s != kCarried) last_weapon_ = s;
+    return true;
+}
+
+int Inventory::next_filled(int from, int dir) const {
+    for (int k = 1; k <= kCarried; ++k) {
+        const int s = ((from + dir * k) % kCarried + kCarried) % kCarried;
+        if (slots_[s].kind) return s;
+    }
+    return from;
+}
+
+bool Inventory::refill() {
+    Held& p = slots_[kPrimary];
+    if (!p.kind) return false;
+    const int m = ammo_max(p.kind->ammo);
+    if (m <= 0 || p.state.reserve >= m) return false;
+    p.state.reserve = m;
+    return true;
+}
+
+void Inventory::consume() {
+    slots_[active_] = Held();
+    int s = last_weapon_;
+    if (!slots_[s].kind) s = next_filled(kPrimary, 1);
+    if (!slots_[s].kind) s = kSecondary;
+    active_ = s;
+}
+
+}  // namespace items

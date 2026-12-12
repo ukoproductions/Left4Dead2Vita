@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <string>
+#include <functional>
+#include <ostream>
 #include <vector>
 
 #include "gamefs.h"
@@ -20,7 +22,14 @@ struct Pcm {
 bool decode_wav(const std::vector<uint8_t>& bytes, Pcm* out, std::string* err);
 
 struct Result {
+    // v0.43: the bank in two parts so it is never held twice (with every voice line it passes
+    // 2 GB): `vsnd` is the header and tables (its samples section points just past them),
+    // `samples` follows it in the file. write() puts both in a stream.
     std::vector<uint8_t> vsnd;
+    std::vector<int16_t> samples;
+    bool write(std::ostream& o) const;
+    // Called every few hundred waves read (count, sample bytes so far); may be empty.
+    std::function<void(int, size_t)> progress;
     int scripts = 0, waves = 0;
     size_t sample_bytes = 0;
     std::vector<std::string> warnings;

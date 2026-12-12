@@ -49,6 +49,22 @@ std::string bare(const std::string& w) {
     return w.substr(i);
 }
 
+// [Bin client.dll] a sound's level from its keys in file order, the last one counting:
+// "soundlevel", or "attenuation" a as the whole dB 50 + 20 / a (0: everywhere).
+float sound_level(const kvt::Node& r, float def) {
+    float lv = def;
+    for (const kvt::Node& c : r.kids) {
+        if (c.block) continue;
+        if (strcasecmp(c.key.c_str(), "soundlevel") == 0) {
+            lv = level(&c.value, def);
+        } else if (strcasecmp(c.key.c_str(), "attenuation") == 0) {
+            const float a = static_cast<float>(atof(c.value.c_str()));
+            lv = a != 0.f ? static_cast<float>(static_cast<int>(50.f + 20.f / a)) : 0.f;
+        }
+    }
+    return lv;
+}
+
 }  // namespace
 
 bool Soundscapes::load(const char* text, size_t size) {
@@ -77,21 +93,30 @@ float Soundscapes::rnd() {
     return static_cast<float>(rng_ >> 8) * (1.f / 16777216.f);
 }
 
-void Soundscapes::collect(const kvt::Node& def, float vol, const Emitter& em, int pos_override, int depth, float fade) {
+void Soundscapes::collect(const kvt::Node& def, float vol, const Emitter& em, PosRule pr, int depth, float fade) {
     for (const kvt::Node& r : def.kids) {
         if (!r.block) continue;
-        const std::string* pv = get(r, "position");
-        int position = -2;
-        if (pv) position = strcasecmp(pv->c_str(), "random") == 0 ? -1 : atoi(pv->c_str());
-        if (pos_override >= 0 && position >= 0) position = pos_override;
         if (strcasecmp(r.key.c_str(), "playsoundscape") == 0) {
             const std::string* n = get(r, "name");
             const kvt::Node* sub = n ? find(*n) : nullptr;
             float v[2];
             range(get(r, "volume") ? *get(r, "volume") : std::string(), 1.f, v);
-            const std::string* po = get(r, "positionoverride");
-            if (sub && depth < 8) collect(*sub, vol * v[0], em, po ? atoi(po->c_str()) : pos_override, depth + 1, fade);
-        } else if (strcasecmp(r.key.c_str(), "playlooping") == 0) {
+            PosRule in = pr;
+            if (const std::string* p = get(r, "position")) in.base = pr.base + atoi(p->c_str());
+            if (const std::string* p = get(r, "positionoverride")) {
+                if (pr.over < 0) in.over = in.ambient = pr.base + atoi(p->c_str());
+            } else if (const std::string* p = get(r, "ambientpositionoverride")) {
+                if (pr.ambient < 0) in.ambient = pr.base + atoi(p->c_str());
+            }
+            if (sub && depth < 8) collect(*sub, vol * v[0], em, in, depth + 1, fade);
+            continue;
+        }
+        const std::string* pv = get(r, "position");
+        int position = -2;  // -2: none (everywhere), -1: random
+        if (pv) position = strcasecmp(pv->c_str(), "random") == 0 ? -1 : pr.base + atoi(pv->c_str());
+        if (position >= 0 && pr.over >= 0) position = pr.over;
+        if (position == -2 && pr.ambient >= 0) position = pr.ambient;
+        if (strcasecmp(r.key.c_str(), "playlooping") == 0) {
             const std::string* w = get(r, "wave");
             if (!w) continue;
             Loop l;
@@ -100,7 +125,7 @@ void Soundscapes::collect(const kvt::Node& def, float vol, const Emitter& em, in
             range(get(r, "volume") ? *get(r, "volume") : std::string(), 1.f, v);
             range(get(r, "pitch") ? *get(r, "pitch") : std::string(), 100.f, p);
             l.pitch = p[0];
-            l.level = level(get(r, "soundlevel"), 75.f);
+            l.level = sound_level(r, 75.f);
             if (const std::string* o = get(r, "origin")) {
                 l.placed = sscanf(o->c_str(), "%f , %f , %f", &l.pos[0], &l.pos[1], &l.pos[2]) == 3;
             } else if (position >= 0 && position < 8 && em.has_position[position]) {
@@ -138,7 +163,7 @@ void Soundscapes::collect(const kvt::Node& def, float vol, const Emitter& em, in
             range(get(r, "pitch") ? *get(r, "pitch") : std::string(), 100.f, rd.pitch);
             rd.volume[0] *= vol;
             rd.volume[1] *= vol;
-            rd.level = level(get(r, "soundlevel"), 75.f);
+            rd.level = sound_level(r, 75.f);
             rd.position = position >= 0 && !(position < 8 && em.has_position[position]) ? -2 : position;
             randoms_.push_back(rd);
             Random& b = randoms_.back();
@@ -155,7 +180,7 @@ void Soundscapes::start(const Emitter& em, Sounds& s) {
     if (fade < 0.05f) fade = 0.05f;
     for (Loop& l : loops_) l.keep = false;
     randoms_.clear();
-    if (def) collect(*def, 1.f, em, -1, 0, fade);
+    if (def) collect(*def, 1.f, em, PosRule(), 0, fade);
     for (Loop& l : loops_)
         if (!l.keep) {
             l.target = 0;

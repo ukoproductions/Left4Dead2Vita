@@ -146,6 +146,8 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
         o.index_count = static_cast<uint32_t>(g.size());
         o.material = static_cast<uint32_t>(mat);
         o.bones = kMaxWeights;
+        if (me.body_part >= 0 && me.body_part < 255 && me.submodel >= 0 && me.submodel < 256)
+            o.bones |= static_cast<uint32_t>(me.body_part + 1) << 8 | static_cast<uint32_t>(me.submodel) << 16;
         idx.resize(idx.size() + g.size());
         if (!vcache::optimize(g.data(), o.index_count, static_cast<uint32_t>(verts.size()), idx.data() + o.index_start))
             return fail("out of memory reordering triangles");
@@ -158,6 +160,7 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
         o.name = str.add(mt.name);
         o.texture = str.add(mt.texture);
         o.flags = mt.flags;
+        if (!mt.palette.empty()) o.reserved = str.add(mt.palette);  // v0.49: VCHRM_TINTED
         mats.push_back(o);
     }
     std::vector<VchrAttachment> atts;
@@ -381,7 +384,7 @@ bool build_vanm(const studio::Library& lib, std::vector<uint8_t>& out, std::stri
     return true;
 }
 
-void encode_dxt1_block(const uint8_t rgba[64], uint8_t out[8]) {
+void encode_dxt1_block(const uint8_t rgba[64], uint8_t out[8], bool inset_box) {
     // Endpoints: the block's colour bounding box, inset by 1/16 of its extent (reduces the
     // error of the box corners), quantised to RGB565; indices by projection on the segment.
     int lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0};
@@ -390,7 +393,7 @@ void encode_dxt1_block(const uint8_t rgba[64], uint8_t out[8]) {
             lo[c] = std::min<int>(lo[c], rgba[i * 4 + c]);
             hi[c] = std::max<int>(hi[c], rgba[i * 4 + c]);
         }
-    for (int c = 0; c < 3; ++c) {
+    for (int c = 0; c < 3 && inset_box; ++c) {
         const int inset = (hi[c] - lo[c]) / 16;
         lo[c] += inset;
         hi[c] -= inset;
@@ -430,7 +433,50 @@ void encode_dxt1_block(const uint8_t rgba[64], uint8_t out[8]) {
     std::memcpy(out + 4, &bits, 4);
 }
 
+void encode_dxt5_block(const uint8_t rgba[64], uint8_t out[16]) {
+    int lo = 255, hi = 0;
+    for (int i = 0; i < 16; ++i) {
+        lo = std::min<int>(lo, rgba[i * 4 + 3]);
+        hi = std::max<int>(hi, rgba[i * 4 + 3]);
+    }
+    // Eight-level mode (alpha0 > alpha1): 0 = hi, 1 = lo, 2..7 = ((7 - k) hi + k lo) / 7 for k 1..6.
+    int pal[8] = {hi, lo, 0, 0, 0, 0, 0, 0};
+    for (int k = 1; k < 7; ++k) pal[k + 1] = ((7 - k) * hi + k * lo) / 7;
+    uint64_t bits = 0;
+    if (hi != lo)
+        for (int i = 0; i < 16; ++i) {
+            int best = 0, bd = 1 << 30;
+            for (int k = 0; k < 8; ++k) {
+                const int d = (rgba[i * 4 + 3] - pal[k]) * (rgba[i * 4 + 3] - pal[k]);
+                if (d < bd) {
+                    bd = d;
+                    best = k;
+                }
+            }
+            bits |= static_cast<uint64_t>(best) << (3 * i);
+        }
+    out[0] = static_cast<uint8_t>(hi);
+    out[1] = static_cast<uint8_t>(lo);
+    for (int i = 0; i < 6; ++i) out[2 + i] = static_cast<uint8_t>(bits >> (8 * i));
+    // The tint base's colour is the skin mask, mostly pure 0 or 255: no inset, or skin and
+    // clothing bleed into each other.
+    encode_dxt1_block(rgba, out + 8, false);
+}
+
+namespace {
+bool build_vtex_bc(const std::vector<infmat::Image>& mips, bool dxt5, std::vector<uint8_t>& out, std::string* err);
+}
+
+bool build_vtex_dxt5(const std::vector<infmat::Image>& mips, std::vector<uint8_t>& out, std::string* err) {
+    return build_vtex_bc(mips, true, out, err);
+}
+
 bool build_vtex_dxt1(const std::vector<infmat::Image>& mips, std::vector<uint8_t>& out, std::string* err) {
+    return build_vtex_bc(mips, false, out, err);
+}
+
+namespace {
+bool build_vtex_bc(const std::vector<infmat::Image>& mips, bool dxt5, std::vector<uint8_t>& out, std::string* err) {
     using namespace vmapfmt;
     if (mips.empty() || mips[0].w < 4 || mips[0].h < 4 || (mips[0].w % 4) || (mips[0].h % 4)) {
         if (err) *err = "DXT1 texture needs a multiple-of-4 size";
@@ -445,15 +491,21 @@ bool build_vtex_dxt1(const std::vector<infmat::Image>& mips, std::vector<uint8_t
             for (int bx = 0; bx < im.w; bx += 4) {
                 for (int y = 0; y < 4; ++y)
                     std::memcpy(block + y * 16, &im.rgba[(static_cast<size_t>(by + y) * im.w + bx) * 4], 16);
-                encode_dxt1_block(block, enc);
-                data.insert(data.end(), enc, enc + 8);
+                uint8_t enc5[16];
+                if (dxt5) {
+                    encode_dxt5_block(block, enc5);
+                    data.insert(data.end(), enc5, enc5 + 16);
+                } else {
+                    encode_dxt1_block(block, enc);
+                    data.insert(data.end(), enc, enc + 8);
+                }
             }
         ++count;
     }
     VtexHeader hd{};
     std::memcpy(hd.magic, kVtexMagic, 4);
     hd.version = kVtexVersion;
-    hd.format = TEX_DXT1;
+    hd.format = dxt5 ? TEX_DXT5 : TEX_DXT1;
     hd.width = hd.full_width = static_cast<uint16_t>(mips[0].w);
     hd.height = hd.full_height = static_cast<uint16_t>(mips[0].h);
     hd.mip_count = count;
@@ -465,6 +517,7 @@ bool build_vtex_dxt1(const std::vector<infmat::Image>& mips, std::vector<uint8_t
     out.insert(out.end(), data.begin(), data.end());
     return true;
 }
+}  // namespace
 
 }  // namespace chrw
 

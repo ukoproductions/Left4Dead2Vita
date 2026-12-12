@@ -566,8 +566,13 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& an
         const int32_t posekey_index = h.i32(o + 160);
         S.cycle_pose = (S.flags & 0x80) ? h.i32(o + 180) : -1;
         if (!h.ok) return fail("sequence out of range");
-        if (S.group[0] < 1 || S.group[1] < 1 || S.group[0] * S.group[1] > 1024) return fail("bad blend grid in " + S.label);
-        for (int k = 0; k < S.group[0] * S.group[1]; ++k) {
+        // v0.45: a sequence with an empty blend grid (0 x 0: Francis's InjuredIdlenoise, Louis's
+        // Idlenoise) plays nothing. Kept so the sequence indices stay the same, as one cell of
+        // animation 0 with every bone weight 0, which adds nothing to a pose.
+        const bool empty_grid = S.group[0] == 0 && S.group[1] == 0;
+        if (empty_grid) S.group[0] = S.group[1] = 1;
+        if (S.group[0] < 1 || S.group[1] < 1 || S.group[0] * S.group[1] > 1024) return fail("bad blend grid in " + S.label + " (" + std::to_string(S.group[0]) + "x" + std::to_string(S.group[1]) + ")");
+        for (int k = 0; k < S.group[0] * S.group[1] && !empty_grid; ++k) {
             size_t ao;
             if (!rel(o, static_cast<long long>(anim_index) + 2LL * k, size, &ao)) return fail("blend grid out of range");
             const int a = h.i16(ao);
@@ -622,6 +627,11 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& an
             size_t wo;
             if (!rel(o, weight_index, size, &wo) || !h.has(wo, 4 * nb)) return fail("bone weight list out of range");
             for (size_t b = 0; b < nb; ++b) S.bone_weights.push_back(h.f32(wo + 4 * b));
+        }
+        if (empty_grid) {
+            if (nanim < 1) return fail("empty sequence " + S.label + " in a model without animations");
+            S.anims.assign(1, 0);
+            S.bone_weights.assign(nb, 0.f);
         }
         if (!h.ok) return fail("sequence data out of range");
         out->sequences.push_back(std::move(S));

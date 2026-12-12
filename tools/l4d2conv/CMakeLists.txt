@@ -46,6 +46,7 @@ add_library(l4d2conv_core STATIC
   src/gamefs.cpp
   src/vmt.cpp
   src/vtf.cpp
+  src/envmap.cpp
   src/assets.cpp
   src/vmap_writer.cpp
   src/fog.cpp
@@ -62,7 +63,8 @@ add_executable(vmf2obj src/vmf2obj_main.cpp)
 target_link_libraries(vmf2obj PRIVATE l4d2conv_core)
 target_compile_definitions(vmf2obj PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}")
 
-add_executable(chrconv src/chrconv_main.cpp)
+add_executable(chrconv src/chrconv_main.cpp ${L4D2VITA_ROOT}/source/game/population.cpp ${L4D2VITA_ROOT}/source/game/cutouts.cpp)
+target_include_directories(chrconv PRIVATE ${L4D2VITA_ROOT}/source/game)
 target_link_libraries(chrconv PRIVATE l4d2conv_core)
 target_compile_options(chrconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(chrconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
@@ -167,6 +169,7 @@ if(L4D2CONV_TESTS)
 
   # Task 17: the survivor's health rules and view effects.
   add_executable(player_test ${TEST_DIR}/player_test.cpp ${L4D2VITA_ROOT}/source/game/player.cpp
+    ${L4D2VITA_ROOT}/source/game/flashlight_aim.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
   target_include_directories(player_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(player_test PRIVATE l4d2conv_core)
@@ -235,6 +238,25 @@ if(L4D2CONV_TESTS)
   add_test(NAME infected_test COMMAND infected_test)
   set_tests_properties(infected_test PROPERTIES TIMEOUT 300)
 
+  # v0.49: infected skins coloured by the GPU, and reading maps without their GPU sections.
+  add_executable(tint_test ${TEST_DIR}/tint_test.cpp)
+  target_include_directories(tint_test PRIVATE ${TEST_DIR})
+  target_link_libraries(tint_test PRIVATE l4d2conv_core)
+  target_compile_options(tint_test PRIVATE -Wall -Wextra)
+  add_test(NAME tint_test COMMAND tint_test)
+
+  add_executable(envmap_test ${TEST_DIR}/envmap_test.cpp)
+  target_include_directories(envmap_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(envmap_test PRIVATE l4d2conv_core)
+  target_compile_options(envmap_test PRIVATE -Wall -Wextra)
+  add_test(NAME envmap_test COMMAND envmap_test)
+  add_executable(vmap_compact_test ${TEST_DIR}/vmap_compact_test.cpp)
+  target_include_directories(vmap_compact_test PRIVATE ${TEST_DIR})
+  target_compile_options(vmap_compact_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(vmap_compact_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
+  target_link_libraries(vmap_compact_test PRIVATE l4d2conv_core)
+  add_test(NAME vmap_compact_test COMMAND vmap_compact_test)
+
   add_executable(particles_test ${TEST_DIR}/particles_test.cpp ${L4D2VITA_ROOT}/source/game/particles.cpp)
   target_include_directories(particles_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(particles_test PRIVATE l4d2conv_core)
@@ -256,16 +278,47 @@ if(L4D2CONV_TESTS)
   add_test(NAME bench_script_test COMMAND bench_script_test)
 
   add_executable(menu_test ${TEST_DIR}/menu_test.cpp ${L4D2VITA_ROOT}/source/app/menu.cpp)
-  target_include_directories(menu_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app)
+  target_include_directories(menu_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/app ${L4D2VITA_ROOT}/source/shared)
   target_compile_options(menu_test PRIVATE -Wall -Wextra)
   target_compile_definitions(menu_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
   add_test(NAME menu_test COMMAND menu_test)
 
-  add_executable(director_test ${TEST_DIR}/director_test.cpp ${L4D2VITA_ROOT}/source/game/director.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
+  add_executable(director_test ${TEST_DIR}/director_test.cpp ${L4D2VITA_ROOT}/source/game/director.cpp ${L4D2VITA_ROOT}/source/game/wanderers.cpp ${L4D2VITA_ROOT}/source/game/director_scripts.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
   target_include_directories(director_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
   target_compile_options(director_test PRIVATE -Wall -Wextra)
   target_compile_definitions(director_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
   add_test(NAME director_test COMMAND director_test)
+  # v0.44: the weapon and item catalog on the game's own weapon scripts.
+  add_executable(items_test ${TEST_DIR}/items_test.cpp ${L4D2VITA_ROOT}/source/game/items.cpp ${L4D2VITA_ROOT}/source/game/weapon.cpp ${L4D2VITA_ROOT}/source/game/inferno.cpp)
+  target_include_directories(items_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(items_test PRIVATE l4d2conv_core)
+  target_compile_options(items_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(items_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME items_test COMMAND items_test)
+  add_executable(survivor_bot_test ${TEST_DIR}/survivor_bot_test.cpp ${TEST_DIR}/survivor_legs_test.cpp ${L4D2VITA_ROOT}/source/game/survivor_bot.cpp ${L4D2VITA_ROOT}/source/game/survivor_legs.cpp ${L4D2VITA_ROOT}/source/game/weapon.cpp)
+  target_include_directories(survivor_bot_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(survivor_bot_test PRIVATE l4d2conv_core)
+  target_compile_options(survivor_bot_test PRIVATE -Wall -Wextra)
+  add_test(NAME survivor_bot_test COMMAND survivor_bot_test)
+  # v0.43: the response system on the game's own talker files.
+  add_executable(talker_test ${TEST_DIR}/talker_test.cpp ${L4D2VITA_ROOT}/source/game/talker.cpp)
+  target_include_directories(talker_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(talker_test PRIVATE l4d2conv_core)
+  target_compile_options(talker_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(talker_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME talker_test COMMAND talker_test)
+  add_executable(population_test ${TEST_DIR}/population_test.cpp ${L4D2VITA_ROOT}/source/game/population.cpp)
+  target_include_directories(population_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(population_test PRIVATE l4d2conv_core)
+  target_compile_options(population_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(population_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME population_test COMMAND population_test)
+  add_executable(cutouts_test ${TEST_DIR}/cutouts_test.cpp ${L4D2VITA_ROOT}/source/game/cutouts.cpp)
+  target_include_directories(cutouts_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(cutouts_test PRIVATE l4d2conv_core)
+  target_compile_options(cutouts_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(cutouts_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME cutouts_test COMMAND cutouts_test)
 
   # The shared runtime-format headers must also compile for the Vita (same layout asserts).
   find_program(VITA_CXX arm-vita-eabi-g++ HINTS "$ENV{VITASDK}/bin" "$ENV{HOME}/vitasdk/bin")

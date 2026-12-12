@@ -292,6 +292,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 for (const mdl::Vertex& v : c.model.verts) {
                     im.pos.push_back(v.pos);
                     im.uv.push_back({v.u, v.v});
+                    im.normal.push_back(v.normal);
                 }
                 im.bounds = c.bounds;
                 for (const mdl::Mesh& me : c.model.meshes) {
@@ -376,6 +377,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                         for (const mdl::Vertex& v : gc.model.verts) {
                             im.pos.push_back(v.pos);
                             im.uv.push_back({v.u, v.v});
+                            im.normal.push_back(v.normal);
                         }
                         im.bounds = gc.bounds;
                         for (const mdl::Mesh& me : gc.model.meshes) {
@@ -490,7 +492,11 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         }  // baked
         ++st.placed;
         ++st.by_class[e.classname];
-        if (start_disabled) continue;  // hidden at spawn: not solid (static hulls cannot follow Enable) [Ours]
+        // v0.51.5: a prop that starts disabled keeps its collision ([SDK] Disable only stops
+        // drawing; collision follows DisableCollision/EnableCollision). Before, its hulls were
+        // left out, so c1m3's escalators (prop_dynamic "-lift", StartDisabled, which the map
+        // makes solid with EnableCollision once a route is picked) had nothing to stand on. Named
+        // props' hulls belong to their entity below, so the inputs switch them.
 
         if (opt.collision || (opt.settle_physics && !physics)) {
             // Task 24b: doors collide now, as entity hulls that turn with the door.
@@ -531,8 +537,12 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
                 CollisionHull ch;
                 // Doors move, and breakable props vanish when broken (task 19), so their hulls
-                // belong to their entity; other entity props' hulls stay in the static grid.
-                if ((door || breakable_entity) && !ent_index.empty() && opt.instances) {
+                // belong to their entity. v0.43: so do any prop the map can address (named or
+                // parented): it may be killed, hidden, moved or have its collision switched
+                // (c1m2: the store's stand-in doors are killed when the real ones open; the
+                // wrecked tanker starts with DisableCollision). Others stay in the static grid.
+                const bool addressable = !e.get("targetname").empty() || !e.get("parentname").empty();
+                if ((door || breakable_entity || addressable) && !ent_index.empty() && opt.instances) {
                     ch.entity = std::atoi(std::string(ent_index).c_str());
                     ch.origin = o;
                 }

@@ -11,7 +11,7 @@ void Bounds::add(const Vec3& p) {
 
 bool is_static_brush_class(std::string_view c) {
     static const char* const kClasses[] = {"func_detail", "func_brush", "func_breakable",
-                                           "func_illusionary", "func_door", "func_wall"};
+                                           "func_illusionary", "func_door", "func_wall", "func_lod"};
     for (const char* k : kClasses)
         if (kv::iequals(c, k)) return true;
     return false;

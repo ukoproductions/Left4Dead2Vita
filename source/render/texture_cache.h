@@ -20,6 +20,7 @@ const char* tex_filter_name(TexFilter f);
 
 struct TextureLoadStats {
     uint32_t requested = 0, loaded = 0, failed = 0;
+    uint32_t shared = 0;  // v0.49: already uploaded by a model or under identical contents
     uint32_t bytes = 0;  // .vtex payload uploaded
     float ms = 0;        // read + validate + upload, all textures
     float read_ms = 0;   // of which reading the files from the memory card
@@ -32,6 +33,17 @@ struct TextureLoadStats {
 unsigned load_vtex_file(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes = nullptr, float* read_ms = nullptr,
                         uint32_t* width = nullptr, uint32_t* height = nullptr);
 void set_texture_filter(unsigned tex, TexFilter f);
+// v0.49: shared textures. One GL texture per .vtex name, however many models use it, freed when
+// the last user releases it. *bytes (optional) is set only by the upload that created it.
+unsigned acquire_vtex(const char* data_dir, const char* name, TexFilter filter, uint32_t* bytes = nullptr, bool* shared = nullptr,
+                      uint32_t* width = nullptr, uint32_t* height = nullptr, float* read_ms = nullptr, bool clamp = false);
+void release_vtex(unsigned tex);
+// Live shared textures and their bytes (for the memory log).
+void shared_vtex_stats(uint32_t* count, uint32_t* bytes);
+// v0.49: uploads skipped because another name had byte-identical contents (since start).
+uint32_t shared_vtex_same_content_count();
+// v0.49: bytes not stored because RGBA8 textures without a used alpha went up as RGB (since start).
+uint32_t rgb_texture_saved_bytes();
 
 class TextureCache {
 public:

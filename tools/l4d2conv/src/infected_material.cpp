@@ -1,13 +1,20 @@
 #include "infected_material.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "vtf.h"
+#include "infected_tint.h"
 
 namespace infmat {
 
 bool is_infected(const vmt::Material& m) {
-    return m.found && m.shader == "infected" && m.params.count("$gradienttexture") != 0;
+    if (!(m.found && m.shader == "infected" && m.params.count("$gradienttexture") != 0)) return false;
+    // v0.50.2 [Data] $disablevariation 1 (the L4D1 commons' common_infected_shared.vmt): the
+    // base texture is already coloured (alpha 255 throughout) and is drawn as it is; tinting it
+    // as a luminance base turned every L4D1 common white.
+    auto dv = m.params.find("$disablevariation");
+    return !(dv != m.params.end() && atoi(dv->second.c_str()) != 0);
 }
 
 bool load_texture(const gamefs::GameFS& fs, const std::string& texture, int max_dim, Image* out, std::string* err) {
@@ -32,6 +39,7 @@ bool load_palette(const gamefs::GameFS& fs, const vmt::Material& m, Palette* out
         return false;
     }
     if (!load_texture(fs, it->second, 0, &out->img, err)) return false;
+    out->name = vmt::normalize_texture(it->second);
     if (out->img.h < 2 || out->img.w < 2) {
         if (err) *err = "gradient texture too small";
         return false;
@@ -66,8 +74,22 @@ std::vector<Variant> variants(const Palette& pal, int count) {
     // Walk skin and clothing ramps with co-prime strides so every pair differs in both.
     std::vector<Variant> v;
     const int ns = std::max(1, pal.skin_rows()), nc = std::max(1, pal.cloth_rows());
-    for (int i = 0; i < count; ++i) v.push_back({(i * 3) % ns, (i * 5 + 1) % nc});
+    for (int i = 0; i < count; ++i) {
+        Variant x;
+        tintfmt::variant_rows(i, ns, nc, &x.skin, &x.cloth);
+        v.push_back(x);
+    }
     return v;
+}
+
+Image tint_base(const Image& base) {
+    Image out = base;
+    for (size_t i = 0; i + 3 < out.rgba.size(); i += 4) {
+        const uint8_t mask = base.rgba[i + 2], lum = base.rgba[i + 3];
+        out.rgba[i] = out.rgba[i + 1] = out.rgba[i + 2] = mask;
+        out.rgba[i + 3] = lum;
+    }
+    return out;
 }
 
 std::vector<Image> mip_chain(const Image& top) {

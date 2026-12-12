@@ -36,7 +36,8 @@ constexpr char     kVmapMagic[4] = {'V', 'M', 'A', 'P'};
 // v11 (glass shatter): prop_breaks, the pieces a breakable prop breaks into ([Data] the "break"
 // blocks of its .phy), each an extra PropInstance hidden until the break (PROP_BREAK_PIECE).
 // Older files are rejected (reconvert with mapconv).
-constexpr uint32_t kVmapVersion  = 11;
+constexpr uint32_t kVmapVersion  = 12;  // v12 (0.51.2): prop vertices carry normals
+constexpr uint32_t kVmapOldestVersion = 11;  // v11 still read (its props without normals)
 constexpr uint32_t kSectionAlign = 16;
 constexpr uint32_t kNone         = 0xFFFFFFFFu;
 // Draw::lightmap value: per-vertex baked colour. The 4 bytes of Vertex::lm are R G B A (half
@@ -137,7 +138,10 @@ struct BrushModel {
 struct PropVertex {
     float pos[3];  // model space
     float uv[2];
+    float normal[3];  // v12: model space, unit ([Data] the model's vertex normal)
 };
+// A file's prop vertex size: v11 has no normal (pos, uv only).
+inline uint32_t prop_vertex_size(uint32_t version) { return version >= 12 ? 32u : 20u; }
 
 struct PropModel {
     float    bounds_min[3];  // model space
@@ -241,6 +245,10 @@ enum MaterialFlags : uint32_t {
     MAT_SKY         = 1u << 2,  // tools/toolsskybox (not exported as geometry in v1)
     MAT_BLEND2      = 1u << 3,  // WorldVertexTransition: texture2 is the second layer
     MAT_NO_TEXTURE  = 1u << 4,  // no $basetexture (e.g. Black shader): draw flat colour
+    // v0.49: an Infected-shader material coloured by the GPU (source/shared/infected_tint.h):
+    // texture is the tint base, texture2 the palette, color[0] the skin row and color[1] the
+    // clothing row (0-based within the palette's lower half). Older maps bake these instead.
+    MAT_TINTED      = 1u << 5,
 };
 
 struct Material {
@@ -341,7 +349,7 @@ inline uint32_t tex_mip_size(uint32_t format, uint32_t w, uint32_t h) {
 static_assert(sizeof(Section) == 8, "layout");
 static_assert(sizeof(Fog) == 32, "layout");
 static_assert(sizeof(VmapHeader) == 288, "layout");
-static_assert(sizeof(PropVertex) == 20, "layout");
+static_assert(sizeof(PropVertex) == 32, "layout");
 static_assert(sizeof(PropModel) == 40, "layout");
 static_assert(sizeof(PropInstance) == 108, "layout");
 static_assert(sizeof(BrushModel) == 64, "layout");

@@ -4,6 +4,12 @@
 // (alpha blend, depth write off), drawn after all opaque geometry.
 #pragma once
 
+#include "../shared/venv_format.h"
+
+#include <vector>
+
+#include "../platform/file.h"
+
 #include <math.h>
 
 #include <stdint.h>
@@ -61,8 +67,14 @@ public:
     // Compiles the shaders (runtime, via vitaGL/libshacccg). Returns false and logs on error.
     bool init();
     // Uploads geometry from a validated view. The view's buffer may be freed afterwards.
-    bool load(const vmapfmt::VmapView& v);
+    // v0.49: with `src` and `gpu_off` (from main.cpp read_vmap_compact) the GPU-only sections
+    // the view leaves null are streamed from the file; their indices are checked on the way.
+    // False on a read error or a bad index (nothing kept).
+    bool load(const vmapfmt::VmapView& v, plat::FileWindow* src = nullptr, const uint32_t* gpu_off = nullptr);
     void unload();
+    // v0.49: cube map reflections for the loaded map (call after load(); none without it).
+    // Returns the cube maps' GPU bytes.
+    uint32_t load_envmaps(const venvfmt::View& v, const char* data_dir);
     bool loaded() const { return vbo_ != 0; }
 
     void draw(const rmath::Mat4& view_proj, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* stats);
@@ -99,6 +111,15 @@ private:
         uint32_t texture;   // vmap texture index or kNone
         uint32_t texture2;  // WorldVertexTransition second layer or kNone
         uint32_t flags;    // vmapfmt::MaterialFlags
+        float tint[4];     // v0.49: MAT_TINTED: tintfmt::shader_tint constants
+        int32_t env;       // v0.49: index into envs_, or -1 (no reflection)
+    };
+    // v0.49: a reflecting material's cube map and envmap parameters (maps/<name>.venv).
+    struct EnvInfo {
+        unsigned cube;
+        unsigned mask_tex;  // mask texture (shared registry), 0 = none (white is bound)
+        float tint[4];    // $envmaptint; w: 1 = the mask is the mask texture's alpha (bump map)
+        float params[4];  // mask weight (1: 1 - base alpha), $envmapcontrast, $envmapsaturation, $fresnelreflection
     };
 
     struct Program {
@@ -106,12 +127,17 @@ private:
         int mvp = -1, color = -1, mode = -1, light = -1, tex = -1, tex2 = -1, lightmap = -1;
         int fog = -1, fog_color = -1;
         int fade = -1;  // uFade (vertex-lit fade program only)
+        int tint = -1;  // v0.49: uTint (vertex-lit tint program only)
+        int env = -1, env_tint = -1, env_params = -1, eye = -1, env_mask = -1;  // v0.49: reflection programs only
+        int model = -1, flash_vp = -1, flash_pos = -1, atten = -1, cookie = -1;    // v0.51.1: flashlight programs only
     };
 
     enum class Pass { Opaque, AlphaTest, Translucent };
     // Fake-lit programs, then the same four with lightmaps (index + kLitBase).
     enum { kBase, kBaseAlpha, kBlend, kBlendAlpha, kLitBase, kLitBaseAlpha, kLitBlend, kLitBlendAlpha, kVcolBase, kVcolBaseAlpha,
            kVcolFade,  // break pieces fading out: alpha times uFade
+           kVcolTint,  // v0.49: Infected-shader props coloured from their palette
+           kLitEnv, kLitEnvAlpha,  // v0.49: lightmapped with a cube map reflection
            kProgramCount };
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
@@ -152,6 +178,8 @@ private:
     void draw_props(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s);
 
     Program glow_;                    // flat colour, position only
+    Program flashp_[2];               // v0.51.1 the flashlight pass: [0] opaque, [1] alpha-tested
+    void draw_flashlight(const TextureCache& tex, const rmath::Mat4& vp, const float fog[3], DrawStats& s);
     Program prog_[2][kProgramCount];  // [0] without fog, [1] with fog (task 13a)
     int set_ = 0;                     // program set used this frame
     bool have_fog_ = false;
@@ -165,6 +193,9 @@ private:
     float* visible_dist_ = nullptr;
     uint32_t visible_count_ = 0;
     unsigned vbo_ = 0, ibo_ = 0;
+    std::vector<EnvInfo> envs_;     // v0.49
+    std::vector<unsigned> cubes_;   // v0.49: GL cube map textures
+    bool have_env_ = false;         // the reflection programs linked
     ChunkInfo* chunks_ = nullptr;
     uint32_t chunk_count_ = 0;
     DrawInfo* draws_ = nullptr;
@@ -193,6 +224,7 @@ private:
         float mn[3], mx[3];
         uint32_t model_index;
         unsigned color_vbo;
+        bool color_shared;  // v0.49: color_vbo belongs to an earlier instance with the same colours
         uint32_t first_cluster, cluster_count, flags;
     };
     PropModelInfo* pmodels_ = nullptr;
@@ -202,6 +234,8 @@ private:
     PropInstInfo* pinst_ = nullptr;
     uint32_t pinst_count_ = 0;
     unsigned prop_ibo_ = 0;
+    uint32_t prop_stride_ = sizeof(vmapfmt::PropVertex);  // v0.51.2: the file's prop vertex size (v11: no normals)
+    bool prop_normals_ = true;
     bool any_prop_translucent_ = false;
     uint32_t* pvis_ = nullptr;   // visible instances, sorted by model
     uint32_t pvis_count_ = 0;

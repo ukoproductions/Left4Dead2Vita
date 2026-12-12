@@ -20,6 +20,7 @@
 #include <shobjidl.h>
 
 #include <atomic>
+#include <cwctype>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,14 +29,14 @@ namespace {
 
 enum : int {
     kIdGameEdit = 100, kIdGameBrowse, kIdOutEdit, kIdOutBrowse, kIdMaps, kIdAll, kIdNone, kIdConvert, kIdOpen,
-    kIdLog, kIdProgress, kIdStatus,
+    kIdLog, kIdProgress, kIdStatus, kIdRedo,
 };
 constexpr UINT kMsgLog = WM_APP + 1, kMsgStep = WM_APP + 2, kMsgDone = WM_APP + 3;
 
 // [Ours] the maps the Vita has been tried with; ticked by default.
 const wchar_t* const kTested[] = {L"c1m1_hotel"};
 
-HWND g_wnd, g_game, g_out, g_maps, g_log, g_progress, g_status, g_convert, g_open, g_all, g_none, g_game_btn, g_out_btn;
+HWND g_wnd, g_game, g_out, g_maps, g_log, g_progress, g_status, g_convert, g_open, g_all, g_none, g_game_btn, g_out_btn, g_redo;
 HFONT g_font;
 std::wstring g_exe_dir;
 std::thread g_worker;
@@ -211,7 +212,62 @@ int run(const std::wstring& tool, const std::vector<std::wstring>& args) {
 struct Job {
     std::wstring game, out;
     std::vector<std::wstring> maps;
+    bool redo = false;  // run steps already done too
 };
+
+// v0.43.1: finished steps are remembered in <out>\converter_steps\<step>.done, holding what the
+// step was run with (the tool's output version and its arguments). A step whose record matches
+// is skipped. When a tool's output changes in a new version, its version here changes too, so
+// those steps run again.
+const wchar_t* tool_version(const std::wstring& tool) {
+    if (tool == L"mapconv") return L"mapconv 0.43.0";
+    if (tool == L"sndconv") return L"sndconv 0.43.0";
+    if (tool == L"chrconv") return L"chrconv 0.43.0";
+    if (tool == L"pcfconv") return L"pcfconv 0.43.0";
+    if (tool == L"hudconv") return L"hudconv 0.43.0";
+    return L"gamefile 0.43.0";
+}
+
+std::string utf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+std::string read_small(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return std::string();
+    std::string s(65536, '\0');
+    DWORD got = 0;
+    ReadFile(f, &s[0], static_cast<DWORD>(s.size()), &got, nullptr);
+    CloseHandle(f);
+    s.resize(got);
+    return s;
+}
+
+void write_small(const std::wstring& path, const std::string& s) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0;
+    WriteFile(f, s.data(), static_cast<DWORD>(s.size()), &put, nullptr);
+    CloseHandle(f);
+}
+
+// A map converted before steps were remembered: its .vmap exists and was written by the 0.43
+// converter (on or after 2026-12-09, the day it came out).
+bool map_already_converted(const std::wstring& vmap) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(vmap.c_str(), GetFileExInfoStandard, &a) || (a.nFileSizeLow == 0 && a.nFileSizeHigh == 0)) return false;
+    SYSTEMTIME st = {};
+    st.wYear = 2026;
+    st.wMonth = 12;
+    st.wDay = 9;
+    FILETIME since;
+    SystemTimeToFileTime(&st, &since);
+    return CompareFileTime(&a.ftLastWriteTime, &since) >= 0;
+}
 
 // The steps, in the order the files depend on nothing else (each tool reads the game only).
 void convert(Job job) {
@@ -222,39 +278,88 @@ void convert(Job job) {
     struct Step {
         std::wstring title, tool;
         std::vector<std::wstring> args;
+        std::wstring map = std::wstring();  // for a map step: its name
+        Step(std::wstring t, std::wstring tl, std::vector<std::wstring> a, std::wstring m = std::wstring())
+            : title(std::move(t)), tool(std::move(tl)), args(std::move(a)), map(std::move(m)) {}
     };
     std::vector<Step> steps;
-    for (const std::wstring& m : job.maps) steps.push_back({L"Map " + m, L"mapconv", {m, L"--game-dir", G, L"-o", O}});
+    for (const std::wstring& m : job.maps) steps.push_back({L"Map " + m, L"mapconv", {m, L"--game-dir", G, L"-o", O}, m});
     std::vector<std::wstring> snd = {L"--game-dir", G, L"-o", O}, pcf = snd;
     for (const std::wstring& m : job.maps) {
         snd.insert(snd.end(), {L"--map", m});
         pcf.insert(pcf.end(), {L"--map", m});
     }
-    steps.push_back({L"Sounds and music", L"sndconv", snd});
+    // v0.43: the maps' animated prop_dynamic models (the rescue helicopter, the tanker, doors).
+    std::vector<std::wstring> anims = {L"--game", G, L"--out", O, L"--dir", L"props", L"--variants", L"1"};
+    for (const std::wstring& m : job.maps) anims.insert(anims.end(), {L"--map", m});
+    steps.push_back({L"Sounds, music and voices", L"sndconv", snd});
+    steps.push_back({L"Animated props", L"chrconv", anims});
     steps.push_back({L"Particle effects", L"pcfconv", pcf});
-    steps.push_back({L"Infected", L"chrconv",
-                     {L"--game", G, L"--out", O, L"models/infected/common_male_tshirt_cargos.mdl",
-                      L"models/infected/common_female_tshirt_skirt.mdl", L"models/infected/hunter.mdl"}});
-    steps.push_back({L"Pistol and arms", L"chrconv",
-                     {L"--game", G, L"--out", O, L"--dir", L"weapons", L"models/v_models/v_pistolA.mdl",
-                      L"models/weapons/arms/v_arms_gambler_new.mdl"}});
+    // v0.43: every model scripts/population.txt names (each campaign's own commons).
+    // v0.50: every special infected's model with the commons. v0.51: the Tank, the Witch and the
+    // Tank's rock.
+    steps.push_back({L"Infected", L"chrconv", {L"--game", G, L"--out", O, L"--population", L"models/infected/hunter.mdl", L"models/infected/smoker.mdl",
+                                              L"models/infected/boomer.mdl", L"models/infected/spitter.mdl", L"models/infected/jockey.mdl",
+                                              L"models/infected/charger.mdl", L"models/infected/hulk.mdl", L"models/infected/witch.mdl",
+                                              L"models/props_debris/concrete_chunk01a.mdl",
+                                              // v0.51.1: the missions files' variants (TankVariant, ...)
+                                              L"models/infected/hulk_l4d1.mdl", L"models/infected/hulk_dlc3.mdl",
+                                              L"models/infected/witch_bride.mdl", L"models/infected/hunter_l4d1.mdl",
+                                              L"models/infected/smoker_l4d1.mdl", L"models/infected/boomer_l4d1.mdl"}});
+    // v0.45: the survivors' models and animations, for the bots.
+    steps.push_back({L"Survivors", L"chrconv", {L"--game", G, L"--out", O, L"--variants", L"1", L"--survivors"}});
+    // v0.44: every weapon's and item's viewmodel, the survivors' arms and the weapon scripts
+    // (with their index); then the weapons and items lying in the world and the maps' ammo piles.
+    steps.push_back({L"Weapons and arms", L"chrconv", {L"--game", G, L"--out", O, L"--dir", L"weapons", L"--variants", L"1", L"--weapons", L"view"}});
+    std::vector<std::wstring> world = {L"--game", G, L"--out", O, L"--dir", L"pickups", L"--variants", L"1", L"--weapons", L"world"};
+    for (const std::wstring& m : job.maps) world.insert(world.end(), {L"--map", m});
+    steps.push_back({L"Weapons and items in the world", L"chrconv", world});
     steps.push_back({L"HUD fonts and icons", L"hudconv", {L"--game-dir", G, L"-o", O}});
     steps.push_back({L"Game text and scripts", L"gamefile",
-                     {L"--game-dir", G, L"-o", O, L"scripts/instructor_lessons.txt", L"resource/left4dead2_english.txt",
-                      L"scripts/weapon_pistol.txt"}});
+                     {L"--game-dir", G, L"-o", O, L"scripts/instructor_lessons.txt", L"resource/left4dead2_english.txt", L"scripts/population.txt",
+                      L"scripts/weapon_pistol.txt", L"scripts/damagecutout.txt", L"scripts/damagecutout_l4d1.txt",
+                      L"scripts/damagecutout_female.txt", L"scripts/damagecutout_female_l4d1.txt", L"scripts/damagecutout_ceda.txt",
+                      L"scripts/damagecutout_laughriot.txt"}});
 
+    const std::wstring done_dir = job.out + L"\\converter_steps";
+    CreateDirectoryW(done_dir.c_str(), nullptr);
     const DWORD t0 = GetTickCount();
-    int failed = 0;
+    int failed = 0, skipped = 0;
     for (size_t i = 0; i < steps.size() && !g_cancel; ++i) {
+        const Step& st = steps[i];
         PostMessageW(g_wnd, kMsgStep, static_cast<WPARAM>(i), static_cast<LPARAM>(steps.size()));
+        // The record: tool version and arguments; the file is named after the step.
+        std::wstring rec = std::wstring(tool_version(st.tool)) + L"\n";
+        for (const std::wstring& a : st.args) rec += a + L"\n";
+        std::wstring file;
+        for (wchar_t c : st.title) file += (iswalnum(c) || c == L'_' || c == L'-') ? c : L'_';
+        const std::wstring done_path = done_dir + L"\\" + file + L".done";
+        const std::string rec8 = utf8(rec);
+        bool done = read_small(done_path) == rec8;
+        if (!done && !st.map.empty() && map_already_converted(O + L"\\maps\\" + st.map + L".vmap")) {
+            done = true;
+            write_small(done_path, rec8);
+        }
+        if (done && !job.redo) {
+            ++skipped;
+            post_log(L"[" + std::to_wstring(i + 1) + L"/" + std::to_wstring(steps.size()) + L"] " + st.title + L": already done, skipped");
+            continue;
+        }
         post_log(L"");
-        post_log(L"[" + std::to_wstring(i + 1) + L"/" + std::to_wstring(steps.size()) + L"] " + steps[i].title);
-        const int code = run(steps[i].tool, steps[i].args);
+        post_log(L"[" + std::to_wstring(i + 1) + L"/" + std::to_wstring(steps.size()) + L"] " + st.title);
+        DeleteFileW(done_path.c_str());
+        const int code = run(st.tool, st.args);
         if (code == -2) break;
         if (code != 0) {
             ++failed;
-            post_log(L"!! " + steps[i].title + L" failed (exit code " + std::to_wstring(code) + L")");
+            post_log(L"!! " + st.title + L" failed (exit code " + std::to_wstring(code) + L")");
+        } else {
+            write_small(done_path, rec8);
         }
+    }
+    if (skipped) {
+        post_log(L"");
+        post_log(std::to_wstring(skipped) + L" step(s) were already done and skipped. Tick \"Convert finished steps again\" to redo them.");
     }
     const DWORD secs = (GetTickCount() - t0) / 1000;
     post_log(L"");
@@ -365,7 +470,7 @@ void take_folder(const std::wstring& p) {
 }
 
 void set_busy(bool busy) {
-    for (HWND h : {g_game, g_out, g_maps, g_all, g_none, g_game_btn, g_out_btn}) EnableWindow(h, !busy);
+    for (HWND h : {g_game, g_out, g_maps, g_all, g_none, g_game_btn, g_out_btn, g_redo}) EnableWindow(h, !busy);
     SetWindowTextW(g_convert, busy ? L"Cancel" : L"Convert");
 }
 
@@ -392,6 +497,7 @@ void start() {
         MessageBoxW(g_wnd, L"Tick at least one map.", L"Left 4 Dead 2 Vita Converter", MB_ICONWARNING);
         return;
     }
+    job.redo = SendMessageW(g_redo, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (g_worker.joinable()) g_worker.join();
     g_cancel = false;
     g_running = true;
@@ -428,7 +534,8 @@ void layout(int w, int h) {
     MoveWindow(g_status, m + list_w + m, y, w - 3 * m - list_w, lh * 2, TRUE);
     y += lh;
     const int bottom = h - m - 30;
-    MoveWindow(g_maps, m, y, list_w, bottom - y - 34, TRUE);
+    MoveWindow(g_maps, m, y, list_w, bottom - y - 62, TRUE);
+    MoveWindow(g_redo, m, bottom - 56, list_w, 24, TRUE);
     MoveWindow(g_all, m, bottom - 28, 80, 26, TRUE);
     MoveWindow(g_none, m + 86, bottom - 28, 80, 26, TRUE);
     MoveWindow(g_log, m + list_w + m, y + lh, w - 3 * m - list_w, bottom - y - lh - 6, TRUE);
@@ -458,6 +565,7 @@ LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ListView_InsertColumn(g_maps, 0, &col);
         g_all = child(L"BUTTON", L"All", WS_TABSTOP | BS_PUSHBUTTON, kIdAll);
         g_none = child(L"BUTTON", L"None", WS_TABSTOP | BS_PUSHBUTTON, kIdNone);
+        g_redo = child(L"BUTTON", L"Convert finished steps again", WS_TABSTOP | BS_AUTOCHECKBOX, kIdRedo);
         g_status = child(L"STATIC", L"", 0, kIdStatus);
         g_log = child(L"EDIT", L"", WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL, kIdLog,
                       WS_EX_CLIENTEDGE);

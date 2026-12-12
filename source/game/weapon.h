@@ -25,6 +25,10 @@ struct Script {
     int bullets = 1;               // "Bullets"
     float cycle_time = 0.175f;     // "CycleTime": seconds between shots
     int clip_size = 15;            // "clip_size"
+    // v0.47: "ReloadDuration" on the shotguns' scripts ([Data] pump/chrome 0.473, auto/spas
+    // 0.396): they load one shell at a time, this long each ([SDK] the shotguns' reload start,
+    // a shell per loop, then the end). 0 (or the grenade launcher's -1): a magazine reload.
+    float reload_duration = 0;
     float deploy = 0.5f;           // "DeployDuration"
     float vertical_punch = 2.f;    // "VerticalPunch": view kick per shot (degrees up)
     // Spread (degrees): "SpreadPerShot", "MaxSpread", "SpreadDecay" (per second),
@@ -32,6 +36,15 @@ struct Script {
     float spread_per_shot = 1, max_spread = 30, spread_decay = 5;
     float min_ducking = 0.5f, min_standing = 1.5f, min_in_air = 3.f, max_movement = 3.f;
     float max_player_speed = 250;  // "MaxPlayerSpeed"
+    // v0.50.1 [Bin] shots per trigger pull for a burst gun (the desert rifle 3; 0 none): they
+    // follow one CycleTime apart even if the trigger is let go; the next burst no sooner than
+    // kBurstInterval after the first shot.
+    int burst = 0;
+    // v0.50.2 "primary_ammo": [Bin] server.dll's ammo table gives each type's damage type; the
+    // magnum, assault rifle, shotgun, auto shotgun, hunting and sniper rifle, M60 and minigun
+    // ones carry the flag that lets a bullet wound the commons (not the pistol's or SMG's).
+    bool wound_ammo = false;
+    bool sniper_ammo = false;      // AMMO_TYPE_HUNTINGRIFLE / AMMO_TYPE_SNIPERRIFLE
     bool semi_auto = true;         // pistols fire once per press [Ours: by "WeaponType" pistol]
     char viewmodel[96] = "models/v_models/v_pistolA.mdl";
     char muzzle_flash_fp[64] = "weapon_muzzle_flash_pistol_FP";  // "MuzzleFlashEffect_1stPerson"
@@ -42,6 +55,8 @@ bool parse_script(const char* text, size_t size, Script* out);
 
 // [Bin] shove: z_gun_swing_interval (seconds between shoves), z_gun_swing_duration, z_gun_range
 // (reach from the eye), z_gun_stun_duration.
+constexpr float kBurstInterval = 0.35f;  // [Bin]
+
 struct ShoveTuning {
     float interval = 0.7f;
     float duration = 0.2f;
@@ -52,7 +67,7 @@ struct ShoveTuning {
 };
 
 // Viewmodel activity to play (the app maps it to a sequence of the viewmodel).
-enum class Anim : uint8_t { None, Deploy, Idle, Fire, FireLast, Reload, ReloadEmpty, Shove };
+enum class Anim : uint8_t { None, Deploy, Idle, Fire, FireLast, Reload, ReloadEmpty, Shove, ReloadLoop, ReloadEnd };
 const char* anim_activity(Anim a);  // e.g. "ACT_VM_PRIMARYATTACK"
 
 struct Input {
@@ -72,24 +87,43 @@ struct Events {
 };
 
 struct State {
-    int clip = 0;
+    int clip = -1;              // -1: not drawn yet (deploy fills it)
+    int reserve = -2;           // v0.44: ammo beyond the clip; -2 unlimited ([Bin] ammo_pistol_max)
+    bool dual = false;          // v0.44: two pistols, twice the clip
+    int upgrade = 0;            // v0.44: upgrade pack ammo: 1 incendiary, 2 explosive
+    int upgrade_left = 0;       // rounds of it left
     float next_attack = 0;      // time the gun can fire again
     float next_shove = 0;
     float reload_done = -1;     // >= 0 while reloading
     float spread = 0;
     bool fire_was_down = false, shove_was_down = false;
+    int burst_left = 0;         // v0.50.1: burst shots still to fire
+    float burst_next = 0;       // time the next burst may start
     float now = 0;
     // Durations of the reload clips (the viewmodel's sequences; [SDK] the next attack waits for
     // the sequence), set by the app; defaults: v_pistolA's reload 1.70 s, reload_empty 2.03 s.
     float reload_time = 1.70f, reload_empty_time = 2.03f;
+    // v0.47: a shotgun's reload: 1 the start sequence, 2 loading shells, 3 the end sequence.
+    // Lengths of the start and end (the viewmodel's ACT_VM_RELOAD / _END, set by the app).
+    int shell_phase = 0;
+    bool shell_cancel = false;  // fire pressed while loading: stop after this shell
+    float reload_start_time = 0.475f, reload_end_time = 0.6f;
 };
 
 // Draws the weapon: full clip, deploy time.
 void deploy(State* s, const Script& w, Events* ev);
 void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, float dt, Events* ev);
 bool reloading(const State& s);
+int clip_cap(const State& s, const Script& w);  // clip_size, doubled for dual pistols
 
 // [SDK] (CS rule kept by the game's scripts) damage after `distance` units.
 float damage_at(const Script& w, float distance);
+
+// [SDK] VecCheckToss: the velocity that lobs something from `from` to land on `to`, its apex at
+// most `height_ratio` x the throw's length above the higher end (and under any ceiling over the
+// midpoint, found with `trace`, which returns the fraction and writes the end point). Returns
+// false, `vel` zero, when no toss fits (target too high or too close).
+using TraceFn = float (*)(void* ctx, const float a[3], const float b[3], float out[3]);
+bool check_toss(const float from[3], const float to[3], float height_ratio, float gravity, TraceFn trace, void* ctx, float vel[3]);
 
 }  // namespace weapon

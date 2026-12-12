@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "menu.h"
+#include "game_feed.h"
 #include "test.h"
 
 namespace {
@@ -76,6 +77,23 @@ TEST(strings_pick_the_entry_whose_condition_holds) {
     CHECK(!strcmp(s.get("#Nope"), "Nope"));
 }
 
+// v0.50: the HUD's notices come from the game's own strings: each token the feed uses is there
+// with its %s1 / %s2, and the names go in as the game shows them.
+TEST(the_feed_notices_read_the_game_strings) {
+    menu::Strings s;
+    const std::vector<uint8_t> g = read(kDir + "resource/left4dead2_english.txt");
+    if (g.empty()) { std::printf("  SKIP: run hudconv\n"); return; }
+    CHECK(s.load(g.data(), g.size()));
+    for (const char* t : {"#L4D_OnAwardProtector", "#L4D_OnAwardMedic", "#L4D_OnAwardSharing"}) {
+        const char* v = s.get(t);
+        CHECK(strcmp(v, t + 1) != 0);
+        CHECK(strstr(v, "%s1") && strstr(v, "%s2"));
+    }
+    const std::string line = demo::format_notice(s.get("#L4D_OnAwardProtector"), demo::survivor_shown_name("Coach"), demo::survivor_shown_name("Gambler"));
+    std::printf("  %s\n", line.c_str());
+    CHECK(line == "Coach protected Nick");
+}
+
 TEST(the_game_strings_name_every_menu_entry) {
     menu::Strings s;
     const std::vector<uint8_t> base = read(kDir + "resource/l4d360ui_english.txt");
@@ -117,6 +135,40 @@ TEST(the_game_strings_name_every_menu_entry) {
                 cs.empty() ? "" : s.get(cs[0].title.c_str()), cs.empty() ? "" : s.get(cs[0].chapters[0].name.c_str()),
                 cs.empty() ? "" : s.get(cs.back().title.c_str()));
     CHECK(cs.size() == 14 && chapters == 57);
+    // v0.51.3: every campaign names its loading posters, converted; and the default poster.
+    for (const menu::Campaign& c : cs) {
+        CHECK(c.poster_fullscreen && !c.poster.empty() && !c.poster_wide.empty());
+        CHECK(!read(kDir + "textures/" + c.poster_wide + ".vtex").empty());
+    }
+    const std::string dp = menu::parse_default_poster(reinterpret_cast<const char*>(ml.data()), ml.size());
+    std::printf("  posters: first %s, default %s\n", cs.empty() ? "" : cs[0].poster_wide.c_str(), dp.c_str());
+    CHECK(dp == "vgui/loadingscreen_default");
+    CHECK(!read(kDir + "textures/vgui/loadingbar.vtex").empty() && !read(kDir + "textures/vgui/loadingbar_bg.vtex").empty());
+    // v0.51.4: the spinner's 10 frames, the labels' strings and fonts.
+    for (int f = 0; f < 10; ++f) CHECK(!read(kDir + "textures/vgui/l4d_spinner_" + std::to_string(f) + ".vtex").empty());
+    std::printf("  footer: \"%s\" / \"%s\"\n", s.get("#L4D360UI_Loading_GameMode_coop"), s.get("#L4D360UI_Loading_Starring"));
+    CHECK(std::strcmp(s.get("#L4D360UI_Loading_GameMode_coop"), "Joining a Campaign game.") == 0);
+    CHECK(std::strncmp(s.get("#L4D360UI_Loading_Starring"), "Starring:", 9) == 0);
+    for (const char* fn : {"defaultlarge", "defaultmedium", "defaultbold"}) CHECK(!read(kDir + "fonts/" + fn + ".vfnt").empty());
+}
+
+// v0.51.6: the interface sounds ([SDK] PlayUISound; [Bin] gameui.dll's wave names).
+TEST(menu_inputs_ask_for_the_interface_sounds) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);
+    CHECK(m.ui_sound() == menu::UISound::Focus);
+    m.update(press("x"), 0.016f);  // a mode that is not done: the notice
+    CHECK(m.ui_sound() == menu::UISound::Invalid);
+    m.update(press("left"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.ui_sound() == menu::UISound::Accept && m.screen() == menu::Screen::Solo);
+    m.update(press("o"), 0.016f);
+    CHECK(m.ui_sound() == menu::UISound::Back && m.screen() == menu::Screen::Main);
+    m.update(press("o"), 0.016f);  // nothing to go back to: silent
+    CHECK(m.ui_sound() == menu::UISound::None);
+    CHECK(std::string(menu::ui_sound_wave(menu::UISound::Focus)) == "UI/menu_focus.wav");
 }
 
 TEST(main_menu_opens_single_player_and_the_rest_are_coming_soon) {

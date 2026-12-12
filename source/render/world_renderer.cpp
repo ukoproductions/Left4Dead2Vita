@@ -1,5 +1,7 @@
 #include "world_renderer.h"
 
+#include "flashlight.h"
+
 #include <initializer_list>
 #include <math.h>
 #include <stddef.h>
@@ -8,10 +10,37 @@
 #include <string.h>
 #include <vitaGL.h>
 
+#include <unordered_map>
+#include <vector>
+
 #include "../platform/log.h"
 #include "fog_math.h"
+#include "infected_tint.h"
 
 namespace render {
+
+// v0.49 VRAM audit (docs/AUDIT_vram.md, phase 6): prop geometry is GL_STATIC_DRAW, which
+// vitaGL puts in VRAM while it fits and in its RAM pool after. The map's textures are loaded
+// before the geometry (main.cpp), so it is the geometry that spills. GL_DYNAMIC_DRAW (RAM pool
+// first) was tried: the c1m1 log showed the GPU ~8 ms slower on the same views.
+constexpr unsigned kPropGeometryUsage = GL_STATIC_DRAW;
+
+uint64_t fnv1a(const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+template <class T>
+unsigned shared_colors_count(const T* inst, uint32_t n) {
+    unsigned c = 0;
+    for (uint32_t i = 0; i < n; ++i) c += inst[i].color_shared ? 1u : 0u;
+    return c;
+}
 
 namespace {
 
@@ -112,6 +141,15 @@ const char* kFsFakeAlpha =
 const char* kFsFakeFade =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex, uniform float uFade) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a * uFade/*FOGA*/);\n}\n";
+// v0.49: Infected-shader props (source/shared/infected_tint.h): the tint base's alpha is the
+// luminance, its colour the skin mask; uTex2 is the palette and uTint = (skin row v, cloth row
+// v, u scale, u offset). Two palette reads per pixel; only the corpse-pile props use it.
+const char* kFsTint =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex, uniform sampler2D uTex2,\n"
+    "            uniform float4 uTint) : COLOR\n"
+    "{\n    float4 b = tex2D(uTex, vTex);\n    float u = b.a * uTint.z + uTint.w;\n"
+    "    float3 s = tex2D(uTex2, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uTex2, float2(u, uTint.y)).rgb;\n"
+    "    return float4(lerp(c, s, b.g) * vColor.rgb/*FOGADD*/, 1.0/*FOGA*/);\n}\n";
 const char* kFsLit =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1/*FOGIN*/,\n"
     "            uniform sampler2D uTex, uniform sampler2D uLightmap) : COLOR\n"
@@ -143,6 +181,36 @@ const char* kFsBlendLitAlpha =
     "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n"
     "    if (t.a < 0.5) discard;\n    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n"
     "    return float4(t.rgb * vColor.rgb * lit/*FOGADD*/, t.a/*FOGA*/);\n}\n";
+
+// v0.49: lightmapped surfaces with a cube map reflection (maps/<name>.venv). [SDK]
+// LightmappedGeneric adds envmap * $envmaptint * mask * fresnel to the lit base, after
+// $envmapcontrast (lerp towards the squared colour) and $envmapsaturation (lerp from its
+// luminance); fresnel = f + (1 - f) * (1 - N.V)^5 with f = $fresnelreflection (default 1: none).
+// The reflection vector is reflect(position - eye, normal) unnormalised, which is linear in the
+// position and so exact across a flat face; the fresnel term is per vertex.
+const char* kVsLitEnv =
+    "void main(\n" WR_VS_LIT_IN "    float4 aNormal,\n    float2 aLightmap,\n    uniform float3 uEye,\n    uniform float4 uEnvParams,\n"
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float2 out vLm : TEXCOORD1,\n    float4 out vRefl : TEXCOORD2/*FOGOUT*/)\n"
+    "{\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n"
+    "    float3 n = normalize(aNormal.xyz);\n    float3 e = aPosition - uEye;\n"
+    "    float fr = 1.0 - saturate(dot(n, -normalize(e)));\n    fr = fr * fr * fr * fr * fr;\n"
+    "    vRefl = float4(reflect(e, n), uEnvParams.w + (1.0 - uEnvParams.w) * fr);\n" WR_VS_POS
+    "}\n";
+#define WR_FS_ENV_IN \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1, float4 vRefl : TEXCOORD2/*FOGIN*/,\n" \
+    "            uniform sampler2D uTex, uniform sampler2D uLightmap, uniform samplerCUBE uEnv, uniform sampler2D uEnvMask,\n" \
+    "            uniform float4 uEnvTint, uniform float4 uEnvParams) : COLOR\n"
+#define WR_FS_ENV_BODY \
+    "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n" \
+    "    float3 s = texCUBE(uEnv, vRefl.xyz).rgb;\n    s = lerp(s, s * s, uEnvParams.y);\n" \
+    "    float g = dot(s, float3(0.3, 0.59, 0.11));\n    s = lerp(float3(g, g, g), s, uEnvParams.z);\n" \
+    "    float4 mk = tex2D(uEnvMask, vTex);\n    float3 mm = lerp(mk.rgb, mk.aaa, uEnvTint.w);\n" \
+    "    s = s * uEnvTint.rgb * mm * (lerp(1.0, 1.0 - t.a, uEnvParams.x) * vRefl.w);\n" \
+    "    return float4(t.rgb * vColor.rgb * lit + s * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsLitEnv = WR_FS_ENV_IN "{\n    float4 t = tex2D(uTex, vTex);\n" WR_FS_ENV_BODY;
+const char* kFsLitEnvAlpha = WR_FS_ENV_IN "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n" WR_FS_ENV_BODY;
 
 // Marker replacements: off (fog off) and on. The fog programs are only used in the textured
 // view, where uColor is white, so vColor.a (otherwise uColor.a) is free to carry the fog amount
@@ -227,6 +295,44 @@ static const char kVsGlow[] =
     "    vPos = mul(float4(aPosition, 1.0), uMVP);\n}\n";
 static const char kFsGlow[] = "float4 main(uniform float4 uColor) : COLOR {\n    return uColor;\n}\n";
 
+// v0.51.1 the flashlight's additive pass (render/flashlight.h, [SDK] DoFlashlight): the base
+// texture times the cookie projected from the light, saturate(c + l/d + q/d^2), saturate(N.L),
+// the fade from 0.6 x far to far and the colour scale (uAtten.w), fogged to black; drawn over
+// the opaque and alpha-tested world and props with GL_ONE, GL_ONE. v0.51.2: props light by
+// their own normals (vmap v12).
+static const char kVsFlash[] =
+    "void main(\n"
+    "    float3 aPosition,\n    float2 aTexCoord,\n    float4 aNormal,\n"
+    "    uniform float4x4 uMVP,\n    uniform float4x4 uModel,\n    uniform float4x4 uFlashVP,\n    uniform float3 uFog,\n"
+    "    float4 out gl_Position : POSITION,\n    float2 out vTex : TEXCOORD0,\n    float4 out vProj : TEXCOORD1,\n"
+    "    float3 out vWorld : TEXCOORD2,\n    float4 out vNormal : TEXCOORD3)\n"
+    "{\n"
+    "    float4 wp = mul(float4(aPosition, 1.0), uModel);\n"
+    "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
+    "    vProj = mul(wp, uFlashVP);\n"
+    "    vWorld = wp.xyz;\n"
+    "    vNormal.xyz = mul(float4(aNormal.xyz, 0.0), uModel).xyz;\n"
+    "    vNormal.w = saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z;\n"
+    "    vTex = aTexCoord;\n"
+    "}\n";
+#define WR_FS_FLASH(alpha)                                                                                           \
+    "float4 main(float2 vTex : TEXCOORD0, float4 vProj : TEXCOORD1, float3 vWorld : TEXCOORD2, float4 vNormal : TEXCOORD3,\n" \
+    "            uniform sampler2D uTex, uniform sampler2D uCookie, uniform float4 uFlashPos, uniform float4 uAtten) : COLOR\n" \
+    "{\n"                                                                                                            \
+    "    float4 t = tex2D(uTex, vTex);\n" alpha                                                                     \
+    "    float3 l = uFlashPos.xyz - vWorld;\n"                                                                      \
+    "    float d = length(l);\n"                                                                                    \
+    "    l = l / d;\n"                                                                                              \
+    "    float nl = saturate(dot(normalize(vNormal.xyz), l));\n"                                                    \
+    "    float a = saturate(uAtten.x + uAtten.y / d + uAtten.z / (d * d)) * saturate((uFlashPos.w - d) / (0.4 * uFlashPos.w));\n" \
+    "    float inside = step(0.0, vProj.w);\n"                                                                      \
+    "    float3 c = tex2D(uCookie, float2(0.5, -0.5) * (vProj.xy / max(vProj.w, 0.001)) + 0.5).rgb * inside;\n"                  \
+    "    return float4(t.rgb * c * (nl * a * uAtten.w * (1.0 - vNormal.w)), 1.0);\n"                              \
+    "}\n"
+static const char kFsFlash[] = WR_FS_FLASH("");
+static const char kFsFlashAlpha[] = WR_FS_FLASH("    if (t.a < 0.5) discard;\n");
+#undef WR_FS_FLASH
+
 bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* name, Program& p) {
     char vname[48], fname[48];
     snprintf(vname, sizeof vname, "%s vertex", name);
@@ -260,6 +366,12 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
     p.fog = glGetUniformLocation(p.id, "uFog");
     p.fog_color = glGetUniformLocation(p.id, "uFogColor");
     p.fade = glGetUniformLocation(p.id, "uFade");
+    p.tint = glGetUniformLocation(p.id, "uTint");
+    p.env = glGetUniformLocation(p.id, "uEnv");
+    p.env_tint = glGetUniformLocation(p.id, "uEnvTint");
+    p.env_params = glGetUniformLocation(p.id, "uEnvParams");
+    p.eye = glGetUniformLocation(p.id, "uEye");
+    p.env_mask = glGetUniformLocation(p.id, "uEnvMask");
     LOGI("%s program ready (mvp %s, tex %s, tex2 %s, lightmap %s)", name, p.mvp != -1 ? "ok" : "MISSING", p.tex != -1 ? "ok" : "MISSING",
          p.tex2 != -1 ? "ok" : "-", p.lightmap != -1 ? "ok" : "-");
     return p.mvp != -1 && p.tex != -1;
@@ -279,6 +391,9 @@ bool WorldRenderer::init() {
         {kVsVcol, kFsFake, "vertex-lit", kVcolBase},
         {kVsVcol, kFsFakeAlpha, "vertex-lit alphatest", kVcolBaseAlpha},
         {kVsVcol, kFsFakeFade, "vertex-lit fade", kVcolFade},
+        {kVsVcol, kFsTint, "vertex-lit tint", kVcolTint},
+        {kVsLitEnv, kFsLitEnv, "lit reflect", kLitEnv},
+        {kVsLitEnv, kFsLitEnvAlpha, "lit reflect alphatest", kLitEnvAlpha},
     };
     auto link_set = [&](bool fog, const char* semantic) {
         for (const Def& d : defs) {
@@ -286,9 +401,21 @@ bool WorldRenderer::init() {
             char* fs = expand_fog(d.fs, kFogFs, 3, fog, semantic);
             char name[48];
             snprintf(name, sizeof name, "%s%s", d.name, fog ? " +fog" : "");
-            const bool ok = link(vs, fs, name, prog_[fog ? 1 : 0][d.index]);
+            bool ok = link(vs, fs, name, prog_[fog ? 1 : 0][d.index]);
             free(vs);
             free(fs);
+            if ((d.index == kLitEnv || d.index == kLitEnvAlpha) && (!ok || prog_[fog ? 1 : 0][d.index].env == -1)) {
+                // v0.49: optional; without them reflecting surfaces draw as plain lit ones.
+                LOGI("%s: unavailable", name);
+                prog_[fog ? 1 : 0][d.index] = Program();
+                continue;
+            }
+            if (d.index == kVcolTint && (!ok || prog_[fog ? 1 : 0][d.index].tint == -1)) {
+                // v0.49: optional; without it the tinted props draw their grey base.
+                LOGI("%s: unavailable", name);
+                prog_[fog ? 1 : 0][d.index] = Program();
+                continue;
+            }
             if (!ok || (fog && (prog_[1][d.index].fog == -1 || prog_[1][d.index].fog_color == -1))) return false;
         }
         return true;
@@ -298,13 +425,37 @@ bool WorldRenderer::init() {
     if (glow_.mvp == -1 || glow_.color == -1) glow_.id = 0;
     LOGI("glow program: %s", glow_.id ? "ready" : "unavailable (no outlines)");
     have_fog_ = link_set(true, "");
+    have_env_ = prog_[0][kLitEnv].id && prog_[0][kLitEnvAlpha].id;  // (the fog set is checked per draw)
+    LOGI("reflection programs: %s", have_env_ ? "ready" : "unavailable (no reflections)");
     LOGI("fog programs: %s", have_fog_ ? "ready" : "unavailable (fog off)");
+    // v0.51.1 the flashlight programs (optional: without them the world is not lit by it).
+    for (int k = 0; k < 2; ++k) {
+        Program& f = flashp_[k];
+        if (!link(kVsFlash, k ? kFsFlashAlpha : kFsFlash, k ? "flashlight alphatest" : "flashlight", f)) f = Program();
+        if (!f.id) continue;
+        f.model = glGetUniformLocation(f.id, "uModel");
+        f.flash_vp = glGetUniformLocation(f.id, "uFlashVP");
+        f.flash_pos = glGetUniformLocation(f.id, "uFlashPos");
+        f.atten = glGetUniformLocation(f.id, "uAtten");
+        f.cookie = glGetUniformLocation(f.id, "uCookie");
+        if (f.model == -1 || f.flash_vp == -1 || f.flash_pos == -1 || f.cookie == -1) f = Program();
+    }
+    LOGI("flashlight programs: %s", flashp_[0].id && flashp_[1].id ? "ready" : "unavailable (no flashlight on the world)");
     return true;
 }
 
-bool WorldRenderer::load(const vmapfmt::VmapView& v) {
+bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, const uint32_t* gpu_off) {
     unload();
     const vmapfmt::VmapHeader& h = *v.header;
+    // v0.49: a GPU-only section's bytes, from the view or streamed from the file (valid until
+    // the next fetch). g: 0 vertices, 1 indices, 2 prop vertices, 3 prop indices, 4 colours.
+    auto fetch = [&](const void* in_view, int g, size_t byte_off, size_t bytes) -> const uint8_t* {
+        if (in_view) return static_cast<const uint8_t*>(in_view) + byte_off;
+        if (!bytes) return nullptr;
+        if (!src || !gpu_off) return nullptr;
+        return src->get(uint64_t(gpu_off[g]) + byte_off, bytes);
+    };
+    bool fail = false;
     fog_ = h.fog;
     LOGI("fog: %s, colour %.0f %.0f %.0f, %.0f-%.0f, max density %.2f, far clip %.0f", fog_.enabled ? "on" : "off", fog_.color[0] * 255,
          fog_.color[1] * 255, fog_.color[2] * 255, fog_.start, fog_.end, fog_.max_density, fog_.far_z);
@@ -316,7 +467,24 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     vbo_ = 1;  // marks "loaded"; the buffers live in chunks_[i].vbo
     glGenBuffers(1, &ibo_);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, h.indices.count * sizeof(uint16_t), v.indices, GL_STATIC_DRAW);
+    {
+        const uint16_t* ind = reinterpret_cast<const uint16_t*>(fetch(v.indices, 1, 0, h.indices.count * sizeof(uint16_t)));
+        if (h.indices.count && !ind) fail = true;
+        // Streamed: the parser could not check that each draw's indices stay in its chunk.
+        for (uint32_t c = 0; c < h.chunks.count && ind && !v.indices && !fail; ++c) {
+            const vmapfmt::Chunk& ch = v.chunks[c];
+            for (uint32_t k = 0; k < ch.draw_count && !fail; ++k) {
+                const vmapfmt::Draw& d = v.draws[ch.first_draw + k];
+                for (uint32_t i = 0; i < d.index_count; ++i)
+                    if (ind[d.first_index + i] >= ch.vertex_count) {
+                        LOGI("world: index outside its chunk (draw %u)", ch.first_draw + k);
+                        fail = true;
+                        break;
+                    }
+            }
+        }
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, h.indices.count * sizeof(uint16_t), fail ? nullptr : ind, GL_STATIC_DRAW);
+    }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
@@ -336,7 +504,9 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
         chunks_[i].model = -1;
         glGenBuffers(1, &chunks_[i].vbo);
         glBindBuffer(GL_ARRAY_BUFFER, chunks_[i].vbo);
-        glBufferData(GL_ARRAY_BUFFER, c.vertex_count * sizeof(vmapfmt::Vertex), v.vertices + c.first_vertex, GL_STATIC_DRAW);
+        const uint8_t* vtx = fetch(v.vertices, 0, size_t(c.first_vertex) * sizeof(vmapfmt::Vertex), c.vertex_count * sizeof(vmapfmt::Vertex));
+        if (c.vertex_count && !vtx) fail = true;
+        glBufferData(GL_ARRAY_BUFFER, c.vertex_count * sizeof(vmapfmt::Vertex), vtx, GL_STATIC_DRAW);
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     for (uint32_t m = 0; m < h.brush_models.count; ++m) {  // task 24: chunks of brush models
@@ -360,6 +530,11 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
         mats_[i].texture = m.texture;
         mats_[i].texture2 = m.texture2;
         mats_[i].flags = m.flags;
+        for (float& t : mats_[i].tint) t = 0;
+        mats_[i].env = -1;
+        if ((m.flags & vmapfmt::MAT_TINTED) && m.texture2 < h.textures.count)
+            tintfmt::shader_tint(m.color[0], m.color[1], v.textures[m.texture2].full_width, v.textures[m.texture2].full_height,
+                                 mats_[i].tint);
         if (m.flags & vmapfmt::MAT_TRANSLUCENT) { any_translucent_ = true; ++n_trans; }
         if (m.flags & vmapfmt::MAT_ALPHATEST) ++n_alpha;
         if ((m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone) ++n_blend;
@@ -391,6 +566,9 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
     // Instanced props (phase B).
     if (h.prop_instances.count && h.prop_instances.count <= 65535) {
         pmodel_count_ = h.prop_models.count;
+        prop_stride_ = vmapfmt::prop_vertex_size(h.version);
+        prop_normals_ = h.version >= 12;
+        if (!prop_normals_) LOGI("props: vmap v%u has no prop normals; the flashlight lights the world only (reconvert the map)", h.version);
         pmodels_ = static_cast<PropModelInfo*>(calloc(pmodel_count_, sizeof(PropModelInfo)));
         pdraw_count_ = h.prop_draws.count;
         pdraws_ = static_cast<DrawInfo*>(malloc(sizeof(DrawInfo) * (pdraw_count_ ? pdraw_count_ : 1)));
@@ -403,7 +581,23 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
             pdraws_[i] = {v.prop_draws[i].material, v.prop_draws[i].lightmap, v.prop_draws[i].first_index, v.prop_draws[i].index_count};
         glGenBuffers(1, &prop_ibo_);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, h.prop_indices.count * sizeof(uint16_t), v.prop_indices, GL_STATIC_DRAW);
+        {
+            const uint16_t* pind = reinterpret_cast<const uint16_t*>(fetch(v.prop_indices, 3, 0, h.prop_indices.count * sizeof(uint16_t)));
+            if (h.prop_indices.count && !pind) fail = true;
+            for (uint32_t m = 0; m < h.prop_models.count && pind && !v.prop_indices && !fail; ++m) {
+                const vmapfmt::PropModel& pm = v.prop_models[m];
+                for (uint32_t k = 0; k < pm.draw_count && !fail; ++k) {
+                    const vmapfmt::Draw& d = v.prop_draws[pm.first_draw + k];
+                    for (uint32_t i = 0; i < d.index_count; ++i)
+                        if (pind[d.first_index + i] >= pm.vertex_count) {
+                            LOGI("props: index outside its model (model %u)", m);
+                            fail = true;
+                            break;
+                        }
+                }
+            }
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, h.prop_indices.count * sizeof(uint16_t), fail ? nullptr : pind, kPropGeometryUsage);
+        }
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         for (uint32_t m = 0; m < pmodel_count_; ++m) {
             const vmapfmt::PropModel& pm = v.prop_models[m];
@@ -411,9 +605,14 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
             pmodels_[m].draw_count = pm.draw_count;
             glGenBuffers(1, &pmodels_[m].vbo);
             glBindBuffer(GL_ARRAY_BUFFER, pmodels_[m].vbo);
-            glBufferData(GL_ARRAY_BUFFER, pm.vertex_count * sizeof(vmapfmt::PropVertex), v.prop_vertices + pm.first_vertex, GL_STATIC_DRAW);
+            const uint8_t* pv = fetch(v.prop_vertices, 2, size_t(pm.first_vertex) * prop_stride_,
+                                      pm.vertex_count * prop_stride_);
+            if (pm.vertex_count && !pv) fail = true;
+            glBufferData(GL_ARRAY_BUFFER, pm.vertex_count * prop_stride_, pv, kPropGeometryUsage);
         }
         any_prop_translucent_ = false;
+        std::unordered_map<uint64_t, unsigned> color_blocks;  // key (hash and size) -> buffer
+        size_t shared_color_bytes = 0;
         for (uint32_t i = 0; i < pinst_count_; ++i) {
             const vmapfmt::PropInstance& pi = v.prop_instances[i];
             PropInstInfo& o = pinst_[i];
@@ -428,13 +627,34 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
             o.cluster_count = pi.cluster_count;
             o.flags = pi.flags;
             if (pi.flags & vmapfmt::PROP_TRANSLUCENT) any_prop_translucent_ = true;
-            glGenBuffers(1, &o.color_vbo);
-            glBindBuffer(GL_ARRAY_BUFFER, o.color_vbo);
-            glBufferData(GL_ARRAY_BUFFER, v.prop_models[pi.model].vertex_count * 4u, v.prop_colors + size_t(pi.first_color) * 4, GL_STATIC_DRAW);
+            const uint32_t cbytes = v.prop_models[pi.model].vertex_count * 4u;
+            const uint8_t* pc = fetch(v.prop_colors, 4, size_t(pi.first_color) * 4, cbytes);
+            if (cbytes && !pc) fail = true;
+            // v0.49 (VRAM audit phase 2): an instance whose baked colours match an earlier one's
+            // byte for byte draws from that one's buffer.
+            o.color_vbo = 0;
+            o.color_shared = false;
+            const uint64_t key = pc ? (fnv1a(pc, cbytes) ^ (uint64_t(cbytes) << 40)) : 0;
+            if (pc && cbytes) {
+                const auto it = color_blocks.find(key);
+                if (it != color_blocks.end()) {  // 64-bit hash with the size folded in
+                    o.color_vbo = it->second;
+                    o.color_shared = true;
+                    shared_color_bytes += cbytes;
+                }
+            }
+            if (!o.color_shared) {
+                glGenBuffers(1, &o.color_vbo);
+                glBindBuffer(GL_ARRAY_BUFFER, o.color_vbo);
+                glBufferData(GL_ARRAY_BUFFER, cbytes, pc, kPropGeometryUsage);
+                if (pc && cbytes) color_blocks.emplace(key, o.color_vbo);
+            }
         }
+        LOGI("props: %u instances share another's colours (%u KB not uploaded)", shared_colors_count(pinst_, pinst_count_),
+             static_cast<unsigned>(shared_color_bytes / 1024));
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         LOGI("props: %u models (%u verts, %u KB), %u indices (%u KB), %u instances (colours %u KB)", pmodel_count_, h.prop_vertices.count,
-             static_cast<unsigned>(h.prop_vertices.count * sizeof(vmapfmt::PropVertex) / 1024), h.prop_indices.count,
+             static_cast<unsigned>(h.prop_vertices.count * prop_stride_ / 1024u), h.prop_indices.count,
              static_cast<unsigned>(h.prop_indices.count * 2 / 1024), pinst_count_, static_cast<unsigned>(h.prop_colors.count * 4 / 1024));
     } else if (h.prop_instances.count) {
         LOGI("props: %u instances is more than this renderer indexes (65535): not drawn", h.prop_instances.count);
@@ -443,10 +663,69 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v) {
          "%u translucent, %u blended)",
          h.vertices.count, static_cast<unsigned>(h.vertices.count * sizeof(vmapfmt::Vertex) / 1024), h.indices.count,
          static_cast<unsigned>(h.indices.count * 2 / 1024), chunk_count_, draw_count_, lit_draws_, material_count_, n_alpha, n_trans, n_blend);
+    if (fail) {
+        LOGI("world: GPU data could not be read (streamed from the file)");
+        unload();
+        return false;
+    }
     return true;
 }
 
+uint32_t WorldRenderer::load_envmaps(const venvfmt::View& v, const char* data_dir) {
+    if (!mats_ || !v.header || !have_env_) return 0;
+    uint32_t bytes = 0;
+    cubes_.assign(v.header->cube_count, 0u);
+    for (uint32_t c = 0; c < v.header->cube_count; ++c) {
+        const uint32_t n = v.cubes[c].size;
+        glGenTextures(1, &cubes_[c]);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, cubes_[c]);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        for (int f = 0; f < 6; ++f)
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGB, static_cast<GLsizei>(n), static_cast<GLsizei>(n), 0, GL_RGB,
+                         GL_UNSIGNED_BYTE, v.face(c, f));
+        bytes += n * n * 3 * 6;
+    }
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    envs_.clear();
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < v.header->material_count; ++i) {
+        const venvfmt::VenvMaterial& vm = v.materials[i];
+        if (vm.material >= material_count_) continue;
+        EnvInfo e;
+        e.cube = cubes_[vm.cube];
+        e.mask_tex = 0;
+        if (const char* mn = v.mask_name(vm)) {
+            uint32_t mb = 0;
+            bool shared = false;
+            e.mask_tex = acquire_vtex(data_dir, mn, TexFilter::Bilinear, &mb, &shared);
+            if (e.mask_tex && !shared) bytes += mb;
+            if (!e.mask_tex) LOGI("reflections: mask %s missing; full strength", mn);
+        }
+        e.tint[0] = vm.tint[0];
+        e.tint[1] = vm.tint[1];
+        e.tint[2] = vm.tint[2];
+        e.tint[3] = vm.mask == venvfmt::MASK_TEXTURE_ALPHA && e.mask_tex ? 1.f : 0.f;
+        e.params[0] = vm.mask == venvfmt::MASK_INV_BASE_ALPHA ? 1.f : 0.f;
+        e.params[1] = vm.contrast;
+        e.params[2] = vm.saturation;
+        e.params[3] = vm.fresnel;
+        mats_[vm.material].env = static_cast<int32_t>(envs_.size());
+        envs_.push_back(e);
+        ++used;
+    }
+    LOGI("reflections: %u materials, %u cube maps, %u KB", used, v.header->cube_count, bytes / 1024);
+    return bytes;
+}
+
 void WorldRenderer::unload() {
+    if (!cubes_.empty()) glDeleteTextures(static_cast<GLsizei>(cubes_.size()), cubes_.data());
+    cubes_.clear();
+    for (const EnvInfo& e : envs_)
+        if (e.mask_tex) release_vtex(e.mask_tex);  // one reference per material
+    envs_.clear();
     for (uint32_t i = 0; i < chunk_count_; ++i)
         if (chunks_[i].vbo) glDeleteBuffers(1, &chunks_[i].vbo);
     if (ibo_) glDeleteBuffers(1, &ibo_);
@@ -456,7 +735,7 @@ void WorldRenderer::unload() {
     for (uint32_t i = 0; i < pmodel_count_; ++i)
         if (pmodels_[i].vbo) glDeleteBuffers(1, &pmodels_[i].vbo);
     for (uint32_t i = 0; i < pinst_count_; ++i)
-        if (pinst_[i].color_vbo) glDeleteBuffers(1, &pinst_[i].color_vbo);
+        if (pinst_[i].color_vbo && !pinst_[i].color_shared) glDeleteBuffers(1, &pinst_[i].color_vbo);
     if (prop_ibo_) glDeleteBuffers(1, &prop_ibo_);
     prop_ibo_ = 0;
     free(pmodels_); pmodels_ = nullptr; pmodel_count_ = 0;
@@ -476,7 +755,7 @@ void WorldRenderer::unload() {
 }
 
 void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s) {
-    unsigned bound = 0, bound2 = 0, bound_lm = 0;
+    unsigned bound = 0, bound2 = 0, bound_lm = 0, bound_env = 0, bound_mask = 0;
     const Program* cur = nullptr;
     const bool textured = mode == ShadeMode::Textured;
     const bool use_lightmaps = mode == ShadeMode::Textured || mode == ShadeMode::MaterialLit;
@@ -524,7 +803,9 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
             const bool two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
             const bool vcol = use_lightmaps && dr.lightmap == vmapfmt::kVertexColor && !two;
             const bool lit = use_lightmaps && dr.lightmap != vmapfmt::kNone && dr.lightmap != vmapfmt::kVertexColor;
-            const int pi = vcol ? (is_alpha ? kVcolBaseAlpha : kVcolBase)
+            const bool env = textured && lit && !two && m.env >= 0 && have_env_ && prog_[set_][kLitEnv].id;
+            const int pi = env ? (is_alpha ? kLitEnvAlpha : kLitEnv)
+                         : vcol ? (is_alpha ? kVcolBaseAlpha : kVcolBase)
                                 : (two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase)) + (lit ? kLitBase : 0);
             const Program& p = prog_[set_][pi];
             if (&p != cur) {
@@ -557,6 +838,26 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                     bound_lm = lm;
                     ++s.texture_binds;
                 }
+            }
+            if (env) {  // v0.49: the cube map on unit 3 and this material's envmap parameters
+                const EnvInfo& e = envs_[static_cast<size_t>(m.env)];
+                if (e.cube != bound_env) {
+                    glActiveTexture(GL_TEXTURE3);
+                    glBindTexture(GL_TEXTURE_CUBE_MAP, e.cube);
+                    glActiveTexture(GL_TEXTURE0);
+                    bound_env = e.cube;
+                    ++s.texture_binds;
+                }
+                const unsigned mt = e.mask_tex ? e.mask_tex : tex.white();
+                if (mt != bound_mask) {
+                    glActiveTexture(GL_TEXTURE4);
+                    glBindTexture(GL_TEXTURE_2D, mt);
+                    glActiveTexture(GL_TEXTURE0);
+                    bound_mask = mt;
+                    ++s.texture_binds;
+                }
+                glUniform4fv(p.env_tint, 1, e.tint);
+                glUniform4fv(p.env_params, 1, e.params);
             }
             if (mvp_state_[pi] != want) {
                 glUniformMatrix4fv(p.mvp, 1, GL_FALSE, off ? cmvp.m : vp.m);
@@ -614,9 +915,9 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
             if (!inst_ready) {
                 if (in.model_index != bound_model) {
                     glBindBuffer(GL_ARRAY_BUFFER, pm.vbo);
-                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::PropVertex),
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, prop_stride_,
                                           reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, pos)));
-                    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::PropVertex),
+                    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, prop_stride_,
                                           reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, uv)));
                     bound_model = in.model_index;
                 }
@@ -630,7 +931,8 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                 mvp = rmath::mul(vp, model);
                 inst_ready = true;
             }
-            const Program& p = prog_[set_][fading ? kVcolFade : is_alpha ? kVcolBaseAlpha : kVcolBase];
+            const bool tinted = textured && !fading && (m.flags & vmapfmt::MAT_TINTED) && prog_[set_][kVcolTint].id;
+            const Program& p = prog_[set_][tinted ? kVcolTint : fading ? kVcolFade : is_alpha ? kVcolBaseAlpha : kVcolBase];
             if (&p != cur) {
                 glUseProgram(p.id);
                 cur = &p;
@@ -648,6 +950,13 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
             }
             glUniform4fv(p.color, 1, textured ? white : m.color);
             if (fading && p.fade != -1) glUniform1f(p.fade, fade);
+            if (tinted) {
+                glUniform4fv(p.tint, 1, m.tint);
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, tex.get(m.texture2));
+                glActiveTexture(GL_TEXTURE0);
+                ++s.texture_binds;
+            }
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
             ++s.draws;
@@ -660,11 +969,150 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
-    for (int pi : {kVcolBase, kVcolBaseAlpha, kVcolFade}) {
+    for (int pi : {kVcolBase, kVcolBaseAlpha, kVcolFade, kVcolTint}) {
+        if (!prog_[set_][pi].id) continue;
         glUseProgram(prog_[set_][pi].id);
         glUniformMatrix4fv(prog_[set_][pi].mvp, 1, GL_FALSE, vp.m);
         mvp_state_[pi] = -1;
     }
+}
+
+void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& vp, const float fog[3], DrawStats& s) {
+    const Flashlight* fl = g_flashlight;
+    if (!fl || !fl->lit() || !flashp_[0].id || !flashp_[1].id) return;
+    const rmath::Frustum lf = rmath::frustum_from(fl->vp);
+    const float pos4[4] = {fl->pos[0], fl->pos[1], fl->pos[2], fl->far_z};
+    for (Program& f : flashp_) {
+        glUseProgram(f.id);
+        glUniformMatrix4fv(f.flash_vp, 1, GL_FALSE, fl->vp.m);
+        glUniform4fv(f.flash_pos, 1, pos4);
+        if (f.atten != -1) glUniform4f(f.atten, Flashlight::kConstant, Flashlight::kLinear, Flashlight::kQuadratic, Flashlight::kScale);
+        if (f.fog != -1) glUniform3f(f.fog, fog[0], fog[1], fog[2]);
+        glUniform1i(f.tex, 0);
+        glUniform1i(f.cookie, 5);
+    }
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, fl->cookie);
+    glActiveTexture(GL_TEXTURE0);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glDepthMask(GL_FALSE);
+    const rmath::Mat4 ident = rmath::identity();
+    const Program* cur = nullptr;
+    unsigned bound = 0;
+    auto use = [&](const Program& p) {
+        if (&p == cur) return;
+        glUseProgram(p.id);
+        cur = &p;
+        ++s.program_switches;
+    };
+    auto bind = [&](unsigned t) {
+        if (t == bound) return;
+        glBindTexture(GL_TEXTURE_2D, t);
+        bound = t;
+        ++s.texture_binds;
+    };
+    // The world's chunks in the light's frustum.
+    for (uint32_t k = 0; k < visible_count_; ++k) {
+        const uint32_t c = visible_[k];
+        const ChunkInfo& ch = chunks_[c];
+        const ent::Xf* off = chunk_xf(c);
+        float mn[3], mx[3];
+        xf_box(off, ch.mn, ch.mx, mn, mx);
+        if (rmath::aabb_outside(lf, mn, mx)) continue;
+        const rmath::Mat4 model = off ? xf_matrix(*off) : ident;
+        const rmath::Mat4 mvp = off ? rmath::mul(vp, model) : vp;
+        bool pointers_set = false;
+        const Program* mats_for[2] = {nullptr, nullptr};
+        for (uint32_t d = 0; d < ch.draw_count; ++d) {
+            const DrawInfo& dr = draws_[ch.first_draw + d];
+            const MatInfo& m = mats_[dr.material];
+            if (m.flags & vmapfmt::MAT_TRANSLUCENT) continue;
+            const bool is_alpha = (m.flags & vmapfmt::MAT_ALPHATEST) != 0;
+            if (!pointers_set) {
+                glBindBuffer(GL_ARRAY_BUFFER, ch.vbo);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::Vertex), reinterpret_cast<void*>(offsetof(vmapfmt::Vertex, pos)));
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::Vertex), reinterpret_cast<void*>(offsetof(vmapfmt::Vertex, uv)));
+                glVertexAttribPointer(2, 4, GL_BYTE, GL_TRUE, sizeof(vmapfmt::Vertex), reinterpret_cast<void*>(offsetof(vmapfmt::Vertex, normal)));
+                pointers_set = true;
+            }
+            const Program& p = flashp_[is_alpha ? 1 : 0];
+            use(p);
+            if (mats_for[is_alpha ? 1 : 0] != &p) {
+                glUniformMatrix4fv(p.mvp, 1, GL_FALSE, mvp.m);
+                glUniformMatrix4fv(p.model, 1, GL_FALSE, model.m);
+                mats_for[is_alpha ? 1 : 0] = &p;
+            }
+            bind(tex.get(m.texture));
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
+                           reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
+            ++s.draws;
+            s.triangles += dr.index_count / 3;
+        }
+    }
+    // The props in it, by their normals (v12; a v11 map's props have none and are not lit:
+    // reconvert the map).
+    if (pvis_count_ && !(tweaks_.skip & SKIP_PROPS) && prop_normals_) {
+        glDisableVertexAttribArray(3);
+        glDisableVertexAttribArray(4);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
+        uint32_t bound_model = 0xFFFFFFFFu;
+        for (uint32_t k = 0; k < pvis_count_; ++k) {
+            const uint32_t ii = pvis_[k];
+            const PropInstInfo& in = pinst_[ii];
+            const ent::Xf* off = pstate_ && ii < pstate_n_ && !pstate_[ii].xf.identity() ? &pstate_[ii].xf : nullptr;
+            float mn[3], mx[3];
+            xf_box(off, in.mn, in.mx, mn, mx);
+            if (rmath::aabb_outside(lf, mn, mx)) continue;
+            const PropModelInfo& pm = pmodels_[in.model_index];
+            rmath::Mat4 model;
+            memcpy(model.m, in.model, sizeof model.m);
+            if (off) model = rmath::mul(xf_matrix(*off), model);
+            const rmath::Mat4 mvp = rmath::mul(vp, model);
+            const Program* mats_for[2] = {nullptr, nullptr};
+            for (uint32_t d = 0; d < pm.draw_count; ++d) {
+                const DrawInfo& dr = pdraws_[pm.first_draw + d];
+                const MatInfo& m = mats_[dr.material];
+                if (m.flags & vmapfmt::MAT_TRANSLUCENT) continue;
+                const bool is_alpha = (m.flags & vmapfmt::MAT_ALPHATEST) != 0;
+                if (in.model_index != bound_model) {
+                    glBindBuffer(GL_ARRAY_BUFFER, pm.vbo);
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, prop_stride_, reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, pos)));
+                    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, prop_stride_, reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, uv)));
+                    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, prop_stride_, reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, normal)));
+                    bound_model = in.model_index;
+                }
+                const Program& p = flashp_[is_alpha ? 1 : 0];
+                use(p);
+                if (mats_for[is_alpha ? 1 : 0] != &p) {
+                    glUniformMatrix4fv(p.mvp, 1, GL_FALSE, mvp.m);
+                    glUniformMatrix4fv(p.model, 1, GL_FALSE, model.m);
+                    mats_for[is_alpha ? 1 : 0] = &p;
+                }
+                bind(tex.get(m.texture));
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
+                               reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
+                ++s.draws;
+                s.triangles += dr.index_count / 3;
+            }
+        }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+        glEnableVertexAttribArray(3);
+        glEnableVertexAttribArray(4);
+    }
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    // The world programs' own state again (the next passes expect their uMVP and texture).
+    glBindTexture(GL_TEXTURE_2D, 0);
+    for (int& m : mvp_state_) m = -1;
+    for (const Program& pr : prog_[set_])
+        if (pr.id) {
+            glUseProgram(pr.id);
+            glUniformMatrix4fv(pr.mvp, 1, GL_FALSE, vp.m);
+        }
 }
 
 void WorldRenderer::draw_glows(const rmath::Mat4& vp, DrawStats& s) {
@@ -673,8 +1121,8 @@ void WorldRenderer::draw_glows(const rmath::Mat4& vp, DrawStats& s) {
     bool any = false;
     for (uint32_t i = 0; i < n && !any; ++i) any = pstate_[i].glow;
     if (!any) return;
-    // [Ours] colour until the game's cl_glow_item_r/g/b defaults are read from its console; the
-    // shape (an outline of the silhouette, through walls) is what the game shows. [Obs]
+    // [Bin] client.dll cl_glow_item_r/g/b 0.7 0.7 1.0; the shape (an outline of the silhouette,
+    // through walls) is what the game shows. [Obs]
     const float color[4] = {0.7f, 0.7f, 1.0f, 1.0f};
     glUseProgram(glow_.id);
     glUniform4fv(glow_.color, 1, color);
@@ -705,7 +1153,7 @@ void WorldRenderer::draw_glows(const rmath::Mat4& vp, DrawStats& s) {
             const PropModelInfo& pm = pmodels_[in.model_index];
             if (in.model_index != bound_model) {
                 glBindBuffer(GL_ARRAY_BUFFER, pm.vbo);
-                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vmapfmt::PropVertex),
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, prop_stride_,
                                       reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, pos)));
                 bound_model = in.model_index;
             }
@@ -852,6 +1300,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     rmath::fog_params(fog_on, fog_.start, fog_.end, fog_.max_density, fog);
     for (const Program& pr : prog_[set_]) {
         const Program* p = &pr;
+        if (!p->id) continue;  // v0.49: the optional tint program
         glUseProgram(p->id);
         glUniformMatrix4fv(p->mvp, 1, GL_FALSE, vp.m);
         if (p->light != -1) glUniform3f(p->light, light.x, light.y, light.z);
@@ -859,6 +1308,9 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         glUniform1i(p->tex, 0);
         if (p->tex2 != -1) glUniform1i(p->tex2, 1);
         if (p->lightmap != -1) glUniform1i(p->lightmap, 2);
+        if (p->env != -1) glUniform1i(p->env, 3);
+        if (p->env_mask != -1) glUniform1i(p->env_mask, 4);
+        if (p->eye != -1) glUniform3f(p->eye, eye[0], eye[1], eye[2]);
         if (p->fog != -1) glUniform3f(p->fog, fog[0], fog[1], fog[2]);
         if (p->fog_color != -1) glUniform3f(p->fog_color, fog_.color[0], fog_.color[1], fog_.color[2]);
     }
@@ -878,6 +1330,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         draw_pass(Pass::AlphaTest, mode, tex, vp, s);
         draw_props(Pass::AlphaTest, mode, tex, vp, s);
     }
+    if (mode == ShadeMode::Textured) draw_flashlight(tex, vp, fog, s);  // v0.51.1
     if ((any_translucent_ || any_prop_translucent_ || ptrans_count_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

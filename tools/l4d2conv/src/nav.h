@@ -14,6 +14,7 @@ namespace nav {
 
 struct Area {
     uint32_t id = 0, attributes = 0, l4d2_flags = 0;
+    uint16_t place = 0;  // 1-based index into Mesh::places, 0 = none
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // nw = (x0, y0), se = (x1, y1)
     float z_nw = 0, z_ne = 0, z_se = 0, z_sw = 0;
     std::vector<uint32_t> conn[4];          // area ids per direction (N E S W)

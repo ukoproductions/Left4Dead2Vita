@@ -40,6 +40,7 @@ struct Surface {
     float elasticity = 0.25f;  // [Data] the "default" entry's values, used if even it is missing
     float friction = 0.8f;
     std::string break_sound;   // "break"
+    char game_material = 'C';  // v0.50.1: "gamematerial" (the "default" entry's 'C' if none)
 };
 
 class Surfaces {

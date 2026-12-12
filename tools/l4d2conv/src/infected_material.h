@@ -26,6 +26,7 @@ struct Image {
 
 struct Palette {
     Image img;
+    std::string name;  // v0.49: the $gradienttexture, normalised (the converted palette's name)
     int skin_rows() const { return img.h / 2; }   // rows [0, h/2)
     int cloth_rows() const { return img.h / 2; }  // rows [h/2, h)
 };
@@ -42,6 +43,10 @@ bool load_texture(const gamefs::GameFS& fs, const std::string& texture, int max_
 // Colours an Infected base texture with palette rows `skin` (0-based skin ramp) and `cloth`
 // (0-based clothing ramp). Output alpha is 255.
 Image bake(const Image& base, const Palette& pal, int skin, int cloth);
+
+// v0.49: the runtime-tinted base: RGB = the skin mask, alpha = the luminance (see
+// source/shared/infected_tint.h). Encode as DXT5.
+Image tint_base(const Image& base);
 
 // Variant table: (skin ramp, clothing ramp) pairs, spread over the palette. Deterministic.
 struct Variant {
