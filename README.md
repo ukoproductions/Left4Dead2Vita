@@ -53,12 +53,6 @@ tools/vita-deps/build_vita_deps.sh
 This writes to `third_party/vita-prefix/{include,lib}` and never touches `$VITASDK`. To build a
 Vita3K-friendly vitaGL, run `VITAGL_FLAGS="HAVE_VITA3K_SUPPORT=1" tools/vita-deps/build_vita_deps.sh`.
 
-To check that vitaGL works, build the smoke test (it produces `build/smoketest/vitagl_smoketest.vpk`):
-
-```bash
-cmake -S tests/vita/smoketest -B build/smoketest && cmake --build build/smoketest
-```
-
 Running vitaGL apps requires `libshacccg.suprx` on the device in `ur0:data/`. It is Sony's
 runtime shader compiler, extracted from the PSM runtime. Never redistribute it.
 

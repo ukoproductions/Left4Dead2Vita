@@ -236,9 +236,9 @@ Raw logs are in `build/hwlog/log_task8*.txt`. Vsync on: 59.9 fps locked througho
   contains firmware and `ur0/data/libshacccg.suprx`.
 - Install and run a VPK from WSL:
   ```
-  cd "/mnt/k/Emulators/vita 3k" && ./Vita3K.exe "$(wslpath -w build/smoketest/vitagl_smoketest.vpk)"
+  cd "/mnt/k/Emulators/vita 3k" && ./Vita3K.exe "$(wslpath -w build/vita/l4d2vita.vpk)"
   ```
-  `-r LFDV00001` runs an already-installed title.
+  `-r LFDV00010` runs an already-installed title.
 - The log is `K:\Emulators\vita 3k\vita3k.log` (log-level 0 = trace). The on-disk file lags behind
   the in-app log panel.
 - Default keyboard mapping: START is Enter.

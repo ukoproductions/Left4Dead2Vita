@@ -13,10 +13,6 @@
 - **Exit through `sceKernelExitProcess(0)`.** In Vita3K v0.2.1, a vitaGL app that returned from
   `main` exited and then crashed the emulator (`EXCEPTION_ACCESS_VIOLATION`). With
   `sceKernelExitProcess(0)` the exit is clean.
-- **vitaGL smoke test** (`tests/vita/smoketest`, title ID `LFDV00001`):
-  - Vita3K v0.2.1 (OpenGL backend): renders the blue clear screen at ~41 FPS with the 4800×2720
-    internal resolution, and START exits cleanly.
-  - **Not yet run on the PS Vita 1000.**
 
 ## Runtime formats
 - Collision brushes have no bevel planes yet. AABB-vs-brush sweeps need axial and edge bevels;
