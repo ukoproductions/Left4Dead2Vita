@@ -44,6 +44,7 @@ add_library(l4d2conv_core STATIC
   src/preview.cpp
   src/vpk.cpp
   src/gamefs.cpp
+  src/ice.cpp
   src/vmt.cpp
   src/vtf.cpp
   src/envmap.cpp
@@ -70,8 +71,16 @@ target_compile_options(chrconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(chrconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
 
-add_executable(mapconv src/mapconv_main.cpp)
-target_link_libraries(mapconv PRIVATE l4d2conv_core)
+# v0.52: the script VM (Squirrel 3, third_party/squirrel3); mapconv runs the map fixes (v0.53.6).
+file(GLOB SQUIRREL_SOURCES ${L4D2VITA_ROOT}/third_party/squirrel3/squirrel/*.cpp ${L4D2VITA_ROOT}/third_party/squirrel3/sqstdlib/*.cpp)
+add_library(squirrel3 STATIC ${SQUIRREL_SOURCES})
+target_include_directories(squirrel3 PUBLIC ${L4D2VITA_ROOT}/third_party/squirrel3/include)
+target_compile_options(squirrel3 PRIVATE -w)
+add_executable(mapconv src/mapconv_main.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp
+  ${L4D2VITA_ROOT}/source/game/collision.cpp)
+target_include_directories(mapconv PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared
+  ${L4D2VITA_ROOT}/source/platform)
+target_link_libraries(mapconv PRIVATE l4d2conv_core squirrel3)
 target_compile_options(mapconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(mapconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
@@ -245,6 +254,19 @@ if(L4D2CONV_TESTS)
   target_compile_options(tint_test PRIVATE -Wall -Wextra)
   add_test(NAME tint_test COMMAND tint_test)
 
+  add_executable(vscript_test ${TEST_DIR}/vscript_test.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(vscript_test PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared
+    ${L4D2VITA_ROOT}/source/platform)
+  target_link_libraries(vscript_test PRIVATE squirrel3)
+  add_test(NAME vscript_test COMMAND vscript_test)
+
+  # v0.52: env_fade's screen fade.
+  add_executable(fade_test ${TEST_DIR}/fade_test.cpp)
+  target_include_directories(fade_test PRIVATE ${L4D2VITA_ROOT}/source)
+  target_compile_options(fade_test PRIVATE -Wall -Wextra)
+  add_test(NAME fade_test COMMAND fade_test)
+
   add_executable(envmap_test ${TEST_DIR}/envmap_test.cpp)
   target_include_directories(envmap_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/shared)
   target_link_libraries(envmap_test PRIVATE l4d2conv_core)
@@ -337,7 +359,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME convert_cli_addons
     COMMAND l4d2vita-convert --game ${CMAKE_CURRENT_BINARY_DIR}/addon_game --out ${CMAKE_CURRENT_BINARY_DIR}/convert_out)
   set_tests_properties(convert_cli_addons PROPERTIES FIXTURES_REQUIRED addon_game
-    PASS_REGULAR_EXPRESSION "mounts: 6 \\(3 add-ons enabled\\)\ncopy +14 files\npending +1 files\nexcluded +1 files\nunhandled +0 files")
+    PASS_REGULAR_EXPRESSION "mounts: 6 \\(3 add-ons enabled\\)\ncopy +14 files\ndecrypt +1 files\npending +1 files\nexcluded +0 files\nunhandled +0 files")
 
   # CLI smoke test: must run and exit 0 on the fixture.
   add_test(NAME vmfinfo_cli_fixture

@@ -30,6 +30,8 @@
 #include "bsp.h"
 #include "bspmesh.h"
 #include "gamefs.h"
+#include "ice.h"
+#include "game/vscript.h"
 #include "mesh.h"
 #include "props.h"
 #include "proplight.h"
@@ -195,7 +197,10 @@ int main(int argc, char** argv) {
             std::error_code ec;
             if (!mi[m].dir.empty())
                 for (const auto& e : fs::directory_iterator(fs::path(mi[m].dir) / "maps", ec))
-                    add("maps/" + vpk::normalize_path(e.path().filename().string()));
+                    {
+                        const auto u = e.path().filename().u8string();  // v0.53.1: never throws (gamefs.cpp)
+                        add("maps/" + vpk::normalize_path(std::string(u.begin(), u.end())));
+                    }
             if (!mi[m].has_vpk) continue;
             gfs.list_vpk(m, &paths);
             for (const std::string& p : paths) add(p);
@@ -205,7 +210,11 @@ int main(int argc, char** argv) {
     }
     if (in.empty()) { usage(); return 1; }
     // "c1m1_hotel", "maps/c1m1_hotel.bsp" or a path: the map's base name.
-    std::string base = fs::path(in).filename().string();
+    std::string base;
+    {
+        const auto u = fs::u8path(in).filename().u8string();
+        base.assign(u.begin(), u.end());
+    }
     if (base.size() > 4 && base.compare(base.size() - 4, 4, ".bsp") == 0) base.resize(base.size() - 4);
     if (name.empty()) name = base;
 
@@ -276,6 +285,52 @@ int main(int argc, char** argv) {
     }
     bsp_bytes.clear();
     bsp_bytes.shrink_to_fit();
+    // v0.53.6 [Data] the Last Stand update's map fixes (mapspawn.nut -> anv_mapfixes.nut) spawn
+    // props and decals when the round starts. The engine on the Vita makes no entities at run
+    // time, so the same scripts run here and what they spawn is written into the map's entities
+    // (the Vita still runs the scripts for their clips and triggers; its SpawnEntityFromTable
+    // then leaves these classes alone).
+    if (gfs_ok) {
+        static gamefs::GameFS* s_gfs = nullptr;
+        static std::string* s_ents = nullptr;
+        static int s_props = 0, s_decals = 0;
+        s_gfs = &gfs;
+        s_ents = &bmap.entities;
+        s_props = s_decals = 0;
+        vscript::Host h;
+        h.log = [](const char*) {};
+        h.read_file = [](const char* rel, std::string* out) {
+            std::vector<uint8_t> b;
+            const std::string base = std::string("scripts/vscripts/") + rel;
+            if (s_gfs->read(base, b)) {
+                out->assign(b.begin(), b.end());
+                return true;
+            }
+            if (base.size() > 4 && s_gfs->read(base.substr(0, base.size() - 4) + ".nuc", b)) {
+                ice::decrypt_thin(b, ice::kNucKey);
+                out->assign(b.begin(), b.end());
+                return true;
+            }
+            return false;
+        };
+        h.spawn_entity = [](const char* cls, const char* kv) {
+            const std::string c = cls;
+            const bool prop = c.rfind("prop_", 0) == 0;
+            if (!prop && c != "infodecal") return;
+            *s_ents += std::string("{\n\"classname\" \"") + cls + "\"\n" + kv + "}\n";
+            ++(prop ? s_props : s_decals);
+        };
+        if (h.init(nullptr)) {
+            h.set_map(name.c_str(), 1);
+            h.run_file("mapspawn", 0);
+            h.run_file("anv_mapfixes", 0);  // mapspawn's EntFire("worldspawn", "RunScriptFile", ...)
+            h.run_file_into(name.c_str(), "MapScript");
+            h.fire_event("round_start");
+            h.fire_event("round_start_post_nav");
+            h.fire_event("player_connect_full", "{ userid = 1 }");
+            if (s_props || s_decals) std::printf("map fixes       %d props, %d decals added (update's anv_mapfixes.nut)\n", s_props, s_decals);
+        }
+    }
     const vmf::Map map = bsp::entity_map(bmap);
     std::printf("input           %s (%s, revision %d) -> %s\n", in.c_str(), bsp_source.c_str(), bmap.map_revision, name.c_str());
     std::printf("entities        %zu (%zu static props)\n", map.entities.size(), bmap.static_props.size());

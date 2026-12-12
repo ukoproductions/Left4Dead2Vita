@@ -22,6 +22,7 @@
 // Task 14d: SELECT + R measures where the GPU time goes (about 2 s of flicker; see gpu_breakdown).
 // The CPU/bus/GPU clocks are read (not set): the user raises them with their own tool, and the
 // log and overlay show the speeds in use.
+#include <deque>
 #include <psp2/ctrl.h>
 #include <psp2/power.h>
 #include <psp2/io/dirent.h>
@@ -45,6 +46,8 @@
 #include "pickups.h"
 #include "survivor_bots.h"
 #include "../game/items.h"
+#include "../game/screen_fade.h"
+#include "../game/vscript.h"
 #include "../game/inferno.h"
 #include "viewmodel.h"
 #include "health_panel.h"
@@ -207,7 +210,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.51.6 (finales, bots on elevators, menu music)";
+constexpr const char* kVersion = "0.53.6 (map-fix props, player events, breakable doors)";
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
 struct MapList {
@@ -521,6 +524,7 @@ int main() {
     // is freed again after each load (VRAM is tight). It stays on screen until the menu's first
     // frame: nothing else is drawn before it (vitaGL is built without its splash screen).
     static GLuint loading_tex = 0;
+    static fade::Fade screen_fade;  // v0.52: env_fade (game/screen_fade.h)
     auto show_loading = [&]() {
         if (!loading_tex) {
             const size_t px = static_cast<size_t>(kScreenW) * kScreenH;
@@ -948,6 +952,126 @@ int main() {
     };
     // Task 24: the map's entities (scripting: buttons, doors, the elevator, triggers).
     static ent::System ents;
+    // v0.52: the game's own VScripts (game/vscript.h), from the converted scripts/vscripts:
+    // the game's search order ([Data] gameinfo.txt: update, the DLC folders, left4dead2), then
+    // a flat scripts/vscripts.
+    static vscript::Host scripts;
+    // Off: info_director's script inputs go to our hand-written versions (director_scripts.cpp)
+    // as before v0.52.
+    static constexpr bool kUseGameScripts = true;
+    // v0.53.2: what the game scripts' Director.* calls read (set each tick by the director's update).
+    static director::Director* s_dir = &dir;
+    static int s_living = 0;
+    static float s_flow = 0, s_speed = 0;
+    static bool s_combat = false;
+    static bool s_stage_began = false;
+    static int s_stage_num = 0;
+    // v0.53.6 breakable doors: [Bin] z_door_pound_damage 60 a blow from a common; [Obs] a
+    // Tank's blow breaks a door at once (taken as more than its health).
+    static ent::System* s_ents = &ents;
+    chars.is_door = [](int m) { return s_ents->breakable_door(m); };
+    chars.door_hit = [](int m, int blows, bool tank) {
+        constexpr float kDoorPoundDamage = 60.f;
+        if (s_ents->damage_door(m, tank ? 1e6f : kDoorPoundDamage * static_cast<float>(blows)))
+            LOGI("door: broken by the %s", tank ? "Tank" : "infected");
+    };
+    // v0.53.6: a game event with integer fields, e.g. script_event("revive_success", "userid", 1, "subject", 3).
+    static auto script_event = [](const char* name, const char* k1 = nullptr, int v1 = 0, const char* k2 = nullptr, int v2 = 0) {
+        if (!kUseGameScripts || !scripts.ready()) return;
+        char b[160] = "{}";
+        if (k1 && k2) snprintf(b, sizeof b, "{ %s = %d, %s = %d }", k1, v1, k2, v2);
+        else if (k1) snprintf(b, sizeof b, "{ %s = %d }", k1, v1);
+        scripts.fire_event(name, b);
+    };
+    // v0.53.6: the survivors as script players (userid 1 the player, 2.. the bots).
+    static player::Player* s_pl = nullptr;
+    static std::string* s_survivor_name = &survivor_name;
+    scripts.player_query = [](int uid, const char* what, float out[3]) -> float {
+        const player::Player* p = nullptr;
+        if (uid == 1) p = s_pl;
+        else if (uid >= 2 && uid - 2 < bots.count()) p = &bots.body(uid - 2);
+        if (!p) return 0;
+        if (!strcmp(what, "valid")) return 1;
+        if (!strcmp(what, "health")) return p->life == player::Life::Incapacitated ? p->incap_health : p->health;
+        if (!strcmp(what, "dead")) return p->life == player::Life::Dead ? 1.f : 0.f;
+        if (!strcmp(what, "incap")) return p->life == player::Life::Incapacitated ? 1.f : 0.f;
+        if (!strcmp(what, "bot")) return uid == 1 ? 0.f : 1.f;
+        if (!strcmp(what, "origin")) memcpy(out, p->mv.pos, 12);
+        return 0;
+    };
+    scripts.player_name = [](int uid) -> const char* {
+        if (uid == 1) return s_survivor_name->c_str();
+        return uid >= 2 && uid - 2 < bots.count() ? bots.name(uid - 2) : nullptr;
+    };  // v0.53.4: the stage that just began, for its music
+    // v0.53.4 [SDK] env_physics_blocker BlockType: 0 everyone, 1 survivors, 2 player infected,
+    // 3 player and AI infected, 4 everyone and physics. [Ours] onto our masks: survivors are
+    // blocked by player clip, the infected by monster clip; nobody here is a player infected.
+    static coll::World* s_coll = &collision;
+    static int s_blockers = 0;
+    static bool s_connect_pending = false;
+    scripts.spawn_blocker = [](const float o[3], const float mn[3], const float mx[3], const float ang[3], int type, bool on) {
+        uint32_t contents = 0;
+        switch (type) {
+            case 0: contents = vmapfmt::CONTENTS_PLAYERCLIP | vmapfmt::CONTENTS_MONSTERCLIP; break;
+            case 1: contents = vmapfmt::CONTENTS_PLAYERCLIP; break;
+            case 3: contents = vmapfmt::CONTENTS_MONSTERCLIP; break;
+            case 4: contents = vmapfmt::CONTENTS_SOLID; break;
+            case -1: break;  // v0.53.5: trigger_auto_crouch (vscript.cpp passes BlockType -1)
+            default: return;  // 2: player infected only
+        }
+        // The box turned by its yaw ([Ours] the bounds of the turned box; pitch and roll are 0
+        // in the game's fixes).
+        const float y = ang[1] * 3.14159265f / 180.f, c = cosf(y), s = sinf(y);
+        float lo[3] = {1e9f, 1e9f, o[2] + mn[2]}, hi[3] = {-1e9f, -1e9f, o[2] + mx[2]};
+        for (int k = 0; k < 4; ++k) {
+            const float lx = (k & 1) ? mx[0] : mn[0], ly = (k & 2) ? mx[1] : mn[1];
+            const float wx = o[0] + c * lx - s * ly, wy = o[1] + s * lx + c * ly;
+            lo[0] = fminf(lo[0], wx);
+            hi[0] = fmaxf(hi[0], wx);
+            lo[1] = fminf(lo[1], wy);
+            hi[1] = fmaxf(hi[1], wy);
+        }
+        if (type == -1) s_coll->add_trigger(lo, hi, 1);
+        else s_coll->add_box(lo, hi, contents, on);
+        ++s_blockers;
+    };  // v0.53.3: options to re-read after the stage hook
+    dir.on_stage = [](int num, int type) {
+        if (!kUseGameScripts || !scripts.ready()) return;
+        scripts.call_in("LocalScript", "OnBeginCustomFinaleStage", 2, num, type);
+        s_stage_began = true;
+        s_stage_num = num;
+    };
+    scripts.director_call = [](const char* n, float, bool* known) -> float {
+        *known = true;
+        if (!strcmp(n, "ResetMobTimer")) { s_dir->reset_mob_timer(); return 0; }
+        if (!strcmp(n, "PlayMegaMobWarningSounds")) { s_dir->mega_mob_warning(); return 0; }
+        if (!strcmp(n, "ForceNextStage")) { s_dir->advance_finale(); return 0; }
+        if (!strcmp(n, "GetCommonInfectedCount")) return static_cast<float>(s_living);
+        if (!strcmp(n, "GetPendingMobCount")) return static_cast<float>(s_dir->mob_pending());
+        if (!strcmp(n, "GetFurthestSurvivorFlow")) return s_flow;  // [Ours] the player's: bots' flows are not tracked here
+        if (!strcmp(n, "GetAveragedSurvivorSpeed")) return s_speed;
+        if (!strcmp(n, "IsTankInPlay")) return s_dir->tanks_alive() > 0 ? 1.f : 0.f;
+        if (!strcmp(n, "IsAnySurvivorInCombat")) return s_combat ? 1.f : 0.f;
+        *known = false;
+        return 0;
+    };
+    scripts.log = [](const char* l) { LOGI("%s", l); };
+    scripts.read_file = [](const char* rel, std::string* out) {
+        static const char* const kPaths[] = {"game/update/", "game/left4dead2_dlc3/", "game/left4dead2_dlc2/", "game/left4dead2_dlc1/",
+                                             "game/left4dead2/", ""};
+        std::string lr = rel;
+        for (char& c : lr) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        for (const char* sp : kPaths) {
+            char fp[320];
+            snprintf(fp, sizeof fp, "%s/%sscripts/vscripts/%s", kDataDir, sp, lr.c_str());
+            plat::FileData fd;
+            if (!plat::read_file(fp, &fd)) continue;
+            out->assign(reinterpret_cast<const char*>(fd.data), fd.size);
+            fd.release();
+            return true;
+        }
+        return false;
+    };
     ents.log = [](const char* line) { LOGI("%s", line); };
     auto start_fire = [&](const float at[3]) {
         // A fire's slot: a free one, else the one with the fewest flames left ([Ours] 4 at once).
@@ -1202,6 +1326,14 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         prop_anims.setup(ents, kDataDir, render::TexFilter::Bilinear, &plat::log_printf);
         world.set_entity_states(ents.model_states(), ents.model_count(), ents.prop_states(), ents.prop_count());
         instructor.start(ents);
+        // v0.52: a fresh script VM per map; the entities' own scripts ("vscripts") run now.
+        if (scripts.init(&ents)) {
+            scripts.spawn_entity_scripts();
+            // v0.53.4 [Data] mapspawn.nut runs at every map load in worldspawn's scope (it says so);
+            // it loads the Last Stand update's map fixes, which act on round_start.
+            if (kUseGameScripts) scripts.run_file("mapspawn", 0);
+            s_connect_pending = true;
+        }
         // [Data] func_simpleladder: a brush volume with its outward normal ("normal.x/y/z") and
         // the team that may climb it. Only 0 and 2 occur in the campaigns; the many team 2
         // ladders on each map stand behind player clips (on c2m1, 12 of 14 tall ones), so 2 is
@@ -1270,6 +1402,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     };
     // Task 17: the survivor (movement, health rules, view effects).
     player::Player pl;
+    s_pl = &pl;  // v0.53.6: scripts' player 1
     const move::State& player = pl.mv;
     unsigned claw_hits = 0;  // since the last perf line
     float claw_taken = 0;
@@ -1292,9 +1425,45 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     // talker's contexts, the wandering population and the survivor's progress all start afresh.
     // Before this, starting over kept a running panic wave, which then came at the start.
     std::string round_map;
+    // v0.53: the director's options from the game's own scripts: MapScript (<map>.nut, run
+    // when the round starts) and LocalScript (BeginScript's), read by key name.
+    static float script_opts_t = 0;
+    auto refresh_script_options = [&]() {
+        script_opts_t = 0;
+        if (!kUseGameScripts || !scripts.ready()) {
+            dir.set_script_options(nullptr, nullptr);
+            return;
+        }
+        const char* names[director::kKeyCount];
+        for (int k = 0; k < director::kKeyCount; ++k) names[k] = director::key_name(static_cast<director::Key>(k));
+        float v[director::kKeyCount];
+        bool has[director::kKeyCount];
+        director::Options local, mapo;
+        const bool hl = scripts.read_numbers("LocalScript", names, director::kKeyCount, v, has);
+        for (int k = 0; k < director::kKeyCount; ++k)
+            if (has[k]) local.set(static_cast<director::Key>(k), v[k]);
+        const bool hm = scripts.read_numbers("MapScript", names, director::kKeyCount, v, has);
+        for (int k = 0; k < director::kKeyCount; ++k)
+            if (has[k]) mapo.set(static_cast<director::Key>(k), v[k]);
+        dir.set_script_options(hl ? &local : nullptr, hm ? &mapo : nullptr);
+    };
     auto start_round = [&]() {
         dir.start(ui.difficulty(), static_cast<uint32_t>(plat::now_us()) | 1u);
         dir.set_map(round_map.c_str());
+        if (kUseGameScripts && scripts.ready()) {  // v0.53 [SDK] the map's own script, if it has one
+            scripts.set_map(round_map.c_str(), static_cast<int>(ui.difficulty()));
+            scripts.clear_table("LocalScript");
+            scripts.run_file_into(round_map.c_str(), "MapScript");
+            refresh_script_options();
+            // v0.53.4: the round's events; the map fixes make their clips on round_start (made
+            // afresh each round, as the game's entities are).
+            collision.clear_boxes();
+            s_blockers = 0;
+            scripts.run_code("::__left_safe_area <- false;");
+            scripts.fire_event("round_start");
+            scripts.fire_event("round_start_post_nav");
+            if (s_blockers) LOGI("script: %d clips from the map fixes", s_blockers);
+        }
         chars.set_difficulty(static_cast<int>(ui.difficulty()));  // v0.51: the bosses' numbers
         if (map.ok && map.nav.ok()) {
             // v0.51: the map's place in its campaign ([Data] the missions file's chapter order)
@@ -1793,6 +1962,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         // memory they took (they load again when the team is placed). Kept loaded, the second
         // chapter's map could not be read and the game fell back to the main menu.
         bots.clear();
+        scripts.shutdown();  // v0.52
         ents.clear();
         world.set_entity_states(nullptr, 0, nullptr, 0);
         collision.clear();
@@ -1808,6 +1978,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         // The next map loads with no frame in between, so without this about 30 MB of VRAM
         // and 24 MB of its RAM pool were still held: c1m2 ran out of both and its later
         // textures drew white.
+        fade::clear(screen_fade);
         glFinish();
         drain_garbage_collector();
         memory_report("left the map");
@@ -1946,14 +2117,88 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 case ent::DirectorCommand::ForcePanic: dir.panic_event(true); break;
                 case ent::DirectorCommand::ScriptedPanic: dir.scripted_panic(c.param.c_str()); break;
                 case ent::DirectorCommand::BeginScript:
-                    if (!dir.begin_script(c.param.c_str())) note = " (no such script: nothing loaded)";
+                    // v0.52: the game's own script runs in the VM. The director's numbers
+                    // still come from our versions until it reads DirectorOptions from the VM.
+                    // Our version still gives the stages, fires and special code; the options
+                    // come from the game's script (LocalScript.DirectorOptions) when it ran.
+                    if (!dir.begin_script(c.param.c_str())) note = " (no version of ours)";
+                    if (kUseGameScripts && scripts.ready()) {
+                        scripts.clear_table("LocalScript");  // a missing file leaves none
+                        if (scripts.run_file_into(c.param.c_str(), "LocalScript")) note = "";
+                        refresh_script_options();
+                    }
                     break;
-                case ent::DirectorCommand::EndScript: dir.end_script(); break;
+                case ent::DirectorCommand::EndScript:
+                    dir.end_script();
+                    scripts.clear_table("LocalScript");  // v0.53
+                    refresh_script_options();
+                    break;
                 case ent::DirectorCommand::RunScript:
-                    if (!dir.script_call(c.param.c_str())) note = " (no version of this script code yet)";
+                    // v0.52: the game's script code in the VM; our hand-written versions
+                    // (director_scripts.cpp) are kept and used when kUseGameScripts is off.
+                    if (kUseGameScripts && scripts.ready()) {
+                        if (!scripts.run_code(c.param.c_str())) note = " (script failed; see script: lines)";
+                    } else if (!dir.script_call(c.param.c_str())) note = " (no version of this script code yet)";
                     break;
                 case ent::DirectorCommand::EndCustomStage: dir.end_custom_stage(); break;
-                case ent::DirectorCommand::FinaleStart: dir.finale_start(c.value); break;
+                case ent::DirectorCommand::FinaleStart:
+                    // v0.53.3 [SDK]/[Data] the finale runs the map's finale script
+                    // (<map>_finale.nut) as the local script; its DirectorOptions give the
+                    // stages: A_CustomFinale<N> (the STAGE_ type), A_CustomFinaleValue<N>
+                    // (waves, tanks, seconds, or the script a scripted stage loads), N up to
+                    // A_CustomFinale_StageCount. Our version still gives its special code.
+                    dir.set_finale_override(nullptr);
+                    if (kUseGameScripts && scripts.ready() && c.value != 1) {
+                        const std::string fname = round_map + "_finale";
+                        scripts.clear_table("LocalScript");
+                        if (scripts.run_file_into(fname.c_str(), "LocalScript")) {
+                            static director::ScriptDef vm_finale;
+                            static std::deque<std::string> stage_scripts;
+                            const director::ScriptDef* ours = director::finale_script(round_map.c_str(), c.value);
+                            vm_finale = ours ? *ours : director::ScriptDef{};
+                            vm_finale.name = "game finale script";
+                            vm_finale.options.clear();
+                            vm_finale.stages.clear();
+                            vm_finale.stages_hard.clear();
+                            vm_finale.first_stage.clear();
+                            vm_finale.panic_stage.clear();
+                            vm_finale.tank_stage.clear();
+                            vm_finale.stage_options = false;
+                            vm_finale.mega_min = vm_finale.mega_max = 0;
+                            stage_scripts.clear();
+                            const char* cn[1] = {"A_CustomFinale_StageCount"};
+                            float cv[1] = {0};
+                            bool ch[1] = {false};
+                            scripts.read_numbers("LocalScript", cn, 1, cv, ch);
+                            const int count = ch[0] ? static_cast<int>(cv[0]) : 32;
+                            for (int i = 1; i <= count; ++i) {
+                                char tn[40], vn[40];
+                                snprintf(tn, sizeof tn, "A_CustomFinale%d", i);
+                                snprintf(vn, sizeof vn, "A_CustomFinaleValue%d", i);
+                                const char* names[2] = {tn, vn};
+                                float v[2];
+                                bool has[2];
+                                scripts.read_numbers("LocalScript", names, 2, v, has);
+                                if (!has[0]) break;
+                                director::Stage st;
+                                st.type = static_cast<director::StageType>(static_cast<int>(v[0]));
+                                st.value = has[1] ? v[1] : 0.f;
+                                if (st.type == director::StageType::Scripted) {
+                                    stage_scripts.push_back(scripts.read_string("LocalScript", vn));
+                                    st.script = stage_scripts.back().c_str();
+                                }
+                                vm_finale.stages.push_back(st);
+                            }
+                            if (!vm_finale.stages.empty()) {
+                                dir.set_finale_override(&vm_finale);
+                                LOGI("director: finale stages from %s.nut: %zu", fname.c_str(), vm_finale.stages.size());
+                            }
+                            refresh_script_options();
+                        }
+                    }
+                    dir.finale_start(c.value);
+                    scripts.fire_event(c.value == 1 ? "gauntlet_finale_start" : "finale_start");  // v0.53.4
+                    break;
                 case ent::DirectorCommand::GauntletStopPanic: dir.gauntlet_stop(); break;
                 case ent::DirectorCommand::EscapeFinished: dir.escape_finished(); break;
                 case ent::DirectorCommand::AdvanceFinale: dir.advance_finale(); break;
@@ -2028,6 +2273,18 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     if (intro.cam_fov <= 1.f) intro.cam_fov = 90.f;
                     intro.fov = intro.cam_fov;
                     LOGI("intro: the view goes through %s (fov %.0f)", c.param.c_str(), intro.cam_fov);
+                    break;
+                }
+                case ent::ViewCommand::Fade: {  // v0.52 [SDK] env_fade (game/screen_fade.h)
+                    float rgb[3] = {0, 0, 0};
+                    sscanf(ents.value(c.entity, "rendercolor").c_str(), "%f %f %f", &rgb[0], &rgb[1], &rgb[2]);
+                    for (float& v : rgb) v /= 255.f;
+                    const std::string ra = ents.value(c.entity, "renderamt");
+                    const float amt = ra.empty() ? 255.f : static_cast<float>(atof(ra.c_str()));
+                    const int sf = atoi(ents.value(c.entity, "spawnflags").c_str());
+                    fade::start(screen_fade, rgb, amt / 255.f, static_cast<float>(atof(ents.value(c.entity, "duration").c_str())),
+                                static_cast<float>(atof(ents.value(c.entity, "holdtime").c_str())), sf);
+                    LOGI("fade: %s %s over %.1f s", ents.value(c.entity, "targetname").c_str(), (sf & fade::kIn) ? "in" : "out", screen_fade.duration);
                     break;
                 }
                 case ent::ViewCommand::StartMovement:
@@ -2599,6 +2856,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 pin.jump = false;
             }
             pin.duck = (in.held & SCE_CTRL_DOWN) && !(in.held & SCE_CTRL_SELECT);  // crouch: hold d-pad down
+            {  // v0.53.5 [SDK] trigger_auto_crouch: inside one, the survivor ducks
+                const float probe[3] = {player.pos[0], player.pos[1], player.pos[2] + 1.f};
+                if (collision.in_trigger(probe, 1)) pin.duck = true;
+            }
             pin.ladders = ladders.empty() ? nullptr : ladders.data();
             pin.ladder_count = static_cast<int>(ladders.size());
             const player::Life before = pl.life;
@@ -2678,6 +2939,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 run_director_commands();
                 run_view_commands();
                 run_talk(dt);
+                scripts.set_time(ents.now());  // v0.52: RunScriptCode / RunScriptFile / CallScriptFunction
+                scripts.set_frame_time(dt);
+                scripts.run_entity_commands();
+                // v0.53.4: the player has joined once the map's first script work ran
+                // (mapspawn's RunScriptFile of the map fixes): player_connect_full.
+                if (s_connect_pending && kUseGameScripts && scripts.ready()) {
+                    s_connect_pending = false;
+                    s_blockers = 0;
+                    scripts.fire_event("player_connect_full", "{ userid = 1 }");
+                    if (s_blockers) LOGI("script: %d clips from the map fixes", s_blockers);
+                }
                 laps.lap("talk");
                 prop_anims.update(dt, ents);
                 laps.lap("prop anims");
@@ -2754,6 +3026,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             const bool pinned_now = walk && chars.pin_of(-1, &held);
             third_person = pinned_now && pl.life != player::Life::Dead;
             if (third_person) SurvivorBots::held_activity(held.pin, held.speed > 0, pl.mv.on_ground, self_act, sizeof self_act);
+            else self_act[0] = 0;  // v0.52: the intro draws you with your own movement's activity
             // v0.50 [Obs] healing holds the healer still, and the one being healed.
             const bool being_healed = walk && bots_ok && bots.healing_player(nullptr) >= 0;
             float stagger_vel[2];
@@ -3014,6 +3287,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                                 player::defibrillate(bots.body(t));
                                 play_at("Defibrillator.Use", kSndPlayer, nullptr);
                                 LOGI("defibrillator: %s is back", bots.name(t));
+                                script_event("defibrillator_used", "userid", 1, "subject", t + 2);
                                 item_hold = 0;
                                 inv.consume();
                                 equip();
@@ -3086,6 +3360,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             if (p.health > 100.f) p.health = 100.f;
                             if (p.temp_health > 100.f - p.health) p.temp_health = 100.f - p.health;
                             p.incap_count = 0;
+                            script_event("heal_success", "userid", 1, "subject", who < 0 ? 1 : who + 2);  // v0.53.6
                             if (who == -1) LOGI("first aid: health %.0f", p.health);
                             else {
                                 LOGI("first aid: %s healed to %.0f", bots.name(who), p.health);
@@ -3245,6 +3520,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (t >= 0 && (revive_hold += dt) >= 5.f) {
                     player::revive(bots.body(t));
                     LOGI("revived %s", bots.name(t));
+                    { script_event("revive_success", "userid", 1, "subject", t + 2); }
                     revive_bot = -1;
                     revive_hold = 0;
                 }
@@ -3545,7 +3821,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (!tr.start_solid) cam.pos = {tr.end[0], tr.end[1], tr.end[2]};
             }
             if (bots_ok) {
-                if (third_person) bots.pose_self(pl, inv, self_act, dt);
+                // v0.52: your own survivor is drawn while the intro camera is outside your body
+                // ([Obs] the game shows all four in its opening), until the last third of the
+                // move into the eyes ([Ours] 1 s of the 1.5 s), where it would fill the view.
+                const bool intro_body = intro.active() && (!intro.moving || intro.move_t < 1.f);
+                if (third_person || intro_body) bots.pose_self(pl, inv, self_act, dt);
                 else bots.hide_self();
             }
         } else {
@@ -3562,6 +3842,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 run_director_commands();
                 run_view_commands();
                 run_talk(dt);
+                scripts.set_time(ents.now());  // v0.52: RunScriptCode / RunScriptFile / CallScriptFunction
+                scripts.set_frame_time(dt);
+                scripts.run_entity_commands();
+                // v0.53.4: the player has joined once the map's first script work ran
+                // (mapspawn's RunScriptFile of the map fixes): player_connect_full.
+                if (s_connect_pending && kUseGameScripts && scripts.ready()) {
+                    s_connect_pending = false;
+                    s_blockers = 0;
+                    scripts.fire_event("player_connect_full", "{ userid = 1 }");
+                    if (s_blockers) LOGI("script: %d clips from the map fixes", s_blockers);
+                }
                 prop_anims.update(dt, ents);
                 run_instructor(dt, instr::View());
             }
@@ -3712,12 +4003,44 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (here >= 0 && !(map.nav.spawn_attr(here) & (navm::kNavPlayerStart | navm::kNavCheckpoint))) {
                     left_start = true;
                     LOGI("director: the survivor has left the starting safe area (flow %.0f)", ev.flow);
+                    scripts.fire_event("player_left_safe_area");  // v0.53.4
+                    scripts.run_code("::__left_safe_area <- true;");
                 }
             }
             ev.in_start_area = !left_start;
             // The director runs in both modes: the map's panic events and finales need it. In
             // the basic mode only its map-event hordes are used.
             director::Orders o;
+            // v0.53: scripts change their options as they run (Update(), counters).
+            // [Ours] the scripts' Update() once a second, as the options are re-read.
+            if ((script_opts_t += dt) >= 1.f || s_stage_began) {
+                if (!s_stage_began && kUseGameScripts && scripts.ready()) {
+                    scripts.call_in("MapScript", "Update");
+                    scripts.call_in("LocalScript", "Update");
+                }
+                // v0.53.4 [Data] the finale script's A_CustomFinaleMusic<N>: the stage's music
+                // event ("" none).
+                if (s_stage_began && s_stage_num > 0 && snd_ok) {
+                    char mn[40];
+                    snprintf(mn, sizeof mn, "A_CustomFinaleMusic%d", s_stage_num);
+                    const std::string m = scripts.read_string("LocalScript", mn);
+                    if (!m.empty()) {
+                        sounds.music(m.c_str());
+                        LOGI("director: finale stage %d music %s", s_stage_num, m.c_str());
+                    }
+                }
+                s_stage_began = false;
+                refresh_script_options();
+            }
+            s_living = chars.living();
+            {  // v0.53.6: a Tank died (the director's count of living Tanks fell)
+                static int tanks_before = 0;
+                if (dir.tanks_alive() < tanks_before) script_event("tank_killed");
+                tanks_before = dir.tanks_alive();
+            }
+            s_flow = ev.flow;
+            s_speed = ev.speed;
+            s_combat = ev.threat_near;
             if (walk && map.nav.ok()) o = dir.update(dt, ev, chars.living());
             fire_director_outputs(o);
             static director::Phase last_phase = director::Phase::Relax;
@@ -3750,6 +4073,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 dir.boss_placed(o.boss, ok, !have);
                 if (!have) LOGI("director: no %s model (convert it with chrconv); skipped", special::model_name(o.boss));
                 if (ok && o.boss == special::Class::Tank && snd_ok) sounds.music("Event.Tank");  // [Data] the Tank's music
+                if (ok && o.boss == special::Class::Tank) script_event("tank_spawn");  // v0.53.6
             }
             for (int k = chars.take_vomited(); k > 0; --k) dir.vomit_mob();
             if (o.horde > 0) {
@@ -3921,14 +4245,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             break;
                         case SurvivorBots::Event::Revived:
                             LOGI("bots: %s revived %s", bots.name(e.bot), e.target < 0 ? "the player" : bots.name(e.target));
+                            script_event("revive_success", "userid", e.bot + 2, "subject", e.target < 0 ? 1 : e.target + 2);
                             survivor_say(e.target < 0 ? ent::kPlayerEntity : kBotSpeaker - e.target, "RevivedByFriend", {{"Subject", bots.name(e.bot)}});
                             break;
                         case SurvivorBots::Event::Incapacitated:
                             LOGI("bots: %s is down", bots.name(e.bot));
+                            script_event("player_incapacitated", "userid", e.bot + 2);
                             survivor_say(kBotSpeaker - e.bot, "PlayerIncapacitated", {});
                             break;
                         case SurvivorBots::Event::Died: {
                             LOGI("bots: %s died", bots.name(e.bot));
+                            script_event("player_death", "userid", e.bot + 2);
                             // [Data] SurvivorDied: one of the others reacts ([Ours] the nearest up).
                             int who = pl.life != player::Life::Dead ? ent::kPlayerEntity : -1;
                             for (int b = 0; b < bots.count() && who < 0; ++b)
@@ -3943,9 +4270,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             // The same sounds as the player's pickups.
                             play_at(e.kind ? "Player.PickupWeapon" : "BaseCombatCharacter.AmmoPickup", -1, e.pos);
                             LOGI("bots: %s took %s", bots.name(e.bot), e.kind ? e.kind->cls.c_str() : "ammo");
+                            script_event("item_pickup", "userid", e.bot + 2);
                             break;
                         case SurvivorBots::Event::Healed:
                             LOGI("bots: %s healed %s", bots.name(e.bot), e.target < 0 ? "the player" : "itself");
+                            script_event("heal_success", "userid", e.bot + 2, "subject", e.target < 0 ? 1 : e.bot + 2);
                             if (e.target < 0) game_feed.notice("#L4D_OnAwardMedic", demo::survivor_shown_name(bots.name(e.bot)), demo::survivor_shown_name(survivor_name.c_str()));
                             if (e.target < 0) survivor_say(ent::kPlayerEntity, "PlayerThanks", {{"Subject", bots.name(e.bot)}});
                             break;
@@ -3966,6 +4295,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     }
                 }
                 if (human_was == player::Life::Incapacitated && pl.life == player::Life::Alive) LOGI("player: revived by a bot");
+                // v0.53.6: the player's own down and death, as game events.
+                if (human_was != player::Life::Incapacitated && pl.life == player::Life::Incapacitated) script_event("player_incapacitated", "userid", 1);
+                if (human_was != player::Life::Dead && pl.life == player::Life::Dead) script_event("player_death", "userid", 1);
                 {
                     // v0.50: kills that saved a teammate under attack (InfectedCrowd::take_protects).
                     demo::InfectedCrowd::Protect pr[8];
@@ -3977,11 +4309,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         LOGI("feed: %s protected %s", by, saved);
                     }
                 }
-                // Survivors are solid to each other: the player steps out of the bots' hulls.
+                // v0.52: the player is eased out of the bots' hulls (SurvivorBots::push_out).
                 if (pl.life == player::Life::Alive) {
                     float feet[3];
                     memcpy(feet, pl.mv.pos, sizeof feet);
-                    if (bots.push_out(feet, pl.mp.hull_maxs[0], move::hull_height(pl.mv, pl.mp), collision, pl.mp.hull_mins, pl.mp.hull_maxs, pl.mp.mask))
+                    if (bots.push_out(feet, pl.mp.hull_maxs[0], move::hull_height(pl.mv, pl.mp), collision, pl.mp.hull_mins, pl.mp.hull_maxs, pl.mp.mask, dt))
                         memcpy(pl.mv.pos, feet, sizeof feet);
                 }
             }
@@ -4515,6 +4847,15 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         if (fx_ok) fx.drawn();
 
         laps.lap("fx");
+        // v0.52: env_fade's screen fade, under the HUD.
+        fade::update(screen_fade, map.ok ? dt : 0.f);
+        if (const float fa = fade::alpha(screen_fade); fa > 0.f && map.ok) {
+            render::debug_begin(kScreenW, kScreenH);
+            render::debug_rect(0, 0, kScreenW, kScreenH,
+                               render::rgba(static_cast<uint8_t>(screen_fade.rgb[0] * 255.f), static_cast<uint8_t>(screen_fade.rgb[1] * 255.f),
+                                            static_cast<uint8_t>(screen_fade.rgb[2] * 255.f), static_cast<uint8_t>(fa * 255.f)));
+            render::debug_end();
+        }
         const uint64_t to = plat::now_us();
         if (!overlay_off) {
             render::debug_begin(kScreenW, kScreenH);

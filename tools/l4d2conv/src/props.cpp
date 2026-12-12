@@ -335,7 +335,8 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             in.fade_scale = fkey("fadescale", 1.f);
             if (!ent_index.empty()) in.entity = std::atoi(std::string(ent_index).c_str());
             in.start_disabled = start_disabled;
-            if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0)) {
+            if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0 ||
+                                       e.classname == "prop_door_rotating")) {
                 // [SDK] an entity's own "health" key overrides the model's prop_data.
                 const std::string_view hk = e.get("health");
                 in.health = !hk.empty() && std::atoi(std::string(hk).c_str()) > 0 ? std::atoi(std::string(hk).c_str()) : propdata_health(fs, model);
@@ -526,7 +527,8 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 }
             }
             bool breakable_entity = false;
-            if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0)) {
+            if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0 ||
+                                       e.classname == "prop_door_rotating")) {
                 const std::string_view hk = e.get("health");
                 breakable_entity = (!hk.empty() && std::atoi(std::string(hk).c_str()) > 0) || propdata_health(fs, model) > 0;
             }

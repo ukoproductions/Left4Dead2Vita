@@ -877,6 +877,7 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     ctx.player_look = have_look_ ? player_look_ : nullptr;
     ctx.player_flashlight = flashlight_;
     ctx.player_fired_ago = fired_ago_;
+    ctx.is_door = is_door;  // v0.53.6
     CrowdStats s;
     rag_awake_ = rag_count_ = 0;
     rag_params_.mask = vmapfmt::MASK_SOLID;
@@ -1105,6 +1106,10 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
             r.age = 0;
             r.spin = 0;
             a.shots &= ~16;
+        }
+        if (a.door_hits) {  // v0.53.6
+            if (door_hit && a.door_model >= 0) door_hit(a.door_model, a.door_hits, a.cls == special::Class::Tank);
+            a.door_hits = 0;
         }
         if (pl.lured) {
             // Their swipes land on the lure, not the survivor; on a biled ("IT") common they hurt:

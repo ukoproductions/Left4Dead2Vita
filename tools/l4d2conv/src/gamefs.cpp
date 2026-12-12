@@ -21,13 +21,54 @@ std::string basename_of(const std::string& p) {
 // Direct lookup only. Paths are normalized to lower case; Windows drives mounted in WSL
 // (DrvFs, /mnt/<drive>) are case-insensitive, so this finds mixed-case loose files there.
 // A case-sensitive Linux copy of the game would need its loose files lower-cased.
-bool find_loose(const std::string& root, const std::string& rel, std::string& out) {
+//
+// v0.52: game-relative names are UTF-8 (u8 below), and are turned back into paths with
+// fs::u8path. On Windows, path::string() converts to the ANSI code page and throws
+// ("Illegal byte sequence") for a file whose name has a character outside it, which stopped
+// mapconv on a user's c13m3 when such a file sat in a game folder.
+// v0.53.1: names from the game's files (a BSP's material names, say) are bytes the game
+// passes to Windows' ANSI file functions. Valid UTF-8 is kept; anything else is read as
+// Latin-1 and converted, so fs::u8path cannot throw "Illegal byte sequence" (c13m3).
+std::string to_utf8(const std::string& s) {
+    size_t i = 0;
+    bool ok = true;
+    while (i < s.size() && ok) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const int n = c < 0x80 ? 0 : (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : -1;
+        if (n < 0 || i + n >= s.size() + (n ? 0 : 1)) { ok = n == 0; if (!ok) break; }
+        for (int k = 1; k <= n && ok; ++k) ok = i + k < s.size() && (static_cast<unsigned char>(s[i + k]) >> 6) == 2;
+        i += static_cast<size_t>(n) + 1;
+    }
+    if (ok) return s;
+    std::string o;
+    for (unsigned char c : s) {
+        if (c < 0x80) o += static_cast<char>(c);
+        else {
+            o += static_cast<char>(0xC0 | (c >> 6));
+            o += static_cast<char>(0x80 | (c & 0x3F));
+        }
+    }
+    return o;
+}
+
+bool find_loose(const std::string& root, const std::string& rel, fs::path& out) {
     if (root.empty()) return false;
     std::error_code ec;
-    fs::path direct = fs::path(root) / rel;
+    fs::path direct;
+    try {
+        direct = fs::u8path(to_utf8(root)) / fs::u8path(to_utf8(rel));
+    } catch (const std::exception&) {
+        return false;  // a name no file can have
+    }
     if (!fs::is_regular_file(direct, ec)) return false;
-    out = direct.string();
+    out = direct;
     return true;
+}
+
+// A path as UTF-8 ('/' separators with generic), never throwing.
+std::string u8(const fs::path& p, bool generic = false) {
+    const auto s = generic ? p.generic_u8string() : p.u8string();
+    return std::string(s.begin(), s.end());
 }
 
 }  // namespace
@@ -139,7 +180,7 @@ bool GameFS::read(std::string_view path, std::vector<uint8_t>& out, std::string*
     }
     for (const Mount& m : mounts_) {
         if (!m.enabled) continue;
-        std::string loose;
+        fs::path loose;
         if (find_loose(m.dir, p, loose)) {
             std::ifstream f(loose, std::ios::binary);
             out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
@@ -164,7 +205,7 @@ bool GameFS::exists(std::string_view path) const {
         if (k.files.count(p)) return true;
     for (const Mount& m : mounts_) {
         if (!m.enabled) continue;
-        std::string loose;
+        fs::path loose;
         if (find_loose(m.dir, p, loose)) return true;
         if (m.vpk && m.vpk->find(p)) return true;
     }
@@ -220,18 +261,18 @@ bool GameFS::mount_addons(const std::string& game_root, const std::string& mod, 
     };
     std::vector<Cand> found;
     for (const auto& e : fs::directory_iterator(root, ec)) {
-        const std::string name = e.path().filename().string();
-        if (e.is_regular_file(ec) && lower(e.path().extension().string()) == ".vpk") {
-            found.push_back({lower(name), e.path().string(), lower(e.path().stem().string()), true});
+        const std::string name = u8(e.path().filename());
+        if (e.is_regular_file(ec) && lower(u8(e.path().extension())) == ".vpk") {
+            found.push_back({lower(name), u8(e.path()), lower(u8(e.path().stem())), true});
         } else if (e.is_directory(ec) && lower(name) != "workshop" && fs::is_regular_file(e.path() / "addoninfo.txt", ec)) {
-            found.push_back({lower(name), e.path().string(), lower(name), false});
+            found.push_back({lower(name), u8(e.path()), lower(name), false});
         }
     }
     if (fs::is_directory(root + "/workshop", ec))
         for (const auto& e : fs::directory_iterator(root + "/workshop", ec))
-            if (e.is_regular_file(ec) && lower(e.path().extension().string()) == ".vpk")
-                found.push_back({"workshop\\" + lower(e.path().filename().string()), e.path().string(),
-                                 "workshop/" + lower(e.path().stem().string()), true});
+            if (e.is_regular_file(ec) && lower(u8(e.path().extension())) == ".vpk")
+                found.push_back({"workshop\\" + lower(u8(e.path().filename())), u8(e.path()),
+                                 "workshop/" + lower(u8(e.path().stem())), true});
     // addonlist.txt: order and enabled state ([Pending] the exact priority rule, spec 2).
     std::vector<std::pair<std::string, bool>> listed;
     try {
@@ -264,7 +305,7 @@ bool GameFS::mount_addons(const std::string& game_root, const std::string& mod, 
             if (m.vpk->read("addoninfo.txt", info, &err)) m.title = addon_title(info);
         } else {
             m.dir = found[i].path;
-            std::ifstream f(m.dir + "/addoninfo.txt", std::ios::binary);
+            std::ifstream f(fs::u8path(m.dir + "/addoninfo.txt"), std::ios::binary);
             m.title = addon_title(std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {}));
         }
         order.push_back(std::move(m));
@@ -310,7 +351,7 @@ void GameFS::list(size_t mi, std::vector<std::string>* paths, std::vector<bool>*
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
         const fs::path rel = fs::relative(it->path(), root, ec);
-        const std::string r = vpk::normalize_path(rel.generic_string());
+        const std::string r = vpk::normalize_path(u8(rel, true));
         if (it->is_directory(ec)) {
             if (!m.addon && it.depth() == 0 && (r == "addons" || r == "downloads" || r == "bin")) it.disable_recursion_pending();
             continue;
@@ -330,7 +371,7 @@ bool GameFS::read_from(size_t mi, std::string_view path, bool from_vpk, std::vec
         std::string err;
         return m.vpk && m.vpk->read(p, out, &err);
     }
-    std::string loose;
+    fs::path loose;
     if (!find_loose(m.dir, p, loose)) return false;
     std::ifstream f(loose, std::ios::binary);
     out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());

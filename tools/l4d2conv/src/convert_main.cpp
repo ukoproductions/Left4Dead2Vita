@@ -18,12 +18,13 @@
 #include <vector>
 
 #include "gamefs.h"
+#include "ice.h"
 
 namespace fs = std::filesystem;
 
 namespace {
 
-enum class Action { Copy, Pending, Excluded, Unhandled };
+enum class Action { Copy, Pending, Excluded, Unhandled, Decrypt };  // Decrypt: v0.52 .nuc -> .nut
 
 struct Rule {
     Action action;
@@ -55,7 +56,7 @@ Rule rule_for(const std::string& ext) {
         {"ani", {Action::Pending, "models"}},    {"vtf", {Action::Pending, "textures"}},
         {"wav", {Action::Pending, "sound"}},     {"mp3", {Action::Pending, "sound"}},
         {"pcf", {Action::Pending, "particles"}},
-        {"nuc", {Action::Excluded, "encrypted script; the runtime has clean-room versions (game/director_scripts)"}},
+        {"nuc", {Action::Decrypt, "decrypted to .nut for the script VM (ice.h)"}},
         {"dll", {Action::Excluded, "program code"}}, {"exe", {Action::Excluded, "program code"}},
         {"vcs", {Action::Excluded, "compiled Direct3D shaders"}},
         {"so", {Action::Excluded, "program code"}},  {"dylib", {Action::Excluded, "program code"}},
@@ -72,6 +73,7 @@ const char* action_name(Action a) {
         case Action::Pending: return "pending";
         case Action::Excluded: return "excluded";
         case Action::Unhandled: return "unhandled";
+        case Action::Decrypt: return "decrypt";
     }
     return "?";
 }
@@ -169,6 +171,24 @@ int main(int argc, char** argv) {
                 note += std::string(note.empty() ? "" : "; ") + "in both VPK and loose: loose used (pending confirmation)";
             }
             size_t bytes = 0;
+            if (r.action == Action::Decrypt && !list_only) {
+                // v0.52: the user's own .nuc scripts, decrypted to the plain .nut the game runs.
+                std::vector<uint8_t> data;
+                const std::string nut = path.substr(0, path.size() - 3) + "nut";
+                if (!gfs.read_from(mi, path, from_vpk, data)) {
+                    ++failures;
+                    note += "; FAILED to read";
+                } else {
+                    ice::decrypt_thin(data, ice::kNucKey);
+                    if (!write_file(root / mounts[mi].out / fs::u8path(nut), data)) {
+                        ++failures;
+                        note += "; FAILED to write";
+                    } else {
+                        bytes = data.size();
+                        copied_bytes += bytes;
+                    }
+                }
+            }
             if (r.action == Action::Copy && !list_only) {
                 std::vector<uint8_t> data;
                 if (!gfs.read_from(mi, path, from_vpk, data) || !write_file(root / mounts[mi].out / path, data)) {
@@ -183,7 +203,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("mounts: %zu (%d add-ons enabled)\n", mounts.size(), addon_count);
-    for (Action a : {Action::Copy, Action::Pending, Action::Excluded, Action::Unhandled})
+    for (Action a : {Action::Copy, Action::Decrypt, Action::Pending, Action::Excluded, Action::Unhandled})
         std::printf("%-9s %8zu files\n", action_name(a), totals[a]);
     std::printf("copied %.1f MB%s; %zu VPK/loose conflicts; %zu failures\n", copied_bytes / 1e6, list_only ? " (list only)" : "",
                 conflicts, failures);

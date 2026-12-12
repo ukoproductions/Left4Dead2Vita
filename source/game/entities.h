@@ -144,6 +144,16 @@ struct DirectorCommand {
 
 // v0.43: SpeakResponseConcept: an entity (or the player, entity kPlayer) is asked to speak a
 // concept through the response system (game/talker.h); the app answers.
+// v0.52: script work asked of an entity (RunScriptCode, RunScriptFile, CallScriptFunction);
+// game/vscript.h runs it in the entity's scope.
+struct ScriptCommand {
+    enum Kind : uint8_t { Code, File, Call };
+    Kind kind = Code;
+    int entity = -1;
+    std::string param;
+    int activator = -1;
+};
+
 struct TalkCommand {
     int speaker = -1;       // entity index, or kPlayerEntity
     std::string param;      // "<concept> [key:value ...]" as the map wrote it
@@ -161,7 +171,7 @@ struct AnimCommand {
 // v0.47: the intro cameras ([Data] c1m1's relay_intro_*): point_viewcontrol_survivor
 // SetParentAttachment / StartMovement and info_survivor_position SetViewControl, for the app.
 struct ViewCommand {
-    enum Kind : uint8_t { ParentAttachment, ViewControl, StartMovement };
+    enum Kind : uint8_t { ParentAttachment, ViewControl, StartMovement, Fade };  // Fade: v0.52 env_fade
     Kind kind = ParentAttachment;
     int entity = -1;    // the camera (ParentAttachment, StartMovement) or the position (ViewControl)
     std::string param;  // the attachment's name, or the camera's targetname
@@ -205,10 +215,23 @@ public:
 
     // For tests and the overlay.
     int find(const char* targetname) const;  // first live entity of that name, or -1
+    // v0.52 (scripts' Entities.*): the first live entity from index `start` on whose name
+    // (wildcards as in I/O) or class matches, or -1.
+    int find_name_from(int start, const char* name) const;
+    int find_class_from(int start, const char* cls) const;
     void post(const char* target, const char* input, const char* param, float delay);
     const float* offset(int e) const;        // entity's current offset from its spawn origin
     bool alive(int e) const;                 // spawned and not killed
     bool locked(int e) const;
+    // v0.52 [Bin] a bot whose path runs into a door (CBotDoorEnumerator, "Look at door to open
+    // it"): the brush model `model` a trace hit, if it is a closed, unlocked rotating door,
+    // is opened away from `from` as the player's use would. True if it was.
+    bool bot_open_door(int model, const float from[3]);
+    // v0.53.6: model `model` belongs to a closed prop_door_rotating with health left (from its
+    // model's prop_data, [Data] Door.Standard 1000); checkpoint doors never break.
+    bool breakable_door(int model) const;
+    // Damage to that door; at 0 it breaks (pieces, OnBreak) and stops blocking. True if it broke.
+    bool damage_door(int model, float amount);
     bool glowing(int e) const;               // StartGlowing / StopGlowing state
     float door_angle(int e) const;           // rotating doors: degrees from closed
     const char* classname(int e, char* buf, int size) const;
@@ -248,6 +271,7 @@ public:
     // info_director / trigger_finale requests since the last call.
     std::vector<DirectorCommand>& director_commands() { return director_cmds_; }
     std::vector<TalkCommand>& talk_commands() { return talk_cmds_; }
+    std::vector<ScriptCommand>& script_commands() { return script_cmds_; }
     std::vector<AnimCommand>& anim_commands() { return anim_cmds_; }
     std::vector<ViewCommand>& view_commands() { return view_cmds_; }
     // v0.43: animated props. prop_dynamic entities with a "DefaultAnim" or named by a
@@ -440,6 +464,7 @@ private:
     std::vector<SoundCommand> sound_cmds_;
     std::vector<DirectorCommand> director_cmds_;
     std::vector<TalkCommand> talk_cmds_;
+    std::vector<ScriptCommand> script_cmds_;  // v0.52
     std::vector<AnimCommand> anim_cmds_;
     std::vector<ViewCommand> view_cmds_;
 };

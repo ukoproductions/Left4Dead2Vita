@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "gamefs.h"
+#include "ice.h"
+#include <set>
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
@@ -22,15 +24,17 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
     if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;
     std::vector<std::string> paths;
+    bool vscripts = false;  // v0.53.1: every scripts/vscripts script, .nuc decrypted to .nut
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
         if (a == "-o") out_dir = next();
         else if (a == "--game-dir") game_dir = next();
         else if (a == "--mod") mod = next();
+        else if (a == "--vscripts") vscripts = true;
         else paths.push_back(a);
     }
-    if (paths.empty()) {
+    if (paths.empty() && !vscripts) {
         std::fprintf(stderr, "usage: gamefile [--game-dir DIR] [--mod NAME] [-o OUTDIR] path...\n");
         return 1;
     }
@@ -41,6 +45,36 @@ int main(int argc, char** argv) {
         return 2;
     }
     int failed = 0;
+    if (vscripts) {
+        // The game's search order: the first mount that has a script wins (gamefs::read).
+        std::set<std::string> names;
+        for (size_t m = 0; m < gfs.mounts().size(); ++m) {
+            std::vector<std::string> all;
+            gfs.list(m, &all);
+            for (const std::string& p : all)
+                if (p.rfind("scripts/vscripts/", 0) == 0 && p.size() > 4 &&
+                    (p.compare(p.size() - 4, 4, ".nut") == 0 || p.compare(p.size() - 4, 4, ".nuc") == 0))
+                    names.insert(p);
+        }
+        size_t n = 0;
+        std::set<std::string> written;
+        for (const std::string& p : names) {
+            const bool nuc = p.compare(p.size() - 4, 4, ".nuc") == 0;
+            const std::string nut = p.substr(0, p.size() - 4) + ".nut";
+            if (!written.insert(nut).second) continue;  // a .nut and a .nuc of one name: the first found
+            std::vector<uint8_t> b;
+            if (!gfs.read(p, b)) continue;
+            if (nuc) ice::decrypt_thin(b, ice::kNucKey);
+            const std::filesystem::path dst = std::filesystem::u8path(out_dir) / std::filesystem::u8path(nut);
+            std::error_code ec;
+            std::filesystem::create_directories(dst.parent_path(), ec);
+            std::ofstream f(dst, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+            if (!f) { ++failed; continue; }
+            ++n;
+        }
+        std::printf("scripts/vscripts: %zu scripts written (.nuc decrypted)\n", n);
+    }
     for (const std::string& p : paths) {
         std::vector<uint8_t> b;
         if (!gfs.read(p, b)) {

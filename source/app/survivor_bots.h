@@ -104,7 +104,8 @@ public:
     int trace(const float a[3], const float b[3], float* frac) const;
     // Survivors are solid to each other ([SDK] player hulls): pushes `feet` (a hull of radius
     // `r`) sideways out of the bots' hulls, as far as the world lets it. True if it moved.
-    bool push_out(float feet[3], float r, float height, const coll::World& w, const float mins[3], const float maxs[3], uint32_t mask) const;
+    bool push_out(float feet[3], float r, float height, const coll::World& w, const float mins[3], const float maxs[3], uint32_t mask,
+                  float dt) const;
     // A bot reviving the player: its progress 0..1, or -1 when none is.
     float reviving_player() const;
 

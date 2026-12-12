@@ -113,6 +113,10 @@ public:
     // v0.51.1: the player's flashlight is on ([Bin] the Witch takes it as hostile).
     void set_player_flashlight(bool on) { flashlight_ = on; }
     void set_player_fired_ago(float s) { fired_ago_ = s; }  // v0.51.2: seconds since the player fired
+    // v0.53.6: doors the infected break. `is_door` as infected::Context; `door_hit` gets each
+    // infected's blows on a door model (tank: a Tank's).
+    bool (*is_door)(int model) = nullptr;
+    void (*door_hit)(int model, int blows, bool tank) = nullptr;
     // v0.51.1 [Data] the chapter's special models (missions "TankVariant" ...: "Tank=hulk_l4d1,...");
     // a class not named gets its own model back. Call between maps (with no specials up).
     void set_special_variants(const char* list);

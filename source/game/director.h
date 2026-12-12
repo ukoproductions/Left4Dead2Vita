@@ -170,11 +170,25 @@ public:
     void scripted_panic(const char* name);    // ScriptedPanicEvent: the script's stages
     bool begin_script(const char* name);      // replaces the running script; false: no such script
     void end_script();
+    // v0.53: DirectorOptions read from the game's own scripts in the VM (game/vscript.h).
+    // `local`: the running script's (LocalScript); replaces our version's options while set.
+    // `map`: the map script's (MapScript), under the local and finale ones, over director_base.
+    void set_script_options(const Options* local, const Options* map);
     void finale_start(int type);              // trigger_finale "type"
     void gauntlet_stop();                     // GauntletStopPanic
     void escape_finished();                   // FinaleEscapeFinished
     void advance_finale();                    // AdvanceFinaleState: the next finale stage now
     void end_custom_stage();                  // EndCustomScriptedStage
+    // v0.53.2: the game scripts' Director.ResetMobTimer() / PlayMegaMobWarningSounds().
+    void reset_mob_timer() { mob_timer_ = 0; }
+    // v0.53.3: the finale built from the game's own finale script (main.cpp), used by the next
+    // finale_start instead of our version (null: ours). Must outlive the finale.
+    void set_finale_override(const ScriptDef* s) { finale_override_ = s; }
+    // v0.53.3: called as each custom stage begins (1-based number, the stage's STAGE_ type), as
+    // the game calls the finale script's OnBeginCustomFinaleStage(num, type).
+    void (*on_stage)(int num, int type) = nullptr;
+    int tanks_alive() const { return tanks_alive_; }
+    void mega_mob_warning() { warning_ = true; }
     // RunScriptCode: a call into the running scripts ("...LocalScript.EndDelay()"). False:
     // nothing here implements it.
     bool script_call(const char* code);
@@ -239,6 +253,9 @@ private:
     void generator_pressed();
     std::string map_;
     Options base_, stage_opts_, finale_opts_, local_opts_;
+    Options vm_local_, vm_map_;  // v0.53
+    const ScriptDef* finale_override_ = nullptr;
+    bool has_vm_local_ = false;
     const ScriptDef* local_ = nullptr;      // BeginScript (or a scripted stage's script)
     const ScriptDef* finale_def_ = nullptr; // the finale's script
     const ScriptDef* custom_ = nullptr;     // whose stages are running (a finale or a scripted panic)

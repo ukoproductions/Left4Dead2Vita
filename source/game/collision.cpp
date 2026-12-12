@@ -14,7 +14,44 @@ inline float dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1
 
 }  // namespace
 
+int World::add_box(const float mn[3], const float mx[3], uint32_t contents, bool enabled) {
+    Box b;
+    for (int a = 0; a < 3; ++a) {
+        b.mn[a] = mn[a];
+        b.mx[a] = mx[a];
+        vmapfmt::Plane& p = b.planes[a * 2];
+        vmapfmt::Plane& q = b.planes[a * 2 + 1];
+        p = vmapfmt::Plane{{0, 0, 0}, mx[a]};
+        p.n[a] = 1;
+        q = vmapfmt::Plane{{0, 0, 0}, -mn[a]};
+        q.n[a] = -1;
+    }
+    b.contents = contents;
+    b.enabled = enabled;
+    boxes_.push_back(b);
+    return static_cast<int>(boxes_.size()) - 1;
+}
+
+int World::add_trigger(const float mn[3], const float mx[3], uint32_t kind) {
+    const int i = add_box(mn, mx, 0, true);
+    boxes_.back().trigger = kind;
+    return i;
+}
+
+bool World::in_trigger(const float p[3], uint32_t kind) const {
+    for (const Box& b : boxes_)
+        if (b.trigger == kind && b.enabled && p[0] >= b.mn[0] && p[0] <= b.mx[0] && p[1] >= b.mn[1] && p[1] <= b.mx[1] &&
+            p[2] >= b.mn[2] && p[2] <= b.mx[2])
+            return true;
+    return false;
+}
+
+void World::set_box_enabled(int i, bool on) {
+    if (i >= 0 && i < static_cast<int>(boxes_.size())) boxes_[static_cast<size_t>(i)].enabled = on;
+}
+
 void World::clear() {
+    boxes_.clear();
     brushes_ = nullptr;
     planes_ = nullptr;
     brush_count_ = 0;
@@ -210,6 +247,21 @@ void World::trace(const float start[3], const float end[3], const float mins[3],
         for (uint32_t mi : moving_) {
             trace_moved(mi, start, end, mins, maxs, mask, false, tr);
             if (tr->all_solid) goto done;
+        }
+        // v0.53.4: the scripts' blocker boxes.
+        if (!boxes_.empty()) {
+            float lo[3], hi[3];
+            for (int a = 0; a < 3; ++a) {
+                lo[a] = (start[a] < end[a] ? start[a] : end[a]) + mins[a] - 1.f;
+                hi[a] = (start[a] > end[a] ? start[a] : end[a]) + maxs[a] + 1.f;
+            }
+            for (const Box& bx : boxes_) {
+                if (!bx.enabled || bx.trigger || !(bx.contents & mask)) continue;
+                if (bx.mx[0] < lo[0] || bx.mn[0] > hi[0] || bx.mx[1] < lo[1] || bx.mn[1] > hi[1] || bx.mx[2] < lo[2] || bx.mn[2] > hi[2])
+                    continue;
+                trace_planes(bx.planes, 6, bx.contents, 0xFFFFFFFFu, start, end, mins, maxs, tr);
+                if (tr->all_solid) goto done;
+            }
         }
     }
 done:

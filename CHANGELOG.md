@@ -3411,3 +3411,66 @@ The rest of 0.45's list. **Reconvert** (the Survivors step and the menu step cha
 
 ### Not done
 - There is no first-person pour animation to play: the game has no ACT_VM_ pour activity. The third-person ACT_TERROR_USE_GAS_CAN is for other players' view of you.
+
+## 0.52.0
+
+### Added
+- env_fade ([SDK] CEnvFade and the client's screen fade): the "Fade" input fades the screen, under the HUD. Spawnflag 1 fades in from the colour to clear over the duration; otherwise it fades out to the colour, holds for the hold time, then clears (8: stays). C1M1's intro now opens from black (fade_intro), and its elevator dims (elevator_fade). Host test: fade_test.
+- Your own survivor is drawn during a map's opening, while the intro camera is outside your body. It is hidden for the last part of the move into your eyes ([Ours] the last 0.5 s of 1.5 s).
+- Bots open doors ([Bin] CBotDoorEnumerator, "Look at door to open it"). When the bot's hull, swept toward its next waypoint within 96 units, hits a closed, unlocked rotating door, the bot opens it away from itself, as your use does. Checked with a host probe on c1m2: 5 of 5 doors opened.
+
+### Changed
+- Bots: only one goes to revive ([Bin] SurvivorReviveFriend ends with SurvivorBotSomeoneElseReviveFriend). Once a teammate is being revived, the other bots leave it to them and go back to covering the team.
+
+### Found
+- Two items on the to-do list were already done: a shot oxygen tank whines for 2 s before it goes off (0.44), and the Tank's punch throws bots as well as you (0.51.1).
+
+### Not done yet
+- Bots do not close doors behind the team (SurvivorCloseDoor).
+- Bullets still do not go through walls.
+
+## 0.52.1
+
+### Fixed
+- The Windows converter stopped on some maps (your c13m3) with "filesystem error: Cannot convert character sequence: Illegal byte sequence". Listing the loose files of a game folder that holds a file whose name has a character outside the Windows code page threw. Names are now kept as UTF-8 and opened with fs::u8path (gamefs.cpp, vpk.cpp).
+
+### Changed
+- Survivors are not solid to each other ([Bin] CTerrorPlayer's collision filter with z_avoidteammates 1). Overlapping teammates are eased apart instead, scaled by [Bin] z_avoidforce 2500 ([Ours] the curve), so you can push a bot aside and walk partly into it, as in the game.
+
+### Added (groundwork for running the game's own scripts)
+- third_party/squirrel3: Squirrel 3.0.5 (MIT). The game runs Squirrel 3.0.4 (its vscript.dll); 3.0.5 is that line's bug-fix release. All 314 of the game's scripts compile with it, and it compiles for the Vita.
+- The converter decrypts the game's .nuc scripts (the public ICE cipher, tools/l4d2conv/src/ice.*) and writes them as .nut beside the other scripts, ready for the script VM. The VM itself is not hooked into the game yet.
+- The script VM runs in the game (game/vscript.*): a fresh VM per map; entities' "vscripts" files and OnPostSpawn; RunScriptCode / RunScriptFile / CallScriptFunction on any entity; info_director's RunScriptCode and BeginScript run the game's own scripts. Bindings so far: print/printl/Msg, Time, FrameTime, RandomInt/Float, IncludeScript, EntFire/DoEntFire, Entities.Find*, entity handles, Vector. Calls to anything not yet bound fail with a "script:" line in log.txt.
+- Our hand-written director scripts (director_scripts.cpp) are kept; kUseGameScripts in main.cpp switches back to them. The director still takes its numbers (DirectorOptions) from them until it reads them from the VM — the next step.
+
+## 0.53.1
+- The director reads its options (CommonLimit, MobSpawnMinTime/MaxTime, MobMaxPending, MegaMobSize, special and boss limits, PreferredMobDirection, the relax and sustain-peak times, ...) by name from the game's own scripts' DirectorOptions: the map's script (MapScript, run when the round starts) and the event script BeginScript loads (LocalScript), in the game's order LocalScript > MapScript > director_base. They are read again every second, since scripts change them as they run. With no converted scripts, our versions are used as before.
+- [Bin] the game's script constants with server.dll's values (SPAWN_*, ZOMBIE_*, FINALE_*, STAGE_*, DMG_*, IN_*, TRACE_MASK_*, ...), the DirectorScript / g_MapScript / g_RoundState tables, g_MapName, GetDifficulty(), and the single-player answers (Director.IsSinglePlayerGame() true: c1m4 needs 8 cans, as in the game).
+- 179 of the game's 208 scripts in scripts/vscripts run without error when loaded alone; 103 set director options. Most of the rest are mutation and survival scripts (NavMesh, EntityGroup, the response rules), not used in campaign play yet.
+- Converter: mapconv no longer stops on c13m3 ("Cannot convert character sequence: Illegal byte sequence", after the fog line). A material name in the map that is not valid UTF-8 (the game passes such names to Windows' ANSI file functions) is now read as Latin-1 when its file is looked up, and a name no file can have is skipped instead of ending the program (gamefs.cpp). The maps folder listing and the input name no longer use path::string() either.
+- Converter app: the "Game text and scripts" step now writes all of the game's scripts/vscripts (314; .nuc decrypted to .nut) for the script VM (gamefile --vscripts). The decryption matches the earlier reference byte for byte on all 208 top-level scripts.
+
+## 0.53.2
+- The game scripts' Director calls reach the director: ResetMobTimer, PlayMegaMobWarningSounds, ForceNextStage, GetCommonInfectedCount, GetPendingMobCount, IsTankInPlay, IsAnySurvivorInCombat, GetFurthestSurvivorFlow and GetAveragedSurvivorSpeed ([Ours] the player's flow and speed: the bots' are not counted yet), plus GetMapName, GetGameModeBase ("coop") and IsSessionStartMap. These are the Director calls the campaign scripts make, by count; the others still log "not bound yet".
+
+## 0.53.3
+- Finales run from the game's own finale scripts: when a finale starts, <map>_finale.nut runs as the local script and its DirectorOptions give the stages (A_CustomFinale<N>: panic, tank, delay or scripted; A_CustomFinaleValue<N>: waves, tanks, seconds, or the script a scripted stage loads; up to A_CustomFinale_StageCount), including the scripts' own random choices (c7m3's RandomFinaleStage). All 12 finale scripts run without error and give their stages (c2m5: panic 1, panic 1, delay 15, tank 1, delay 15, panic 2, delay 10, tank 1, delay 9). Our versions still supply only their special code (c7m3's generators, c1m4/c6m3's gas cans, the gauntlet), and are used whole when the scripts are missing or kUseGameScripts is off.
+- The finale script's OnBeginCustomFinaleStage(num, type) is called as each stage begins (c10m5's boat radio line on delay stages, ...), and the options are read again right after it.
+- MapScript.Update() and LocalScript.Update() run once a second ([Ours] the interval), before the options are re-read.
+- Convars.GetFloat / GetStr / SetValue ([Bin] survivor_max_incapacitated_count 2, the one the campaign scripts read); developer() is 0; MapScript (with an empty DirectorOptions) exists on maps with no map script, as in the game.
+- 183 of the game's 208 top-level scripts now run without error when loaded alone.
+
+## 0.53.4
+- Game events reach the scripts: __CollectEventCallbacks / RegisterScriptGameEventListener gather each scope's OnGameEvent_<name> handlers, as in the game. Fired so far: round_start, round_start_post_nav, player_connect_full, player_left_safe_area, finale_start and gauntlet_finale_start. A failing handler is logged and the others still run.
+- [Data] mapspawn.nut runs at every map load in worldspawn's scope, which loads the Last Stand update's map fixes (anv_mapfixes.nut) as in the game. Their env_physics_blocker clips are now made in the collision world (collision.h add_box): BlockType 0 everyone, 1 survivors (player clip), 3 the infected (monster clip), 4 everything; 2 (player infected only) is skipped. Checked on the PC with the real scripts: c2m1 41 clips, c13m3 22, c5m2 15, c1m1 1. Not made yet: their props, ladders, trigger_hurt/duck volumes and filters (logged as "not made at run time yet").
+- Finale stages play their music: the finale script's A_CustomFinaleMusic<N>.
+- Entities.FindByModel, FindByTarget, FindInSphere, FindByClassnameWithin, FindByNameWithin; Director.GetGameMode ("coop").
+
+## 0.53.5
+- The map fixes' trigger_auto_crouch volumes (13, the low gaps they mark "duck QoL") are made: a survivor inside one ducks ([SDK]), the player and the bots alike, so bots can get through low gaps. They are trigger volumes in the collision world (collision.h add_trigger / in_trigger), never solid.
+- Still not made at run time (logged "not made at run time yet"): the fixes' props (43), trigger_hurt anti-exploit volumes (13), infected ladders (7), func_brush (4), a nav blocker, a movement trigger, decals and filters; and the game events that hand the script a player (player_death, tank_spawn, revive_success, ...), which only the mutation modes listen to. Props need the map converter to place them (the engine has no props made at run time).
+
+## 0.53.6
+- Map-fix props and decals: mapconv runs the game's mapspawn.nut / anv_mapfixes.nut (the same script VM) and writes the props (prop_dynamic / prop_physics and their _override forms) and infodecals they spawn into the map's entities, so they are drawn and solid like the map's own (c6m1: 8 props). On the Vita, SpawnEntityFromTable leaves those classes alone. Maps must be reconverted (the converter app's map step reruns: mapconv 0.53.6).
+- Player game events: the survivors are script players (GetPlayerFromUserID; userid 1 the player, 2.. the bots; CTerrorPlayer GetPlayerName, GetHealth, IsDead, IsIncapacitated, IsFakeClient, GetOrigin, ...). Fired: revive_success, heal_success, defibrillator_used, player_incapacitated, player_death, item_pickup (bots), tank_spawn, tank_killed.
+- Breakable doors: prop_door_rotating gets its model's prop_data health in the converter ([Data] Door.Standard 1000; checkpoint doors never break). A common blocked by a closed door beats on it once per attack interval for [Bin] z_door_pound_damage 60 a blow; at 0 it breaks into its pieces and no longer blocks. [Obs] a Tank's blow breaks a door at once. Not yet: survivors' damage to doors, the door's hit sounds, a Hunter's pounce damage (z_pounce_door_damage 500).

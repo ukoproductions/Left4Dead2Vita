@@ -1,0 +1,113 @@
+// v0.52: the script VM (game/vscript.h) without a map: printing, the math, Vector,
+// IncludeScript and a scope.
+#include "game/vscript.h"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static int failed = 0;
+static std::vector<std::string> lines;
+static void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++failed;
+    }
+}
+static void log_line(const char* l) {
+    lines.push_back(l);
+    std::printf("  %s\n", l);
+}
+static bool said(const char* s) {
+    for (const std::string& l : lines)
+        if (l.find(s) != std::string::npos) return true;
+    return false;
+}
+static bool read_file(const char* rel, std::string* out) {
+    if (!strcmp(rel, "event.nut")) {
+        *out = "Msg(\"event\\n\");\nDirectorOptions <- { CommonLimit = 15, MobMaxPending = 3, ZombieSpawnInFog = true }\nDirector.ResetMobTimer();\nDirectorOptions.MegaMobSize <- 50;\n";
+        return true;
+    }
+    if (!strcmp(rel, "lib.nut")) {
+        *out = "function Twice(x) { return x * 2; }\nLibLoaded <- true;\n";
+        return true;
+    }
+    return false;
+}
+
+static float pq(int uid, const char* what, float out[3]) {
+    if (uid != 1 && uid != 2) return 0;
+    if (!strcmp(what, "valid")) return 1;
+    if (!strcmp(what, "health")) return uid == 1 ? 80.f : 40.f;
+    if (!strcmp(what, "bot")) return uid == 2 ? 1.f : 0.f;
+    if (!strcmp(what, "origin")) { out[0] = 1; out[1] = 2; out[2] = 3; }
+    return 0;
+}
+static const char* pn(int uid) { return uid == 1 ? "Coach" : "Nick"; }
+static int resets = 0, blockers = 0, blocker_type = -1;
+static void blk(const float o[3], const float mn[3], const float mx[3], const float[3], int type, bool on) {
+    if (o[0] == 10 && mn[0] == -5 && mx[2] == 64 && on) ++blockers;
+    blocker_type = type;
+}
+static float dcall(const char* n, float, bool* known) {
+    *known = true;
+    if (!strcmp(n, "ResetMobTimer")) { ++resets; return 0; }
+    if (!strcmp(n, "IsTankInPlay")) return 1;
+    if (!strcmp(n, "GetCommonInfectedCount")) return 17;
+    *known = false;
+    return 0;
+}
+
+int main() {
+    vscript::Host h;
+    h.log = log_line;
+    h.read_file = read_file;
+    check(h.init(nullptr), "the VM starts with the bindings");
+    check(h.run_code("printl(\"hello \" + (1 + 2));"), "a line runs");
+    check(said("script: hello 3"), "printl reaches the log");
+    check(h.run_code("local v = Vector(3, 4, 0); printl(\"len \" + v.Length() + \" \" + (v + Vector(1,1,1)).x);"), "Vector");
+    check(said("len 5 4"), "Vector maths");
+    check(h.run_code("IncludeScript(\"lib\"); printl(\"twice \" + Twice(21) + \" \" + LibLoaded);"), "IncludeScript into the root");
+    check(said("twice 42 true"), "included functions are callable");
+    check(!h.run_code("this is not squirrel"), "a compile error fails");
+    check(h.run_code("function Hook() { printl(\"hooked\"); }"), "define a function");
+    check(h.call("Hook"), "call a root function");
+    check(said("hooked"), "the call ran");
+    check(h.run_code("printl(\"rand \" + (RandomInt(5, 5) == 5));"), "RandomInt");
+    check(said("rand true"), "RandomInt in range");
+    check(h.run_file_into("event", "LocalScript"), "a script into LocalScript");
+    {
+        const char* names[] = {"CommonLimit", "MobMaxPending", "ZombieSpawnInFog", "MegaMobSize", "TankLimit"};
+        float v[5];
+        bool has[5];
+        check(h.read_numbers("LocalScript", names, 5, v, has), "its DirectorOptions are read");
+        check(has[0] && v[0] == 15 && has[1] && v[1] == 3 && has[2] && v[2] == 1, "numbers and bools");
+        check(has[3] && v[3] == 50, "an unbound Director call does not stop the script");
+        check(!has[4], "absent options are absent");
+        h.clear_table("LocalScript");
+        check(!h.read_numbers("LocalScript", names, 5, v, has), "EndScript clears it");
+    }
+    h.director_call = dcall;
+    check(h.run_code("Director.ResetMobTimer(); printl(\"dir \" + Director.IsTankInPlay() + \" \" + Director.GetCommonInfectedCount() + \" \" + Director.IsSinglePlayerGame());"),
+          "Director calls");
+    check(resets == 1 && said("dir true 17 true"), "Director calls reach the game and answer");
+    h.spawn_blocker = blk;
+    check(h.run_code("function OnGameEvent_round_start(p) { printl(\"round \" + p.x); SpawnEntityFromTable(\"env_physics_blocker\", "
+                     "{ BlockType = 1, initialstate = 1, mins = Vector(-5, -5, 0), maxs = Vector(5, 5, 64), origin = Vector(10, 0, 0) }); }\n"
+                     "__CollectEventCallbacks(this, \"OnGameEvent_\", \"GameEventCallbacks\", RegisterScriptGameEventListener);"),
+          "a game event handler registers");
+    h.fire_event("round_start", "{ x = 7 }");
+    check(said("round 7"), "the event reaches the handler with its fields");
+    check(blockers == 1 && blocker_type == 1, "env_physics_blocker becomes a box");
+    h.player_query = pq;
+    h.player_name = pn;
+    check(h.run_code("function OnGameEvent_revive_success(p) { local a = GetPlayerFromUserID(p.userid), b = GetPlayerFromUserID(p.subject); "
+                     "printl(\"rev \" + a.GetPlayerName() + \" \" + b.GetPlayerName() + \" \" + b.GetHealth() + \" \" + b.IsFakeClient() + \" \" + a.GetOrigin().z); }\n"
+                     "__CollectEventCallbacks(this, \"OnGameEvent_\", \"GameEventCallbacks\", RegisterScriptGameEventListener);"),
+          "a player event handler registers");
+    h.fire_event("revive_success", "{ userid = 1, subject = 2 }");
+    check(said("rev Coach Nick 40 true 3"), "player handles from user ids");
+    std::printf("%d failed\n", failed);
+    return failed ? 1 : 0;
+}

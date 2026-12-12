@@ -13,6 +13,9 @@
 #include "pickups.h"
 #include "vmap_format.h"
 
+// v0.52 [Bin] z_avoidforce 2500: how hard overlapping teammates are eased apart.
+static constexpr float kAvoidForce = 2500.f;
+
 namespace {
 
 constexpr float kDeg = 3.14159265f / 180.f;
@@ -406,6 +409,25 @@ void SurvivorBots::steer(Bot& b, const Context& c, const float goal[3], float dt
             if (!sees(c, eye, to)) break;
         }
         k = j;
+    }
+    // v0.52 [Bin] a closed door in the way (CBotDoorEnumerator, "Look at door to open it"):
+    // the hull swept toward the next waypoint, within the player's use reach ([Ours] 96, as
+    // ent::System's kUseRadius), hits a door's brush; the bot opens it.
+    if (c.world && c.ents) {
+        const float* q = b.path.pts[b.path_next];
+        float dx = q[0] - feet[0], dy = q[1] - feet[1];
+        const float d = sqrtf(dx * dx + dy * dy);
+        if (d > 1.f) {
+            const float reach = d < 96.f ? d : 96.f;
+            dx /= d;
+            dy /= d;
+            const float lo[3] = {-16.f, -16.f, 0.f}, hi[3] = {16.f, 16.f, 71.f - b.p.mp.step_height};
+            const float a0[3] = {feet[0], feet[1], feet[2] + b.p.mp.step_height};
+            const float a1[3] = {feet[0] + dx * reach, feet[1] + dy * reach, a0[2]};
+            coll::Trace tr;
+            c.world->trace(a0, a1, lo, hi, vmapfmt::MASK_PLAYERSOLID, &tr);
+            if (tr.fraction < 1.f && tr.model >= 0) c.ents->bot_open_door(tr.model, feet);
+        }
     }
     // A rise ahead: jump onto it once close.
     if (b.path.climb[b.path_next] && b.p.mv.on_ground) {
@@ -824,16 +846,24 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
     }
 
     // Helping: an incapacitated survivor (the player first, then a bot) to revive.
+    // v0.52 [Bin] SurvivorReviveFriend ends with "SurvivorBotSomeoneElseReviveFriend" once
+    // another survivor has started the revive: a teammate someone else is reviving is left to
+    // them, and the bot goes back to covering the team.
+    auto revived_by_other = [&](int who) {
+        for (int k = 0; k < count_; ++k)
+            if (k != i && bots_[k].ok && bots_[k].help_who == who && bots_[k].help_for > 0) return true;
+        return false;
+    };
     int help = -2;
     const float* help_at = nullptr;
     if (p.life == player::Life::Alive) {
-        if (h.life == player::Life::Incapacitated) {
+        if (h.life == player::Life::Incapacitated && !revived_by_other(-1)) {
             help = -1;
             help_at = h.mv.pos;
-        } else {
+        } else if (h.life != player::Life::Incapacitated) {
             float bd = 1e30f;
             for (int k = 0; k < count_; ++k) {
-                if (k == i || bots_[k].p.life != player::Life::Incapacitated) continue;
+                if (k == i || bots_[k].p.life != player::Life::Incapacitated || revived_by_other(k)) continue;
                 const float d = dist3(p.mv.pos, bots_[k].p.mv.pos);
                 if (d < bd) {
                     bd = d;
@@ -1122,7 +1152,9 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
         b.path.count = 0;
     }
     memcpy(b.last_pos, p.mv.pos, sizeof b.last_pos);
-    in.duck = reviving;
+    // v0.53.5 [SDK] trigger_auto_crouch (the map fixes' low gaps): a survivor inside ducks.
+    const float probe[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 1.f};
+    in.duck = reviving || (c.world && c.world->in_trigger(probe, 1));
 
     // [Bin] sb_enforce_proximity_range / _lookat_timeout: a bot farther than 1500 from the player
     // and out of their sight for 10 s is brought back to them.
@@ -1594,8 +1626,12 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
         if (!bots_[i].ok) continue;
         think(i, dt, c, events);
     }
-    // Survivors are solid to each other: a bot steps out of the player's hull and the other
-    // bots' (the player is moved by main, out of the bots').
+    // v0.52 survivors are not solid to each other: [Bin] CTerrorPlayer's collision filter with
+    // z_avoidteammates 1 lets teammates' movement pass through one another, and they are
+    // eased apart instead. The push per second is the overlap's share of the two hulls' width
+    // times [Bin] z_avoidforce 2500 units ([Ours] the curve: the game's use of z_avoidforce
+    // is looked up by name at run time and was not found), so a survivor can be shouldered
+    // aside and walked partly into. (The player is moved by main, out of the bots'.)
     for (int i = 0; i < count_; ++i) {
         Bot& b = bots_[i];
         if (!b.ok || b.p.life != player::Life::Alive) continue;
@@ -1610,7 +1646,8 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
             if (fabsf(b.p.mv.pos[2] - o[k][2]) > 64.f || dx * dx + dy * dy >= need * need) continue;
             const float d = sqrtf(dx * dx + dy * dy);
             const float nx = d > 0.01f ? dx / d : 1.f, ny = d > 0.01f ? dy / d : 0.f;
-            const float to[3] = {o[k][0] + nx * need, o[k][1] + ny * need, b.p.mv.pos[2]};
+            const float step = fminf(need - d, (need - d) / need * kAvoidForce * dt);
+            const float to[3] = {b.p.mv.pos[0] + nx * step, b.p.mv.pos[1] + ny * step, b.p.mv.pos[2]};
             float hmax[3] = {b.p.mp.hull_maxs[0], b.p.mp.hull_maxs[1], move::hull_height(b.p.mv, b.p.mp)};
             coll::Trace tr;
             c.world->trace(b.p.mv.pos, to, b.p.mp.hull_mins, hmax, b.p.mp.mask, &tr);
@@ -1683,7 +1720,7 @@ int SurvivorBots::trace(const float a[3], const float b[3], float* frac) const {
 }
 
 bool SurvivorBots::push_out(float feet[3], float r, float height, const coll::World& w, const float mins[3], const float maxs[3],
-                            uint32_t mask) const {
+                            uint32_t mask, float dt) const {
     bool moved = false;
     for (int i = 0; i < count_; ++i) {
         const Bot& bt = bots_[i];
@@ -1696,7 +1733,8 @@ bool SurvivorBots::push_out(float feet[3], float r, float height, const coll::Wo
         if (d2 >= need * need) continue;
         const float d = sqrtf(d2);
         const float nx = d > 0.01f ? dx / d : 1.f, ny = d > 0.01f ? dy / d : 0.f;
-        const float to[3] = {f[0] + nx * need, f[1] + ny * need, feet[2]};
+        const float step = fminf(need - d, (need - d) / need * kAvoidForce * dt);  // v0.52 eased apart (above)
+        const float to[3] = {feet[0] + nx * step, feet[1] + ny * step, feet[2]};
         float hmax[3] = {maxs[0], maxs[1], height};
         coll::Trace tr;
         w.trace(feet, to, mins, hmax, mask, &tr);

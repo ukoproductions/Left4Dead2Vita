@@ -54,6 +54,15 @@ public:
     // xf: rigid transform from the model's spawn position to where it is now, rows {R | t}
     // (world point = R * spawn point + t). Task 24b: rotation for doors.
     void set_model(uint32_t m, const float xf[12], bool solid);
+    // v0.53.4: boxes made at run time (the game scripts' env_physics_blocker, anv_mapfixes'
+    // clips), world-space, with the contents they block. Returns its index.
+    int add_box(const float mn[3], const float mx[3], uint32_t contents, bool enabled);
+    void set_box_enabled(int i, bool on);
+    void clear_boxes() { boxes_.clear(); }
+    // v0.53.5: trigger volumes made by scripts (not solid to any trace), e.g. trigger_auto_crouch.
+    int add_trigger(const float mn[3], const float mx[3], uint32_t kind);
+    bool in_trigger(const float p[3], uint32_t kind) const;
+    uint32_t box_count() const { return static_cast<uint32_t>(boxes_.size()); }
     // Does a box at `pos` overlap any brush of model m (at its offset), whatever their
     // contents? For trigger volumes.
     bool box_in_model(uint32_t m, const float pos[3], const float mins[3], const float maxs[3]) const;
@@ -101,6 +110,14 @@ private:
     mutable std::vector<uint32_t> stamp_[par::kSlots];  // per brush: last trace id that tested it
     mutable uint32_t trace_id_[par::kSlots] = {};
     mutable uint32_t last_tests_[par::kSlots] = {};
+    struct Box {
+        vmapfmt::Plane planes[6];
+        float mn[3], mx[3];
+        uint32_t contents;
+        bool enabled;
+        uint32_t trigger = 0;  // v0.53.5: nonzero: a trigger volume of this kind, never solid
+    };
+    std::vector<Box> boxes_;  // v0.53.4
 };
 
 }  // namespace coll

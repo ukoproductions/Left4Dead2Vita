@@ -53,6 +53,7 @@ add_executable(l4d2vita
   game/director.cpp
   game/director_scripts.cpp
   game/talker.cpp
+  game/vscript.cpp
   game/population.cpp
   game/cutouts.cpp
   game/wanderers.cpp
@@ -85,12 +86,18 @@ add_executable(l4d2vita
   game/weapon.cpp
   game/instructor.cpp
 )
+# v0.52: the script VM (Squirrel 3.0.5, MIT).
+file(GLOB SQUIRREL_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/squirrel3/squirrel/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/squirrel3/sqstdlib/*.cpp)
+add_library(squirrel3 STATIC ${SQUIRREL_SOURCES})
+target_include_directories(squirrel3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/squirrel3/include)
+target_compile_options(squirrel3 PRIVATE -w -O2 -mtune=cortex-a9 -mfpu=neon -fno-exceptions -fno-rtti)
+target_include_directories(l4d2vita PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/squirrel3/include)
 target_include_directories(l4d2vita PRIVATE ${VITA_PREFIX}/include ${CMAKE_CURRENT_SOURCE_DIR}/shared ${CMAKE_CURRENT_SOURCE_DIR}/anim ${CMAKE_CURRENT_SOURCE_DIR}/game)
 target_link_directories(l4d2vita PRIVATE ${VITA_PREFIX}/lib)
 target_compile_options(l4d2vita PRIVATE -Wall -Wextra -O2 -mtune=cortex-a9 -mfpu=neon
   $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>)
 target_link_libraries(l4d2vita
-  vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
+  squirrel3 vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
   SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAppUtil_stub stdc++ m c)
 

@@ -127,6 +127,7 @@ void System::clear() {
     events_.clear();
     particle_cmds_.clear();
     sound_cmds_.clear();
+    script_cmds_.clear();
     view_cmds_.clear();
     bm_ = nullptr;
     world_ = nullptr;
@@ -762,6 +763,17 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
         talk_cmds_.push_back({e, param ? param : "", activator});
         return true;
     }
+    // v0.52 [SDK] script inputs, run in the entity's script scope (game/vscript.h). The
+    // director keeps its own versions of its scripts until the VM runs them (below).
+    if (en.cls != Cls::InfoDirector && (ieq(in, "RunScriptCode") || ieq(in, "RunScriptFile") || ieq(in, "CallScriptFunction"))) {
+        ScriptCommand s;
+        s.kind = ieq(in, "RunScriptCode") ? ScriptCommand::Code : ieq(in, "RunScriptFile") ? ScriptCommand::File : ScriptCommand::Call;
+        s.entity = e;
+        s.param = param ? param : "";
+        s.activator = activator;
+        script_cmds_.push_back(s);
+        return true;
+    }
     if (ieq(in, "Kill") || ieq(in, "KillHierarchy")) {
         // [SDK, from memory] a removed entity's particle effects end at once.
         if (en.cls == Cls::ParticleSystem && en.enabled) particles(e, ParticleCommand::Destroy);
@@ -783,6 +795,14 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
     }
     if (ieq(in, "AddOutput")) {
         add_output(e, param);
+        return true;
+    }
+    // v0.52 [SDK] env_fade's Fade input: the app fades the screen (game/screen_fade.h).
+    if (ieq(in, "Fade") && ieq(en.classname, "env_fade")) {
+        ViewCommand v;
+        v.kind = ViewCommand::Fade;
+        v.entity = e;
+        view_cmds_.push_back(v);
         return true;
     }
     // v0.47: the intro cameras, for the app.
@@ -1319,6 +1339,17 @@ void System::open_door(int e, bool forward) {
     fire(e, "OnOpen", kWorld);
 }
 
+bool System::bot_open_door(int model, const float from[3]) {
+    const int e = model_entity(model);
+    if (e < 0) return false;
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    if ((en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating) || !usable(e) || en.locked) return false;
+    if (en.target_angle != 0.f || en.angle != 0.f) return false;  // open, or on its way
+    open_away(e, from);
+    say("entities: a bot opens %s", str(en.targetname).c_str());
+    return true;
+}
+
 void System::open_away(int e, const float from[3]) {
     Entity& en = ents_[static_cast<size_t>(e)];
     if (en.opendir == 1) { open_door(e, true); return; }
@@ -1802,6 +1833,38 @@ void System::model_carry(int m, const float p[3], float out[3]) const {
     models_before_[static_cast<size_t>(m)].apply_inverse(p, local);
     models_[static_cast<size_t>(m)].xf.apply(local, now);
     for (int a = 0; a < 3; ++a) out[a] = now[a] - p[a];
+}
+
+bool System::breakable_door(int model) const {
+    const int e = model_entity(model);
+    if (e < 0) return false;
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.cls != Cls::PropDoor || !en.spawned || en.killed || en.health <= 0) return false;
+    if (is_class(e, "prop_door_rotating_checkpoint")) return false;
+    return en.angle == 0.f && en.target_angle == 0.f;  // closed
+}
+
+bool System::damage_door(int model, float amount) {
+    if (!breakable_door(model)) return false;
+    return damage(model_entity(model), amount);
+}
+
+int System::find_name_from(int start, const char* name) const {
+    Str q;
+    q.p = name;
+    q.n = static_cast<uint32_t>(strlen(name));
+    for (size_t i = start < 0 ? 0 : static_cast<size_t>(start); i < ents_.size(); ++i)
+        if (ents_[i].spawned && !ents_[i].killed && names_match(q, ents_[i].targetname)) return static_cast<int>(i);
+    return -1;
+}
+
+int System::find_class_from(int start, const char* cls) const {
+    Str q;
+    q.p = cls;
+    q.n = static_cast<uint32_t>(strlen(cls));
+    for (size_t i = start < 0 ? 0 : static_cast<size_t>(start); i < ents_.size(); ++i)
+        if (ents_[i].spawned && !ents_[i].killed && names_match(q, ents_[i].classname)) return static_cast<int>(i);
+    return -1;
 }
 
 int System::find(const char* name) const {

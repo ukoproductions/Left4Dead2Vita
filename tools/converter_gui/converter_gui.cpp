@@ -220,12 +220,12 @@ struct Job {
 // is skipped. When a tool's output changes in a new version, its version here changes too, so
 // those steps run again.
 const wchar_t* tool_version(const std::wstring& tool) {
-    if (tool == L"mapconv") return L"mapconv 0.43.0";
+    if (tool == L"mapconv") return L"mapconv 0.53.6";  // v0.53.6: map-fix props, door health
     if (tool == L"sndconv") return L"sndconv 0.43.0";
     if (tool == L"chrconv") return L"chrconv 0.43.0";
     if (tool == L"pcfconv") return L"pcfconv 0.43.0";
     if (tool == L"hudconv") return L"hudconv 0.43.0";
-    return L"gamefile 0.43.0";
+    return L"gamefile 0.53.1";
 }
 
 std::string utf8(const std::wstring& w) {
@@ -316,7 +316,7 @@ void convert(Job job) {
     steps.push_back({L"Weapons and items in the world", L"chrconv", world});
     steps.push_back({L"HUD fonts and icons", L"hudconv", {L"--game-dir", G, L"-o", O}});
     steps.push_back({L"Game text and scripts", L"gamefile",
-                     {L"--game-dir", G, L"-o", O, L"scripts/instructor_lessons.txt", L"resource/left4dead2_english.txt", L"scripts/population.txt",
+                     {L"--game-dir", G, L"-o", O, L"--vscripts", L"scripts/instructor_lessons.txt", L"resource/left4dead2_english.txt", L"scripts/population.txt",
                       L"scripts/weapon_pistol.txt", L"scripts/damagecutout.txt", L"scripts/damagecutout_l4d1.txt",
                       L"scripts/damagecutout_female.txt", L"scripts/damagecutout_female_l4d1.txt", L"scripts/damagecutout_ceda.txt",
                       L"scripts/damagecutout_laughriot.txt"}});

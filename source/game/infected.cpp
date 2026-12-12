@@ -1753,6 +1753,29 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     }
                 }
             }
+            // v0.53.6 [Bin] a closed door in the way (z_door_pound_damage, z_door_retry_interval):
+            // the infected beats on it, a blow each attack_interval, until it breaks or opens.
+            if (a->blocked && ctx.is_door && a->path_next < a->path.count) {
+                const float* wp = a->path.pts[a->path_next];
+                const float yr = yaw_to(a->pos, wp) * kPi / 180.f;
+                const float to[3] = {a->pos[0] + cosf(yr) * (t.hull_radius + 16.f), a->pos[1] + sinf(yr) * (t.hull_radius + 16.f), a->pos[2]};
+                const float mins[3] = {-t.hull_radius, -t.hull_radius, t.step_height}, maxs[3] = {t.hull_radius, t.hull_radius, t.hull_height};
+                coll::Trace tr;
+                ctx.world->trace(a->pos, to, mins, maxs, kMaskNpcSolid, &tr);
+                if (tr.fraction < 1.f && tr.model >= 0 && ctx.is_door(tr.model)) {
+                    a->blocked = false;
+                    a->blocked_for = 0;
+                    a->yaw_deg = yaw_to(a->pos, wp);
+                    if (a->attack_in <= 0 && !a->anim.gesture_active()) {
+                        const anim::SeqRef g = anim::select_weighted(*a->rig, kSwipe, &a->rng);
+                        if (g.valid()) a->anim.play_gesture(g);
+                        a->attack_in = t.attack_interval;
+                        a->door_model = tr.model;
+                        if (a->door_hits < 255) ++a->door_hits;
+                    }
+                    break;
+                }
+            }
             // Up onto what is in the way, when blocked or when the next waypoint is a climb above
             // us close by ([SDK] NextBot climbs to ledges on its path; the probe is ours).
             if (a->path_next < a->path.count) {

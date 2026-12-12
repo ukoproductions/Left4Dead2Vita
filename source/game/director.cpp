@@ -192,8 +192,22 @@ void Director::special_placed(special::Class c, bool ok) {
     (void)c;
 }
 
+void Director::set_script_options(const Options* local, const Options* map) {
+    has_vm_local_ = local != nullptr;
+    if (local) vm_local_ = *local;
+    if (map) vm_map_ = *map;
+    else vm_map_.clear();
+}
+
 float Director::option(Key k, float def) const {
-    if (local_opts_.has(k)) return local_opts_.get(k, def);
+    // [Bin]/[SDK] the director asks LocalScript, then MapScript, then DirectorScript
+    // (director_base) for each option.
+    if (has_vm_local_) {
+        if (vm_local_.has(k)) return vm_local_.get(k, def);
+    } else if (local_opts_.has(k)) return local_opts_.get(k, def);
+    if (finale_opts_.has(k)) return finale_opts_.get(k, def);
+    if (stage_opts_.has(k)) return stage_opts_.get(k, def);
+    if (vm_map_.has(k)) return vm_map_.get(k, def);
     if (finale_opts_.has(k)) return finale_opts_.get(k, def);
     if (stage_opts_.has(k)) return stage_opts_.get(k, def);
     return base_.get(k, def);
@@ -407,6 +421,7 @@ bool Director::begin_script(const char* name) {
 }
 
 void Director::end_script() {
+    has_vm_local_ = false;
     local_ = nullptr;
     local_opts_.clear();
 }
@@ -416,7 +431,7 @@ void Director::finale_start(int type) {
     panic_ = PanicStage::None;
     horde_left_ = 0;
     finale_delay_ = -1;
-    finale_def_ = finale_script(map_.c_str(), type);
+    finale_def_ = finale_override_ ? finale_override_ : finale_script(map_.c_str(), type);
     if (finale_def_) load(finale_def_, &finale_opts_);
     if (type == 1) {
         finale_ = FinaleStage::Gauntlet;  // director_gauntlet: mobs forever (PanicForever)
@@ -463,6 +478,7 @@ void Director::begin_stage(int i) {
         return;
     }
     const int num = i + 1;
+    if (on_stage) on_stage(num, static_cast<int>(stages_[static_cast<size_t>(i)].type));
     for (const StageFire& f : custom_->stage_fires)
         if (f.stage == num || (f.stage == 0 && num == n)) fires_.push_back(f.fire);
     const Stage& st = stages_[static_cast<size_t>(i)];

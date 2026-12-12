@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 namespace vpk {
@@ -25,7 +26,7 @@ uint32_t rd32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (st
 uint16_t rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 
 bool read_file_range(const std::string& path, uint64_t offset, uint32_t len, std::vector<uint8_t>& out, std::string* err) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);  // v0.52: UTF-8 names (gamefs.cpp)
     if (!f) { if (err) *err = "cannot open " + path; return false; }
     f.seekg(static_cast<std::streamoff>(offset));
     const size_t old = out.size();
@@ -57,7 +58,7 @@ bool Archive::open(const std::string& dir_path, std::string* error) {
         return false;
     }
 
-    std::ifstream f(dir_path, std::ios::binary);
+    std::ifstream f(std::filesystem::u8path(dir_path), std::ios::binary);
     if (!f) { if (error) *error = "cannot open " + dir_path; return false; }
     uint8_t hdr[28];
     if (!f.read(reinterpret_cast<char*>(hdr), 12)) { if (error) *error = "truncated header"; return false; }

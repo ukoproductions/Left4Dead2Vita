@@ -220,6 +220,9 @@ struct Context {
     const float* player_look = nullptr;  // unit view direction (null: not known)
     bool player_flashlight = false;      // v0.51.1: the player's flashlight is on
     float player_fired_ago = 1e9f;       // v0.51.2: seconds since the player last fired a weapon
+    // v0.53.6: whether brush or prop model `m` (a trace's Trace::model) is a closed door the
+    // infected can break (null: none).
+    bool (*is_door)(int m) = nullptr;
 };
 
 // v0.50: what a special is doing (Agent::phase).
@@ -268,6 +271,9 @@ struct Agent : anim::EventSink {
     // that reached the player (within attack_max_range of the hull [Bin]); the app takes
     // `hits_on_player` and applies the damage.
     uint8_t pending_hits = 0, hits_on_player = 0;
+    // v0.53.6: blows on the door model `door_model` since the crowd last took them.
+    int door_model = -1;
+    uint8_t door_hits = 0;
     float health = 50.f;       // set from Tuning::health at spawn
     float shove_dir[2] = {0, 0};  // Shoved: unit push direction (world), moved along by the clip
     float dead_for = 0;        // Dead: seconds since the death clip ended
