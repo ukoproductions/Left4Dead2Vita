@@ -48,6 +48,11 @@ struct AnimLibrary {
     int find_sequence(const char* label) const;
 };
 
+// v0.54.7 (diagnostics): of every animation library loaded now, how many animations have been
+// sampled since it loaded and how many bytes of animation data those take, against the whole
+// file. One total line; with per_library, a line per library too.
+void anim_usage_report(bool per_library);
+
 struct CharacterDrawStats {
     uint32_t characters = 0, draws = 0, triangles = 0, bones = 0;
 };

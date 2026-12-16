@@ -85,6 +85,7 @@
 #include "vnav_reader.h"
 #include "vmap_compact.h"
 #include "../render/model_light.h"
+#include "../platform/heap_trace.h"
 #include "../render/flashlight.h"
 #include "../game/flashlight_aim.h"
 #include "../game/navmesh.h"
@@ -174,10 +175,80 @@ void memory_report(const char* when) {
          static_cast<unsigned>(mallinfo().uordblks / 1024));
 }
 
+// v0.54 (optimisation baseline): vitaGL's own buffers, read from the globals its release build
+// exports (no change to vitaGL). What each is, how big, and which pool it landed in; and the
+// circular pool's use per frame. [vitaGL source: vgl.c, gxm.c, ffp.c]
+extern "C" {
+extern uint8_t* circular_data_pool[];
+extern uint8_t* circular_data_pool_ptr[];
+extern uint8_t* circular_data_pool_limit[];
+extern int vgl_circular_idx;
+extern uint32_t circular_data_pool_size;
+extern uint8_t gxm_display_buffer_count;
+extern uint32_t gxm_param_buf_size;
+extern void* gxm_color_surfaces_addr[];
+extern SceGxmDepthStencilSurface gxm_depth_stencil_surface;
+extern void* vdm_ring_buffer_addr[];
+extern void* vertex_ring_buffer_addr[];
+extern void* fragment_ring_buffer_addr[];
+extern int legacy_pool_size;
+vglMemType vgl_mem_get_type_by_addr(void* addr);
+}
+
+const char* vgl_pool_name(void* p) {
+    if (!p) return "none";
+    switch (vgl_mem_get_type_by_addr(p)) {
+        case VGL_MEM_VRAM: return "VRAM";
+        case VGL_MEM_RAM: return "RAM";
+        case VGL_MEM_PHYCONT: return "phycont";
+        case VGL_MEM_BUDGET: return "cdlg";
+        case VGL_MEM_EXTERNAL: return "heap";
+        default: return "?";
+    }
+}
+
+void vitagl_layout_report() {
+    const uint32_t color = (960u * 544u * 4u + (1u << 20) - 1u) & ~((1u << 20) - 1u);  // vitaGL aligns each to 1 MB
+    const uint32_t depth = 960u * 544u * 4u, stencil = 960u * 544u;
+    LOGI("vitagl layout: %u display colour surfaces, %u KB each (%u KB of pixels, rounded to 1 MB) in %s/%s/%s; depth %u KB in %s, "
+         "stencil %u KB in %s",
+         gxm_display_buffer_count, color / 1024, 960u * 544u * 4u / 1024, vgl_pool_name(gxm_color_surfaces_addr[0]),
+         vgl_pool_name(gxm_color_surfaces_addr[1]), vgl_pool_name(gxm_display_buffer_count > 2 ? gxm_color_surfaces_addr[2] : nullptr),
+         depth / 1024, vgl_pool_name(gxm_depth_stencil_surface.depthData), stencil / 1024,
+         vgl_pool_name(gxm_depth_stencil_surface.stencilData));
+    LOGI("vitagl layout: circular pool %u KB (%u KB per display buffer) in %s/%s/%s; immediate-mode pool %d KB reserved from it at "
+         "each scene start; GXM parameter buffer %u KB (allocated by GXM); rings: VDM %u KB in %s, vertex %u KB in %s, fragment %u KB in %s, "
+         "fragment USSE %u KB; shader patcher 3 x 1024 KB",
+         circular_data_pool_size / 1024, circular_data_pool_size / gxm_display_buffer_count / 1024, vgl_pool_name(circular_data_pool[0]),
+         vgl_pool_name(circular_data_pool[1]), vgl_pool_name(gxm_display_buffer_count > 2 ? circular_data_pool[2] : nullptr),
+         legacy_pool_size / 1024, gxm_param_buf_size / 1024, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE / 1024,
+         vgl_pool_name(vdm_ring_buffer_addr[0]), SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE / 1024, vgl_pool_name(vertex_ring_buffer_addr[0]),
+         SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE / 1024, vgl_pool_name(fragment_ring_buffer_addr[0]),
+         SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE / 1024);
+}
+
+// The circular pool's use by the frame being finished (call just before vglSwapBuffers). A frame
+// that outgrows its share gets separate allocations from vitaGL, freed a few frames later.
+struct CircularPoolUse {
+    uint32_t window_peak = 0, peak = 0, over_frames = 0, window_over = 0, frames = 0;
+    void sample() {
+        const int i = vgl_circular_idx;
+        const uint32_t used = static_cast<uint32_t>(circular_data_pool_ptr[i] - circular_data_pool[i]);
+        const bool over = circular_data_pool_ptr[i] > circular_data_pool_limit[i];
+        if (used > window_peak) window_peak = used;
+        if (used > peak) peak = used;
+        if (over) {
+            ++over_frames;
+            ++window_over;
+        }
+        ++frames;
+    }
+};
+
 // v0.49: where a frame's CPU time went, by section (each lap is the time since the previous
 // one), so a hitch line can name the part that took it.
 struct FrameLaps {
-    static constexpr int kMax = 20;
+    static constexpr int kMax = 32;
     const char* name[kMax] = {};
     float ms[kMax] = {};
     int n = 0;
@@ -203,6 +274,43 @@ struct FrameLaps {
     }
 };
 
+// v0.54: each section's CPU time over a report window, from every frame (the hitch line only
+// covers frames over 100 ms): the average and the worst frame, in frame order.
+struct LapWindow {
+    static constexpr int kMax = 32;
+    const char* name[kMax] = {};
+    double sum[kMax] = {};
+    float max[kMax] = {};
+    int n = 0;
+    uint32_t frames = 0;
+    void add(const FrameLaps& f) {
+        for (int i = 0; i < f.n; ++i) {
+            int k = 0;
+            while (k < n && name[k] != f.name[i] && strcmp(name[k], f.name[i]) != 0) ++k;
+            if (k == n) {
+                if (n == kMax) continue;
+                name[n] = f.name[i];
+                sum[n] = 0;
+                max[n] = 0;
+                ++n;
+            }
+            sum[k] += f.ms[i];
+            if (f.ms[i] > max[k]) max[k] = f.ms[i];
+        }
+        ++frames;
+    }
+    void format(char* out, size_t cap) const {
+        size_t at = 0;
+        out[0] = 0;
+        for (int i = 0; i < n && frames && at + 40 < cap; ++i)
+            at += static_cast<size_t>(snprintf(out + at, cap - at, " %s %.2f/%.1f", name[i], sum[i] / frames, max[i]));
+    }
+    void reset() {
+        for (int i = 0; i < n; ++i) sum[i] = max[i] = 0;
+        frames = 0;
+    }
+};
+
 // vitaGL's own (gxm.c, not in vitaGL.h): frees everything on its purge lists now.
 extern "C" void drain_garbage_collector(void);
 
@@ -210,7 +318,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.53.6 (map-fix props, player events, breakable doors)";
+constexpr const char* kVersion = "0.54.7 (animations used of those loaded)";
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
 struct MapList {
@@ -512,11 +620,13 @@ int main() {
     if (vglInitExtended(0x800000, kScreenW, kScreenH, 0x1000000, SCE_GXM_MULTISAMPLE_NONE))
         LOGI("vitaGL: display resolution fell back below %dx%d", kScreenW, kScreenH);
     vglWaitVblankStart(GL_TRUE);
+    plat::heap_trace_init();  // v0.54.5
     LOGI("vitaGL ready in %.0f ms: free VRAM %u KB, RAM %u KB", (plat::now_us() - t_init) / 1000.0,
          static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024));
     // Pool total minus free here: vitaGL's display colour surfaces, depth/stencil and its own
     // buffers (framebuffer accounting, docs/AUDIT_vram.md).
     memory_report("after vitaGL init");
+    vitagl_layout_report();  // v0.54
     plat::input_init();
     // The loading screen while the game loads and between maps: app0:loading.rgba (960x544
     // RGBA8888, the game's own start-up screen made by tools/make_boot_images_from_game.py) when
@@ -600,6 +710,7 @@ int main() {
     // v0.45: the other three survivors, as bots.
     static SurvivorBots bots;
     const bool bots_ok = shaders_ok && bots.init();
+    if (bots_ok) bots.set_jobs(&chars.jobs());  // v0.54.4: posed on the infected's job workers
     std::vector<SurvivorBots::Event> bot_events;
     // v0.43: animated prop_dynamic entities (SetAnimation).
     static PropAnims prop_anims;
@@ -1488,7 +1599,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     auto respawn = [&]() {
         if (ents.stats().entities) ents.log_ignored();
         if (!round_map.empty()) start_round();  // before the map's scripts, which talk to the director
+        plat::heap_mark("round start: director");
         start_entities();  // the map's scripts start over
+        plat::heap_mark("entities, animated props, scripts, decals");
         cam = map.spawn;
         const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - pl.mp.eye_height};
         player::spawn(pl, feet, cam.yaw_deg, collision);
@@ -1502,6 +1615,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         // where its spawns are (the choices made again).
         inv.reset(catalog);
         equip();
+        plat::heap_mark("the player's viewmodel and weapons");
         item_hold = 0;
         heal_who = -2;
         heal_voice = 0;
@@ -1527,7 +1641,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         pin_pulled = false;
         if (chainsaw_voice && snd_ok) sounds.stop(chainsaw_voice);
         chainsaw_voice = 0;
+        plat::heap_mark("round start: inventory, targets");
         if (pickups_ok && map.ok) pickups.setup(ents, catalog, map.nav.ok() ? &map.nav : nullptr, kDataDir, render::TexFilter::Bilinear, static_cast<uint32_t>(plat::now_us()), &plat::log_printf);
+        plat::heap_mark("pickups: the map's weapons and items");
         // v0.45: the other survivors start at the map's info_survivor_position spots nearest the
         // player's start ([Data] the start positions the game places the team on), else beside
         // the player. [Data] the talker names: Gambler = Nick, Producer = Rochelle, Coach,
@@ -1597,10 +1713,13 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 }
                 ++n;
             }
+            plat::heap_mark("round start: survivor placement");
             bots.spawn(n, models, names, bfeet, byaw, collision, kDataDir, render::TexFilter::Bilinear, catalog);
+            plat::heap_mark("the survivor bots: models, animation libraries");
             // v0.51.1 the player's own survivor, for the third-person view.
             for (int k = 0; k < 4; ++k)
                 if (strcasecmp(kWho[k], survivor_name.c_str()) == 0) bots.load_self(kModel[k]);
+            plat::heap_mark("the player's own survivor (third person)");
         }
         // [Data] anim_gambler.mdl Unholster_Standing_Pistol: Survivor.Unholster_Pistol at its start.
         play_at("Survivor.Unholster_Pistol", kSndPlayer, nullptr);
@@ -1826,6 +1945,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     static std::vector<MapWitch> map_witches;
     uint32_t vram_min_kb = 0xFFFFFFFFu;  // v0.49: lowest free VRAM since the map loaded
     auto enter_map = [&](const char* name) {
+        const uint64_t t_enter = plat::now_us();  // v0.54: the whole load, to ready to play
         map_witches.clear();
         if (ents.stats().entities) ents.log_ignored();
         ents.clear();  // points into the old map buffer
@@ -1850,7 +1970,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         // [SDK] precache per map: free the last map's preloaded sounds before the new map's
         // file takes the heap, then keep the ones this map names.
         if (snd_ok) sounds.precache(nullptr, 0);
+        plat::heap_mark("the last map's sounds released (start of the load)");  // v0.54.5
         const bool loaded = load_map(map, name, world, textures);
+        plat::heap_mark("the map: file, world, props, textures");
         show_poster(name, 0.6f);
         // v0.49: the PVS debug toggle (SELECT + d-pad down, next to crouch) is easy to hit by
         // accident and doubled the draws on every later map (log56: off at 228 s, c1m2 and
@@ -1876,6 +1998,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             const uint64_t tp = plat::now_us();
             const uint32_t bytes = sounds.precache(names.data(), names.size());
             LOGI("sound: precached %u KB for %s in %.0f ms", bytes / 1024u, name, (plat::now_us() - tp) / 1000.0);
+            plat::heap_mark("the map's precached sounds");
         }
         show_poster(name, 0.7f);
         hide_loading();
@@ -1910,7 +2033,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
         talk_map = name;
         show_poster(name, 0.8f);
+        plat::heap_mark("sky, collision, nav flow");
         chars.set_map(map.nav);
+        plat::heap_mark("the infected: models, animation libraries, wounds");
         {
             // v0.51.3 [Bin] Witches wander by day: worldspawn "timeofday" 2 (morning) to 4 (dusk),
             // unless sv_force_time_of_day (-1) says otherwise; or witch_force_wander (0).
@@ -1931,13 +2056,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             chars.set_special_variants(var);
         }
         round_map = name;
+        plat::heap_mark("special infected variants");
         respawn();  // starts the round
+        plat::heap_mark("the rest of the round start");
         show_poster(name, 1.f);
         hide_poster();
         hide_loading();
+        LOGI("map %s: ready to play %.0f ms after the load began", name, (plat::now_us() - t_enter) / 1000.0);  // v0.54
     };
     // Leaves the map for the main menu: everything that points into it goes, and its sounds.
     auto leave_map = [&]() {
+        render::anim_usage_report(true);  // v0.54.7: per library, before anything unloads
         round_map.clear();
         if (ents.stats().entities) ents.log_ignored();
         for (int& id : map_fx)
@@ -2535,6 +2664,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     float gpu_sum = 0, gpu_max = 0;
     int gpu_n = 0;
     GpuBreakdown gb;
+    CircularPoolUse circ_use;  // v0.54
 
     for (;;) {
         const int gb_cfg = gb.active() ? gb.config() : -1;  // breakdown configuration this frame
@@ -2544,6 +2674,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         const uint64_t t = plat::now_us();
         static FrameLaps laps;
         static char laps_text[256] = "";
+        static LapWindow lap_window;  // v0.54
         laps.start();
         const float dt_ms = stats.tick(t);
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
@@ -2598,6 +2729,31 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (vf < vram_min_kb) vram_min_kb = vf;
                 LOGI("memory in play: VRAM free %u KB (lowest at these reports %u KB), RAM free %u KB; diagnostics took %.2f ms", vf,
                      vram_min_kb, static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024), (plat::now_us() - tr0) / 1000.0);
+            }
+            // v0.54: vitaGL's circular pool (per-frame vertex, uniform and immediate-mode data).
+            LOGI("vitagl: circular pool peak this window %u KB of %u KB per frame (%u frames over), highest %u KB, %u of %u frames over in all",
+                 circ_use.window_peak / 1024, circular_data_pool_size / gxm_display_buffer_count / 1024, circ_use.window_over,
+                 circ_use.peak / 1024, circ_use.over_frames, circ_use.frames);
+            circ_use.window_peak = circ_use.window_over = 0;
+            {  // v0.54: where the main thread's frame went, section by section (average/worst ms)
+                char sec[640];
+                lap_window.format(sec, sizeof sec);
+                LOGI("cpu sections over %u frames (avg/max ms):%s", lap_window.frames, sec);
+                if (bots_ok && lap_window.frames) {  // v0.54.2: the bots section, by phase
+                    double ph[SurvivorBots::kPhaseCount];
+                    bots.take_phase_ms(ph);
+                    size_t at = 0;
+                    sec[0] = 0;
+                    for (int k = 0; k < SurvivorBots::kPhaseCount && at + 24 < sizeof sec; ++k)
+                        at += static_cast<size_t>(snprintf(sec + at, sizeof sec - at, " %s %.2f", SurvivorBots::phase_name(k), ph[k] / lap_window.frames));
+                    const double work = bots.take_pose_work_ms() / lap_window.frames;  // v0.54.4
+                    LOGI("bots by phase (avg ms per frame):%s posework %.2f", sec, work);
+                }
+                plat::heap_trace_report();  // v0.54.5: the heap's growth and who caused it
+                render::anim_usage_report(false);  // v0.54.7
+                if (pickups_ok)  // v0.54.3: the pickup culling, on the window's last frame
+                    LOGI("pickups: %d drawn of %d in draw range", pickups.last_drawn(), pickups.last_in_range());
+                lap_window.reset();
             }
             const plat::LogStats ls = plat::log_stats();
             plat::log_reset_max();
@@ -4319,6 +4475,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             }
             if (chars.stats().ragdoll_ms > rag_ms_max) rag_ms_max = chars.stats().ragdoll_ms;
             if (chars.stats().ragdolls_awake > rag_awake_max) rag_awake_max = chars.stats().ragdolls_awake;
+            laps.lap("events");  // v0.54: the step's game events, awards and the bots' push-out
             // Task 26: the infected's voices ([Data] the Zombie.* scripts, "$gender" by model).
             // A state change says its line once; while a state lasts its vocal repeats after a
             // pause ([Ours] the mapping of states to scripts and the pauses).
@@ -4373,6 +4530,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 }
                 known = n;
             }
+            laps.lap("voices");  // v0.54
             // v0.51.3: the mission is lost when no survivor is left standing (all incapacitated or
             // dead): the Tanks' victory ([Bin] the game's mission_lost; our round then waits for
             // the player's respawn). Standing again clears it.
@@ -4443,6 +4601,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     if (!tr.start_solid) memcpy(pl.mv.pos, tr.end, sizeof tr.end);
                 }
             }
+            laps.lap("claws");  // v0.54: the mission-lost check and the infected's claw hits
             // Task 18/19: this step's shots and shove, against the bones just posed.
             if (walk && (wev.shots > 0 || wev.shove)) {
                 const rcam::Basis bs = rcam::basis(cam);
@@ -4696,17 +4855,30 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             const vmapfmt::Fog& wf = world.fog();
             float fogp[3];
             rmath::fog_params(wf.enabled && world.tweaks().fog && shade == render::ShadeMode::Textured, wf.start, wf.end, wf.max_density, fogp);
-            laps.lap("misc");
+            laps.lap("shots");  // v0.54: was "misc", now split
             if (gb_cfg < 0 || GpuBreakdown::kDrawInfected[gb_cfg]) chars.draw(vp, fogp, wf.color, &cs);
             if (bots_ok) bots.draw(vp, fogp, wf.color, &cs);
             laps.lap("draw chars");
             prop_anims.draw(vp, fogp, wf.color, ents, &cs);
             if (pickups_ok) {
                 const float pe[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
+                // v0.54.3: items outside the camera's PVS are not drawn, like the infected.
+                struct PickupPvs {
+                    render::WorldRenderer* w;
+                    float eye[3];
+                };
+                static PickupPvs ppc;
+                ppc.w = &world;
+                memcpy(ppc.eye, pe, sizeof pe);
+                pickups.set_visibility([](void* c, const float* mn, const float* mx) {
+                    PickupPvs* p = static_cast<PickupPvs*>(c);
+                    return p->w->box_in_pvs(p->eye, mn, mx);
+                }, &ppc);
                 pickups.draw(vp, fogp, wf.color, ents, pe, &cs);
             }
             chars_ms = (plat::now_us() - tch) / 1000.f;
         }
+        laps.lap("prop draws");  // v0.54.2: animated props and pickups
 
         // Task 26: the listener is the camera.
         if (snd_ok) {
@@ -4728,6 +4900,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 }
             }
         }
+        laps.lap("sound");  // v0.54.2
         // v0.50.1: decals on the world, after the opaque geometry.
         if (decals_ok && map.ok && shade == render::ShadeMode::Textured) {
             render::DecalView dv;
@@ -4737,6 +4910,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             memcpy(dv.fog_color, wf.color, sizeof dv.fog_color);
             decals.draw(dv);
         }
+        laps.lap("decals");  // v0.54.2
         // Task 25: particles in the world, after the opaque geometry.
         if (fx_ok) {
             const uint64_t tp = plat::now_us();
@@ -4796,6 +4970,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (pds.particles > fx_drawn_max) fx_drawn_max = pds.particles;
             if (pds.draws > fx_draws_max) fx_draws_max = pds.draws;
         }
+        laps.lap("particles");  // v0.54.2
 
         // Task 18: the weapon in the survivor's hands, over everything else in the world.
         if (vm.active()) {
@@ -5187,6 +5362,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
         laps.lap("hud");
         laps.format(laps_text, sizeof laps_text);
+        lap_window.add(laps);  // v0.54
         last_gpu_ms = -1;
         if (gpu_sample) {
             // vitaGL hands the scene to the GPU here; its end is when the GPU is done.
@@ -5207,6 +5383,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             }
         }
 
+        circ_use.sample();  // v0.54: the circular pool's use by this frame
         vglSwapBuffers(GL_FALSE);
         ++frames;
     }

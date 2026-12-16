@@ -51,6 +51,40 @@ void angle_matrix(const float ang[3], const float org[3], float m[12]) {
     m[8] = -sp;     m[9] = sr * cp;                m[10] = cr * cp;               m[11] = org[2];
 }
 
+// v0.54.3: the radius about the model origin of a sphere that holds the whole mesh, at any
+// angle: the bind-pose bounds' corners through every bone's rest transform (3x4, row-major), or
+// the corners themselves in the bind pose. Every vertex is skinned by those bones' transforms,
+// so it lies within the hull of these points.
+float rest_radius(const vchrfmt::VchrHeader& h, const std::vector<float>& rest) {
+    float r2 = 0;
+    const size_t nb = rest.empty() ? 1 : rest.size() / 12;
+    for (size_t b = 0; b < nb; ++b)
+        for (int c = 0; c < 8; ++c) {
+            const float v[3] = {(c & 1) ? h.bounds_max[0] : h.bounds_min[0], (c & 2) ? h.bounds_max[1] : h.bounds_min[1],
+                                (c & 4) ? h.bounds_max[2] : h.bounds_min[2]};
+            float w[3] = {v[0], v[1], v[2]};
+            if (!rest.empty()) {
+                const float* r = &rest[b * 12];
+                for (int i = 0; i < 3; ++i) w[i] = r[i * 4] * v[0] + r[i * 4 + 1] * v[1] + r[i * 4 + 2] * v[2] + r[i * 4 + 3];
+            }
+            r2 = fmaxf(r2, w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+        }
+    return sqrtf(r2);
+}
+
+// v0.54.3: a sphere at least partly inside the view frustum of `vp` (planes from the clip-space
+// rows, Gribb-Hartmann), as the infected are tested.
+bool sphere_in_view(const rmath::Mat4& vp, const float c[3], float r) {
+    for (int k = 0; k < 6; ++k) {
+        const int row = k / 2;
+        const float sg = (k & 1) ? -1.f : 1.f;
+        const float a = vp.at(3, 0) + sg * vp.at(row, 0), b = vp.at(3, 1) + sg * vp.at(row, 1), cc = vp.at(3, 2) + sg * vp.at(row, 2),
+                    d = vp.at(3, 3) + sg * vp.at(row, 3);
+        if (a * c[0] + b * c[1] + cc * c[2] + d < -r * sqrtf(a * a + b * b + cc * cc)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool Pickups::init() {
@@ -92,6 +126,7 @@ int Pickups::model_index(const std::string& stem, const char* data_dir, render::
             }
         }
         lib.unload();
+        m.radius = rest_radius(*m.body.view.header, m.rest);  // v0.54.3
     }
     return m.ok ? model_count_ - 1 : -1;
 }
@@ -329,6 +364,7 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
                    render::CharacterDrawStats* stats) {
     if (!ready_) return;
     bool begun = false;
+    int in_range = 0, drawn = 0;  // v0.54.3
     for (Item& it : items_) {
         if (it.model < 0 || it.carry_prop || !present(it, ents)) continue;
         float p[3];
@@ -355,6 +391,18 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
             it.skin.assign(skin_, skin_ + nb * 12);
             memcpy(it.skin_at, p, sizeof p);
         }
+        // v0.54.3: not drawn when its bounding sphere is outside the view or touches no leaf in
+        // the camera's PVS ([SDK] the engine draws only entities in visible leaves). The sphere
+        // holds the whole mesh ([Ours] a 4-unit margin), so nothing on screen is dropped. The
+        // skin above is still kept current: the glow outlines below use it.
+        ++in_range;
+        const float rad = m.radius + 4.f;
+        if (!sphere_in_view(vp, p, rad)) continue;
+        if (in_pvs_) {
+            const float mn[3] = {p[0] - rad, p[1] - rad, p[2] - rad}, mx[3] = {p[0] + rad, p[1] + rad, p[2] + rad};
+            if (!in_pvs_(pvs_ctx_, mn, mx)) continue;
+        }
+        ++drawn;
         if (!begun) {
             renderer_.begin(vp, fog, fog_color);
             begun = true;
@@ -394,6 +442,8 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
     }
     if (outlining) renderer_.outline_end();
     if (begun) renderer_.end();
+    last_in_range_ = in_range;
+    last_drawn_ = drawn;
 }
 
 void Pickups::glow_update(float dt, const float eye[3], const coll::World& world, ent::System& ents) {

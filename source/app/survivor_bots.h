@@ -16,6 +16,7 @@
 #include "../game/survivor_bot.h"
 #include "../game/survivor_legs.h"
 #include "../game/weapon.h"
+#include "../platform/jobs.h"
 #include "../render/character_renderer.h"
 
 namespace demo {
@@ -123,7 +124,22 @@ public:
     static void held_activity(infected::Pin pin, bool moving, bool on_ground, char* act, size_t n);
     // v0.51.1 a Tank's punch flight and landing ([Data] the survivor clips), or empty.
     static void flung_activity(const player::Player& p, char* act, size_t n);
+
+    // v0.54.2: where update()'s time goes, by phase: summed since the last take_phase_ms (ms),
+    // which hands the sums over and clears them.
+    // v0.54.4: pose is the main thread's time for posing, skinning and the gun merge of every
+    // bot, across the job workers; take_pose_work_ms() is the work itself, summed over workers.
+    enum Phase { kPhasePre, kPhaseReact, kPhaseTargets, kPhaseGoals, kPhaseSteer, kPhaseAct, kPhasePush, kPhaseAnimate, kPhasePose, kPhaseCount };
+    static const char* phase_name(int k);
+    void take_phase_ms(double out[kPhaseCount]);
+    double take_pose_work_ms();
+    // v0.54.4: the job workers the bots are posed on (the infected's); null: the main thread.
+    void set_jobs(plat::Jobs* jobs) { jobs_ = jobs; }
 private:
+    double phase_ms_[kPhaseCount] = {};
+    int phase_ = kPhaseCount;
+    uint64_t phase_t_ = 0;
+    void phase(int k);  // closes the running phase and starts `k` (kPhaseCount: none)
     struct Bot {
         char name[16] = {};
         player::Player p;
@@ -180,6 +196,12 @@ private:
         uint32_t rng = 1;
         float skin[render::kMaxSkinBones * 12];
         float gun_skin[render::kMaxSkinBones * 12];
+        // v0.54.3: the gun's bone-merge map (gun bone -> survivor bone of the same name, -1 none),
+        // built when the gun or the body changes instead of matched by name every frame.
+        int merge_gun = -1;
+        const void* merge_body = nullptr;
+        int16_t merge_map[render::kMaxSkinBones];
+        float world_m[12];  // v0.54.4: the body's model matrix for pose_bot (set by advance_anim)
         char pin_act[48] = {};    // v0.51.1: held or flung: this activity instead (see held_activity)
     };
     void place(Bot& b, const float feet[3], float yaw, const coll::World& w);
@@ -189,7 +211,14 @@ private:
     anim::SeqRef find_act(Bot& b, const char* prefix, const char* suf);
     void use_items(int i, float dt, const Context& c, bool threat, std::vector<Event>* ev, const float** goal);
     void think(int i, float dt, const Context& c, std::vector<Event>* ev);
-    void animate(int i, float dt, std::vector<Event>* events);
+    void animate(int i, float dt, std::vector<Event>* events);  // advance_anim then pose_bot, on this thread
+    // v0.54.4: animate() in two parts. advance_anim: the activity, pose parameters, the clock and
+    // its events, the model matrix and the gun model (may load it), main thread only. pose_bot:
+    // the pose, the skin and the gun's bone merge, touching only bot `i` and worker `worker`'s
+    // buffers, so bots can be posed on the job workers at once.
+    void advance_anim(int i, float dt, std::vector<Event>* events);
+    void pose_bot(int i, int worker);
+    static void pose_job(void* self, int index, int worker);
     bool sees(const Context& c, const float eye[3], const float to[3]) const;
     void steer(Bot& b, const Context& c, const float goal[3], float dt, player::Input* in);
 
@@ -222,6 +251,16 @@ private:
     int orphan_of_[kMax] = {-2, -2, -2};  // per bot: the orphan it is closest to (-1 the human, 0.. a bot, -2 none)
     void pick_station(int i, const navm::NavMesh& nav, const float human[3]);
     void find_goal(const navm::NavMesh& nav);
-    anim::Pose pose_;
-    anim::PoseScratch scratch_;
+    // v0.54.4: per job worker (0 is the calling thread): pose, scratch and the gun's bone
+    // matrices (was one shared set, used one bot at a time).
+    plat::Jobs* jobs_ = nullptr;
+    anim::Pose wpose_[plat::Jobs::kMaxWorkers];
+    anim::PoseScratch wscratch_[plat::Jobs::kMaxWorkers];
+    float wgun_[plat::Jobs::kMaxWorkers][render::kMaxSkinBones * 12];
+    double pose_work_ms_[plat::Jobs::kMaxWorkers] = {};
+    int posing_[kMax + 1] = {};
+    // v0.54.4: the first frames posed on the workers are posed again on the calling thread and
+    // compared byte for byte (skin and gun skin); the result is logged once.
+    int pose_check_left_ = 120;
+    uint32_t pose_check_poses_ = 0, pose_check_same_ = 0;
 };

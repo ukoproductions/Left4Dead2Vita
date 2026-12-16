@@ -9,6 +9,7 @@
 
 #include "../game/infected.h"
 #include "../platform/log.h"
+#include "../platform/timer.h"
 #include "infected_crowd.h"
 #include "pickups.h"
 #include "vmap_format.h"
@@ -111,6 +112,7 @@ void SurvivorBots::clear() {
         if (guns_[g].ok) guns_[g].unload();
     gun_count_ = 0;
     count_ = 0;
+    for (Bot& b : bots_) b.merge_gun = -1;  // v0.54.3: the gun indices are reused
 }
 
 int SurvivorBots::carry(Carried* out, int max) const {
@@ -206,6 +208,7 @@ int SurvivorBots::spawn(int n, const char* const* models, const char* const* nam
 }
 
 bool SurvivorBots::load_body(Bot& b, const char* model) {
+    b.merge_gun = -1;  // v0.54.3: a new body, a new bone-merge map
     if (!b.model.load(data_dir_, model, filter_)) {
         LOGI("bots: no characters/%s.vchr (convert the survivors): left out", model);
         return false;
@@ -624,6 +627,7 @@ void SurvivorBots::use_items(int i, float dt, const Context& c, bool threat, std
 }
 
 void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* ev) {
+    phase(kPhaseReact);  // v0.54.2: claws, pins, staggers
     Bot& b = bots_[i];
     player::Player& p = b.p;
     p.difficulty = c.difficulty;
@@ -721,6 +725,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
     const float eye_h = player::eye_height(p);
     const float eye[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + eye_h};
     const player::Player& h = *c.human;
+    phase(kPhaseTargets);  // v0.54.2
 
     // Threats. v0.49 [Bin] the bot fires only at a threat that is dangerous to itself or to a
     // teammate (sbot::common_dangerous_if_seen; "seen" by that survivor). [Ours] the target is
@@ -845,6 +850,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
         b.noticed_for += dt;
     }
 
+    phase(kPhaseGoals);  // v0.54.2: revives, items, the legs
     // Helping: an incapacitated survivor (the player first, then a bot) to revive.
     // v0.52 [Bin] SurvivorReviveFriend ends with "SurvivorBotSomeoneElseReviveFriend" once
     // another survivor has started the revive: a teammate someone else is reviving is left to
@@ -1123,6 +1129,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             }
         }
     }
+    phase(kPhaseSteer);  // v0.54.2
     const bool healing = b.heal_left >= 0;
     if (p.life == player::Life::Alive && goal && !reviving && !healing) {
         steer(b, c, goal, dt, &in);
@@ -1152,6 +1159,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
         b.path.count = 0;
     }
     memcpy(b.last_pos, p.mv.pos, sizeof b.last_pos);
+    phase(kPhaseAct);  // v0.54.2: aim, fire, shove, reload, the move
     // v0.53.5 [SDK] trigger_auto_crouch (the map fixes' low gaps): a survivor inside ducks.
     const float probe[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 1.f};
     in.duck = reviving || (c.world && c.world->in_trigger(probe, 1));
@@ -1375,6 +1383,11 @@ struct GestureSounds : anim::EventSink {
 }  // namespace
 
 void SurvivorBots::animate(int i, float dt, std::vector<Event>* events) {
+    advance_anim(i, dt, events);
+    pose_bot(i, 0);
+}
+
+void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events) {
     Bot& b = bots_[i];
     const player::Player& p = b.p;
     const float sp2 = p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1];
@@ -1430,26 +1443,45 @@ void SurvivorBots::animate(int i, float dt, std::vector<Event>* events) {
         e.pos[2] += 48.f;
         events->push_back(e);
     }
-    float m[12];
-    model_matrix(p.mv.pos, b.aim_yaw, m);
-    b.anim.pose(&pose_, &scratch_);
-    anim::skin_matrices(b.model.view, pose_, m, b.skin, &scratch_);
+    model_matrix(p.mv.pos, b.aim_yaw, b.world_m);
+    // The gun drawn (loaded on first use, so here on the main thread).
+    drawn_gun_[i] = p.life == player::Life::Dead ? -1 : gun_model(g.kind);
+}
+
+void SurvivorBots::pose_bot(int i, int worker) {
+    const uint64_t t0 = plat::now_us();
+    Bot& b = bots_[i];
+    anim::Pose& pose = wpose_[worker];
+    anim::PoseScratch& scratch = wscratch_[worker];
+    const float* m = b.world_m;
+    b.anim.pose(&pose, &scratch);
+    anim::skin_matrices(b.model.view, pose, m, b.skin, &scratch);
     // The gun, bone-merged ([SDK] EF_BONEMERGE): its bones follow the survivor's bones of the
     // same name (ValveBiped.weapon_bone and its parents).
-    drawn_gun_[i] = p.life == player::Life::Dead ? -1 : gun_model(g.kind);
     if (drawn_gun_[i] >= 0) {
         const render::CharacterModel& gm = guns_[drawn_gun_[i]];
-        const float* world = scratch_.world;
+        const float* world = scratch.world;
+        // v0.54.3: the name match, once per gun and body (it was redone for every bone, every
+        // frame). The first survivor bone whose name equals the gun bone's, ignoring case.
+        if (b.merge_gun != drawn_gun_[i] || b.merge_body != b.model.view.header) {
+            const uint32_t ng = gm.view.header->bones.count, ns = b.model.view.header->bones.count;
+            for (uint32_t gb = 0; gb < ng && gb < render::kMaxSkinBones; ++gb) {
+                const char* gn = gm.view.str(gm.view.bones[gb].name);
+                int sb = -1;
+                for (uint32_t k = 0; k < ns && sb < 0; ++k)
+                    if (strcasecmp(gn, b.model.view.str(b.model.view.bones[k].name)) == 0) sb = static_cast<int>(k);
+                b.merge_map[gb] = static_cast<int16_t>(sb);
+            }
+            b.merge_gun = drawn_gun_[i];
+            b.merge_body = b.model.view.header;
+        }
         // v0.48: a bone the survivor lacks (the clip, the bolt, an extra root such as
         // ValveBiped.sg553) hangs off its own parent in its bind pose ([SDK] bone merge only
         // moves the bones whose names match). Before, those parts were drawn at the feet.
-        static float gw[render::kMaxSkinBones * 12];
+        float* gw = wgun_[worker];
         for (uint32_t gb = 0; gb < gm.view.header->bones.count; ++gb) {
             const vchrfmt::VchrBone& bn = gm.view.bones[gb];
-            const char* gn = gm.view.str(bn.name);
-            int sb = -1;
-            for (uint32_t k = 0; k < b.model.view.header->bones.count && sb < 0; ++k)
-                if (strcasecmp(gn, b.model.view.str(b.model.view.bones[k].name)) == 0) sb = static_cast<int>(k);
+            const int sb = b.merge_map[gb];
             if (sb >= 0) {
                 memcpy(gw + gb * 12, world + sb * 12, 12 * sizeof(float));
             } else {
@@ -1467,10 +1499,7 @@ void SurvivorBots::animate(int i, float dt, std::vector<Event>* events) {
             for (uint32_t c = gb + 1; c < gm.view.header->bones.count; ++c) {
                 const vchrfmt::VchrBone& cb = gm.view.bones[c];
                 if (cb.parent != static_cast<int32_t>(gb)) continue;
-                int sb = -1;
-                for (uint32_t k = 0; k < b.model.view.header->bones.count && sb < 0; ++k)
-                    if (strcasecmp(gm.view.str(cb.name), b.model.view.str(b.model.view.bones[k].name)) == 0) sb = static_cast<int>(k);
-                if (sb < 0) continue;
+                if (b.merge_map[c] < 0) continue;
                 // root = child_world x inverse(child_local)
                 float local[12], inv[12];
                 bone_local(cb.quat, cb.pos, local);
@@ -1479,9 +1508,7 @@ void SurvivorBots::animate(int i, float dt, std::vector<Event>* events) {
                 // its other unmatched descendants follow again
                 for (uint32_t d = gb + 1; d < gm.view.header->bones.count; ++d) {
                     const vchrfmt::VchrBone& db = gm.view.bones[d];
-                    bool merged = false;
-                    for (uint32_t k = 0; k < b.model.view.header->bones.count && !merged; ++k)
-                        merged = strcasecmp(gm.view.str(db.name), b.model.view.str(b.model.view.bones[k].name)) == 0;
+                    const bool merged = b.merge_map[d] >= 0;
                     if (merged || db.parent < 0) continue;
                     float l2[12];
                     bone_local(db.quat, db.pos, l2);
@@ -1493,6 +1520,7 @@ void SurvivorBots::animate(int i, float dt, std::vector<Event>* events) {
         for (uint32_t gb = 0; gb < gm.view.header->bones.count; ++gb)
             anim::mul34(gw + gb * 12, gm.view.bones[gb].pose_to_bone, b.gun_skin + gb * 12);
     }
+    pose_work_ms_[worker] += (plat::now_us() - t0) / 1000.0;
 }
 
 void SurvivorBots::find_goal(const navm::NavMesh& nav) {
@@ -1568,9 +1596,38 @@ void SurvivorBots::pick_station(int i, const navm::NavMesh& nav, const float hum
     if (best >= 0) b.station = best;
 }
 
+const char* SurvivorBots::phase_name(int k) {
+    static const char* const kNames[kPhaseCount] = {"pre", "react", "targets", "goals", "steer", "act", "push", "animate", "pose"};
+    return k >= 0 && k < kPhaseCount ? kNames[k] : "?";
+}
+
+void SurvivorBots::phase(int k) {
+    const uint64_t now = plat::now_us();
+    if (phase_ < kPhaseCount) phase_ms_[phase_] += (now - phase_t_) / 1000.0;
+    phase_ = k;
+    phase_t_ = now;
+}
+
+double SurvivorBots::take_pose_work_ms() {
+    double t = 0;
+    for (double& w : pose_work_ms_) {
+        t += w;
+        w = 0;
+    }
+    return t;
+}
+
+void SurvivorBots::take_phase_ms(double out[kPhaseCount]) {
+    for (int k = 0; k < kPhaseCount; ++k) {
+        out[k] = phase_ms_[k];
+        phase_ms_[k] = 0;
+    }
+}
+
 void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events) {
     clock_ += dt;
     if (!c.world || !c.human) return;
+    phase(kPhasePre);  // v0.54.2
     // [Ours] the human is fighting: an infected after the survivors within
     // sb_threat_medium_range of them.
     human_in_combat_ = false;
@@ -1632,6 +1689,7 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
     // times [Bin] z_avoidforce 2500 units ([Ours] the curve: the game's use of z_avoidforce
     // is looked up by name at run time and was not found), so a survivor can be shouldered
     // aside and walked partly into. (The player is moved by main, out of the bots'.)
+    phase(kPhasePush);  // v0.54.2
     for (int i = 0; i < count_; ++i) {
         Bot& b = bots_[i];
         if (!b.ok || b.p.life != player::Life::Alive) continue;
@@ -1654,8 +1712,46 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
             if (!tr.start_solid) memcpy(b.p.mv.pos, tr.end, 12);
         }
     }
+    // v0.54.4: each bot's animation advanced here, then all of them posed at once on the job
+    // workers (each bot's pose touches only that bot): the same results as one after another.
+    phase(kPhaseAnimate);
+    int n = 0;
     for (int i = 0; i < count_; ++i)
-        if (bots_[i].ok) animate(i, dt, events);
+        if (bots_[i].ok) {
+            advance_anim(i, dt, events);
+            posing_[n++] = i;
+        }
+    phase(kPhasePose);
+    const bool parallel = jobs_ && n > 1;
+    if (parallel) jobs_->parallel_for(n, pose_job, this);
+    else
+        for (int k = 0; k < n; ++k) pose_bot(posing_[k], 0);
+    phase(kPhaseCount);
+    if (parallel && pose_check_left_ > 0) {  // v0.54.4: the workers' poses against this thread's
+        --pose_check_left_;
+        const double keep = pose_work_ms_[0];
+        static float skin[render::kMaxSkinBones * 12], gun[render::kMaxSkinBones * 12];
+        for (int k = 0; k < n; ++k) {
+            Bot& b = bots_[posing_[k]];
+            const size_t nb = b.model.view.header->bones.count * 12 * sizeof(float);
+            const int gi = drawn_gun_[posing_[k]];
+            const size_t ng = gi >= 0 ? guns_[gi].view.header->bones.count * 12 * sizeof(float) : 0;
+            memcpy(skin, b.skin, nb);
+            memcpy(gun, b.gun_skin, ng);
+            pose_bot(posing_[k], 0);
+            ++pose_check_poses_;
+            if (memcmp(skin, b.skin, nb) == 0 && memcmp(gun, b.gun_skin, ng) == 0) ++pose_check_same_;
+        }
+        pose_work_ms_[0] = keep;
+        if (pose_check_left_ == 0)
+            LOGI("bots: posing on %d job workers checked against the main thread: %u of %u poses identical", jobs_->active(),
+                 pose_check_same_, pose_check_poses_);
+    }
+}
+
+void SurvivorBots::pose_job(void* self, int index, int worker) {
+    SurvivorBots* sb = static_cast<SurvivorBots*>(self);
+    sb->pose_bot(sb->posing_[index], worker);
 }
 
 void SurvivorBots::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats) {

@@ -46,6 +46,15 @@ public:
     void drop(const items::Held& h, const float pos[3], float yaw, const char* data_dir, render::TexFilter filter);
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], ent::System& ents, const float eye[3],
               render::CharacterDrawStats* stats);
+    // v0.54.3: the camera's PVS test for draw() (the world renderer's box_in_pvs): an item whose
+    // bounds touch no leaf the camera can see is not drawn, like one outside the frustum. Null = none.
+    void set_visibility(bool (*in_pvs)(void* ctx, const float mn[3], const float mx[3]), void* ctx) {
+        in_pvs_ = in_pvs;
+        pvs_ctx_ = ctx;
+    }
+    // v0.54.3: items in draw range last frame, and how many of them were drawn.
+    int last_in_range() const { return last_in_range_; }
+    int last_drawn() const { return last_drawn_; }
     int count() const { return static_cast<int>(items_.size()); }
     // v0.50: the item glow ([Bin] client.dll cl_glow_*): items in sight within
     // cl_glow_range_end glow, fading in and out over cl_glow_los_fade_in/out_time. Call once
@@ -92,7 +101,11 @@ private:
         // the w_ weapons' idle turns the root bone a quarter turn, which the maps' angles expect.
         // 12 floats per bone at the model origin; empty: the bind pose (no .vanm).
         std::vector<float> rest;
+        float radius = 0;  // v0.54.3: about the origin, holding the whole mesh in its rest pose at any angle
     };
+    bool (*in_pvs_)(void*, const float*, const float*) = nullptr;
+    void* pvs_ctx_ = nullptr;
+    int last_in_range_ = 0, last_drawn_ = 0;
     struct Item {
         const items::Kind* kind = nullptr;
         bool ammo = false;         // an ammo pile (never runs out)

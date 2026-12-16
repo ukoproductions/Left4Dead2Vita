@@ -309,6 +309,13 @@ void CharacterModel::unload() {
     ok = false;
 }
 
+namespace {
+// v0.54.7: the libraries loaded now (their objects live in fixed arrays, never move).
+constexpr int kMaxLoadedLibs = 256;
+AnimLibrary* g_loaded_libs[kMaxLoadedLibs];
+int g_loaded_lib_count = 0;
+}  // namespace
+
 bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* dir) {
     unload();
     snprintf(name, sizeof name, "%s", lib_name);
@@ -327,6 +334,8 @@ bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* d
         return false;
     }
     ok = true;
+    view.used = static_cast<uint8_t*>(calloc(view.header->anims.count ? view.header->anims.count : 1, 1));  // v0.54.7
+    if (g_loaded_lib_count < kMaxLoadedLibs) g_loaded_libs[g_loaded_lib_count++] = this;
     LOGI("animation library %s: %u bones, %u animations, %u sequences, %u KB, %.1f ms", lib_name, view.header->bones.count,
          view.header->anims.count, view.header->sequences.count, static_cast<unsigned>(file.size / 1024),
          (plat::now_us() - t0) / 1000.0);
@@ -334,9 +343,49 @@ bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* d
 }
 
 void AnimLibrary::unload() {
+    for (int i = 0; i < g_loaded_lib_count; ++i)
+        if (g_loaded_libs[i] == this) {
+            g_loaded_libs[i] = g_loaded_libs[--g_loaded_lib_count];
+            break;
+        }
+    free(view.used);
+    view.used = nullptr;
     file.release();
     view = vchrfmt::VanmView();
     ok = false;
+}
+
+void anim_usage_report(bool per_library) {
+    uint64_t file_b = 0, anim_b = 0, used_b = 0;
+    uint32_t anims = 0, used = 0;
+    for (int i = 0; i < g_loaded_lib_count; ++i) {
+        const AnimLibrary& l = *g_loaded_libs[i];
+        const vchrfmt::VanmView& v = l.view;
+        if (!v.header || !v.used) continue;
+        uint64_t lb = 0, lu = 0;
+        uint32_t ln = 0;
+        for (uint32_t k = 0; k < v.header->anims.count; ++k) {
+            const vchrfmt::VanmAnim& a = v.anims[k];
+            // [vchr_format.h] an animation's data: channel flags, constants, then the frames.
+            const uint64_t b = static_cast<uint64_t>(a.frame_data) + static_cast<uint64_t>(a.frames) * a.frame_stride - a.channel_flags;
+            lb += b;
+            if (v.used[k]) {
+                lu += b;
+                ++ln;
+            }
+        }
+        file_b += l.file.size;
+        anim_b += lb;
+        used_b += lu;
+        anims += v.header->anims.count;
+        used += ln;
+        if (per_library)
+            LOGI("animations used in %s: %u of %u (%u of %u KB of animation data; file %u KB)", l.name, ln, v.header->anims.count,
+                 static_cast<unsigned>(lu / 1024), static_cast<unsigned>(lb / 1024), static_cast<unsigned>(l.file.size / 1024));
+    }
+    LOGI("animations used: %u of %u in %d libraries, %u of %u KB of animation data (files %u KB in all)", used, anims,
+         g_loaded_lib_count, static_cast<unsigned>(used_b / 1024), static_cast<unsigned>(anim_b / 1024),
+         static_cast<unsigned>(file_b / 1024));
 }
 
 int AnimLibrary::find_sequence(const char* label) const {

@@ -34,6 +34,7 @@ add_executable(l4d2vita
   app/main.cpp
   platform/log.cpp
   platform/jobs.cpp
+  platform/heap_trace.cpp
   platform/input.cpp
   platform/input_common.cpp
   platform/file.cpp
@@ -100,6 +101,9 @@ target_link_libraries(l4d2vita
   squirrel3 vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
   SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAppUtil_stub stdc++ m c)
+# v0.54.5: heap diagnostics (platform/heap_trace.cpp): the allocation entry points and newlib's
+# heap growth go through wrappers that record who asked; nothing is allocated differently.
+target_link_options(l4d2vita PRIVATE -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=_Znwj,--wrap=_Znaj,--wrap=_sbrk_r)
 
 # vita-elf-create appends about 3.3 KB of module data after the code segment and fails with
 # "segment 1 overlaps" when the data segment starts closer than that. The SDK's default linker

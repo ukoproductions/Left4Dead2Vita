@@ -39,6 +39,8 @@ struct VanmView {
     uint32_t blob_size = 0;
     const char* strings = nullptr;
     uint32_t strings_size = 0;
+    // v0.54.7 (diagnostics, optional): one byte per animation, set to 1 when it is sampled.
+    uint8_t* used = nullptr;
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
     uint32_t bone_count() const { return header ? header->bones.count : 0; }
     // Blob pointers of one animation (validated at parse time).

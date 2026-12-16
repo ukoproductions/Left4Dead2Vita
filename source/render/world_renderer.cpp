@@ -754,6 +754,16 @@ void WorldRenderer::unload() {
     free(mats_); mats_ = nullptr; material_count_ = 0;
 }
 
+// v0.54.2: glUniform4fv only when the program doesn't already hold these exact bits.
+void WorldRenderer::set_vec4(int pi, int loc, const float v[4], float (UniformCache::*val)[4], bool UniformCache::*has) {
+    UniformCache& u = ucache_[set_][pi];
+    float* held = u.*val;
+    if (u.*has && memcmp(held, v, 4 * sizeof(float)) == 0) return;
+    glUniform4fv(loc, 1, v);
+    memcpy(held, v, 4 * sizeof(float));
+    u.*has = true;
+}
+
 void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s) {
     unsigned bound = 0, bound2 = 0, bound_lm = 0, bound_env = 0, bound_mask = 0;
     const Program* cur = nullptr;
@@ -856,16 +866,15 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                     bound_mask = mt;
                     ++s.texture_binds;
                 }
-                glUniform4fv(p.env_tint, 1, e.tint);
-                glUniform4fv(p.env_params, 1, e.params);
+                set_vec4(pi, p.env_tint, e.tint, &UniformCache::env_tint, &UniformCache::has_env_tint);
+                set_vec4(pi, p.env_params, e.params, &UniformCache::env_params, &UniformCache::has_env_params);
             }
             if (mvp_state_[pi] != want) {
                 glUniformMatrix4fv(p.mvp, 1, GL_FALSE, off ? cmvp.m : vp.m);
                 mvp_state_[pi] = want;
             }
-            if (mode == ShadeMode::Chunks) glUniform4fv(p.color, 1, cc);
-            else if (textured) glUniform4fv(p.color, 1, white);
-            else glUniform4fv(p.color, 1, m.color);
+            set_vec4(pi, p.color, mode == ShadeMode::Chunks ? cc : textured ? white : m.color, &UniformCache::color,
+                     &UniformCache::has_color);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
             ++s.draws;
@@ -932,7 +941,8 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                 inst_ready = true;
             }
             const bool tinted = textured && !fading && (m.flags & vmapfmt::MAT_TINTED) && prog_[set_][kVcolTint].id;
-            const Program& p = prog_[set_][tinted ? kVcolTint : fading ? kVcolFade : is_alpha ? kVcolBaseAlpha : kVcolBase];
+            const int pi = tinted ? kVcolTint : fading ? kVcolFade : is_alpha ? kVcolBaseAlpha : kVcolBase;
+            const Program& p = prog_[set_][pi];
             if (&p != cur) {
                 glUseProgram(p.id);
                 cur = &p;
@@ -948,10 +958,17 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                 bound = t;
                 ++s.texture_binds;
             }
-            glUniform4fv(p.color, 1, textured ? white : m.color);
-            if (fading && p.fade != -1) glUniform1f(p.fade, fade);
+            set_vec4(pi, p.color, textured ? white : m.color, &UniformCache::color, &UniformCache::has_color);
+            if (fading && p.fade != -1) {
+                UniformCache& u = ucache_[set_][pi];
+                if (!u.has_fade || memcmp(&u.fade, &fade, sizeof fade) != 0) {
+                    glUniform1f(p.fade, fade);
+                    u.fade = fade;
+                    u.has_fade = true;
+                }
+            }
             if (tinted) {
-                glUniform4fv(p.tint, 1, m.tint);
+                set_vec4(pi, p.tint, m.tint, &UniformCache::tint, &UniformCache::has_tint);
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, tex.get(m.texture2));
                 glActiveTexture(GL_TEXTURE0);
@@ -1315,6 +1332,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         if (p->fog_color != -1) glUniform3f(p->fog_color, fog_.color[0], fog_.color[1], fog_.color[2]);
     }
     for (int& m : mvp_state_) m = -1;
+    memset(ucache_, 0, sizeof ucache_);  // v0.54.2: nothing assumed from the last frame
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(0);

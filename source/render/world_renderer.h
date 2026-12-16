@@ -189,6 +189,16 @@ private:
     const ent::PropState* pstate_ = nullptr;
     uint32_t pstate_n_ = 0;
     int mvp_state_[kProgramCount] = {};  // per program: which uMVP it holds (-1 = view-projection, else chunk)
+    // v0.54.2: the values each program holds for its per-draw uniforms. vitaGL re-uploads a
+    // program's whole uniform buffer at the next draw after any glUniform call, even one that
+    // sets the value it already holds [vitaGL source: custom_shaders.c vgl_fill_uniform_data,
+    // upload_uniforms], so a call that would set an equal value is skipped. Cleared each frame.
+    struct UniformCache {
+        float color[4], env_tint[4], env_params[4], tint[4], fade;
+        bool has_color, has_env_tint, has_env_params, has_tint, has_fade;
+    };
+    UniformCache ucache_[2][kProgramCount] = {};
+    void set_vec4(int pi, int loc, const float v[4], float (UniformCache::*val)[4], bool UniformCache::*has);
     uint32_t* visible_ = nullptr;  // visible chunk indices this frame (sorted if front_to_back)
     float* visible_dist_ = nullptr;
     uint32_t visible_count_ = 0;

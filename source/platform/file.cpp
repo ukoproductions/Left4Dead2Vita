@@ -4,6 +4,8 @@
 #include <psp2/io/fcntl.h>
 #include <stdlib.h>
 
+#include "heap_trace.h"
+
 namespace plat {
 
 void FileData::release() {
@@ -26,7 +28,9 @@ bool read_file(const char* path, FileData* out, int* err_code) {
         sceIoClose(fd);
         return false;
     }
+    heap_trace_tag(path);  // v0.54.5: the heap trace credits this buffer to the file
     uint8_t* buf = static_cast<uint8_t*>(memalign(16, static_cast<size_t>(size) + 1));
+    heap_trace_tag(nullptr);
     if (!buf) {
         if (err_code) *err_code = -1;
         sceIoClose(fd);

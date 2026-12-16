@@ -31,6 +31,7 @@ inline void decode_q48s(const uint8_t* p, float q[4]) {
 inline void sample_frame(const VanmView& v, const VanmAnim& a, uint32_t f, float* rot, float* pos) {
     const uint32_t nb = v.bone_count();
     if (f >= a.frames) f = a.frames - 1;
+    if (v.used) v.used[&a - v.anims] = 1;  // v0.54.7: which animations are ever used
     const uint8_t* flags = v.channel_flags(a);
     const uint8_t* c = v.constants(a);
     const uint8_t* r = v.frame(a, f);

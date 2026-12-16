@@ -3474,3 +3474,76 @@ The rest of 0.45's list. **Reconvert** (the Survivors step and the menu step cha
 - Map-fix props and decals: mapconv runs the game's mapspawn.nut / anv_mapfixes.nut (the same script VM) and writes the props (prop_dynamic / prop_physics and their _override forms) and infodecals they spawn into the map's entities, so they are drawn and solid like the map's own (c6m1: 8 props). On the Vita, SpawnEntityFromTable leaves those classes alone. Maps must be reconverted (the converter app's map step reruns: mapconv 0.53.6).
 - Player game events: the survivors are script players (GetPlayerFromUserID; userid 1 the player, 2.. the bots; CTerrorPlayer GetPlayerName, GetHealth, IsDead, IsIncapacitated, IsFakeClient, GetOrigin, ...). Fired: revive_success, heal_success, defibrillator_used, player_incapacitated, player_death, item_pickup (bots), tank_spawn, tank_killed.
 - Breakable doors: prop_door_rotating gets its model's prop_data health in the converter ([Data] Door.Standard 1000; checkpoint doors never break). A common blocked by a closed door beats on it once per attack interval for [Bin] z_door_pound_damage 60 a blow; at 0 it breaks into its pieces and no longer blocks. [Obs] a Tank's blow breaks a door at once. Not yet: survivors' damage to doors, the door's hit sounds, a Hunter's pounce damage (z_pounce_door_damage 500).
+
+## 0.54.0
+- Optimisation baseline (measurement only; nothing the game draws or does changes). The baseline is tagged `opt-baseline-0.53.6` (commit ac955d4), and its VPK is kept as `dist/l4d2vita-baseline-0.53.6.vpk`.
+- `vitagl layout` at boot: for each of vitaGL's own buffers, its size and the pool it landed in. These are the display colour surfaces, depth and stencil, the circular pool, the immediate-mode reservation, the GXM parameter buffer, the VDM/vertex/fragment rings and the shader patcher. They come from the globals that vitaGL's release build exports; vitaGL itself is unchanged.
+- `vitagl: circular pool` with every perf line: the highest per-frame use of vitaGL's circular pool in that window and overall, against its per-frame share (32 MB / 3 display buffers), and how many frames outgrew it. Such frames fall back to separate allocations.
+- `map <name>: ready to play N ms after the load began`: the whole map load, from leaving the old map to the round starting.
+- Found while reading vitaGL [vitaGL source, gxm.c, ffp.c]: `vglInitExtended(0x800000, ...)` reserves 8 MB of the circular pool for glBegin/glEnd vertices at every scene start. The game never calls glBegin, so each frame keeps only about 2.7 MB of its 10.7 MB share for real per-frame data. This is not changed yet; the new circular pool line measures it first.
+
+## 0.54.1
+- `cpu sections over N frames (avg/max ms)` with every perf line: each section of the main thread's frame, as an average over every frame of the window and as its worst frame. Until now only frames over 100 ms (the hitch line) were broken down.
+- The old "misc" section is now split into events (the step's game events, awards and the bots' push-out), voices, claws (the mission-lost check and the infected's claw hits) and shots.
+- Logging only.
+
+## 0.54.2
+- World renderer: a per-draw uniform is set only when the program doesn't already hold that value.
+  - Covers the world draws' colour and reflection tint and parameters, and the props' colour, fade and tint.
+  - Why: vitaGL re-uploads a program's whole uniform buffer at the next draw after any glUniform call, even one that sets the value it already holds [vitaGL source: custom_shaders.c]. Every world draw set its colour, nearly always to the same white.
+  - The values reaching the GPU are the same, so the image cannot change. The cache is cleared every frame.
+  - To be measured by the `world` CPU section against 0.54.1: c1m1 5.34 ms, c1m2 6.47 ms (medians).
+- The CPU sections split the old mixed "viewmodel" section into prop draws (animated props and pickups), sound (sound and soundscape update), decals, particles and viewmodel.
+- `bots by phase` with each perf line: the survivor bots' update by phase, as an average in ms per frame:
+  - pre: the team checks
+  - react: claws, pins, staggers
+  - targets: the threat scan
+  - goals: revives, items, the legs
+  - steer: paths and moving to the goal
+  - act: aim, fire, shove, reload, the move
+  - push: easing survivors apart
+  - animate
+
+## 0.54.3
+- Survivor bots: the gun's bone-merge map is built once per gun and body, not every frame.
+  - The map gives the survivor bone that has each gun bone's name. Before, each bot matched names with `strcasecmp` against every survivor bone (about 80), for every gun bone, every frame, and twice more for unmatched roots and their descendants.
+  - The map is the same first match by name, so the drawn guns are identical. It is rebuilt when the gun or the body changes, and cleared with the bots.
+- Pickups are not drawn when outside the view frustum or outside the camera's PVS.
+  - The test uses a sphere about the model origin that holds the whole mesh at any angle: the bind-pose bounds' corners through every bone's rest transform, plus [Ours] a 4-unit margin.
+  - The PVS test is the world renderer's `box_in_pvs` on the sphere's box, the same as the infected's. Before, every item within the 2000-unit draw range was lit and drawn, behind the camera or behind walls.
+  - The glow outlines, which draw through walls, are unchanged.
+- New log lines:
+  - `bots by phase` splits animate into animate (activity and advance), pose, skin and merge.
+  - `pickups: N drawn of M in draw range`, on each perf report's last frame.
+
+## 0.54.4
+- Survivor bots are posed on the job workers (cores 0–2, the infected's pool), as the infected already are.
+  - `animate()` is now two parts. On the main thread, each bot's activity, pose parameters, animation clock and sound events, model matrix and gun model (which may load). Then every bot's pose, skin and gun bone merge at once in `parallel_for`.
+  - Each pose touches only its own bot and its worker's own pose, scratch and gun buffers. The shared set and the static gun buffer are gone.
+  - The results are the same as posing one bot after another. On the first 120 frames with more than one bot, each bot is posed again on the main thread and compared byte for byte, and the log says how many matched.
+- `bots by phase`:
+  - pose is now the main thread's time for posing all the bots, its own share plus waiting for the workers.
+  - posework is the posing work summed over every worker.
+  - The skin and merge phases are folded into pose.
+
+## 0.54.5
+- Heap diagnostics (`source/platform/heap_trace.cpp`; logging only, nothing is allocated differently).
+  - The newlib heap is VitaSDK's default 128 MB block (`_newlib_heap_size_user` unset: `0x8000000`, read from libc's `_init_vita_heap`). The logs showed it grown to 119–127 MB with only 66–79 MB in use.
+  - The link wraps malloc, calloc, realloc, memalign, operator new and new[] (`-Wl,--wrap`). Each wrapper notes its caller's address and the size.
+  - newlib's heap growth (`_sbrk_r`) is wrapped too. Every growth is recorded with the request that caused it, and so is every request of 256 KB or more.
+  - `plat::read_file` tags its buffer with the file's path.
+- With each perf report:
+  - `heap: in use, grown to (+this window), free chunks, requests of 256 KB+`;
+  - `heap grew N KB for 0x<caller> [reading <file>]`;
+  - `heap big requests ...`.
+  - At boot, `heap trace: heap_trace_init at 0x...` gives the reference for mapping caller addresses to functions with the build's ELF.
+
+## 0.54.6
+- Heap use by load step: `heap: +N KB for <step> (in use, grown to, largest free chunk at the top)` between each step of a map load (sounds released, the map, precached sounds, collision and nav, the infected, specials, director, entities/scripts/decals, viewmodel and weapons, inventory, pickups, survivor placement, the survivor bots, the player's own survivor).
+- Heap trace fix: libstdc++'s operator new calls malloc, and the inner call replaced the caller of `new` with operator new's own address (0.54.5 credited 2.9 MB of growth to "operator new"). The malloc wrapper now leaves the caller alone while operator new runs.
+
+## 0.54.7
+- Animation use (diagnostics): every animation library records which of its animations are ever sampled (`VanmView::used`, one byte per animation, set in `sample_frame`).
+  - With each perf report: `animations used: N of M in K libraries, X of Y KB of animation data`.
+  - On leaving a map: the same for each library.
+  - This measures how much of the ~36 MB of animation libraries the game needs. The original engine reads survivor animations from `.ani` files in blocks, on demand [SDK: studiohdr_t animblocks, the model cache], instead of keeping them all loaded.
