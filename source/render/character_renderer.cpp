@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vitaGL.h>
+#include <malloc.h>
+#include <mutex>
+#include <psp2/io/fcntl.h>
 
 #include "../platform/log.h"
 #include "../platform/timer.h"
@@ -314,7 +317,126 @@ namespace {
 constexpr int kMaxLoadedLibs = 256;
 AnimLibrary* g_loaded_libs[kMaxLoadedLibs];
 int g_loaded_lib_count = 0;
+
+// v0.55: the on-demand reads (any thread; one at a time) and their cost this window.
+constexpr uint32_t kSplitFrom = 128u * 1024u;  // [Ours] smaller libraries load whole
+std::mutex g_fetch_mu;
+struct FetchStats {
+    uint32_t reads = 0, bytes = 0, failed = 0;
+    double ms = 0, slowest_ms = 0;
+    char slowest[64] = {};
+};
+FetchStats g_fetch;
+
+bool pread_all(SceUID fd, void* dst, uint32_t bytes, uint64_t at) {
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    while (bytes) {
+        const int r = sceIoPread(fd, p, bytes, static_cast<SceOff>(at));
+        if (r <= 0) return false;
+        p += r;
+        at += static_cast<uint32_t>(r);
+        bytes -= static_cast<uint32_t>(r);
+    }
+    return true;
+}
 }  // namespace
+
+bool AnimLibrary::load_split(const char* path) {
+    const SceUID f = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (f < 0) return false;
+    const SceOff end = sceIoLseek(f, 0, SCE_SEEK_END);
+    vchrfmt::VanmHeader h;
+    if (end < static_cast<SceOff>(kSplitFrom) || end > 0x7FFFFFFF || !pread_all(f, &h, sizeof h, 0) ||
+        memcmp(h.magic, vchrfmt::kVanmMagic, 4) != 0 || h.version != vchrfmt::kVanmVersion || h.file_size != static_cast<uint32_t>(end) ||
+        h.blob.offset < sizeof h || h.blob.offset > h.file_size) {
+        sceIoClose(f);
+        return false;  // small, or not as expected: the whole-file path loads it (and says why not)
+    }
+    // Everything before the blob (header, bones, animations, sequences ...) says where the
+    // animation data lies.
+    uint8_t* head = static_cast<uint8_t*>(malloc(h.blob.offset));
+    vchrfmt::VanmSplit sp;
+    if (!head || !pread_all(f, head, h.blob.offset, 0) || !vchrfmt::vanm_split(head, h.blob.offset, &sp)) {
+        free(head);
+        sceIoClose(f);
+        return false;
+    }
+    // The file without it: [0, hole_at) then [hole_at + hole_len, end).
+    const uint32_t kept = h.file_size - sp.hole_len;
+    uint8_t* buf = static_cast<uint8_t*>(memalign(16, kept + 1));
+    bool ok = buf != nullptr;
+    if (ok) {
+        memcpy(buf, head, h.blob.offset);
+        ok = pread_all(f, buf + h.blob.offset, sp.hole_at - h.blob.offset, h.blob.offset) &&
+             pread_all(f, buf + sp.hole_at, kept - sp.hole_at, uint64_t(sp.hole_at) + sp.hole_len);
+    }
+    free(head);
+    const char* err = nullptr;
+    if (ok && !vchrfmt::parse_vanm(buf, kept, &view, &err, &sp)) {
+        LOGI("animation library %s: not split (%s); loading it whole", name, err);
+        ok = false;
+    }
+    if (ok) {
+        anim_data = static_cast<const uint8_t**>(calloc(view.header->anims.count, sizeof *anim_data));
+        failed = static_cast<uint8_t*>(calloc(view.header->anims.count, 1));
+        ok = anim_data && failed;
+    }
+    if (!ok) {
+        free(buf);
+        free(anim_data);
+        free(failed);
+        anim_data = nullptr;
+        failed = nullptr;
+        view = vchrfmt::VanmView();
+        sceIoClose(f);
+        return false;
+    }
+    buf[kept] = 0;
+    file.data = buf;
+    file.size = kept;
+    fd = f;
+    blob_at = h.blob.offset;
+    view.anim_data = anim_data;
+    view.fetch = &AnimLibrary::fetch_thunk;
+    view.fetch_ctx = this;
+    return true;
+}
+
+// Any thread (the posing workers too): reads animation `k`'s data, checks it, publishes it.
+const uint8_t* AnimLibrary::fetch(uint32_t k) {
+    std::lock_guard<std::mutex> lock(g_fetch_mu);
+    if (const uint8_t* p = __atomic_load_n(&anim_data[k], __ATOMIC_ACQUIRE)) return p;  // another thread read it
+    if (failed[k]) return nullptr;
+    const uint64_t t0 = plat::now_us();
+    const vchrfmt::VanmAnim& a = view.anims[k];
+    const uint32_t n = a.frame_data + a.frames * a.frame_stride - a.channel_flags;
+    uint8_t* p = static_cast<uint8_t*>(malloc(n));
+    bool ok = p && fd >= 0 && pread_all(fd, p, n, uint64_t(blob_at) + a.channel_flags);
+    if (ok) {
+        // The checks a whole file gets at load: the stride from the channel flags.
+        uint32_t cb = 0, stride = 0;
+        vchrfmt::vanm_anim_sizes(p, view.bone_count(), &cb, &stride);
+        ok = stride == a.frame_stride && uint64_t(a.constants) + cb <= a.frame_data;
+    }
+    const double ms = (plat::now_us() - t0) / 1000.0;
+    if (!ok) {
+        free(p);
+        failed[k] = 1;
+        ++g_fetch.failed;
+        LOGI("animation library %s: animation %u (%s) could not be read; it plays the bind pose", name, k, view.str(a.name));
+        return nullptr;
+    }
+    __atomic_store_n(&anim_data[k], p, __ATOMIC_RELEASE);
+    read_bytes += n;
+    ++g_fetch.reads;
+    g_fetch.bytes += n;
+    g_fetch.ms += ms;
+    if (ms > g_fetch.slowest_ms) {
+        g_fetch.slowest_ms = ms;
+        snprintf(g_fetch.slowest, sizeof g_fetch.slowest, "%s", view.str(a.name));
+    }
+    return p;
+}
 
 bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* dir) {
     unload();
@@ -322,6 +444,15 @@ bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* d
     char path[192];
     snprintf(path, sizeof path, "%s/%s/%s.vanm", data_dir, dir, lib_name);
     const uint64_t t0 = plat::now_us();
+    if (load_split(path)) {  // v0.55
+        ok = true;
+        view.used = static_cast<uint8_t*>(calloc(view.header->anims.count ? view.header->anims.count : 1, 1));
+        if (g_loaded_lib_count < kMaxLoadedLibs) g_loaded_libs[g_loaded_lib_count++] = this;
+        LOGI("animation library %s: %u bones, %u animations, %u sequences, %u KB (%u KB kept; animations read when first used), %.1f ms",
+             lib_name, view.header->bones.count, view.header->anims.count, view.header->sequences.count,
+             static_cast<unsigned>(view.header->file_size / 1024), static_cast<unsigned>(file.size / 1024), (plat::now_us() - t0) / 1000.0);
+        return true;
+    }
     int code = 0;
     if (!plat::read_file(path, &file, &code)) {
         LOGI("animation library %s: read failed 0x%08X%s", lib_name, static_cast<unsigned>(code), code == -1 ? " (out of memory)" : "");
@@ -350,14 +481,24 @@ void AnimLibrary::unload() {
         }
     free(view.used);
     view.used = nullptr;
+    if (anim_data) {  // v0.55
+        for (uint32_t k = 0; view.header && k < view.header->anims.count; ++k) free(const_cast<uint8_t*>(anim_data[k]));
+        free(anim_data);
+        anim_data = nullptr;
+    }
+    free(failed);
+    failed = nullptr;
+    if (fd >= 0) sceIoClose(fd);
+    fd = -1;
+    blob_at = read_bytes = 0;
     file.release();
     view = vchrfmt::VanmView();
     ok = false;
 }
 
 void anim_usage_report(bool per_library) {
-    uint64_t file_b = 0, anim_b = 0, used_b = 0;
-    uint32_t anims = 0, used = 0;
+    uint64_t file_b = 0, anim_b = 0, used_b = 0, kept_b = 0;
+    uint32_t anims = 0, used = 0, split = 0;
     for (int i = 0; i < g_loaded_lib_count; ++i) {
         const AnimLibrary& l = *g_loaded_libs[i];
         const vchrfmt::VanmView& v = l.view;
@@ -374,18 +515,30 @@ void anim_usage_report(bool per_library) {
                 ++ln;
             }
         }
-        file_b += l.file.size;
+        file_b += v.header->file_size;
+        kept_b += l.file.size + l.read_bytes;
+        if (l.anim_data) ++split;
         anim_b += lb;
         used_b += lu;
         anims += v.header->anims.count;
         used += ln;
         if (per_library)
-            LOGI("animations used in %s: %u of %u (%u of %u KB of animation data; file %u KB)", l.name, ln, v.header->anims.count,
-                 static_cast<unsigned>(lu / 1024), static_cast<unsigned>(lb / 1024), static_cast<unsigned>(l.file.size / 1024));
+            LOGI("animations used in %s: %u of %u (%u of %u KB of animation data; file %u KB, in memory %u KB)", l.name, ln,
+                 v.header->anims.count, static_cast<unsigned>(lu / 1024), static_cast<unsigned>(lb / 1024),
+                 static_cast<unsigned>(v.header->file_size / 1024), static_cast<unsigned>((l.file.size + l.read_bytes) / 1024));
     }
-    LOGI("animations used: %u of %u in %d libraries, %u of %u KB of animation data (files %u KB in all)", used, anims,
-         g_loaded_lib_count, static_cast<unsigned>(used_b / 1024), static_cast<unsigned>(anim_b / 1024),
-         static_cast<unsigned>(file_b / 1024));
+    LOGI("animations used: %u of %u in %d libraries (%u split), %u of %u KB of animation data; in memory %u KB of %u KB of files",
+         used, anims, g_loaded_lib_count, split, static_cast<unsigned>(used_b / 1024), static_cast<unsigned>(anim_b / 1024),
+         static_cast<unsigned>(kept_b / 1024), static_cast<unsigned>(file_b / 1024));
+    FetchStats w;
+    {
+        std::lock_guard<std::mutex> lock(g_fetch_mu);
+        w = g_fetch;
+        g_fetch = FetchStats();
+    }
+    if (w.reads || w.failed)
+        LOGI("animations read when first used: %u (%u KB) in %.1f ms, slowest %.2f ms (%s), %u failed", w.reads, w.bytes / 1024, w.ms,
+             w.slowest_ms, w.slowest, w.failed);
 }
 
 int AnimLibrary::find_sequence(const char* label) const {

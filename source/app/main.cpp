@@ -318,7 +318,7 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.54.7 (animations used of those loaded)";
+constexpr const char* kVersion = "0.55.1 (animation data read when first used; aligned cut)";
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
 struct MapList {

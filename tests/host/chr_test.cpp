@@ -147,6 +147,94 @@ TEST(vanm_round_trip_reproduces_decoded_animation) {
     }
 }
 
+// v0.55: a library loaded without its animation data, each animation read when first sampled,
+// samples exactly like the whole file: same bytes, same poses, same sequence data.
+namespace {
+struct SplitSource {
+    const std::vector<uint8_t>* file;
+    const vchrfmt::VanmView* view;
+    std::vector<std::vector<uint8_t>> got;
+    std::vector<const uint8_t*> table;
+    int fetches = 0;
+};
+const uint8_t* split_fetch(void* ctx, uint32_t k) {
+    SplitSource& src = *static_cast<SplitSource*>(ctx);
+    const vchrfmt::VanmView& v = *src.view;
+    const vchrfmt::VanmAnim& a = v.anims[k];
+    const size_t at = size_t(v.header->blob.offset) + a.channel_flags;
+    const size_t n = size_t(a.frame_data) + size_t(a.frames) * a.frame_stride - a.channel_flags;
+    src.got[k].assign(src.file->begin() + long(at), src.file->begin() + long(at + n));
+    ++src.fetches;
+    src.table[k] = src.got[k].data();
+    return src.table[k];
+}
+}  // namespace
+
+TEST(vanm_split_samples_like_the_whole_file) {
+    if (!have_game()) return;
+    for (const char* path : {"models/infected/anim_common.mdl", "models/survivors/anim_gambler.mdl"}) {
+        studio::Library L;
+        std::string err;
+        CHECK(studio::load(gfs(), path, &L, &err));
+        std::vector<uint8_t> bytes;
+        chrw::VanmStats st;
+        CHECK(chrw::build_vanm(L, bytes, &err, &st));
+        vchrfmt::VanmView whole;
+        CHECK(vchrfmt::parse_vanm(bytes.data(), bytes.size(), &whole, nullptr));
+        vchrfmt::VanmSplit sp;
+        const bool can = vchrfmt::vanm_split(bytes.data(), bytes.size(), &sp);
+        CHECK(can);
+        if (!can) continue;
+        // On whole 4-byte units, so everything kept stays aligned (the Vita's word loads fault
+        // otherwise; x86 doesn't, so the pointers are checked below as well).
+        CHECK_EQ(sp.hole_at % 4, 0u);
+        CHECK_EQ(sp.hole_len % 4, 0u);
+        std::vector<uint8_t> cut(bytes.begin(), bytes.begin() + sp.hole_at);
+        cut.insert(cut.end(), bytes.begin() + sp.hole_at + sp.hole_len, bytes.end());
+        vchrfmt::VanmView part;
+        const char* perr = nullptr;
+        const bool ok = vchrfmt::parse_vanm(cut.data(), cut.size(), &part, &perr, &sp);
+        if (!ok) std::printf("    split parse: %s\n", perr);
+        CHECK(ok);
+        if (!ok) continue;
+        const uint32_t na = part.header->anims.count;
+        SplitSource src{&bytes, &part, std::vector<std::vector<uint8_t>>(na), std::vector<const uint8_t*>(na, nullptr), 0};
+        part.anim_data = src.table.data();
+        part.fetch = split_fetch;
+        part.fetch_ctx = &src;
+        // Sequence data outside the animations: identical.
+        bool seq_same = true;
+        for (uint32_t i = 0; i < part.header->sequences.count; ++i) {
+            const vchrfmt::VanmSequence& s = part.sequences[i];
+            const uint32_t n = s.group[0] * s.group[1];
+            seq_same &= memcmp(part.grid(s), whole.grid(whole.sequences[i]), n * 2) == 0;
+            seq_same &= memcmp(part.pose_keys(s), whole.pose_keys(whole.sequences[i]), (s.group[0] + s.group[1]) * 4) == 0;
+            seq_same &= (part.bone_weights(s) == nullptr) == (whole.bone_weights(whole.sequences[i]) == nullptr);
+            if (part.bone_weights(s))
+                seq_same &= memcmp(part.bone_weights(s), whole.bone_weights(whole.sequences[i]), part.bone_count() * 4) == 0;
+            // Aligned relative to the buffer (which is 16-aligned on the Vita).
+            seq_same &= (reinterpret_cast<const uint8_t*>(part.pose_keys(s)) - cut.data()) % 4 == 0;
+            seq_same &= (reinterpret_cast<const uint8_t*>(part.grid(s)) - cut.data()) % 2 == 0;
+            if (part.bone_weights(s)) seq_same &= (reinterpret_cast<const uint8_t*>(part.bone_weights(s)) - cut.data()) % 4 == 0;
+        }
+        CHECK(seq_same);
+        // Every frame of every animation: bit for bit.
+        const size_t nb = part.bone_count();
+        std::vector<float> r0(nb * 4), p0(nb * 3), r1(nb * 4), p1(nb * 3);
+        bool same = true;
+        for (uint32_t k = 0; k < na; ++k)
+            for (uint32_t f = 0; f < part.anims[k].frames; ++f) {
+                vchrfmt::sample_frame(whole, whole.anims[k], f, r0.data(), p0.data());
+                vchrfmt::sample_frame(part, part.anims[k], f, r1.data(), p1.data());
+                same &= memcmp(r0.data(), r1.data(), r0.size() * 4) == 0 && memcmp(p0.data(), p1.data(), p0.size() * 4) == 0;
+            }
+        CHECK(same);
+        CHECK_EQ(src.fetches, int(na));  // each read once
+        std::printf("    %s: %.1f MB whole, %.2f MB kept without the animation data\n", path, bytes.size() / 1048576.0,
+                    cut.size() / 1048576.0);
+    }
+}
+
 TEST(vchr_round_trip_keeps_mesh_skeleton_and_weights) {
     if (!have_game()) return;
     mdl::Model m;

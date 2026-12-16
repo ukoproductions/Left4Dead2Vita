@@ -38,14 +38,29 @@ struct CharacterModel {
 
 struct AnimLibrary {
     char name[64] = {};
-    plat::FileData file;
+    plat::FileData file;  // the file; split: the file without its animation data
     vchrfmt::VanmView view;
     bool ok = false;
+    // v0.55: a library of 128 KB or more loads without its animation data, and each animation
+    // is read from the file (kept open) the first time it is sampled, on whichever thread
+    // samples it (as the engine reads animation blocks from a model's .ani when an animation
+    // needs them [SDK: studiohdr_t animblocks; the model cache's GetAnimBlock]). Read once, it
+    // stays until the library unloads. Smaller libraries load whole.
+    int fd = -1;
+    uint32_t blob_at = 0;                // the blob's file offset (animation data offsets are in it)
+    const uint8_t** anim_data = nullptr;  // per animation, once read
+    uint8_t* failed = nullptr;           // per animation: its read failed (not retried)
+    uint32_t read_bytes = 0;             // animation data read so far
     // Loads "<data_dir>/<dir>/<name>.vanm".
     bool load(const char* data_dir, const char* name, const char* dir = "characters");
     void unload();
     // Sequence index by label (-1 if absent).
     int find_sequence(const char* label) const;
+
+  private:
+    bool load_split(const char* path);
+    const uint8_t* fetch(uint32_t anim);
+    static const uint8_t* fetch_thunk(void* ctx, uint32_t anim) { return static_cast<AnimLibrary*>(ctx)->fetch(anim); }
 };
 
 // v0.54.7 (diagnostics): of every animation library loaded now, how many animations have been

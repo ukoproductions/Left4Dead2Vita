@@ -32,9 +32,17 @@ inline void sample_frame(const VanmView& v, const VanmAnim& a, uint32_t f, float
     const uint32_t nb = v.bone_count();
     if (f >= a.frames) f = a.frames - 1;
     if (v.used) v.used[&a - v.anims] = 1;  // v0.54.7: which animations are ever used
-    const uint8_t* flags = v.channel_flags(a);
-    const uint8_t* c = v.constants(a);
-    const uint8_t* r = v.frame(a, f);
+    const uint8_t* flags = v.anim_base(a);  // v0.55: read on first use when the library is split
+    if (!flags) {
+        // Unreadable (a read error): the library's bind pose.
+        for (uint32_t b = 0; b < nb; ++b) {
+            memcpy(pos + b * 3, v.bones[b].pos, 12);
+            memcpy(rot + b * 4, v.bones[b].quat, 16);
+        }
+        return;
+    }
+    const uint8_t* c = flags + (a.constants - a.channel_flags);
+    const uint8_t* r = flags + (a.frame_data - a.channel_flags) + f * a.frame_stride;
     for (uint32_t b = 0; b < nb; ++b) {
         if (flags[b] & VANM_POS_ANIMATED) {
             memcpy(pos + b * 3, r, 12);

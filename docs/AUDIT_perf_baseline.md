@@ -268,6 +268,59 @@ About 9 % of the animation data is ever sampled. Loading animations when first n
 
 That would free an estimated **30–33 MB** of the heap [Est]. The used set grows over a long session, so the saving shrinks slowly.
 
+## 1g. 0.55: animations read when first used [Vita log]
+
+Source: `build/hwlog/log-0.55.1-ondemand.txt`. One session of 38 minutes: c1m1 from boot, then c1m2. There was fighting on both maps. 0.55.0 crashed on the first c1m2 frame. The cause was a misaligned float read after a cut that wasn't a multiple of 4 bytes. 0.55.1 fixed it, and this log is from 0.55.1.
+
+### Change record: animation data read when first used
+
+| | |
+|---|---|
+| What | A library over 128 KB [Ours] is loaded without its animations' frame data. It keeps the header, bones, sequences, grids, pose keys and bone weights. The file stays open. Each animation's data is read from the file the first time it is sampled, then kept until the library is unloaded. |
+| Why | The heap had grown to 126.9 of 128 MB. About 36 MB of it was animation data, and about 9 % of that is ever sampled (1f). |
+| Hardware feature | The Vita's 128 MB newlib heap; file reads with `sceIoPread`. |
+| Engine behaviour | The engine also reads animations from the .ani file only when they are needed [SDK: `studiohdr_t` animblocks, the model cache's `GetAnimBlock`]. |
+| Verified | A host test samples every frame of `anim_common` and `anim_gambler` both ways: **every frame is bit-identical**, each animation is read once, and every value kept after the cut stays 4-byte aligned. On the Vita: **0 failed reads**, no library fell back to a whole load, no crash in 38 minutes. |
+| Visual | None. The same frames are sampled. |
+| Decision | **Kept.** |
+
+Heap in use (KB):
+
+| Point | 0.54.6 / 0.54.7 | 0.55.1 |
+|---|---|---|
+| c1m1 ready to play | 93,801 | **56,813** |
+| c1m1 in play | 108,000–115,000 | **about 72,000** |
+| c1m2 ready to play | 110,123 (grown to 125,180) | **71,665** (grown to 87,648) |
+| c1m2 in play | about 111,500 | **about 81,000** |
+
+**About 38 MB less, and the heap's reserved size on c1m2 fell from 125 to 88 MB of 128.**
+
+At the end, 5,586 KB of the 40,902 KB of animation files were in memory.
+
+Library loads got faster:
+
+| Library | 0.54.7 | 0.55.1 |
+|---|---|---|
+| anim_common | 448 ms | 31 ms |
+| anim_coach | 446 ms | 31 ms |
+| anim_gambler | 361 ms | 44 ms |
+
+Ready to play went from 34.1 to 33.6 s on c1m1 and from 25.5 to 24.5 s on c1m2. The sessions differ, so this is only indicative.
+
+**The cost: the reads stall the frame that needs them.**
+- 680 reads in the session: 7.5 MB, 2.6 s in all. Libraries are reloaded at each map change, so c1m2 re-reads what it uses.
+- Most reads take 2–10 ms.
+- The slowest read in each 5 s window was over 16.7 ms in 7 windows, and over 33.3 ms in 3:
+  - 62 ms (`@idle`, the first frame of c1m1);
+  - 46 ms (`a_run`, the first frame of c1m2);
+  - **210 ms** (`@fall_128c`, a c1m1 animated prop). It showed as a 211.6 ms "prop draws" frame. The read was small, so the time was the memory card, most likely busy with the sound loader's reads.
+- The first frames after a load read the most. On the first c1m2 frame, "infected" took 284.7 ms; it took 156.9 ms in 0.54.7.
+
+The engine can avoid this stall [SDK, to be checked before use]:
+- Its model cache can read animation blocks asynchronously.
+- Until the block arrives, the pose uses the zero-frame data kept in the .mdl (`mstudioanimdesc_t` zeroframe).
+- Our converter doesn't carry zero-frame data yet.
+
 ## 2. Hitches [Vita log]
 
 102 frames took over 100 ms. Three of them are the map loads. The rest, by cause:
@@ -341,13 +394,14 @@ None of these lowers image quality. Each is to be done as its own small, reversi
 - the world uniform cache (kept, no measurable gain);
 - the bot gun bone-merge map;
 - pickup culling;
-- bot posing on the job workers.
+- bot posing on the job workers;
+- animation data read when first used: about 38 MB less heap.
 
-See 1c to 1e.
+See 1c to 1g.
 
-1. **Heap headroom (stability).** The newlib heap grew to 126.9 of 128 MB, with 68.5 MB in use.
-   - Find what fragments it across map changes: map buffers, model files, sounds.
-   - Make the big per-map allocations come from one place that's released whole.
+1. **Animation read stalls.** Reads are usually 2–10 ms, but up to 210 ms (1g).
+   - Read in the background, the engine's way: verify the SDK's asynchronous path and its zero-frame fallback first.
+   - The converter would need to carry each animation's zero-frame data.
 2. **Particle fill rate.** One system at the c1m1 spawn took GPU time from 6 to 28.6 ms.
    - Identify it.
    - Implement the game's own operators that bound its fill: near-camera fade or cull, screen-size clamp, if it has them.

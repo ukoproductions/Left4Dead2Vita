@@ -3547,3 +3547,25 @@ The rest of 0.45's list. **Reconvert** (the Survivors step and the menu step cha
   - With each perf report: `animations used: N of M in K libraries, X of Y KB of animation data`.
   - On leaving a map: the same for each library.
   - This measures how much of the ~36 MB of animation libraries the game needs. The original engine reads survivor animations from `.ani` files in blocks, on demand [SDK: studiohdr_t animblocks, the model cache], instead of keeping them all loaded.
+
+## 0.55.0
+- Animation data is read when first used.
+  - Libraries of 128 KB or more [Ours] load without their animation data. Each animation is read from the file, which stays open, the first time it's sampled, on whichever thread samples it. Once read it stays until the library unloads.
+  - This follows the engine, which reads animation blocks from a model's `.ani` when an animation needs them [SDK: `studiohdr_t` animblocks, the model cache's `GetAnimBlock`]. 0.54.7 measured that about 9 % of the loaded animation data is ever sampled: 3.4–3.8 MB of 37–39 MB.
+- No change to the files: the converter already writes every animation's data as one block of the blob.
+  - `vchrfmt::vanm_split` finds that block and checks that nothing else lies in it.
+  - `parse_vanm` takes the file without it.
+  - `VanmView::anim_base` returns an animation's data, fetching it if needed.
+  - Sequence grids, pose keys and bone weights stay in memory (`VanmView::at`).
+- A read that fails or doesn't match the animation's frame stride is logged. That animation then plays the library's bind pose, and isn't retried.
+- Logged:
+  - `animations used: ... in memory X KB of Y KB of files` and `animations read when first used: N (KB) in ms, slowest`, with each perf report;
+  - per library, `in memory`, on leaving a map.
+- Host test `vanm_split_samples_like_the_whole_file` (anim_common, anim_gambler): every frame of every animation samples bit for bit as from the whole file, the sequence data is identical, and each animation is read once. Kept: 0.19 of 6.6 MB and 0.55 of 9.6 MB.
+
+## 0.55.1
+- Fix: 0.55.0 crashed as a campaign loaded.
+  - Crash dump: an alignment fault in `anim::axis`, reading a survivor sequence's pose keys while the bots first advanced their animations.
+  - Cause: frame strides are only multiples of 2. The cut-out animation data ended 2 bytes short of a 4-byte boundary, so every float after it (pose keys, bone weights) sat 2 bytes off, and the Vita's word loads fault on that. x86 doesn't, so the host test passed.
+  - Fix: the cut now covers whole 4-byte units, including the zero padding the converter writes after each animation. The parser refuses a cut that isn't on 4-byte boundaries.
+  - The host test checks the cut's alignment and every kept pointer's alignment. It fails on the 0.55.0 code (hole length 2 mod 4) and passes now.
