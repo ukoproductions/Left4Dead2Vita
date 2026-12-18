@@ -4,6 +4,8 @@
 #include <math.h>
 #include <stdio.h>
 
+#include <string>
+
 #include "../render/texture_cache.h"
 
 namespace menu {
@@ -13,12 +15,15 @@ namespace {
 // [Data] resource/l4d360uischeme.res Colors (RGBA as 0xRRGGBBAA).
 constexpr uint32_t kWhite = 0xE7E7E7FFu;       // "White" 231
 constexpr uint32_t kOffWhite = 0xD8D8D8FFu;    // "OffWhite" 216
+constexpr uint32_t kDisabled = 0x505050FFu;    // v0.62.8 [Ours] a survivor another player has
 constexpr uint32_t kDullWhite = 0x8E8E8EFFu;   // "DullWhite" 142
 constexpr uint32_t kGray = 0x404040FFu;        // "Gray" 64
 constexpr uint32_t kDeepRed = 0xA81A1AFFu;     // "DeepRed": ListPanel.SelectedBgColor
 constexpr uint32_t kAshHigh = 0x101010C0u;     // "AshGrayHighAlpha": Lobby.BgColor
 constexpr uint32_t kBlotch = 0x781414FFu;      // HybridButton.BlotchColor "120 20 20 255"
 constexpr uint32_t kSmear = 0x000000E1u;       // Frame.SmearColor [$X360] "0 0 0 225"
+constexpr uint32_t kTextYellow = 0x6E6E54FFu;   // "TextYellow" 110 110 84
+constexpr uint32_t kTitleGrey = 0xC8C8C8FFu;    // [SDK]/[Bin] the dialog title's 200 200 200
 constexpr const char* kComingSoon = "Coming soon";  // [Ours] by request; no string in the game
 
 struct Layout {
@@ -40,6 +45,40 @@ void row(const render::HudFont& f, float x, float y, float w, float h, const cha
 
 void image(unsigned t, float x, float y, float w, float h, uint32_t rgba = 0xFFFFFFFFu) {
     if (t) render::hud_image(t, x, y, w, h, 0, 0, 1, 1, rgba);
+}
+
+// v0.59.0: a map's chapter and campaign by its name, from any mode's list.
+const Chapter* find_chapter(const Menu& m, const std::string& map, const Campaign** camp) {
+    for (const Campaign& c : m.campaigns) {
+        const std::vector<const std::vector<Chapter>*> lists = [&] {
+            std::vector<const std::vector<Chapter>*> v{&c.chapters, &c.coop_chapters};
+            for (const auto& ml : c.mode_lists) v.push_back(&ml.second);
+            return v;
+        }();
+        for (const auto* l : lists)
+            for (const Chapter& ch : *l)
+                if (ch.map == map) {
+                    if (camp) *camp = &c;
+                    return &ch;
+                }
+    }
+    return nullptr;
+}
+
+// v0.59.0: a game mode's name: its main menu entry's, else the mutation's ([Data]
+// L4D360UI_Mode_<mode>).
+std::string mode_label(const Strings& s, const std::string& mode) {
+    for (int i = 0; i < kModeCount; ++i)
+        if (i != kSinglePlayerMode && kModes[i].gamemode && mode == kModes[i].gamemode) return s.get(kModes[i].name);
+    return s.get(("#L4D360UI_Mode_" + mode).c_str());
+}
+
+// v0.59.0: a survivor's name in the set the map's campaign uses.
+const char* character_name(const Menu& m, const Strings& s, const std::string& map, int i) {
+    const Campaign* c = nullptr;
+    find_chapter(m, map, &c);
+    if (i < 0 || i >= kCharacterCount) i = kCharacterCount - 1;
+    return s.get((c && c->survivor_set == 1 ? kCharactersL4D1 : kCharacters)[i]);
 }
 
 void draw_main(const Menu& m, const Strings& s, Art& a, const Layout& L) {
@@ -74,8 +113,9 @@ void draw_main(const Menu& m, const Strings& s, Art& a, const Layout& L) {
         image(a.image("vgui/arrow_left"), L.x(100) - ar - 8.f, L.y(title_y) + (L.y(20) - ar) * 0.5f + L.y(-3), ar, ar);
         image(a.image("vgui/arrow_right"), L.x(100) + tw + L.x(7) + 6.f, L.y(title_y) + (L.y(20) - ar) * 0.5f + L.y(-3), ar, ar);
         // The hint beside the title ([Data] menuhint; "wideatopen" 180 is where the title ends).
-        const char* hint = md.works ? s.get(md.hint) : kComingSoon;
-        render::hud_text(a.small, L.x(100 + 180) + L.x(30), text_y(a.small, L.y(title_y), L.y(20)), md.works ? kDullWhite : kOffWhite, hint, true);
+        const bool works = m.mode_works(m.mode());
+        const char* hint = works ? s.get(md.hint) : kComingSoon;
+        render::hud_text(a.small, L.x(100 + 180) + L.x(30), text_y(a.small, L.y(title_y), L.y(20)), works ? kDullWhite : kOffWhite, hint, true);
     }
     // The buttons ([Data] mainmenu.res: x 100, y 255 .. 355, 180 x 20, "MainMenuButton").
     struct B { int row; float y; const char* label; };
@@ -91,6 +131,21 @@ void draw_main(const Menu& m, const Strings& s, Art& a, const Layout& L) {
         if (f && !Menu::main_row_works(b.row))
             render::hud_text(a.small, L.x(100 + 180) + L.x(30), text_y(a.small, L.y(b.y), L.y(20)), kOffWhite, kComingSoon, true);
     }
+    // v0.59.0 [Data] the mode's flyout (CampaignFlyout.res: 150 x 20 buttons on a 180-wide
+    // panel). [Ours] it opens beside the title, where the hint was ("wideatopen" 180), its tip
+    // under it.
+    if (m.mode_flyout_open()) {
+        const float fx = 100 + 180 + 20, fy = title_y;
+        render::hud_rect(L.x(fx - 6), L.y(fy - 4), L.x(180), L.y(kFlyItems * 20 + 8), kAshHigh);
+        for (int i = 0; i < kFlyItems; ++i) {
+            const char* t = s.get(kModeFlyoutLabels[i]);
+            const bool f = i == m.mode_flyout_item();
+            row(a.main, L.x(fx), L.y(fy + i * 20), L.x(150), L.y(20), t, f, mode_flyout_item_works(i));
+        }
+        const int fi = m.mode_flyout_item();
+        const char* tip = mode_flyout_item_works(fi) ? s.get(kModeFlyoutTips[fi]) : s.get_pc("#L4D360UI_MainMenu_PlayCoopWithSystemLink_Tip_Disabled");
+        render::hud_text(a.small, L.x(fx), L.y(fy + kFlyItems * 20 + 10), kDullWhite, tip, true);
+    }
 }
 
 void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
@@ -98,18 +153,37 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
     // 190, 280 x 20, their value where the flyout opens ("wideatopen" 160); START GAME at
     // c-250, y 215 with its arrow at c-275; the level picture at c52, 125 (200 x 100) in its
     // frame at c45, 113 (246 x 123).
-    render::hud_text(a.title, L.c(-250), L.y(75), kWhite, s.get("#L4D360UI_GameSettings_Solo"), true);
+    const char* title_key = kModes[m.mode()].settings_title;  // v0.56.0: the mode's own title
+    // v0.57.1 [Data] a mutation's: L4D360UI_GameSettings_<mutation> (l4d360ui_tu_english.txt).
+    const bool mut = m.mode() == kChallengeMode;
+    const bool have_mut = mut && m.mutation() >= 0 && m.mutation() < static_cast<int>(m.mutations.size());
+    const std::string mut_name = have_mut ? m.mutations[static_cast<size_t>(m.mutation())].name : std::string();
+    const std::string mut_title = "#L4D360UI_GameSettings_" + mut_name;
+    if (have_mut) title_key = mut_title.c_str();
+    render::hud_text(a.title, L.c(-250), L.y(75), kWhite, s.get(title_key ? title_key : "#L4D360UI_GameSettings_Solo"), true);
     const bool have = m.campaign() >= 0 && m.campaign() < static_cast<int>(m.campaigns.size());
     const Campaign* cp = have ? &m.campaigns[static_cast<size_t>(m.campaign())] : nullptr;
     const Chapter* ch = cp && m.chapter() < static_cast<int>(cp->chapters.size()) ? &cp->chapters[static_cast<size_t>(m.chapter())] : nullptr;
     struct R { int row; float y; const char* label; const char* tip; };
-    const R rs[] = {{kRowMission, 115, "#L4D360UI_GameSettings_Mission", "#L4D360UI_GameSettings_Tooltip_Mission"},
-                    {kRowChapter, 140, "#L4D360UI_GameSettings_Chapter", "#L4D360UI_GameSettings_Tooltip_Chapter"},
-                    {kRowDifficulty, 165, "#L4D360UI_GameSettings_Difficulty", "#L4D360UI_GameSettings_Tooltip_Difficulty"},
-                    {kRowCharacter, 190, "#L4D360UI_GameSettings_Character", "#L4D360UI_GameSettings_Tooltip_Character"}};
+    // v0.57.1 [Ours] Mutation's settings put a Mutation row above the others (its label the main
+    // menu's "MUTATION" entry, its tip the mutation's own), the rest 25 lower.
+    const float dy = mut ? 25.f : 0.f;
+    const std::string mut_tip = "#L4D360UI_MainMenu_PlayChallenge_Tip_" + mut_name;
+    // v0.59.0 [Data] Play Online's settings (gamesettings_coopcreate.res): Game Access in the
+    // character's place (its label "PERMISSIONS", its values the PC build's words).
+    const bool cr = m.creating();
+    const R rs[] = {{kRowMission, 115 + dy, "#L4D360UI_GameSettings_Mission", "#L4D360UI_GameSettings_Tooltip_Mission"},
+                    {kRowChapter, 140 + dy, "#L4D360UI_GameSettings_Chapter", "#L4D360UI_GameSettings_Tooltip_Chapter"},
+                    {kRowDifficulty, 165 + dy, "#L4D360UI_GameSettings_Difficulty", "#L4D360UI_GameSettings_Tooltip_Difficulty"},
+                    {kRowCharacter, 190 + dy, "#L4D360UI_GameSettings_Character", "#L4D360UI_GameSettings_Tooltip_Character"},
+                    {kRowAccess, 190 + dy, "#L4D360UI_Lobby_Change_GameAccess", kAccessTips[m.access()]},
+                    {kRowMutation, 115, "#L4D360UI_MainMenu_PlayChallenge", mut_tip.c_str()}};
     const char* tip = nullptr;
-    bool tip_soon = false;
+    bool tip_pc = false;
     for (const R& r : rs) {
+        if (r.row == kRowMutation && !mut) continue;
+        if (r.row == kRowCharacter && cr) continue;
+        if (r.row == kRowAccess && !cr) continue;
         const bool f = m.focus() == r.row && m.flyout() < 0;
         row(a.large, L.c(-250), L.y(r.y), L.x(280), L.y(20), s.get(r.label), f);
         const char* v = "";
@@ -119,30 +193,30 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
             case kRowChapter: if (ch) { v = s.get(ch->name.c_str()); avail = ch->available; } break;
             case kRowDifficulty: v = s.get(kDifficulties[m.difficulty()]); break;
             case kRowCharacter: v = s.get(m.character_token(m.character())); break;
+            case kRowMutation: v = have_mut ? s.get(("#L4D360UI_Mode_" + mut_name).c_str()) : ""; break;
+            case kRowAccess: v = s.get_pc(kAccessLabels[m.access()]); break;
             default: break;
         }
         render::hud_text(a.large, L.c(-250 + 160), text_y(a.large, L.y(r.y), L.y(20)), avail ? (f ? kWhite : kOffWhite) : kGray, v, true);
         if (m.focus() == r.row) {
             tip = r.tip;
-            tip_soon = r.row == kRowDifficulty || r.row == kRowCharacter;
+            tip_pc = r.row == kRowAccess;
         }
     }
     const bool start_f = m.focus() == kRowStart && m.flyout() < 0;
     const bool can_start = ch && ch->available;
     const float ar = L.y(20);
-    image(a.image("vgui/icon_button_arrow_right"), L.c(-275), L.y(215), ar, ar);
-    const char* st = s.get("#L4D360UI_StartGame");
-    row(a.large, L.c(-250), L.y(215), a.large.width(st), L.y(20), st, start_f, can_start);
-    if (m.focus() == kRowStart) tip = "#L4D360UI_GameSettings_Tooltip_StartGame";
-    // The tooltip line under the rows ([Ours] place). Difficulty and Character are placeholders.
+    image(a.image("vgui/icon_button_arrow_right"), L.c(-275), L.y(215 + dy), ar, ar);
+    const char* st = s.get(cr ? "#L4D360UI_GameSettings_Create_Lobby" : "#L4D360UI_StartGame");
+    row(a.large, L.c(-250), L.y(215 + dy), a.large.width(st), L.y(20), st, start_f, can_start);
+    if (m.focus() == kRowStart) tip = cr ? "#L4D360UI_GameSettings_Tooltip_Create_Lobby" : "#L4D360UI_GameSettings_Tooltip_StartGame";
+    // The tooltip line under the rows ([Ours] place).
     char line[256];
     if (m.focus() == kRowStart && !can_start)
         snprintf(line, sizeof line, "%s", "This chapter is not on the memory card: convert it with the converter.");  // [Ours]
-    else if (tip_soon)
-        snprintf(line, sizeof line, "%s  (%s)", s.get(tip), kComingSoon);
     else
-        snprintf(line, sizeof line, "%s", tip ? s.get(tip) : "");
-    render::hud_text(a.small, L.c(-250), L.y(245), kDullWhite, line, true);
+        snprintf(line, sizeof line, "%s", tip ? (tip_pc ? s.get_pc(tip) : s.get(tip)) : "");
+    render::hud_text(a.small, L.c(-250), L.y(245 + dy), kDullWhite, line, true);
     // The level picture.
     unsigned pic = ch ? a.image("vgui/" + ch->image) : 0;
     if (!pic) pic = a.image("vgui/maps/any");
@@ -153,7 +227,9 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
     // [Ours] look: Lobby.BgColor panel, the highlighted item on ListPanel.SelectedBgColor).
     if (m.flyout() >= 0) {
         const int n = m.flyout_count(m.flyout());
-        const float ry = rs[m.flyout() < 4 ? m.flyout() : 0].y;
+        float ry = rs[0].y;
+        for (const R& r : rs)
+            if (r.row == m.flyout()) ry = r.y;
         const float ih = 20.f;
         float top = ry;
         if (top + n * ih > 470.f) top = 470.f - n * ih;
@@ -168,6 +244,8 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
                 case kRowChapter: if (cp) { t = s.get(cp->chapters[static_cast<size_t>(i)].name.c_str()); avail = cp->chapters[static_cast<size_t>(i)].available; } break;
                 case kRowDifficulty: t = s.get(kDifficulties[i]); break;
                 case kRowCharacter: t = s.get(m.character_token(i)); break;
+                case kRowMutation: t = s.get(("#L4D360UI_Mode_" + m.mutations[static_cast<size_t>(i)].name).c_str()); break;
+                case kRowAccess: t = s.get_pc(kAccessLabels[i]); break;
                 default: break;
             }
             const float iy = L.y(top + i * ih);
@@ -179,10 +257,267 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
         if (m.flyout() == kRowCharacter && m.character_portrait(m.flyout_item())[0])
             image(a.image(m.character_portrait(m.flyout_item())), L.c(fx + fw + 8), L.y(top - 4), L.x(64), L.y(64));
         if (m.flyout() == kRowDifficulty) {
-            snprintf(line, sizeof line, "%s  (%s)", s.get(kDifficultyTips[m.flyout_item()]), kComingSoon);
+            snprintf(line, sizeof line, "%s", s.get(kDifficultyTips[m.flyout_item()]));
             render::hud_rect(L.c(-252), L.y(243), L.x(560), L.y(18), 0x000000A0u);
             render::hud_text(a.small, L.c(-250), L.y(245), kDullWhite, line, true);
         }
+    }
+}
+
+// v0.59.2 [SDK] (Alien Swarm's CBaseModFrame, the same 360 UI; [Bin] gameui.dll checked: the
+// 21-unit borders, 0.85, 0.10 / 0.05 and the 200 grey) a dialog: centred in the space above the
+// footer ([Data] FooterPanel.res ypos r110), pushed up when it does not fit; its .res positions
+// are relative to its top.
+float dialog_top(float tall) {
+    const float footer = 480.f - 110.f;
+    float y = (footer - tall) * 0.5f;
+    if (y + tall > footer) y = footer - tall;
+    return y;
+}
+
+// DrawSmearBackground: the top border image, a fill, the bottom border image, in the frame's
+// smear colour ([Data] Frame.SmearColor $X360, Frame.TopBorderImage / BottomBorderImage).
+void smear(Art& a, const Layout& L, float x, float y, float w, float h) {
+    const float bt = L.y(21);
+    const float mid = h - 2 * bt > 0 ? h - 2 * bt : 0;
+    image(a.image("vgui/menu_backgroud_top"), x, y, w, bt, kSmear);
+    if (mid > 0) render::hud_rect(x, y + bt, w, mid, kSmear);
+    image(a.image("vgui/menu_backgroud_bottom"), x, y + bt + mid, w, bt, kSmear);
+}
+
+// DrawDialogBackground: the title band (21 + title + subtitle + 21) and the body below it, both
+// smeared across the screen; the title in ScreenTitle (FrameTitle when wider than 0.85 of the
+// screen) at 0.10 of the width (0.05), the subtitle under it in DefaultMedium.
+void dialog(Art& a, const Layout& L, float sw, float top, float tall, const char* major, const char* minor) {
+    const float y0 = L.y(top);
+    const bool wide = a.screen.width(major) > sw * 0.85f;
+    const render::HudFont& tf = wide ? a.title : a.screen;
+    const float major_x = (wide ? 0.05f : 0.10f) * sw;
+    const float mt = tf.h.cell, nt = a.medium.h.cell;
+    const float band = L.y(21) * 2 + mt + nt;
+    smear(a, L, 0, y0, sw, band);
+    smear(a, L, 0, y0 + band, sw, L.y(tall) - band);
+    const float ty = roundf(y0 + (band - (mt + nt)) * 0.5f);
+    render::hud_text(tf, roundf(major_x), ty, kTitleGrey, major, true);
+    if (minor && *minor) render::hud_text(a.medium, roundf(major_x), ty + mt, kTitleGrey, minor, true);
+}
+
+// The 360 dialog's text of a mode: its base without "team" ([SDK] NoTeamGameMode).
+std::string no_team(const std::string& mode) { return mode.compare(0, 4, "team") == 0 ? mode.substr(4) : mode; }
+
+// A string that is in the file, else empty (to fall back).
+std::string have(const Strings& s, const std::string& token) {
+    const char* t = s.get(token.c_str());
+    return token.size() > 1 && token.compare(1, std::string::npos, t) == 0 ? std::string() : std::string(t);
+}
+
+// "%s1" replaced.
+std::string fill(const std::string& fmt, const std::string& v) {
+    const size_t at = fmt.find("%s1");
+    return at == std::string::npos ? fmt : fmt.substr(0, at) + v + fmt.substr(at + 3);
+}
+
+// The difficulty as the 360 shows it beside a mode ([Bin] "#L4D360UI_Difficulty_%s_%s":
+// "Campaign - Normal"), else the mode's name for modes without one.
+std::string difficulty_line(const Strings& s, int difficulty, const std::string& mode) {
+    static const char* const kNames[kDifficultyCount] = {"Easy", "Normal", "Hard", "Impossible"};
+    const int d = difficulty < 0 || difficulty >= kDifficultyCount ? 1 : difficulty;
+    std::string t = have(s, std::string("#L4D360UI_Difficulty_") + kNames[d] + "_" + no_team(mode));
+    return t.empty() ? have(s, "#L4D360UI_Mode_" + no_team(mode)) : t;
+}
+
+// [Bin] gameui.dll FoundGameListItem::PaintBackground: the selected row 0.9 of its height,
+// centred; 2-pixel lines above and below fading in to the middle; a blotch fading in over the
+// first quarter (to 150) and out over the rest; colour 240 0 0.
+void list_selection(float x, float y, float w, float h) {
+    constexpr uint32_t kRed = 0xF0000000u;
+    const float t = floorf(h * 0.9f), yy = y + floorf((h - t) * 0.5f);
+    render::hud_rect_fade(x, yy, w * 0.5f, 2, kRed, 0, 255, true);
+    render::hud_rect_fade(x + w * 0.5f, yy, w * 0.5f, 2, kRed, 255, 0, true);
+    render::hud_rect_fade(x, yy + t - 2, w * 0.5f, 2, kRed, 0, 255, true);
+    render::hud_rect_fade(x + w * 0.5f, yy + t - 2, w * 0.5f, 2, kRed, 255, 0, true);
+    render::hud_rect_fade(x, yy, w * 0.25f, t, kRed, 0, 150, true);
+    render::hud_rect_fade(x + w * 0.25f, yy, w * 0.75f, t, kRed, 150, 0, true);
+}
+
+// [Data] the searching spinner (common/l4d_spinner's frames), [SDK] stepped at 10 Hz.
+void spinner(Art& a, float x, float y, float size) {
+    static int frames = -1;
+    if (frames < 0) {
+        frames = 0;
+        while (frames < 64 && a.image("vgui/l4d_spinner_" + std::to_string(frames))) ++frames;
+    }
+    if (frames > 0) image(a.image("vgui/l4d_spinner_" + std::to_string(static_cast<int>(a.time * 10.0) % frames)), x, y, size, size);
+}
+
+// v0.59.2 [Data] FoundGames.res ($X360, a dialog 360 tall): the title [Bin]
+// "#L4D360UI_FoundFriendGames_Title_<mode>" over "#L4D360UI_FoundGames_Description"; the games
+// list (GplGames 45, 125; 440 x 210, colour 32 32 32) of 30-tall rows (FoundGameListItem.res:
+// name at 40, difficulty at 252, players at 400, DefaultMedium); "Searching for Games..."
+// (LblSearching 80, 95; 370 x 195, FrameTitle, centred) while it is empty, the spinner
+// (SearchingIcon r128, 27; 32 x 32); Create New Lobby (DrpCreateGame 100, 317; 180 x 20;
+// "#L4D360UI_FoudGames_CreateNew_<mode>"); the selected game's details at c107 (campaign y 110,
+// picture 135 in its frame c102, 125, chapter 230, difficulty 250, status 270, access 290,
+// players 310; DefaultMedium, TextYellow). Each game shows its host's PSN name, never an address.
+void draw_browse(const Menu& m, const Strings& s, Art& a, const Layout& L, float sw) {
+    const float top = dialog_top(360);
+    auto Y = [&](float v) { return L.y(top + v); };
+    const std::string mode = no_team(m.game_mode() ? m.game_mode() : "coop");
+    std::string title = have(s, "#L4D360UI_FoundFriendGames_Title_" + mode);
+    if (title.empty()) title = s.get("#L4D360UI_FoundGames_AllGames");
+    dialog(a, L, sw, top, 360, title.c_str(), s.get("#L4D360UI_FoundGames_Description"));
+    spinner(a, sw - L.x(128), Y(27), L.x(32));
+    // [Ours] which network: left/right changes it (the game has no such choice).
+    char net_line[96];
+    snprintf(net_line, sizeof net_line, "<  %s  >", s.get_pc(kAccessLabels[m.browse_access()]));
+    render::hud_text(a.medium, L.x(45), Y(125) - a.medium.h.cell - L.y(4), kOffWhite, net_line, true);
+    const float lx = L.x(45), ly = Y(125), lw = L.x(440), lh = L.y(210), rh = L.y(30);
+    render::hud_rect(lx, ly, lw, lh, 0x202020FFu);
+    const int n = static_cast<int>(m.games.size());
+    const int shown = 210 / 30;
+    const int first = m.focus() < n && m.focus() >= shown ? m.focus() - shown + 1 : 0;
+    for (int i = first; i < n && i < first + shown; ++i) {
+        const FoundGame& g = m.games[static_cast<size_t>(i)];
+        const float ry = ly + (i - first) * rh, rw = lw - L.x(8);
+        if (m.focus() == i) list_selection(lx, ry, rw, rh);
+        const bool can = g.compatible && !g.in_game && g.players < g.max_players;
+        const uint32_t c = can ? kWhite : kGray;
+        render::hud_text(a.medium, lx + L.x(40), text_y(a.medium, ry, rh), c, g.host.c_str(), true);
+        const std::string d = !g.compatible ? std::string(s.get("#L4D360UI_SystemLink_OldClient_Title")) : difficulty_line(s, g.difficulty, g.mode);
+        render::hud_text(a.medium, lx + L.x(252), text_y(a.medium, ry, rh), c, d.c_str(), true);
+        char p[16];
+        snprintf(p, sizeof p, "%d/%d", g.players, g.max_players);
+        render::hud_text(a.medium, lx + L.x(400), text_y(a.medium, ry, rh), c, p, true);
+    }
+    if (n == 0) {
+        const char* t = s.get("#L4D360UI_FoundGames_Searching");
+        render::hud_text(a.title, roundf(L.x(80) + (L.x(370) - a.title.width(t)) * 0.5f), text_y(a.title, Y(95), L.y(195)), kWhite, t, true);
+    }
+    const std::string cr = have(s, "#L4D360UI_FoudGames_CreateNew_" + mode);
+    const char* create = cr.empty() ? s.get("#L4D360UI_GameSettings_Create_Lobby") : cr.c_str();
+    row(a.bold, L.x(100), Y(317), L.x(180), L.y(20), create, m.focus() == m.browse_create_row());
+    if (m.browse_access() == kAccessPublic)  // [Ours]
+        row(a.bold, L.x(100), Y(342), L.x(180), L.y(20), "Join by address...", m.focus() == m.browse_create_row() + 1);
+    const int gi = m.browse_game();
+    if (gi >= 0) {
+        const FoundGame& g = m.games[static_cast<size_t>(gi)];
+        const Campaign* c = nullptr;
+        const Chapter* ch = find_chapter(m, g.map, &c);
+        render::hud_text(a.medium, L.c(107), Y(110), kTextYellow, c ? s.get(c->title.c_str()) : "", true);
+        unsigned pic = ch ? a.image("vgui/" + ch->image) : 0;
+        if (!pic) pic = a.image("vgui/maps/any");
+        image(pic, L.c(107), Y(135), L.x(160), L.y(80));
+        image(a.image("vgui/campaignframe"), L.c(102), Y(125), L.x(196), L.y(98));
+        render::hud_text(a.medium, L.c(107), Y(230), kTextYellow, ch ? s.get(ch->name.c_str()) : g.map.c_str(), true);
+        const std::string d = difficulty_line(s, g.difficulty, g.mode);
+        render::hud_text(a.medium, L.c(107), Y(250), kTextYellow, d.c_str(), true);
+        const char* status = !g.compatible ? s.get("#L4D360UI_SystemLink_OldClient_Title") : g.in_game ? "Game in progress" : "";  // [Ours]
+        render::hud_text(a.medium, L.c(107), Y(270), kTextYellow, status, true);
+        render::hud_text(a.medium, L.c(107), Y(290), kTextYellow, s.get_pc(kAccessLabels[m.browse_access()]), true);
+        char cnt[16];
+        snprintf(cnt, sizeof cnt, "%d/%d", g.players, g.max_players);
+        const std::string players = fill(s.get("#L4D360UI_FoundGames_Players"), cnt);
+        render::hud_text(a.medium, L.c(107), Y(310), kTextYellow, players.c_str(), true);
+        if (m.notice() > 0) {
+            const char* why = !g.compatible ? s.get("#L4D360UI_SystemLink_OldClient_Title")
+                              : g.in_game   ? "Game in progress"
+                                            : s.get("#L4D360UI_WaitScreen_GameFull");
+            render::hud_text(a.small, L.c(107), Y(330), kOffWhite, why, true);
+        }
+    }
+}
+
+// v0.59.2 [Data] gamelobby.res ($X360, a dialog 380 tall): the title [Bin]
+// "#L4D360UI_Lobby_Title_<mode>"; "Lobby Leader: <name>" (LblLeaderLine c-260, 100,
+// DefaultBold, white); the level picture c-254, 132 (125 x 65) in its frame c-260, 125; the
+// summary at c-115, y 128 / 143 / 158 / 173 / 188 (DefaultMedium, TextYellow) [Bin] in the
+// order access, campaign, chapter, difficulty (or mode), server type; the rows at c-260 (180 x
+// 20, DefaultBold) with their icons at c-285 (20 x 20): EDIT GAME SETTINGS 210, CHOOSE
+// CHARACTER 235, INVITE FRIENDS 260, PERMISSIONS 285, START THE GAME 310; the players at c32,
+// y 100 (SurvivorListItem.res: 28 tall, the ready mark at 2, 8 (12 x 12), the name at 91, 12,
+// "Player Slot Available" for an empty slot). Names are PSN names.
+void draw_lobby(const Menu& m, const Strings& s, Art& a, const Layout& L, float sw) {
+    const LobbyView& v = m.lobby;
+    const float top = dialog_top(380);
+    auto Y = [&](float y) { return L.y(top + y); };
+    const std::string mode = no_team(v.mode.empty() ? std::string(m.game_mode() ? m.game_mode() : "coop") : v.mode);
+    std::string title = have(s, "#L4D360UI_Lobby_Title_" + mode);
+    if (title.empty()) title = s.get("#L4D360UI_Lobby_Title_coop");
+    dialog(a, L, sw, top, 380, title.c_str(), " ");
+    if (v.state != LobbyView::State::In) {
+        const char* t = v.state == LobbyView::State::Failed
+                            ? s.get(v.failure.c_str())
+                            : (v.access == kAccessLan ? s.get_pc("#L4D360UI_WaitScreen_JoiningSystemLink") : "Joining...");  // [Ours] Public
+        if (v.state == LobbyView::State::Joining) spinner(a, sw - L.x(128), Y(27), L.x(32));  // WorkingAnim
+        render::hud_text(a.title, L.c(-260), Y(150), kWhite, t, true);
+        if (v.state == LobbyView::State::Joining && !v.players[0].name.empty())
+            render::hud_text(a.large, L.c(-260), Y(185), kOffWhite, v.players[0].name.c_str(), true);
+        return;
+    }
+    const std::string leader = fill(s.get("#L4D360UI_Lobby_LeaderLine"), v.players[0].name);
+    render::hud_text(a.bold, L.c(-260), Y(100), kWhite, leader.c_str(), true);
+    const Campaign* c = nullptr;
+    const Chapter* ch = find_chapter(m, v.map, &c);
+    unsigned pic = ch ? a.image("vgui/" + ch->image) : 0;
+    if (!pic) pic = a.image("vgui/maps/any");
+    image(pic, L.c(-254), Y(132), L.x(125), L.y(65));
+    image(a.image("vgui/campaignframe"), L.c(-260), Y(125), L.x(158), L.y(79));
+    const std::string lines[5] = {
+        s.get_pc(v.access == kAccessLan ? "#L4D360UI_Access_LAN" : "#L4D360UI_Access_Public"),
+        c ? s.get(c->title.c_str()) : std::string(),
+        ch ? s.get(ch->name.c_str()) : v.map,
+        difficulty_line(s, v.difficulty, v.mode),
+        // [Ours] a Public game is hosted on a Vita, as a PC's listen server is.
+        v.access == kAccessPublic ? s.get("#L4D360UI_Lobby_ServerType_Listen") : std::string()};
+    for (int i = 0; i < 5; ++i) render::hud_text(a.medium, L.c(-115), Y(128 + i * 15), kTextYellow, lines[i].c_str(), true);
+    const bool fly = m.flyout() >= 0;
+    struct R { int row; float y; const char* icon; const char* label; };
+    const R rs[] = {{kLobbySettings, 210, "vgui/icon_button_settings", "#L4D360UI_Lobby_Change_GameSettings"},
+                    {kLobbyCharacter, 235, "vgui/icon_button_character", "#L4D360UI_Lobby_Character"},
+                    {kLobbyInvite, 260, "vgui/icon_button_friends", "#L4D360UI_Lobby_InviteFriends"},
+                    {kLobbyAccess, 285, "vgui/icon_button_permissions", "#L4D360UI_Lobby_Change_GameAccess"},
+                    {kLobbyStart, 310, "vgui/icon_button_arrow_right",
+                     v.host ? "#L4D360UI_Lobby_StartMatchmacking" : "#L4D360UI_Lobby_RequestStartMatchmacking"}};
+    for (const R& r : rs) {
+        image(a.image(r.icon), L.c(-285), Y(r.y), L.x(20), L.y(20));
+        row(a.bold, L.c(-260), Y(r.y), L.x(180), L.y(20), s.get(r.label), m.focus() == r.row && !fly, lobby_row_works(r.row));
+    }
+    render::hud_text(a.medium, L.c(-260 + 190), text_y(a.medium, Y(235), L.y(20)), kOffWhite, character_name(m, s, v.map, m.character()), true);
+    render::hud_text(a.medium, L.c(-260 + 190), text_y(a.medium, Y(285), L.y(20)), kOffWhite, lines[0].c_str(), true);
+    if (!v.host && m.ready()) render::hud_text(a.medium, L.c(-260 + 190), text_y(a.medium, Y(310), L.y(20)), kOffWhite, "Ready", true);  // [Ours]
+    if (m.notice() > 0 && !lobby_row_works(m.focus()))
+        render::hud_text(a.small, L.c(-260), Y(335), kOffWhite, kComingSoon, true);
+    else if (m.notice() > 0 && m.focus() == kLobbyStart && v.host)
+        render::hud_text(a.small, L.c(-260), Y(335), kOffWhite, "Playing together comes in the next update.", true);  // [Ours]
+    if (v.host && !v.share.empty()) {  // [Ours] a Public host's own address, to give friends
+        char t[96];
+        snprintf(t, sizeof t, "Friends join with: %s", v.share.c_str());
+        render::hud_text(a.small, L.c(-260), Y(350), kDullWhite, t, true);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const LobbyView::Player& p = v.players[i];
+        const float y = Y(100 + i * 28);
+        if (!p.present) {
+            render::hud_text(a.bold, L.c(32 + 91), y + L.y(12), kDullWhite, s.get("#L4D360UI_Lobby_EmptySlotAd"), true);
+            continue;
+        }
+        if (i != 0) image(a.image(p.ready ? "vgui/icon_ready_yes" : "vgui/icon_ready_no"), L.c(32 + 2), y + L.y(8), L.x(12), L.y(12));
+        render::hud_text(a.bold, L.c(32 + 91), y + L.y(12), i == v.you ? kWhite : kOffWhite, p.name.c_str(), true);
+        render::hud_text(a.small, L.c(32 + 91 + 150), y + L.y(12), kDullWhite, character_name(m, s, v.map, p.character), true);
+    }
+    // The character dropdown ([Data] DropDownCoopCharacters.res: 156 x 105, its buttons 70 x 20
+    // at 80, the portrait 64 x 64 at 12, 20; [Ours] opening beside the row).
+    if (fly) {
+        const float fx = -260 + 180, fy = 235;
+        render::hud_rect(L.c(fx), Y(fy), L.x(156), L.y(105), kAshHigh);
+        for (int i = 0; i < kCharacterCount; ++i) {
+            const float iy = Y(fy + i * 20);
+            const bool hi = i == m.flyout_item();
+            if (hi) render::hud_rect(L.c(fx + 80), iy, L.x(70), L.y(20), kDeepRed);
+            render::hud_text(a.medium, L.c(fx + 80 + 8), text_y(a.medium, iy, L.y(20)), v.taken(i) ? kDisabled : hi ? kWhite : kOffWhite, character_name(m, s, v.map, i), true);
+        }
+        const char* por = m.character_portrait(m.flyout_item());
+        image(por && *por ? a.image(por) : a.image("vgui/select_random"), L.c(fx + 12), Y(fy + 20), L.x(64), L.y(64));
     }
 }
 
@@ -209,6 +544,9 @@ void draw_pause(const Menu& m, const Strings& s, Art& a, const Layout& L) {
 bool Art::load(const char* data_dir) {
     dir_ = data_dir;
     bool ok = render::hud_load_font(data_dir, "frametitle", &title);
+    // v0.59.2: converted by hudconv 0.59.2; older data falls back to FrameTitle.
+    if (!render::hud_load_font(data_dir, "screentitle", &screen)) render::hud_load_font(data_dir, "frametitle", &screen);
+    if (!render::hud_load_font(data_dir, "defaultbold", &bold)) render::hud_load_font(data_dir, "defaultlarge", &bold);
     ok = render::hud_load_font(data_dir, "mainbold", &main) && ok;
     ok = render::hud_load_font(data_dir, "defaultlarge", &large) && ok;
     ok = render::hud_load_font(data_dir, "defaultmedium", &medium) && ok;
@@ -230,12 +568,16 @@ void draw(const Menu& m, const Strings& s, Art& a, int screen_w, int screen_h, b
     Layout L{static_cast<float>(screen_h) / 480.f, static_cast<float>(screen_w) * 0.5f};
     render::hud_begin(screen_w, screen_h);
     if (over_game) render::hud_rect(0, 0, static_cast<float>(screen_w), static_cast<float>(screen_h), kSmear);
-    // [Data] materials/console/background_menu_widescreen: a 16:9 picture stored square.
+    // v0.59.2 [Bin] the background video (media/l4d2_background0N), 16:9 as the screen; until its
+    // first frame, or without it, [Data] materials/console/background_menu_widescreen.
+    else if (a.video) image(a.video, 0, 0, static_cast<float>(screen_w), static_cast<float>(screen_h));
     else image(a.image("console/background_menu_widescreen"), 0, 0, static_cast<float>(screen_w), static_cast<float>(screen_h));
     switch (m.screen()) {
         case Screen::Main: draw_main(m, s, a, L); break;
         case Screen::Solo: draw_solo(m, s, a, L); break;
         case Screen::Pause: draw_pause(m, s, a, L); break;
+        case Screen::Browse: draw_browse(m, s, a, L, static_cast<float>(screen_w)); break;
+        case Screen::Lobby: draw_lobby(m, s, a, L, static_cast<float>(screen_w)); break;
         default: break;
     }
     render::hud_end();

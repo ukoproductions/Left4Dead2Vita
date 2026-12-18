@@ -85,7 +85,8 @@ std::vector<BrushEntity> brush_entities(const bsp::Map& bm) {
         for (const char* k : kMovers) b.mover = b.mover || e.classname == k;
         // [SDK] info_changelevel is a trigger too (CChangeLevel : CBaseTrigger): the end saferoom.
         // [Data] func_simpleladder is a non-solid volume the movement climbs: kept apart the same way.
-        b.trigger = e.classname.rfind("trigger_", 0) == 0 || e.classname == "info_changelevel" || e.classname == "func_simpleladder";
+        b.trigger = e.classname.rfind("trigger_", 0) == 0 || e.classname == "info_changelevel" || e.classname == "func_simpleladder" ||
+                    e.classname == "func_nav_blocker";  // v0.62.8: the nav areas it closes are those in its box
         const bool named = !b.targetname.empty() || !e.get("parentname").empty();
         const bool static_class = vmf::is_static_brush_class(e.classname);
         b.separate = b.mover || b.trigger || (static_class && named);
@@ -138,7 +139,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             if (ti.flags & kSkipFlags) { ++st.skipped_flags; continue; }
             if (f.dispinfo >= 0) continue;  // drawn as its displacement below
             const std::string& mat = bm.texinfo_material[static_cast<size_t>(f.texinfo)];
-            if (mat.rfind("tools/", 0) == 0) { ++st.skipped_tool; continue; }
+            if (opt.hidden ? opt.hidden(mat) : mat.rfind("tools/", 0) == 0) { ++st.skipped_tool; continue; }
 
             // Front side: vbsp emits face windings clockwise seen from the front (consistent on
             // every face). The dface side flag is not: on c1m4, 42% of model-0 faces have a
@@ -233,7 +234,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
             const bsp::TexInfo& ti = bm.texinfo[static_cast<size_t>(f.texinfo)];
             if (ti.flags & kSkipFlags) { ++st.skipped_flags; continue; }
             const std::string& mat = bm.texinfo_material[static_cast<size_t>(f.texinfo)];
-            if (mat.rfind("tools/", 0) == 0) { ++st.skipped_tool; continue; }
+            if (opt.hidden ? opt.hidden(mat) : mat.rfind("tools/", 0) == 0) { ++st.skipped_tool; continue; }
             disp::DispMesh dm;
             if (!disp::build_bsp(bm, static_cast<int>(di), dm, nullptr)) { ++st.disp_unmatched; continue; }
             if (opt.bbox) {  // kept whole when it reaches into the region (as mesh::build)

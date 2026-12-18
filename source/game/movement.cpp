@@ -11,6 +11,12 @@ inline void copy3(float d[3], const float s[3]) { d[0] = s[0]; d[1] = s[1]; d[2]
 
 void box_trace(const coll::World& w, const Params& p, const float a[3], const float b[3], coll::Trace* tr) {
     w.trace(a, b, p.hull_mins, p.hull_maxs, p.mask, tr);
+    for (int i = 0; i < p.near_count; ++i) {  // v0.62.8 the ladders stop it too
+        coll::Trace t;
+        w.trace_model(p.near[i]->model, a, b, p.hull_mins, p.hull_maxs, &t);
+        // [Ours] one it already stands in lets it out (never stuck in a ladder).
+        if (!t.start_solid && t.fraction < tr->fraction && !tr->start_solid) *tr = t;
+    }
 }
 
 // Removes the velocity component into the plane (overbounce slightly > 1 keeps us off it).
@@ -77,9 +83,9 @@ int slide_move(State& s, float dt, const coll::World& w, const Params& p) {
 }
 
 void categorize(State& s, const coll::World& w, const Params& p) {
-    // Moving up fast (jumping) is never "on ground".
+    // Moving up fast (jumping) is never "on ground"; v0.62.8 [SDK] nor is climbing up a ladder.
     s.ground_model = -1;
-    if (s.vel[2] > 140.f) { s.on_ground = false; return; }
+    if (s.vel[2] > 140.f || (s.ladder >= 0 && s.vel[2] > 0)) { s.on_ground = false; return; }
     const float down[3] = {s.pos[0], s.pos[1], s.pos[2] - 2.f};
     coll::Trace tr;
     box_trace(w, p, s.pos, down, &tr);
@@ -193,10 +199,30 @@ void duck(State& s, bool want, float dt, const coll::World& w, const Params& p) 
     }
 }
 
-// Ladders. [SDK] CGameMovement::LadderMove, with the map's func_simpleladder volumes in place
-// of CONTENTS_LADDER brushes: a survivor moving towards a ladder whose volume its hull reaches
-// (2 units ahead, the SDK's trace length) climbs it; while climbing, the ladder holds as long
-// as the hull reaches it towards its face. Returns true if this step was a ladder move.
+// v0.62.8 may the face `n` (the way it looks) of ladder L be climbed? [Bin] server.dll
+// CTerrorGameMovement's ladder test (0x102d2f00): an entity normal that points straight up allows
+// every side; otherwise both are levelled and must agree to a dot of 0.9.
+bool ladder_face(const Ladder& L, const float n[3]) {
+    if (L.normal[2] >= 1.f || n[2] >= 1.f) return true;
+    const float la = sqrtf(L.normal[0] * L.normal[0] + L.normal[1] * L.normal[1]), lb = sqrtf(n[0] * n[0] + n[1] * n[1]);
+    if (la < 1e-4f || lb < 1e-4f) return false;
+    return (L.normal[0] * n[0] + L.normal[1] * n[1]) / (la * lb) >= 0.9f;
+}
+
+// The ladder met within `reach` along `dir`, and the face of it.
+bool find_ladder(const State& s, const Ladder& L, const float dir[3], float reach, const coll::World& w, const Params& p, float n[3]) {
+    const float to[3] = {s.pos[0] + dir[0] * reach, s.pos[1] + dir[1] * reach, s.pos[2] + dir[2] * reach};
+    coll::Trace tr;
+    w.trace_model(L.model, s.pos, to, p.hull_mins, p.hull_maxs, &tr);
+    if (tr.start_solid || tr.fraction >= 1.f || fabsf(tr.normal[2]) > 0.95f || !ladder_face(L, tr.normal)) return false;
+    copy3(n, tr.normal);
+    return true;
+}
+
+// Ladders. [SDK] CGameMovement::LadderMove as L4D2 has it ([Bin] server.dll 0x100fba20): a
+// survivor moving towards a ladder within 2 units climbs it (from the ground only when facing it,
+// z_min_ladder_mount_dot 0.5); once on, the ladder holds while it is within 10 units behind its
+// face. Returns true if this step was a ladder move.
 bool ladder_move(State& s, const Input& in, float dt, const coll::World& w, const Params& p) {
     if (!in.ladders || in.ladder_count <= 0) { s.ladder = -1; return false; }
     const float yr = in.yaw_deg * 3.14159265f / 180.f, pr = in.pitch_deg * 3.14159265f / 180.f;
@@ -204,55 +230,86 @@ bool ladder_move(State& s, const Input& in, float dt, const coll::World& w, cons
     const float fwd[3] = {cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), -sinf(pr)};
     const float rgt[3] = {sinf(yr), -cosf(yr), 0};
     const float fm = in.forward * p.climb_speed, sm = in.right * p.climb_speed;
+    const bool was_on = s.ladder >= 0;
+    float dir[3];
+    if (was_on) {
+        for (int k = 0; k < 3; ++k) dir[k] = -s.ladder_normal[k];
+    } else {
+        if (fm == 0 && sm == 0) { s.ladder = -1; return false; }
+        for (int k = 0; k < 3; ++k) dir[k] = fwd[k] * fm + rgt[k] * sm;
+        const float len = sqrtf(dot3(dir, dir));
+        if (len < 1e-4f) return false;
+        for (float& c : dir) c /= len;
+    }
     int found = -1;
-    for (int pass = 0; pass < 2 && found < 0; ++pass) {
-        for (int i = 0; i < in.ladder_count && found < 0; ++i) {
-            const Ladder& L = in.ladders[i];
-            float dir[3];
-            if (pass == 0) {  // already on this one: towards its face
-                if (i != s.ladder) continue;
-                for (int k = 0; k < 3; ++k) dir[k] = -L.normal[k];
-            } else {  // getting on: only when moving towards it
-                if (i == s.ladder || (fm == 0 && sm == 0)) continue;
-                for (int k = 0; k < 3; ++k) dir[k] = fwd[k] * fm + rgt[k] * sm;
-                const float len = sqrtf(dot3(dir, dir));
-                if (len < 1e-4f) continue;
-                for (float& c : dir) c /= len;
-                if (dot3(dir, L.normal) >= 0) continue;
-            }
-            const float at[3] = {s.pos[0] + dir[0] * 2.f, s.pos[1] + dir[1] * 2.f, s.pos[2] + dir[2] * 2.f};
-            if (w.box_in_model(L.model, at, p.hull_mins, p.hull_maxs)) found = i;
+    float n[3] = {0, 0, 0};
+    for (int i = -1; i < in.ladder_count && found < 0; ++i) {  // the one it is on first
+        const int k = i < 0 ? s.ladder : i;
+        if (k < 0 || k >= in.ladder_count || !in.ladders[k].climb) continue;
+        if (!find_ladder(s, in.ladders[k], dir, was_on ? 10.f : 2.f, w, p, n)) continue;
+        if (!was_on) {
+            if (dot3(dir, n) >= 0) continue;  // moving away from that side
+            const float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
+            if (s.on_ground && (fabsf(fwd[2]) >= 1.f || nl < 1e-4f || -(cosf(yr) * n[0] + sinf(yr) * n[1]) / nl < 0.5f)) continue;
         }
+        found = k;
     }
     s.ladder = found;
     if (found < 0) return false;
-    const float* n = in.ladders[found].normal;
+    copy3(s.ladder_normal, n);
+    bool floor = s.on_ground;
     s.on_ground = false;
     if (in.jump) {  // [SDK] push off the ladder
         for (int k = 0; k < 3; ++k) s.vel[k] = n[k] * p.ladder_jump_speed;
         s.ladder = -1;
         return true;
     }
-    // [SDK] the wanted velocity, split against the ladder's face: the part along the face is
-    // kept, and the part into the face turns into climbing along it.
-    float v[3];
-    for (int k = 0; k < 3; ++k) v[k] = fwd[k] * fm + rgt[k] * sm;
-    const float up[3] = {0, 0, 1};
-    float perp[3] = {up[1] * n[2] - up[2] * n[1], up[2] * n[0] - up[0] * n[2], up[0] * n[1] - up[1] * n[0]};
+    if (!floor) {
+        coll::Trace tr;
+        const float down[3] = {s.pos[0], s.pos[1], s.pos[2] - 2.f};
+        box_trace(w, p, s.pos, down, &tr);
+        floor = tr.fraction < 1.f && tr.normal[2] >= p.walkable_normal_z;
+    }
+    float perp[3] = {-n[1], n[0], 0};  // up x n
     const float pl = sqrtf(dot3(perp, perp));
     if (pl > 1e-4f)
         for (float& c : perp) c /= pl;
-    const float into = dot3(v, n);
-    float lateral[3];
-    for (int k = 0; k < 3; ++k) lateral[k] = v[k] - n[k] * into;
     const float climb[3] = {n[1] * perp[2] - n[2] * perp[1], n[2] * perp[0] - n[0] * perp[2], n[0] * perp[1] - n[1] * perp[0]};
-    for (int k = 0; k < 3; ++k) s.vel[k] = lateral[k] - into * climb[k];
-    // [SDK] standing on the floor and backing away: step off the ladder.
-    coll::Trace tr;
-    const float down[3] = {s.pos[0], s.pos[1], s.pos[2] - 2.f};
-    box_trace(w, p, s.pos, down, &tr);
-    if (tr.fraction < 1.f && tr.normal[2] >= p.walkable_normal_z && into > 0)
-        for (int k = 0; k < 3; ++k) s.vel[k] += n[k] * p.climb_speed;
+    // [Bin] ladder_autocenter: on a ladder narrower than three hull widths, unless looking along
+    // the wall (or climbing sideways, over twice as much as forward), the survivor goes straight
+    // up or down its middle.
+    const Ladder& L = in.ladders[found];
+    float mn[3], mx[3];
+    w.model_bounds(L.model, mn, mx);
+    const float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
+    const float facing = nl > 1e-4f ? -(cosf(yr) * n[0] + sinf(yr) * n[1]) / nl : 0.f;
+    const float width = L.normal[0] == 0.f ? mx[0] - mn[0] : mx[1] - mn[1];
+    const bool along = fabsf(facing) < 0.5f && fabsf(fwd[2]) < 1.f;
+    const bool sideways = fm == 0 ? sm != 0 : fabsf(sm / fm) > 2.f;
+    float v[3];
+    if (fm == 0 && sm == 0) {
+        for (float& c : s.vel) c = 0;  // it holds on
+        return true;
+    }
+    if (!along && !sideways && p.hull_maxs[1] * 3.f > width) {
+        for (int k = 0; k < 3; ++k) v[k] = fwd[k] * fm;
+        // [Bin] ladder_horizon -0.3: up unless looking further down than that; backing, reversed.
+        const float look = (fm > 0 ? 1.f : -1.f) * dot3(climb, fwd);
+        const float way = (look > (fm >= 0 ? -0.3f : 0.3f) ? 1.f : -1.f) * fabsf(fm);
+        for (int k = 0; k < 3; ++k) s.vel[k] = climb[k] * way;
+        const float off[3] = {(mn[0] + mx[0]) * 0.5f - s.pos[0], (mn[1] + mx[1]) * 0.5f - s.pos[1], 0};
+        const float lat = dot3(off, perp);
+        for (int k = 0; k < 3; ++k) s.vel[k] += perp[k] * lat;
+    } else {
+        // [SDK] the wanted velocity, split against the ladder's face: the part along the face is
+        // kept, and the part into the face turns into climbing along it.
+        for (int k = 0; k < 3; ++k) v[k] = fwd[k] * fm + rgt[k] * sm;
+        const float into = dot3(v, n);
+        for (int k = 0; k < 3; ++k) s.vel[k] = v[k] - n[k] * into - into * climb[k];
+    }
+    // [SDK] standing on the floor and backing away: step off the ladder (MAX_CLIMB_SPEED 200).
+    if (floor && dot3(v, n) > 0)
+        for (int k = 0; k < 3; ++k) s.vel[k] += n[k] * 200.f;
     slide_move(s, dt, w, p);
     return true;
 }
@@ -285,9 +342,20 @@ void spawn(State& s, const float feet[3], const coll::World& w, const Params& p)
     categorize(s, w, p);
 }
 
-void update(State& s, const Input& in, float dt, const coll::World& w, const Params& params) {
+void update(State& s, const Input& in, float dt, const coll::World& w, const Params& given) {
     if (dt <= 0) return;
     if (dt > 0.05f) dt = 0.05f;  // keep steps small after a hitch
+    Params params = given;
+    params.near_count = 0;
+    const float reach = 48.f + (fabsf(s.vel[0]) + fabsf(s.vel[1]) + fabsf(s.vel[2]) + 450.f) * dt;
+    for (int i = 0; i < in.ladder_count && params.near_count < 8; ++i) {
+        float mn[3], mx[3];
+        w.model_bounds(in.ladders[i].model, mn, mx);
+        if (s.pos[0] + reach < mn[0] || s.pos[0] - reach > mx[0] || s.pos[1] + reach < mn[1] || s.pos[1] - reach > mx[1] ||
+            s.pos[2] + reach + 72.f < mn[2] || s.pos[2] - reach > mx[2])
+            continue;
+        params.near[params.near_count++] = &in.ladders[i];
+    }
     // Crouch first (not while on a ladder), then move with the hull it leaves.
     if (s.ladder < 0 || !in.duck) {
         categorize(s, w, params);

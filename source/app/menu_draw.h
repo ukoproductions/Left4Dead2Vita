@@ -19,6 +19,13 @@ public:
     bool load(const char* data_dir);
     unsigned image(const std::string& name);  // materials-relative name; 0 if missing
     render::HudFont title, main, large, medium, small;
+    // v0.59.2: the dialogs' title (ScreenTitle; FrameTitle where the data has none yet) and the
+    // buttons' DefaultBold.
+    render::HudFont screen, bold;
+    // v0.59.2: the background video's current frame (platform/menu_video.h), 0 for the still.
+    unsigned video = 0;
+    // v0.59.2: seconds, for the searching spinner (the app sets it each frame).
+    double time = 0;
 
 private:
     std::string dir_;

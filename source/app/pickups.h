@@ -7,7 +7,7 @@
 // model is a carried prop's world model (the cola, gas cans, propane, oxygen, fireworks, the
 // gnome) are carryables: the entity itself is drawn baked; taking it removes the entity.
 // [Bin] player_use_radius 96 and z_use_tolerance 0.82: what can be reached and aimed at.
-// [Ours] which of a spawn's choices appears (random), and that every spawn appears.
+// v0.62.8 which spawns a round uses and what each holds: game/item_placement.h.
 //
 // World models come from <data>/pickups/<stem>.vchr (chrconv --weapons world), drawn in their
 // bind pose.
@@ -32,9 +32,14 @@ public:
     bool init();  // the skinning program
     // A new round: the map's spawns, each with its item chosen (`seed`).
     // v0.44: `nav` gives the walkable area the director's item densities apply to.
-    void setup(ent::System& ents, const items::Catalog& cat, const navm::NavMesh* nav, const char* data_dir, render::TexFilter filter,
-               uint32_t seed, void (*log)(const char*, ...));
+    // v0.62.8: `world` is what they come to rest on; `map_melee` the mission's "meleeweapons".
+    void setup(ent::System& ents, const items::Catalog& cat, const navm::NavMesh* nav, const coll::World& world, const std::string& map_melee,
+               const char* data_dir, render::TexFilter filter, uint32_t seed, void (*log)(const char*, ...));
+    static constexpr int kLaserBox = 3;  // box_type of a laser sight box (upgrade_laser_sight): never used up
     void clear();
+    // v0.56.1: a weapon spawn the game's scripts made at run time (ent::System::spawn):
+    // weapon_scavenge_item_spawn (a gas can), weapon_<x>_spawn or a weapon placed as itself.
+    void add_runtime(ent::System& ents, const items::Catalog& cat, int e, const char* data_dir, render::TexFilter filter);
     // What the survivor aims at within reach (index), or -1.
     int target(const coll::World& world, ent::System& ents, const float eye[3], const float fwd[3]) const;
     const items::Kind* kind(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].kind : nullptr; }
@@ -59,7 +64,14 @@ public:
     // v0.50: the item glow ([Bin] client.dll cl_glow_*): items in sight within
     // cl_glow_range_end glow, fading in and out over cl_glow_los_fade_in/out_time. Call once
     // a frame before draw(); a few sight lines are traced each call.
-    void glow_update(float dt, const float eye[3], const coll::World& world, ent::System& ents);
+    // v0.56.0: `fwd` is the view direction (the use target, below).
+    void glow_update(float dt, const float eye[3], const float fwd[3], const coll::World& world, ent::System& ents);
+    // v0.56.0 [Bin] sv_disable_glow_faritems ("Disable glows around items that are too far away
+    // to pickup"; realism sets it): client.dll's item glow pass (0x10273a48) gives every item
+    // the far colour except the local player's use target, which gets the near colour; with
+    // the convar the far ones don't glow (0x1026ff9f). So only the item the survivor could
+    // take right now (target()) glows.
+    void set_far_glows(bool on) { far_glows_ = on; }
 
     // v0.44: thrown things. `live`: a lit molotov, a pipe bomb with its fuse burning or a broken
     // bile jar to be (not takeable while it flies); otherwise a carried prop or a weapon that
@@ -70,10 +82,15 @@ public:
         enum Type { Burst, Explode, Beep, Bounce } type;
         const items::Kind* kind;
         float pos[3];
+        int upgrade = 0;  // v0.62.8 a launcher's grenade: the rounds it was fired with
     };
     // Moves what flies (gravity, bounces), burns pipe bomb fuses. Events: a live molotov or bile
     // jar hitting something (Burst), a pipe bomb's blast (Explode), its beeps, bounces.
     void update(float dt, const coll::World& world, ent::System& ents, std::vector<Event>* events);
+    // v0.62.8 the nearest body (infected, survivor, breakable) along a..b: its fraction, or > 1.
+    // A grenade launcher's shot bursts on them ([Bin] its Touch).
+    float (*body_hit)(void* ctx, const float a[3], const float b[3]) = nullptr;
+    void* body_ctx = nullptr;
     // A live pipe bomb's position (the first), for the infected's lure. False if none.
     bool live_pipe_bomb(float pos[3]) const;
     // The first explosive prop lying along a..b (a gas can, propane or oxygen tank, fireworks
@@ -91,9 +108,51 @@ public:
         return true;
     }
     int box_type(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].box : 0; }
-    void box_used(int i) { if (i >= 0 && static_cast<size_t>(i) < items_.size()) items_[static_cast<size_t>(i)].gone = true; }
+    void box_used(int i) {
+        if (i < 0 || static_cast<size_t>(i) >= items_.size() || blocked()) return;
+        items_[static_cast<size_t>(i)].gone = true;
+        note_gone(i);
+    }
+
+    // v0.62.0 multiplayer. The host's item list is everyone's: the host records each change
+    // to it (an item added at the end, gone, or its count), and a client, following, adds or
+    // removes items only as the host's records say (apply). A client's own takes, drops,
+    // throws and boxes go to the host instead (the calls above do nothing while following);
+    // thrown things still fly and burst on its screen.
+    enum class OpType : uint8_t { Add, AddRuntime, Gone, Count };
+    struct Op {
+        OpType type = OpType::Add;
+        int index = 0;
+        const items::Kind* kind = nullptr;
+        float pos[3] = {0, 0, 0}, vec[3] = {0, 0, 0};  // vec: a throw's velocity, else angles
+        bool flying = false, live = false, has_held = false;
+        items::Held held;
+        int box = 0, entity = -1, count = 1;
+    };
+    void set_record(bool on) { record_ = on; }
+    std::vector<Op>& recorded() { return recorded_; }
+    void set_follower(bool on) { follower_ = on; }
+    bool follower() const { return follower_; }
+    // A client: one of the host's records (false: it does not fit this Vita's list).
+    bool apply(const Op& op, ent::System& ents, const items::Catalog& cat, const char* data_dir, render::TexFilter filter);
+    // The host: item i taken by another Vita's survivor, who puts `give_back` down in its
+    // place. What it gets: *got (its kind and state), or *ammo (a pile), or *box (an upgrade
+    // box's type). False if item i is not there to take.
+    // v0.62.8 `same_gun`: it already has this primary (it gets ammo, and the spawn loses nothing).
+    bool take_for(int i, const items::Held& give_back, bool same_gun, ent::System& ents, const char* data_dir, render::TexFilter filter,
+                  items::Held* got, bool* ammo, int* box);
 
 private:
+    bool record_ = false, follower_ = false, applying_ = false;
+    std::vector<Op> recorded_;
+    bool blocked() const { return follower_ && !applying_; }
+    void note_gone(int i) {
+        if (!record_) return;
+        Op o;
+        o.type = OpType::Gone;
+        o.index = i;
+        recorded_.push_back(o);
+    }
     struct Model {
         render::CharacterModel body;
         bool ok = false;
@@ -117,6 +176,10 @@ private:
         items::Held held;          // put down: its clip and ammo
         bool has_held = false;
         bool gone = false;
+        // v0.62.8: the spawn's spawnflags, what it started with (0: not a spawn), and that it
+        // was moved to rest at pos[] (else it is where its entity is).
+        int flags = 0, full = 0;
+        bool placed = false, falls = false, rests = false;
         bool flying = false, live = false;
         float vel[3] = {0, 0, 0};
         float spin = 0;            // degrees/s about the up axis while flying ([Ours])
@@ -128,8 +191,17 @@ private:
         float glow = 0;            // v0.50: the glow's fade, 0..1
         bool in_sight = false;     // v0.50: at the last sight check
     };
+    bool far_glows_ = true;        // v0.56.0
     size_t glow_next_ = 0;         // v0.50: the next item whose sight line is traced
     int model_index(const std::string& stem, const char* data_dir, render::TexFilter filter);
+    // v0.62.8: how far below its origin the model reaches at these angles (<= 0 as a rule).
+    float lowest(int model, const float ang[3]) const;
+    // v0.62.8: puts it on the first solid surface within `down` units under `from`.
+    bool settle(Item* it, const coll::World& world, const float from[3], float down) const;
+    // v0.62.8 [Bin] a weapon put down within 200 units of a spawn of its kind (spawnflags 4: of
+    // any kind) goes back into that spawn, unless it carries an upgrade; a thrown thing only
+    // where one is missing.
+    bool give_back(const items::Held& h, const float at[3]);
     bool present(const Item& it, ent::System& ents) const;
     void where(const Item& it, ent::System& ents, float pos[3]) const;
 

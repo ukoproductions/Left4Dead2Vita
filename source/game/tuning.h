@@ -30,13 +30,46 @@ inline float common_claw_damage(Difficulty d, bool victim_incapacitated) {
     return k[static_cast<int>(d)];
 }
 
+// v0.56.0 [Bin] z_throttle_hit_interval_<difficulty> ("Minimum time between damaging a
+// Survivor from a mob"; easy 0.5, normal 0.33, hard 0.5, expert 1 s): a common's hit on a
+// survivor hit by a common less than this ago does nothing (server.dll 0x10311900, each
+// survivor's own timer). See player::mob_hit_allowed.
+inline float mob_hit_interval(Difficulty d) {
+    static const float k[4] = {0.5f, 0.33f, 0.5f, 1.f};
+    return k[static_cast<int>(d)];
+}
+
+// v0.56.0 [Bin] survivor_burn_factor_<difficulty> ("Flame damage multiplier"; easy 0.2, normal
+// 0.2, hard 0.4, expert 1): fire damage (burn, not bullet) on a survivor (server.dll 0x10301660).
+inline float survivor_burn_factor(Difficulty d) {
+    static const float k[4] = {0.2f, 0.2f, 0.4f, 1.f};
+    return k[static_cast<int>(d)];
+}
+
+// v0.56.1 [Bin] server.dll 0x10405ef6..0x10406034, the infected's damage: a buckshot pellet
+// (DMG_BUCKSHOT) from an attacker within z_shotgun_bonus_damage_range (100) of the victim does
+// dmg + dmg * (z_shotgun_bonus_damage_multiplier (5) - 1) * (1 - range_to_attacker / 100)^2,
+// before the head / non-head factor. It applies to the commons, and to the Witch except in
+// realism (base) and in mp_gamemode mutation8 or mutation12.
+inline float shotgun_bonus(float range_to_attacker) {
+    const float range = 100.f, multiplier = 5.f;
+    if (range_to_attacker > range) return 1.f;
+    const float t = 1.f - range_to_attacker / range;
+    return 1.f + (multiplier - 1.f) * t * t;
+}
+
 // [Bin] Damage a survivor's weapon does to a common infected away from the head: times
 // z_non_head_damage_factor_<difficulty> (easy 2, normal 1, hard 0.75, expert 0.5) times
 // z_non_head_damage_factor_multiplier (1). A head hit (hit group 1) sets the headshot flag,
 // which kills a common outright, and skips this factor.
-inline float non_head_damage_factor(Difficulty d) {
+// v0.56.0 [Bin] (server.dll 0x10406052..0x104060ff): with z_use_next_difficulty_damage_factor
+// the next difficulty's factor is used (Expert stays Expert). Realism sets that and a
+// multiplier of 0.5 ([Data] gamemodes.txt); the callers read both from the mode's convars.
+inline float non_head_damage_factor(Difficulty d, bool next_difficulty = false, float multiplier = 1.f) {
     static const float k[4] = {2.f, 1.f, 0.75f, 0.5f};
-    return k[static_cast<int>(d)] * 1.f;
+    int i = static_cast<int>(d) + (next_difficulty ? 1 : 0);
+    if (i > 3) i = 3;
+    return k[i] * multiplier;
 }
 
 struct Survivor {

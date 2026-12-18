@@ -12,10 +12,12 @@
 #include <string>
 #include <vector>
 
+#include "entities.h"
 #include "bsp.h"
 #include "bspmesh.h"
 #include "collision.h"
 #include "mesh.h"
+#include "bot_ladder.h"
 #include "movement.h"
 #include "props.h"
 #include "test.h"
@@ -640,9 +642,10 @@ TEST(c2m1_ladder_climbs) {
         for (int i = 0; i < 30; ++i) move::update(s, idle, 1.f / 60.f, tw.world, p);
         const float z0 = s.pos[2];
         bool on = false;
-        float top = z0;
+        float top = z0, at[2] = {s.pos[0], s.pos[1]};
         for (int i = 0; i < 150; ++i) {
             move::update(s, in, 1.f / 60.f, tw.world, p);
+            if (!on && s.ladder >= 0) at[0] = s.pos[0], at[1] = s.pos[1];
             on = on || s.ladder >= 0;
             top = std::max(top, s.pos[2]);
         }
@@ -657,7 +660,10 @@ TEST(c2m1_ladder_climbs) {
             if (climbed == 1) {
                 std::printf("  ladder %zu (model %u): rose %.0f units\n", li, L.model, rise);
                 // Back onto it (below the top) to test the jump.
+                s.pos[0] = at[0];
+                s.pos[1] = at[1];
                 s.pos[2] = z0 + 32.f;
+                s.vel[0] = s.vel[1] = s.vel[2] = 0;
                 s.ladder = -1;
                 in.jump = false;
                 for (int i = 0; i < 10; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
@@ -673,6 +679,80 @@ TEST(c2m1_ladder_climbs) {
     std::printf("  %d of %d tall ladders climbed from their foot\n", climbed, tried);
     CHECK(climbed > 0);
     CHECK(climbed * 4 >= tried * 3);
+}
+
+// v0.62.8 c5m4's tall ladder rises 52 units over the floor it leads to: a bot climbs it, steps over
+// its solid top and lands there, and climbs back down (sbot::ladder_step, as the survivor bots).
+TEST(bots_climb_a_ladder_both_ways) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    navm::NavMesh::LadderLink L;
+    const float hz = 1.f / 30.f;
+    vmf::Bounds b;
+    b.lo = {-1e5, -1e5, -1e5};
+    b.hi = {1e5, 1e5, 1e5};
+    TestWorld tw;
+    CHECK(build_real("c5m4_quarter.bsp", b, tw, nullptr));
+    ent::System ents;
+    ents.init(tw.view, &tw.world);
+    std::vector<move::Ladder> ladders;
+    bool found = false;
+    for (uint32_t m = 0; m < tw.view.header->brush_models.count; ++m) {
+        const int e = tw.view.brush_models[m].entity;  // into the .vmap's own entity list
+        if (!ents.is_class(e, "func_simpleladder")) continue;
+        move::Ladder l;
+        l.model = m;
+        l.normal[0] = std::stof(ents.value(e, "normal.x"));
+        l.normal[1] = std::stof(ents.value(e, "normal.y"));
+        l.normal[2] = std::stof(ents.value(e, "normal.z"));
+        l.climb = (ents.value(e, "team").empty() || ents.value(e, "team") == "0") && (tw.world.model_contents(m) & vmapfmt::CONTENTS_LADDER);
+        if (l.climb) {
+            float mn[3], mx[3];
+            tw.world.model_bounds(m, mn, mx);
+            if (std::hypot((mn[0] + mx[0]) * 0.5f - 1636.f, (mn[1] + mx[1]) * 0.5f + 3486.f) > 60.f) {
+                ladders.push_back(l);
+                continue;
+            }
+            L.normal[0] = l.normal[0], L.normal[1] = l.normal[1];
+            L.middle[0] = (mn[0] + mx[0]) * 0.5f, L.middle[1] = (mn[1] + mx[1]) * 0.5f;
+            L.top_z = mx[2];
+            found = true;
+        }
+        ladders.push_back(l);
+    }
+    CHECK(found);
+    if (!found) return;
+    const float foot[3] = {1618, -3486, 65}, head[3] = {1612, -3434, 449};
+    std::memcpy(L.foot, foot, sizeof foot);
+    std::memcpy(L.head, head, sizeof head);
+    for (int up = 1; up >= 0; --up) {
+        const float* from = up ? L.foot : L.head;
+        const float* to = up ? L.head : L.foot;
+        move::Params p;
+        move::State s;
+        move::spawn(s, from, tw.world, p);
+        bool there = false;
+        float t = 0, still = 0, climbed = 0;
+        for (; t < 20.f && !there; t += hz) {
+            const sbot::LadderStep st = sbot::ladder_step(L, to, s);
+            move::Input in;
+            in.ladders = ladders.data();
+            in.ladder_count = static_cast<int>(ladders.size());
+            in.forward = 1;
+            in.yaw_deg = st.yaw;
+            in.pitch_deg = st.climbing ? st.pitch : 0.f;
+            in.jump = st.jump || still > 1.f;  // (a bot stuck for a second jumps)
+            if (still > 1.f) still = 0;
+            const float was[3] = {s.pos[0], s.pos[1], s.pos[2]};
+            move::update(s, in, hz, tw.world, p);
+            const float moved = std::fabs(s.pos[0] - was[0]) + std::fabs(s.pos[1] - was[1]) + std::fabs(s.pos[2] - was[2]);
+            still = moved < 0.27f ? still + hz : 0.f;
+            if (s.ladder >= 0) climbed += hz;
+            there = s.on_ground && std::fabs(s.pos[2] - to[2]) < 24.f && std::hypot(s.pos[0] - to[0], s.pos[1] - to[1]) < 24.f;
+        }
+        std::printf("  %s: %s in %.1f s, %.1f s of it climbing\n", up ? "up" : "down", there ? "there" : "not there", t, climbed);
+        CHECK(there);
+        CHECK(climbed > 3.f);  // [Bin] 100 units a second, over 380 high
+    }
 }
 
 TEST_MAIN()

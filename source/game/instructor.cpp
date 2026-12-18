@@ -130,7 +130,8 @@ bool Instructor::load(const char* lessons, size_t lessons_size, const uint8_t* c
             v.is_str = !numeric(k.value);
             v.n = v.is_str ? 0 : atof(k.value.c_str());
             L.init.emplace_back(lower(k.key), v);
-            if (ieq(k.key, "priority")) L.priority = atoi(k.value.c_str());
+            if (ieq(k.key, "group")) L.group = k.value;
+            else if (ieq(k.key, "priority")) L.priority = atoi(k.value.c_str());
             else if (ieq(k.key, "instance_type")) L.instance_type = atoi(k.value.c_str());
             else if (ieq(k.key, "fixed_instances_max")) L.fixed_max = atoi(k.value.c_str());
             else if (ieq(k.key, "success_limit")) L.success_limit = atoi(k.value.c_str());
@@ -293,8 +294,16 @@ bool Instructor::run(const Rule& rule, Vars& vs, const ent::GameEvent* ev, const
     return true;
 }
 
+void Instructor::set_disabled_groups(bool survivor_glows, bool item_glows) {
+    for (Lesson& L : lessons_)
+        L.disabled = (survivor_glows && ieq(L.group, "survivor_glows")) || (item_glows && ieq(L.group, "item_glows"));
+    for (size_t i = open_.size(); i-- > 0;)
+        if (lessons_[static_cast<size_t>(open_[i].lesson)].disabled) open_.erase(open_.begin() + static_cast<long>(i));
+}
+
 void Instructor::open(int l, const ent::GameEvent* ev, const ent::System& ents) {
     Lesson& L = lessons_[static_cast<size_t>(l)];
+    if (L.disabled) return;  // v0.56.0
     if (L.success_limit > 0 && L.successes >= L.success_limit) return;
     if (L.display_limit > 0 && L.displays >= L.display_limit) return;
     for (const Rule& r : L.open) {

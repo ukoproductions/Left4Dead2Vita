@@ -7,17 +7,20 @@
 namespace menu {
 
 const Mode kModes[kModeCount] = {
-    {"#L4D360UI_ModeCaps_COOP", "vgui/menu_mode_campaign", "#L4D360UI_MainMenu_CoOp", "#L4D360UI_MainMenu_CoOp_Tip", false},
-    {"#L4D360UI_ModeCaps_CHALLENGE", "vgui/menu_mode_mutation", "#L4D360UI_MainMenu_PlayChallenge", " ", false},
-    {"#L4D360UI_ModeCaps_REALISM", "vgui/menu_mode_realism", "#L4D360UI_MainMenu_Realism", "#L4D360UI_MainMenu_Realism_Tip", false},
-    {"#L4D360UI_ModeCaps_VERSUS", "vgui/menu_mode_versus", "#L4D360UI_MainMenu_Versus", "#L4D360UI_MainMenu_Versus_Tip", false},
+    {"#L4D360UI_ModeCaps_COOP", "vgui/menu_mode_campaign", "#L4D360UI_MainMenu_CoOp", "#L4D360UI_MainMenu_CoOp_Tip", true, "coop", "#L4D360UI_GameSettings_MP_coop"},
+    // v0.57.1: the mutation is chosen on its settings screen (Menu::mutations).
+    {"#L4D360UI_ModeCaps_CHALLENGE", "vgui/menu_mode_mutation", "#L4D360UI_MainMenu_PlayChallenge", " ", true, nullptr, nullptr},
+    {"#L4D360UI_ModeCaps_REALISM", "vgui/menu_mode_realism", "#L4D360UI_MainMenu_Realism", "#L4D360UI_MainMenu_Realism_Tip", true, "realism", "#L4D360UI_GameSettings_MP_realism"},
+    // v0.57.1: the rest start their modes too ([Data] gamemodes.txt; the settings titles from
+    // l4d360ui_english.txt / l4d360ui_tu_english.txt).
+    {"#L4D360UI_ModeCaps_VERSUS", "vgui/menu_mode_versus", "#L4D360UI_MainMenu_Versus", "#L4D360UI_MainMenu_Versus_Tip", true, "versus", "#L4D360UI_GameSettings_MP_versus"},
     {"#L4D360UI_ModeCaps_mutation12_short", "vgui/menu_mode_realismversus", "#L4D360UI_ModeCaps_mutation12",
-     "#L4D360UI_MainMenu_PlayChallenge_Tip_mutation12", false},
-    {"#L4D360UI_ModeCaps_SURVIVAL", "vgui/menu_mode_survival", "#L4D360UI_MainMenu_Survival", "#L4D360UI_MainMenu_Survival_Tip", false},
+     "#L4D360UI_MainMenu_PlayChallenge_Tip_mutation12", true, "mutation12", "#L4D360UI_GameSettings_mutation12"},
+    {"#L4D360UI_ModeCaps_SURVIVAL", "vgui/menu_mode_survival", "#L4D360UI_MainMenu_Survival", "#L4D360UI_MainMenu_Survival_Tip", true, "survival", "#L4D360UI_GameSettings_MP_survival"},
     {"#L4D360UI_ModeCaps_mutation15_short", "vgui/menu_mode_versussurvival", "#L4D360UI_ModeCaps_mutation15",
-     "#L4D360UI_MainMenu_PlayChallenge_Tip_mutation15", false},
-    {"#L4D360UI_ModeCaps_SCAVENGE", "vgui/menu_mode_scavenge", "#L4D360UI_MainMenu_Scavenge", "#L4D360UI_MainMenu_Scavenge_Tip", false},
-    {"#L4D360UI_ModeCaps_offline_SP", "vgui/menu_mode_singleplayer", "#L4D360UI_MainMenu_PlaySolo", "#L4D360UI_MainMenu_PlaySolo_Tip", true},
+     "#L4D360UI_MainMenu_PlayChallenge_Tip_mutation15", true, "mutation15", "#L4D360UI_GameSettings_mutation15"},
+    {"#L4D360UI_ModeCaps_SCAVENGE", "vgui/menu_mode_scavenge", "#L4D360UI_MainMenu_Scavenge", "#L4D360UI_MainMenu_Scavenge_Tip", true, "scavenge", "#L4D360UI_GameSettings_MP_scavenge"},
+    {"#L4D360UI_ModeCaps_offline_SP", "vgui/menu_mode_singleplayer", "#L4D360UI_MainMenu_PlaySolo", "#L4D360UI_MainMenu_PlaySolo_Tip", true, "coop", "#L4D360UI_GameSettings_Solo"},
 };
 
 const char* const kDifficulties[kDifficultyCount] = {"#L4D360UI_Difficulty_Easy", "#L4D360UI_Difficulty_Normal",
@@ -35,6 +38,18 @@ const char* const kCharactersL4D1[kCharacterCount] = {"#L4D360UI_NamVet", "#L4D3
                                                       "#L4D360UI_Random"};
 const char* const kCharacterPortraitsL4D1[kCharacterCount] = {"vgui/s_panel_namvet", "vgui/s_panel_teenangst", "vgui/s_panel_manager",
                                                               "vgui/s_panel_biker", ""};
+
+// v0.59.0 [Data] CampaignFlyout.res, in its order; the PC build's label for the custom match
+// entry (BtnPlayCoopWithAnyone [$WIN32] "#L4D360UI_MainMenu_PlayOnline": the 360's names Xbox
+// LIVE).
+const char* const kModeFlyoutLabels[kFlyItems] = {"#L4D360UI_QuickMatch", "#L4D360UI_Mode_offline_SP",
+                                                  "#L4D360UI_MainMenu_PlayOnline", "#L4D360UI_MainMenu_PlayCoopWithFriends"};
+const char* const kModeFlyoutTips[kFlyItems] = {"#L4D360UI_QuickMatch_Tip", "#L4D360UI_MainMenu_PlaySolo_Tip",
+                                                "#L4D360UI_MainMenu_PlayCoopWithAnyone_Tip",
+                                                "#L4D360UI_MainMenu_PlayCoopWithFriends_Tip"};
+// v0.59.0 [Data] DropDownGameAccess.res (read with Strings::get_pc).
+const char* const kAccessLabels[kAccessCount] = {"#L4D360UI_Access_LAN", "#L4D360UI_Access_Public"};
+const char* const kAccessTips[kAccessCount] = {"#L4D360UI_Access_Tooltip_LAN", "#L4D360UI_Access_Tooltip_Public"};
 
 namespace {
 
@@ -78,6 +93,7 @@ std::string utf16le_to_utf8(const uint8_t* p, size_t n) {
 // '(' or ')' | '$' NAME.
 struct Cond {
     const char* p;
+    bool pc = false;  // v0.59.0: evaluate as the PC build ($WIN32) instead
     void ws() { while (*p == ' ' || *p == '\t') ++p; }
     bool unary() {
         ws();
@@ -94,7 +110,7 @@ struct Cond {
         while (isalnum(static_cast<unsigned char>(*p)) || *p == '_') ++p;
         const std::string name = lower(s, static_cast<size_t>(p - s));
         // The Vita is taken as the 360 build in English ([Ours]: pad-driven, like the 360 UI).
-        return name == "x360" || name == "english";
+        return name == (pc ? "win32" : "x360") || name == "english";
     }
     bool conj() {
         bool v = unary();
@@ -118,6 +134,12 @@ struct Cond {
 
 bool condition_holds(const char* cond) {
     Cond c{cond};
+    return c.expr();
+}
+
+bool condition_holds_pc(const char* cond) {
+    Cond c{cond};
+    c.pc = true;
     return c.expr();
 }
 
@@ -149,11 +171,15 @@ bool Strings::load(const uint8_t* data, size_t size) {
         size_t k = i;
         std::string key, value;
         if (quoted(k, &key) && quoted(k, &value) && k <= e) {
-            bool ok = true;
+            bool ok = true, ok_pc = true;
             while (k < e && (text[k] == ' ' || text[k] == '\t')) ++k;
             if (k < e && text[k] == '[') {
                 const size_t c = text.find(']', k);
-                if (c != std::string::npos && c < e) ok = condition_holds(text.substr(k + 1, c - k - 1).c_str());
+                if (c != std::string::npos && c < e) {
+                    const std::string cond = text.substr(k + 1, c - k - 1);
+                    ok = condition_holds(cond.c_str());
+                    ok_pc = condition_holds_pc(cond.c_str());
+                }
             }
             // "\n" escapes in the text become line breaks.
             std::string v;
@@ -166,6 +192,7 @@ bool Strings::load(const uint8_t* data, size_t size) {
                 }
             }
             if (ok) map_[lower(key.data(), key.size())] = v;
+            if (ok_pc) pc_[lower(key.data(), key.size())] = v;
         }
         i = e + 1;
     }
@@ -179,6 +206,13 @@ const char* Strings::get(const char* token) const {
     if (it != map_.end()) return it->second.c_str();
     miss_ = t;
     return miss_.c_str();
+}
+
+const char* Strings::get_pc(const char* token) const {
+    if (!token) return "";
+    const char* t = token[0] == '#' ? token + 1 : token;
+    auto it = pc_.find(lower(t, strlen(t)));
+    return it != pc_.end() ? it->second.c_str() : get(token);
 }
 
 bool Campaign::available() const {
@@ -222,6 +256,8 @@ std::vector<Campaign> parse_missions(const char* text, size_t size) {
                 c.poster_wide = f[5];
                 c.poster_fullscreen = f[6] == "1";
                 if (f.size() >= 8) c.character_order = f[7];
+                if (f.size() >= 9) c.outtro_image = f[8];
+                if (f.size() >= 10) c.melee = f[9];
             }
             out.push_back(c);
         } else if (f.size() >= 4 && f[0] == "chapter" && !out.empty()) {
@@ -231,6 +267,23 @@ std::vector<Campaign> parse_missions(const char* text, size_t size) {
             c.image = f[3];
             if (f.size() >= 5) c.variants = f[4];
             out.back().chapters.push_back(c);
+            out.back().coop_chapters.push_back(c);  // v0.57.1
+        } else if (f.size() >= 5 && f[0] == "modechapter" && !out.empty()) {
+            // v0.57.1: a chapter of another mode's list (hudconv: the missions' "modes").
+            Chapter c;
+            c.map = f[2];
+            c.name = f[3];
+            c.image = f[4];
+            if (f.size() >= 6) c.variants = f[5];
+            Campaign& cp = out.back();
+            std::vector<Chapter>* l = nullptr;
+            for (auto& ml : cp.mode_lists)
+                if (ml.first == f[1]) l = &ml.second;
+            if (!l) {
+                cp.mode_lists.emplace_back(f[1], std::vector<Chapter>());
+                l = &cp.mode_lists.back().second;
+            }
+            l->push_back(c);
         }
         i = e + 1;
     }
@@ -250,13 +303,68 @@ std::string parse_default_poster(const char* text, size_t size) {
     return {};
 }
 
+bool Campaign::has_list(const std::string& mode) const {
+    if (mode == "coop") return !coop_chapters.empty();
+    for (const auto& ml : mode_lists)
+        if (ml.first == mode) return !ml.second.empty();
+    return false;
+}
+
+const std::vector<Chapter>* Campaign::list(const std::string& mode) const {
+    if (mode == "coop") return &coop_chapters;
+    for (const auto& ml : mode_lists)
+        if (ml.first == mode) return &ml.second;
+    return nullptr;
+}
+
+std::string Menu::list_name() const {
+    // [Data] a mission's "modes" section for the mode itself (mutation10's own list), else for
+    // its base mode; realism plays the coop list.
+    const std::string gm = game_mode();
+    std::string base = mode_base(mode_);
+    if (mode_ == kChallengeMode && mutation_ >= 0 && mutation_ < static_cast<int>(mutations.size()))
+        base = mutations[static_cast<size_t>(mutation_)].base;
+    if (base == "realism" || base.empty()) base = "coop";
+    for (const Campaign& c : campaigns)
+        if (c.has_list(gm) && gm != "coop") return gm;
+    return base;
+}
+
+void Menu::use_mode_list() {
+    const std::string name = list_name();
+    for (Campaign& c : campaigns) {
+        if (list_ == "coop") c.coop_chapters = c.chapters;  // the coop list as it stands (its availability)
+        const std::vector<Chapter>* l = c.list(name);
+        c.chapters = l ? *l : std::vector<Chapter>();
+    }
+    list_ = name;
+    if (campaign_ >= static_cast<int>(campaigns.size()) || !campaigns[static_cast<size_t>(campaign_)].available()) {
+        for (size_t c = 0; c < campaigns.size(); ++c)
+            if (campaigns[c].available()) {
+                campaign_ = static_cast<int>(c);
+                break;
+            }
+    }
+    pick_first_available_chapter();
+}
+
+const char* Menu::game_mode() const {
+    if (mode_ == kChallengeMode)
+        return mutation_ >= 0 && mutation_ < static_cast<int>(mutations.size()) ? mutations[static_cast<size_t>(mutation_)].name.c_str() : "coop";
+    return kModes[mode_].gamemode ? kModes[mode_].gamemode : "coop";
+}
+
 void Menu::open(Screen s) {
     screen_ = s;
     focus_ = 0;
     flyout_ = -1;
     notice_ = 0;
-    if (s == Screen::Main) mode_ = kSinglePlayerMode;
+    mode_fly_ = false;
+    if (s == Screen::Lobby) ready_ = false;
+    // v0.56.1: the main menu stays on the mode last chosen (Single Player at first).
     if (s == Screen::Solo) {
+        use_mode_list();  // v0.57.1: the mode's own maps
+        if (mode_ == kChallengeMode) focus_ = kRowMutation;
         // Focus starts on the first dropdown ([Ours]: the file names no initial focus); its $X360
         // navigation wraps from it up to START GAME and back, as update() does.
         if (campaign_ >= static_cast<int>(campaigns.size()) || !campaigns[static_cast<size_t>(campaign_)].available()) {
@@ -297,6 +405,8 @@ int Menu::flyout_count(int row) const {
                        : 0;
         case kRowDifficulty: return kDifficultyCount;
         case kRowCharacter: return kCharacterCount;
+        case kRowMutation: return static_cast<int>(mutations.size());
+        case kRowAccess: return kAccessCount;
         default: return 0;
     }
 }
@@ -316,9 +426,11 @@ Action Menu::update(const Input& in, float dt) {
     // confirm that did something an accept (a "Coming soon" notice: invalid), a back that left
     // a screen or dropdown a back.
     const Screen s0 = screen_;
-    const int st0[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_};
+    const int st0[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
+                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_};
     const Action a = update_inner(in, dt);
-    const int st1[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_};
+    const int st1[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
+                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_};
     bool changed = screen_ != s0;
     for (size_t k = 0; k < sizeof st0 / sizeof st0[0]; ++k) changed |= st0[k] != st1[k];
     ui_sound_ = UISound::None;
@@ -338,12 +450,46 @@ Action Menu::update_inner(const Input& in, float dt) {
     switch (screen_) {
         case Screen::None: return Action::None;
         case Screen::Main:
+            // v0.59.0 [Data] a mode's flyout (CampaignFlyout.res ...): Quick Match, Single
+            // Player, Play Online (Custom Match's create screen), Play With Friends (the found
+            // games). [Ours] it opens on Single Player: Quick Match, the file's first focus, has
+            // no service behind it yet.
+            if (mode_fly_) {
+                if (vert) mode_fly_item_ = step(mode_fly_item_, vert, kFlyItems);
+                if (in.back) {
+                    mode_fly_ = false;
+                } else if (in.confirm) {
+                    switch (mode_fly_item_) {
+                        case kFlySinglePlayer:
+                            create_ = false;
+                            open(Screen::Solo);
+                            break;
+                        case kFlyCustomMatch:
+                            create_ = true;
+                            open(Screen::Solo);
+                            break;
+                        case kFlyFriends:
+                            open(Screen::Browse);
+                            return Action::Browse;
+                        default:
+                            notice_ = 2.f;  // Quick Match
+                            break;
+                    }
+                }
+                return Action::None;
+            }
             if (vert) focus_ = step(focus_, vert, kMainRows);
             if (focus_ == kRowModes && horiz) mode_ = step(mode_, horiz, kModeCount);
             if (in.confirm) {
                 if (focus_ == kRowModes) {
-                    if (kModes[mode_].works) open(Screen::Solo);
-                    else notice_ = 2.f;
+                    if (!mode_works(mode_)) notice_ = 2.f;
+                    else if (mode_ == kSinglePlayerMode) {
+                        create_ = false;
+                        open(Screen::Solo);
+                    } else {
+                        mode_fly_ = true;
+                        mode_fly_item_ = kFlySinglePlayer;
+                    }
                 } else if (focus_ == kRowQuit) {
                     return Action::Quit;
                 } else {
@@ -367,15 +513,42 @@ Action Menu::update_inner(const Input& in, float dt) {
                         case kRowChapter: chapter_ = fly_item_; break;
                         case kRowDifficulty: difficulty_ = fly_item_; break;
                         case kRowCharacter: character_ = fly_item_; break;
+                        case kRowAccess: access_ = fly_item_; break;
+                        case kRowMutation:
+                            if (fly_item_ != mutation_) {
+                                mutation_ = fly_item_;
+                                use_mode_list();
+                            }
+                            break;
                         default: break;
                     }
                     flyout_ = -1;
                 }
                 return Action::None;
             }
-            if (vert) focus_ = step(focus_, vert, kSoloRows);
+            if (vert) {
+                // v0.57.1 [Ours] Mutation's row comes first on its settings screen. v0.59.0: Custom
+                // Match's has Game Access where the character is (the lobby picks characters,
+                // [Data] gamesettings_coopcreate.res DrpGameAccess).
+                int order[6];
+                int n = 0;
+                if (mode_ == kChallengeMode) order[n++] = kRowMutation;
+                order[n++] = kRowMission;
+                order[n++] = kRowChapter;
+                order[n++] = kRowDifficulty;
+                order[n++] = create_ ? kRowAccess : kRowCharacter;
+                order[n++] = kRowStart;
+                int at = 0;
+                for (int k = 0; k < n; ++k)
+                    if (order[k] == focus_) at = k;
+                focus_ = order[step(at, vert, n)];
+            }
             if (horiz) {  // [Ours] left/right steps a dropdown's value without opening it
                 switch (focus_) {
+                    case kRowMutation:
+                        mutation_ = step(mutation_, horiz, static_cast<int>(mutations.size()));
+                        use_mode_list();
+                        break;
                     case kRowMission:
                         campaign_ = step(campaign_, horiz, static_cast<int>(campaigns.size()));
                         pick_first_available_chapter();
@@ -383,6 +556,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                     case kRowChapter: chapter_ = step(chapter_, horiz, flyout_count(kRowChapter)); break;
                     case kRowDifficulty: difficulty_ = step(difficulty_, horiz, kDifficultyCount); break;
                     case kRowCharacter: character_ = step(character_, horiz, kCharacterCount); break;
+                    case kRowAccess: access_ = step(access_, horiz, kAccessCount); break;
                     default: break;
                 }
             }
@@ -398,6 +572,10 @@ Action Menu::update_inner(const Input& in, float dt) {
                         const Campaign& c = campaigns[static_cast<size_t>(campaign_)];
                         ok = *m && chapter_ < static_cast<int>(c.chapters.size()) && c.chapters[static_cast<size_t>(chapter_)].available;
                     }
+                    if (ok && create_) {  // v0.59.0: Custom Match's CREATE LOBBY
+                        open(Screen::Lobby);
+                        return Action::CreateLobby;
+                    }
                     if (ok) {
                         screen_ = Screen::None;
                         return Action::StartMap;
@@ -405,7 +583,97 @@ Action Menu::update_inner(const Input& in, float dt) {
                     notice_ = 2.f;  // that chapter is not on the memory card
                 } else {
                     flyout_ = focus_;
-                    fly_item_ = focus_ == kRowMission ? campaign_ : focus_ == kRowChapter ? chapter_ : focus_ == kRowDifficulty ? difficulty_ : character_;
+                    fly_item_ = focus_ == kRowMission      ? campaign_
+                                : focus_ == kRowChapter    ? chapter_
+                                : focus_ == kRowDifficulty ? difficulty_
+                                : focus_ == kRowMutation   ? mutation_
+                                : focus_ == kRowAccess     ? access_
+                                                           : character_;
+                }
+            }
+            return Action::None;
+        }
+        case Screen::Browse: {
+            // v0.59.0: the found games, then (v0.59.2) Create New Lobby, then (Public: the
+            // internet) Join by address [Ours]. Left/right changes where to look: the local
+            // network (ad hoc) or Public (Wi-Fi).
+            const int n = browse_rows();
+            if (focus_ >= n) focus_ = n > 0 ? n - 1 : 0;
+            if (vert && n > 0) focus_ = step(focus_, vert, n);
+            if (in.back) {
+                open(Screen::Main);
+                return Action::LeaveLobby;  // the app stops looking
+            }
+            if (horiz) {
+                browse_access_ = step(browse_access_, horiz, kAccessCount);
+                focus_ = 0;
+                return Action::Browse;
+            }
+            if (in.confirm) {
+                const int g = browse_game();
+                if (g >= 0) {
+                    const FoundGame& fg = games[static_cast<size_t>(g)];
+                    if (fg.compatible && !fg.in_game && fg.players < fg.max_players) {
+                        open(Screen::Lobby);
+                        return Action::Join;
+                    }
+                    notice_ = 2.f;
+                } else if (focus_ == browse_create_row()) {
+                    // [Data] DrpCreateGame "CreateGame": the mode's settings to make a lobby, on
+                    // the network being looked at.
+                    create_ = true;
+                    access_ = browse_access_;
+                    open(Screen::Solo);
+                    return Action::LeaveLobby;  // the app stops looking
+                } else if (browse_access_ == kAccessPublic && focus_ == browse_create_row() + 1) {
+                    return Action::JoinByAddress;
+                } else {
+                    notice_ = 2.f;
+                }
+            }
+            return Action::None;
+        }
+        case Screen::Lobby: {
+            if (flyout_ >= 0) {  // the character dropdown
+                if (vert) fly_item_ = step(fly_item_, vert, kCharacterCount);
+                if (in.back) flyout_ = -1;
+                else if (in.confirm && lobby.taken(fly_item_)) {
+                    notice_ = 2.f;  // v0.62.8 another player's
+                } else if (in.confirm) {
+                    const bool changed = fly_item_ != character_;
+                    character_ = fly_item_;
+                    flyout_ = -1;
+                    if (changed) return Action::LobbyChanged;
+                }
+                return Action::None;
+            }
+            if (vert) focus_ = step(focus_, vert, kLobbyRows);
+            if (in.back) {
+                open(Screen::Main);
+                return Action::LeaveLobby;
+            }
+            const bool in_lobby = lobby.state == LobbyView::State::In;
+            if (in_lobby && lobby.taken(character_)) {  // v0.62.8 another player had it first
+                const int mine = lobby.you >= 0 ? lobby.players[lobby.you].character : kCharacterCount - 1;
+                character_ = lobby.taken(mine) ? kCharacterCount - 1 : mine;
+                return Action::LobbyChanged;
+            }
+            if (horiz && focus_ == kLobbyCharacter && in_lobby) {
+                do character_ = step(character_, horiz, kCharacterCount);
+                while (lobby.taken(character_));  // v0.62.8 past the other players' (Random is free)
+                return Action::LobbyChanged;
+            }
+            if (in.confirm) {
+                if (!in_lobby || !lobby_row_works(focus_)) {
+                    notice_ = 2.f;
+                } else if (focus_ == kLobbyCharacter) {
+                    flyout_ = kRowCharacter;
+                    fly_item_ = character_;
+                } else if (lobby.host) {
+                    return Action::LobbyStart;
+                } else {
+                    ready_ = !ready_;  // VOTE TO START
+                    return Action::LobbyChanged;
                 }
             }
             return Action::None;

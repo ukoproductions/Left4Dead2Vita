@@ -49,6 +49,11 @@ enum MaskMode : uint32_t {
     MASK_TEXTURE = 2,          // $envmapmask: the mask texture's colour, at the base UVs
     MASK_TEXTURE_ALPHA = 3,    // $normalmapalphaenvmapmask: the $bumpmap's alpha, at the base UVs
     MASK_UNSUPPORTED = 4,      // a mask texture that could not be read: full strength
+    // v0.62.8 [SDK] WindowImposter (windowimposter_dx90.cpp, _vs20/_ps2x.fxc): not a reflection
+    // but the cube map alone, sampled along the eye-to-vertex vector in world space, times the
+    // modulation colour, alpha 1 times the modulation alpha, blended (src alpha, 1 - src alpha)
+    // with no depth write, fogged. Tint, fresnel, contrast and saturation unused.
+    MASK_IMPOSTER = 5,
 };
 
 struct VenvMaterial {

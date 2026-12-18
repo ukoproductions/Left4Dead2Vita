@@ -60,6 +60,7 @@ inline float get_field(const Particle& p, int f) {
         case 8: return p.created;
         case 9: return static_cast<float>(p.seq);
         case 10: return p.trail;
+        case 16: return p.alpha2;
         default: return 0.f;
     }
 }
@@ -71,6 +72,7 @@ inline void set_field(Particle& p, int f, float v) {
         case 7: p.alpha = v; break;
         case 9: p.seq = static_cast<int32_t>(v); break;
         case 10: p.trail = v; break;
+        case 16: p.alpha2 = v; break;
         default: break;
     }
 }
@@ -79,6 +81,46 @@ inline void local_to_world(const ControlPoint& cp, const float l[3], float w[3])
 }
 inline void world_to_local(const ControlPoint& cp, const float w[3], float l[3]) {
     for (int a = 0; a < 3; ++a) l[a] = cp.axis[a][0] * w[0] + cp.axis[a][1] * w[1] + cp.axis[a][2] * w[2];
+}
+
+// v0.62.8 [SDK] a point on the straight path between two control points: particle `id` of `n`.
+// (The path's bulge is not converted: the laser sights' paths have none.) The last of the n is
+// at the end point [Est].
+void path_point(const Instance& in, const float* q, uint32_t id, float out[3]) {
+    const int hi = in.cp_count - 1;
+    int a = static_cast<int>(q[0]), b = static_cast<int>(q[1]);
+    a = a < 0 || a > hi ? hi : a;
+    b = b < 0 || b > hi ? hi : b;
+    const uint32_t n = q[2] < 2.f ? 2u : static_cast<uint32_t>(q[2]);
+    const float t = static_cast<float>(id % n) / static_cast<float>(n - 1);
+    for (int k = 0; k < 3; ++k) out[k] = in.cp[a].pos[k] + (in.cp[b].pos[k] - in.cp[a].pos[k]) * t;
+}
+
+// A smooth noise field, -1..1 ([Ours] value noise on the unit lattice: the engine's own lattice
+// values are not known to us).
+float noise3(const float p[3]) {
+    int32_t c[3];
+    float f[3];
+    for (int k = 0; k < 3; ++k) {
+        const float fl = floorf(p[k]);
+        c[k] = static_cast<int32_t>(fl);
+        const float t = p[k] - fl;
+        f[k] = t * t * (3.f - 2.f * t);
+    }
+    auto at = [&](int x, int y, int z) {
+        uint32_t h = static_cast<uint32_t>(c[0] + x) * 0x8da6b343u ^ static_cast<uint32_t>(c[1] + y) * 0xd8163841u ^
+                     static_cast<uint32_t>(c[2] + z) * 0xcb1ab31fu;
+        h ^= h >> 13;
+        h *= 0x5bd1e995u;
+        h ^= h >> 15;
+        return static_cast<float>(h & 0xFFFFu) * (2.f / 65535.f) - 1.f;
+    };
+    float v = 0;
+    for (int i = 0; i < 8; ++i) {
+        const int x = i & 1, y = i >> 1 & 1, z = i >> 2;
+        v += at(x, y, z) * (x ? f[0] : 1.f - f[0]) * (y ? f[1] : 1.f - f[1]) * (z ? f[2] : 1.f - f[2]);
+    }
+    return v;
 }
 
 bool emitters_done(const vpcf::View& v, const Instance& in) {
@@ -123,6 +165,8 @@ void System::add(int sys, int effect, float delay, const ControlPoint* cps, int 
     rng_ ^= rng_ >> 17;
     rng_ ^= rng_ << 5;
     in.seed = rng_;
+    in.uid = next_uid_++;
+    if (next_uid_ == 0) next_uid_ = 1;
     in.p.reserve(s.max_particles);
     inst_.push_back(static_cast<Instance&&>(in));
     // [SDK] children start with the parent, after their own delay.
@@ -235,6 +279,7 @@ void System::init_particle(Instance& in, Particle& p) {
     p.spin = 0.f;
     memcpy(p.color, s.color, sizeof p.color);
     p.alpha = s.alpha;
+    p.alpha2 = 1.f;
     p.life = 1.f;
     p.trail = 0.1f;
     p.fade = 0.f;
@@ -370,6 +415,7 @@ void System::init_particle(Instance& in, Particle& p) {
                 set_field(p, out, val);
                 break;
             }
+            case vpcf::INIT_PATH: path_point(in, q, p.id, p.pos); break;
             case vpcf::INIT_REMAP_DISTANCE: {
                 // [SDK] the distance to the control point, remapped (clamped) into the field.
                 const ControlPoint& c = cpn(in, q[5]);
@@ -636,6 +682,35 @@ void System::step(Instance& in, float h, bool lock) {
                 }
                 break;
             }
+            case vpcf::OP_PATH:
+                for (Particle& p : in.p) path_point(in, q, p.id, p.pos);
+                break;
+            case vpcf::OP_NOISE_SCALAR:
+                // [SDK] the noise at the particle's place (x the coordinate scale), into the range.
+                for (Particle& p : in.p) {
+                    const float at[3] = {p.pos[0] * q[3], p.pos[1] * q[3], p.pos[2] * q[3]};
+                    set_field(p, static_cast<int>(q[2]), q[0] + (q[1] - q[0]) * (0.5f + 0.5f * noise3(at)));
+                }
+                break;
+            case vpcf::OP_REMAP_DISTANCE:
+                for (Particle& p : in.p) {
+                    const ControlPoint& c = cpn(in, q[5]);
+                    const float d[3] = {p.pos[0] - c.pos[0], p.pos[1] - c.pos[1], p.pos[2] - c.pos[2]};
+                    const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    if (q[7] != 0.f && (dist < q[0] || dist > q[1])) continue;
+                    float val = remap_clamped(dist, q[0], q[1], q[3], q[4]);
+                    if (q[6] != 0.f) val *= static_cast<int>(q[2]) == 7 ? p.alpha0 : static_cast<int>(q[2]) == 3 ? p.radius0 : 1.f;
+                    set_field(p, static_cast<int>(q[2]), val);
+                }
+                break;
+            case vpcf::OP_REMAP_CP_DISTANCE: {
+                const ControlPoint &a = cpn(in, q[5]), &b = cpn(in, q[6]);
+                const float d[3] = {a.pos[0] - b.pos[0], a.pos[1] - b.pos[1], a.pos[2] - b.pos[2]};
+                const float val = remap_clamped(sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), q[0], q[1], q[3], q[4]);
+                for (Particle& p : in.p)
+                    set_field(p, static_cast<int>(q[2]), q[7] != 0.f ? val * (static_cast<int>(q[2]) == 7 ? p.alpha0 : 1.f) : val);
+                break;
+            }
             case vpcf::OP_OSCILLATE_VECTOR: {
                 // [SDK] as Oscillate Scalar, per component: position (0) or colour (6).
                 const int field = static_cast<int>(q[0]);
@@ -765,9 +840,65 @@ void System::update(float dt) {
 const vpcf::Op* draw_op(const vpcf::View& v, const vpcf::System& s) {
     for (uint32_t i = 0; i < s.op_count; ++i) {
         const vpcf::Op& o = v.ops[s.op_first + i];
-        if (o.kind == vpcf::KIND_RENDER && (o.type == vpcf::RENDER_SPRITES || o.type == vpcf::RENDER_TRAIL)) return &o;
+        if (o.kind == vpcf::KIND_RENDER && (o.type == vpcf::RENDER_SPRITES || o.type == vpcf::RENDER_TRAIL || o.type == vpcf::RENDER_ROPE)) return &o;
     }
     return nullptr;
+}
+
+namespace {
+// [Bin] the visibility inputs' remap: (x - a) / (b - a) clamped to 0..1; equal ends step at b
+// (not reached: each input is used only when its ends differ).
+float vis_remap(float x, float a, float b) {
+    if (a == b) return x >= b ? 1.f : 0.f;
+    const float t = (x - a) / (b - a);
+    return t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+}
+}  // namespace
+
+bool vis_enabled(const vpcf::View& v, const vpcf::Op& r) { return v.has_visibility() && r.p[vpcf::kVisFirst + vpcf::VIS_CP] >= 0.f; }
+
+bool vis_uses_pixels(const vpcf::Op& r) {
+    const float* v = r.p + vpcf::kVisFirst;
+    return v[vpcf::VIS_INPUT_MIN] != v[vpcf::VIS_INPUT_MAX];
+}
+
+const float* vis_point(const vpcf::Op& r, const Instance& in) {
+    int cp = static_cast<int>(r.p[vpcf::kVisFirst + vpcf::VIS_CP]);
+    if (cp > in.cp_count - 1) cp = in.cp_count - 1;  // [Bin] the highest control point at most
+    if (cp < 0) cp = 0;
+    return in.cp[cp].pos;
+}
+
+VisScales vis_scales(const vpcf::Op& r, const Instance& in, const float eye[3], float pixels) {
+    using namespace vpcf;
+    const float* v = r.p + kVisFirst;
+    const float* pt = vis_point(r, in);
+    float vis = 1.f;
+    // [Bin] the pixel input remaps the proxy radius (the binary's operand, not the pixel count)
+    // and scales by the pixel visibility: with the default input 0..1 and radius 1, the
+    // visibility itself.
+    if (v[VIS_INPUT_MIN] != v[VIS_INPUT_MAX]) vis = vis_remap(v[VIS_PROXY_RADIUS], v[VIS_INPUT_MIN], v[VIS_INPUT_MAX]) * pixels;
+    // [Bin] the dot input: the direction from the camera to the control point (its own, at the
+    // system's time) against the control point's forward axis.
+    if (v[VIS_DOT_MIN] != v[VIS_DOT_MAX]) {
+        int cp = static_cast<int>(v[VIS_CP]);
+        if (cp >= kMaxControlPoints) cp = kMaxControlPoints - 1;
+        const ControlPoint& c = in.cp[cp];
+        float d[3] = {c.pos[0] - eye[0], c.pos[1] - eye[1], c.pos[2] - eye[2]};
+        // [SDK] VectorNormalize: divided by the length plus FLT_EPSILON.
+        const float inv = 1.f / (sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) + 1.192092896e-07f);
+        const float dot = (d[0] * c.axis[0][0] + d[1] * c.axis[0][1] + d[2] * c.axis[0][2]) * inv;
+        vis *= vis_remap(dot, v[VIS_DOT_MIN], v[VIS_DOT_MAX]);
+    }
+    // [Bin] the distance input: from the camera to the point.
+    if (v[VIS_DIST_MIN] != v[VIS_DIST_MAX]) {
+        const float d[3] = {pt[0] - eye[0], pt[1] - eye[1], pt[2] - eye[2]};
+        vis *= vis_remap(sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), v[VIS_DIST_MIN], v[VIS_DIST_MAX]);
+    }
+    VisScales out;
+    out.alpha = v[VIS_ALPHA_MIN] + (v[VIS_ALPHA_MAX] - v[VIS_ALPHA_MIN]) * vis;
+    out.radius = v[VIS_RADIUS_MIN] + (v[VIS_RADIUS_MAX] - v[VIS_RADIUS_MIN]) * vis;
+    return out;
 }
 
 const vpcf::Op* screen_rotate_op(const vpcf::View& v, const vpcf::System& s) {

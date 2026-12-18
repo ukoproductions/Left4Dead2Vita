@@ -23,6 +23,7 @@
 // The CPU/bus/GPU clocks are read (not set): the user raises them with their own tool, and the
 // log and overlay show the speeds in use.
 #include <deque>
+#include <functional>
 #include <psp2/ctrl.h>
 #include <psp2/power.h>
 #include <psp2/io/dirent.h>
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <map>
 #include <stdio.h>
+#include <stdlib.h>
 #include <malloc.h>
 #include <string.h>
 #include <vitaGL.h>
@@ -41,7 +43,10 @@
 #include <psp2/io/stat.h>
 
 #include "bench.h"
+#include "boss_music.h"
 #include "infected_crowd.h"
+#include "laser_sight.h"
+#include "../game/mounted_gun.h"
 #include "prop_anims.h"
 #include "pickups.h"
 #include "survivor_bots.h"
@@ -54,12 +59,19 @@
 #include "game_feed.h"
 #include "menu.h"
 #include "menu_draw.h"
+#include "multiplayer.h"
+#include "net_game.h"
+#include "../net/socket_vita.h"
+#include "../platform/menu_video.h"  // v0.59.0
 #include "../game/weapon.h"
 #include "../game/particles.h"
 #include "../game/sound.h"
 #include "../game/soundscape.h"
 #include "../platform/audio.h"
 #include "../render/particle_renderer.h"
+#include "../render/draw_test.h"
+#include "../render/pixel_vis.h"
+#include "../render/fill_test.h"
 #include "../render/decals.h"
 #include "../render/fog_math.h"
 #include "../platform/file.h"
@@ -67,10 +79,16 @@
 #include "../platform/log.h"
 #include "../platform/timer.h"
 #include "../platform/user.h"
+#include "../platform/text_input.h"  // v0.59.0
 #include "../game/collision.h"
+#include "../game/campaign_stats.h"  // v0.60.0
+#include "../game/time_scale.h"      // v0.60.0
+#include "end_screens.h"                // v0.60.0
 #include "../game/director.h"
 #include "../game/talker.h"
 #include "../game/entities.h"
+#include "../game/convars.h"
+#include "../game/game_modes.h"
 #include "../game/instructor.h"
 #include "../game/movement.h"
 #include "../game/player.h"
@@ -108,8 +126,8 @@ struct ThreadClocks {
 
 void thread_report(ThreadClocks& tc, SceUID main_tid, plat::Jobs& jobs, const plat::Audio& audio) {
     const SceUID ids[ThreadClocks::kMax] = {main_tid, jobs.worker_thread(1), jobs.worker_thread(2), jobs.worker_thread(3),
-                                            audio.out_thread(), audio.load_thread(), -1, -1};
-    const char* names[ThreadClocks::kMax] = {"main", "jobs1", "jobs2", "jobs3", "audio_out", "audio_load", "", ""};
+                                            audio.out_thread(), audio.load_thread(), plat::log_thread(), -1};
+    const char* names[ThreadClocks::kMax] = {"main", "jobs1", "jobs2", "jobs3", "audio_out", "audio_load", "log", ""};
     const uint64_t now = sceKernelGetProcessTimeWide();
     const uint64_t dt = tc.wall ? now - tc.wall : 0;
     tc.wall = now;
@@ -318,8 +336,30 @@ namespace {
 
 constexpr int kScreenW = 960, kScreenH = 544;
 constexpr const char* kDataDir = "ux0:data/l4d2vita";
-constexpr const char* kVersion = "0.55.1 (animation data read when first used; aligned cut)";
+// v0.56.0: what the game mode's convars change in the engine, read from the convar store (the
+// mode's "convar" block, and scripts' Convars.SetValue) each frame.
+struct ModeRules {
+    bool next_difficulty_damage = false;   // [Bin] z_use_next_difficulty_damage_factor 0
+    float non_head_multiplier = 1.f;       // [Bin] z_non_head_damage_factor_multiplier 1
+    bool head_wounds = false;              // [Bin] z_head_damage_causes_wounds 0
+    bool witch_always_kills = false;       // [Bin] z_witch_always_kills 0
+    bool far_glows_disabled = false;       // [Bin] sv_disable_glow_faritems 0
+    bool survivor_glows_disabled = false;  // [Bin] sv_disable_glow_survivors 0
+    bool witch_shotgun_bonus = true;       // v0.56.1 [Bin] off in realism, mutation8, mutation12 (set_mode)
+    void read() {
+        next_difficulty_damage = cvar::get_bool("z_use_next_difficulty_damage_factor", false);
+        non_head_multiplier = cvar::get_float("z_non_head_damage_factor_multiplier", 1.f);
+        head_wounds = cvar::get_bool("z_head_damage_causes_wounds", false);
+        witch_always_kills = cvar::get_bool("z_witch_always_kills", false);
+        far_glows_disabled = cvar::get_bool("sv_disable_glow_faritems", false);
+        survivor_glows_disabled = cvar::get_bool("sv_disable_glow_survivors", false);
+    }
+};
+
+constexpr const char* kVersion = "0.62.8 (mounted guns, car alarms, doors that splinter, pickups and ladders like the game)";
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
+constexpr int kMaxBotsForMobs = 8;  // v0.59.1: survivor bots whose eyes a mob keeps out of
+static_assert(static_cast<int>(director::MobAreas::Any) == static_cast<int>(mobarea::Rule::Any), "the same order");
 
 struct MapList {
     char names[kMaxMaps][64];
@@ -596,6 +636,119 @@ struct GpuBreakdown {
              m[kFull] - m[kNoWorld], m[kNoWorld] - (m[kFull] - m[kNoInfected]), m[kScissor]);
     }
 };
+
+// 0.55.6: the before/after capture the visual rules ask for, for the half-precision particle
+// inputs (kept in 0.55.7; the capture still compares them with the float programs).
+// SELECT+TRIANGLE in a map freezes the game for four frames, as the pause menu does (dt 0): one
+// to settle, then the same frame three times, read back after the 3D scene (before the screen
+// fade, HUD and overlay): float inputs, half inputs, float again. The two float frames must match
+// exactly, or the frame isn't repeatable and the comparison means nothing. Each is written as a
+// PPM to ux0:data/l4d2vita/captures/, and the differences are logged. [Ours] diagnostic.
+struct ParticleCapture {
+    int step = -1;          // -1 idle; 0 settle; 1 float; 2 half; 3 float again
+    unsigned id = 0;        // capture number, for the file names
+    bool prev_half = true;  // the setting to restore
+    uint8_t* first = nullptr;  // the first float frame, RGBA rows bottom-up, as read
+    uint8_t* cur = nullptr;    // the frame just read
+
+    bool active() const { return step >= 0; }
+    // The precision this frame draws particles with (while capturing).
+    bool half_this_frame() const { return step == 2; }
+
+    void start(bool half_now) {
+        prev_half = half_now;
+        step = 0;
+        ++id;
+        sceIoMkdir("ux0:data/l4d2vita/captures", 0777);
+        LOGI("particle capture %u: started (float, half, float again; don't touch the controls)", id);
+    }
+
+    // Writes rows top-down as an RGB PPM, 64 rows a write (0.55.6 wrote a row a time: 3.2-4.5 s a
+    // frame).
+    static bool write_ppm(const char* path, const uint8_t* rgba, int w, int h) {
+        const SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+        if (fd < 0) return false;
+        char head[32];
+        const int hn = snprintf(head, sizeof head, "P6\n%d %d\n255\n", w, h);
+        bool ok = sceIoWrite(fd, head, hn) == hn;
+        constexpr int kRows = 64;
+        uint8_t* chunk = static_cast<uint8_t*>(malloc(static_cast<size_t>(w) * 3 * kRows));
+        for (int y = h - 1; ok && chunk && y >= 0;) {
+            int n = 0;
+            for (; n < kRows && y >= 0; ++n, --y) {
+                const uint8_t* src = rgba + static_cast<size_t>(y) * w * 4;
+                uint8_t* dst = chunk + static_cast<size_t>(n) * w * 3;
+                for (int x = 0; x < w; ++x) {
+                    dst[x * 3 + 0] = src[x * 4 + 0];
+                    dst[x * 3 + 1] = src[x * 4 + 1];
+                    dst[x * 3 + 2] = src[x * 4 + 2];
+                }
+            }
+            ok = sceIoWrite(fd, chunk, n * w * 3) == n * w * 3;
+        }
+        free(chunk);
+        sceIoClose(fd);
+        return ok && chunk;
+    }
+
+    // Per-channel differences between two frames (RGB): pixels that differ, the largest step, and
+    // how many channel values differ by 1, 2, 3 and 4 or more.
+    static void log_diff(unsigned id, const char* what, const uint8_t* a, const uint8_t* b, int w, int h) {
+        unsigned differ = 0, hist[5] = {};
+        int maxd = 0;
+        const size_t n = static_cast<size_t>(w) * h;
+        for (size_t i = 0; i < n; ++i) {
+            bool any = false;
+            for (int c = 0; c < 3; ++c) {
+                const int d = abs(static_cast<int>(a[i * 4 + c]) - static_cast<int>(b[i * 4 + c]));
+                if (!d) continue;
+                any = true;
+                maxd = d > maxd ? d : maxd;
+                ++hist[d < 4 ? d : 4];
+            }
+            differ += any;
+        }
+        LOGI("particle capture %u: %s: %u of %u pixels differ (%.3f%%), largest step %d of 255; channel values off by 1: %u, 2: %u, 3: %u, "
+             "4+: %u",
+             id, what, differ, static_cast<unsigned>(n), 100.0 * differ / n, maxd, hist[1], hist[2], hist[3], hist[4]);
+    }
+
+    // After the frame's 3D scene: reads it on capture frames and moves on. Returns the precision
+    // to restore when the capture is over (else -1).
+    int after_scene(int w, int h) {
+        if (step == 0) {  // the settle frame
+            step = 1;
+            return -1;
+        }
+        const size_t bytes = static_cast<size_t>(w) * h * 4;
+        uint8_t*& dst = step == 1 ? first : cur;
+        if (!dst) dst = static_cast<uint8_t*>(malloc(bytes));
+        if (!dst) {
+            LOGI("particle capture %u: no memory for a %u KB frame; stopped", id, static_cast<unsigned>(bytes / 1024));
+            return finish();
+        }
+        const uint64_t t0 = plat::now_us();
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        static const char* kName[4] = {"", "float", "half", "float2"};
+        char path[96];
+        snprintf(path, sizeof path, "ux0:data/l4d2vita/captures/particles_%u_%s.ppm", id, kName[step]);
+        const bool ok = write_ppm(path, dst, w, h);
+        LOGI("particle capture %u: %s %s (%.0f ms)", id, path, ok ? "written" : "NOT written", (plat::now_us() - t0) / 1000.0);
+        if (step == 2) log_diff(id, "half against float", first, cur, w, h);
+        if (step == 3) log_diff(id, "float again against float (must be 0)", first, cur, w, h);
+        if (++step > 3) return finish();
+        return -1;
+    }
+
+    int finish() {
+        free(first);
+        free(cur);
+        first = cur = nullptr;
+        step = -1;
+        LOGI("particle capture %u: done", id);
+        return prev_half ? 1 : 0;
+    }
+};
 }  // namespace
 
 int main() {
@@ -675,6 +828,33 @@ int main() {
         const Clocks c = Clocks::now();
         LOGI("clocks at start: cpu %d bus %d gpu %d xbar %d MHz", c.cpu, c.bus, c.gpu, c.xbar);
     }
+    // 0.55.3: "ux0:data/l4d2vita/filltest.txt" runs the per-pixel fill test once (render/fill_test.h,
+    // a few seconds; nothing new on screen), then the file is deleted and start-up carries on.
+    // [Ours] diagnostic.
+    {
+        char fp[128];
+        snprintf(fp, sizeof fp, "%s/filltest.txt", kDataDir);
+        SceIoStat st;
+        if (sceIoGetstat(fp, &st) >= 0) {
+            render::run_fill_test(kDataDir, kScreenW, kScreenH);
+            const int rm = sceIoRemove(fp);
+            LOGI("fill test: %s %s", fp, rm >= 0 ? "deleted" : "could not be deleted");
+            show_loading();
+        }
+    }
+    // 0.55.8: "ux0:data/l4d2vita/drawtest.txt" runs the per-draw CPU cost test once
+    // (render/draw_test.h, a few seconds), then the file is deleted. [Ours] diagnostic.
+    {
+        char fp[128];
+        snprintf(fp, sizeof fp, "%s/drawtest.txt", kDataDir);
+        SceIoStat st;
+        if (sceIoGetstat(fp, &st) >= 0) {
+            render::run_draw_test(kScreenW, kScreenH);
+            const int rm = sceIoRemove(fp);
+            LOGI("draw test: %s %s", fp, rm >= 0 ? "deleted" : "could not be deleted");
+            show_loading();
+        }
+    }
 
     render::WorldRenderer world;
     render::TextureCache textures;
@@ -712,6 +892,13 @@ int main() {
     const bool bots_ok = shaders_ok && bots.init();
     if (bots_ok) bots.set_jobs(&chars.jobs());  // v0.54.4: posed on the infected's job workers
     std::vector<SurvivorBots::Event> bot_events;
+    // v0.57.1 [Bin] the L4D1 survivors (The Passing): info_l4d1_survivor_spawn's characters, a
+    // second team that holds the positions the map puts it at and fights from there
+    // (L4D1SurvivorBehavior / L4D1SurvivorLegsBattleStations), and hands the players items.
+    static SurvivorBots l4d1;
+    const bool l4d1_ok = bots_ok && l4d1.init();
+    if (l4d1_ok) l4d1.set_jobs(&chars.jobs());
+    std::vector<SurvivorBots::Event> l4d1_events;
     // v0.43: animated prop_dynamic entities (SetAnimation).
     static PropAnims prop_anims;
     if (shaders_ok && !prop_anims.init()) LOGI("animated props: skinning program unavailable");
@@ -768,6 +955,7 @@ int main() {
     static particles::System fx;
     static plat::FileData fx_file;
     static render::ParticleRenderer fx_renderer;
+    static render::PixelVis pixel_vis;  // 0.55.11: the particle renderers' pixel input
     bool fx_ok = false;
     {
         char pp[160];
@@ -777,6 +965,12 @@ int main() {
             fx_ok = fx_renderer.init();
             e = fx_ok ? "" : "program failed";
             if (fx_ok) fx_renderer.load(kDataDir, fx.view());
+            if (fx_ok) {
+                if (pixel_vis.init()) fx_renderer.set_pixel_vis(&pixel_vis);
+                else LOGI("particles: pixel visibility unavailable (glows count as fully visible)");
+                if (!fx.view().has_visibility())
+                    LOGI("particles: file version %u has no visibility inputs (reconvert the particles for them)", fx.view().header->version);
+            }
         }
         LOGI("particles: %s %s%s (%u systems)", pp, fx_ok ? "ready" : "unavailable: ", fx_ok ? "" : e,
              fx_ok ? static_cast<unsigned>(fx.view().header->systems.count) : 0u);
@@ -797,12 +991,19 @@ int main() {
         if (sounds.open(sp, &e)) {
             snd_ok = audio.init(&sounds);
             if (!snd_ok) e = "no audio port";
+            // v0.62.8 the second bank: the Special Infected, the Witch, the Tank and the music.
+            char s2[160];
+            snprintf(s2, sizeof s2, "%s/sound/sounds2.vsnd", kDataDir);
+            const char* e2 = "";
+            if (sounds.add(s2, &e2)) LOGI("sound: %s added (%u scripts in all)", s2, static_cast<unsigned>(sounds.view().header->scripts.count));
+            else LOGI("sound: %s: %s; no Special Infected, Witch or boss music", s2, e2);
         }
         const snd::Stats ss = sounds.stats();
         LOGI("sound: %s %s%s in %.0f ms (%u scripts, %u KB preloaded)", sp, snd_ok ? "ready" : "unavailable: ", snd_ok ? "" : e,
              (plat::now_us() - ts) / 1000.0, sounds.ready() ? static_cast<unsigned>(sounds.view().header->scripts.count) : 0u,
              static_cast<unsigned>(ss.resident_bytes / 1024));
     }
+    static demo::BossMusic boss_music;  // v0.62.8
     // Soundscapes ([Data] the map's env_soundscape entities and sndconv's soundscapes.txt).
     static snd::Soundscapes soundscapes;
     bool ss_ok = false;
@@ -845,6 +1046,14 @@ int main() {
     static const char* const kModelL4D1[] = {"survivor_namvet", "survivor_teenangst", "survivor_manager", "survivor_biker"};
     static int survivor_set = 2;
     static std::string talk_map;
+    // v0.59.0 the menus' multiplayer (app/multiplayer.h); v0.61.0 the game played together
+    // (app/net_game.h). s_net_character: the survivor the lobby gave this Vita (-1 none).
+    static mp::Multiplayer s_mp;
+    static demo::NetGame s_net;
+    static int s_net_character = -1;
+    static bool s_net_new_game = false;  // the next enter_map starts a game (not a chapter)
+    static uint32_t s_round_seed = 0;
+    static std::string s_net_mode;  // v0.62.1 a client: the mode the host started     // v0.62.0 the round's item choices, the host's on every Vita
     {
         const uint64_t t0 = plat::now_us();
         auto read = [](const std::string& path, std::string* text) {
@@ -873,7 +1082,7 @@ int main() {
     // Sound owners ([SDK] a sound replaces the one on its owner's channel): map entities by
     // index, then the player, then the infected by slot. [Ours]
     constexpr int kSndPlayer = 1 << 20, kSndInfected = kSndPlayer + 1;
-    auto play_at = [&](const char* name, int owner, const float* pos, const char* gender = nullptr) {
+    auto play_at = [&](const char* name, int owner, const float* pos, const char* gender = nullptr, const char* classname = nullptr) {
         if (!snd_ok) return 0;
         snd::PlayParams p;
         p.entity = owner;
@@ -886,6 +1095,7 @@ int main() {
         } else if (owner >= kSndInfected) {
             p.classname = "infected";
         }
+        if (classname) p.classname = classname;  // v0.59.1: [Bin] a special infected is a player
         return sounds.play(name, p);
     };
     float reload_snd_t = -1;  // seconds into the reload gesture's sounds, -1 = none
@@ -922,6 +1132,7 @@ int main() {
         wstate.dual = keep.dual;
         wstate.upgrade = keep.upgrade;
         wstate.upgrade_left = keep.upgrade_left;
+        wstate.laser = keep.laser;
         std::string arms = "v_arms_gambler_new";
         for (const auto& a : k->arms)
             if (strcasecmp(a.first.c_str(), survivor_name.c_str()) == 0) arms = a.second;
@@ -996,6 +1207,11 @@ int main() {
     bool body_fx_reset = false;       // v0.45: drop the effects on bodies (a new round)
     std::vector<Pickups::Event> pk_events;
     unsigned broken_extra = 0;  // broken by blasts (added to the shooting stats' count)
+    // v0.62.8 the map's mounted guns, and the one you hold (-1 none).
+    static constexpr int kMaxGuns = 8;
+    static mgun::Gun mguns[kMaxGuns];
+    static int gun_count = 0, mounted = -1, mount_shots = 0;
+    static float mounted_for = 0;
     auto fx_at = [&](const char* name, const float pos[3]) {
         if (!fx_ok) return 0;
         particles::ControlPoint cp;
@@ -1047,6 +1263,18 @@ int main() {
     };
     std::map<int, CamParent> cam_parents;  // camera entity -> the prop and attachment it rides
     coll::World collision;
+    // 0.55.11: pixel visibility's answer for a point without a hardware query ([SDK]
+    // GlowSightDistance's trace: MASK_OPAQUE and debris; only the world and physics objects
+    // block it, not characters).
+    pixel_vis.set_sight(
+        [](const float a[3], const float b[3], void* u) {
+            const float zero[3] = {0, 0, 0};
+            coll::Trace t;
+            static_cast<const coll::World*>(u)->trace(a, b, zero, zero,
+                                                      vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE | 0x80u /* OPAQUE */ | 0x4000000u /* DEBRIS */, &t);
+            return t.fraction >= 1.f;
+        },
+        &collision);
     // v0.50.2: a decal clipped to the face of the brush the trace hit.
     auto place_decal = [&](int g, const coll::Trace& t, float roll) {
         static float clip[64][4];
@@ -1074,9 +1302,24 @@ int main() {
     static director::Director* s_dir = &dir;
     static int s_living = 0;
     static float s_flow = 0, s_speed = 0;
+    // v0.57.1 [Bin] Director.L4D1SurvivorGiveItem() ("Let the L4D1 survivors know that now is a
+    // good time to give the players an item"): a flag an L4D1 survivor takes (server.dll
+    // 0x1025cf00 / 0x1025cf10), then SurvivorAttractAndGiveItem.
+    static bool s_l4d1_give = false;
+    struct L4D1Give {
+        int giver = -1;                       // the L4D1 survivor giving, or -1
+        const items::Kind* kind = nullptr;    // what it gives
+        float attract_left = 0;               // SurvivorAttractForItemGive's timeout
+        float talk_in = 0;                    // its next call
+        int recipient = -100;                 // SurvivorGiveItem's: a speaker id, -100 none
+        float throw_in = -1;                  // SurvivorGiveItem's wait (-1: still attracting)
+        bool limited_left = true;             // the chainsaw / M60 not handed out yet
+    };
+    static L4D1Give s_give;
     static bool s_combat = false;
     static bool s_stage_began = false;
-    static int s_stage_num = 0;
+    static std::function<void()> s_refresh_options;  // v0.56.1
+    static int s_finale_state = 0;  // v0.56.1: the game's FINALE_* state last set (finale music)
     // v0.53.6 breakable doors: [Bin] z_door_pound_damage 60 a blow from a common; [Obs] a
     // Tank's blow breaks a door at once (taken as more than its health).
     static ent::System* s_ents = &ents;
@@ -1087,7 +1330,29 @@ int main() {
             LOGI("door: broken by the %s", tank ? "Tank" : "infected");
     };
     // v0.53.6: a game event with integer fields, e.g. script_event("revive_success", "userid", 1, "subject", 3).
+    // v0.60.0 the campaign's statistics (game/campaign_stats.h), kept by character.
+    static cstats::Campaign campaign_stats;
+    static auto uid_character = [](int uid) -> const char* {
+        if (uid == 1) return survivor_name.c_str();
+        return uid >= 2 && uid - 2 < bots.count() ? bots.name(uid - 2) : nullptr;
+    };
+    static auto stat_add = [](const char* character, cstats::Stat st, int n = 1) {
+        if (character && *character) campaign_stats.add(character, st, n);
+    };
     static auto script_event = [](const char* name, const char* k1 = nullptr, int v1 = 0, const char* k2 = nullptr, int v2 = 0) {
+        // v0.60.0 the events the stats count ([Data] the highlights' descriptions: "Revived the
+        // most teammates", "Healed the most teammates", "First aid kits used", ...).
+        if (k1 && !strcmp(k1, "userid")) {
+            const char* who = uid_character(v1);
+            const bool other = k2 && !strcmp(k2, "subject") && v2 != v1;
+            if (!strcmp(name, "revive_success") && other) stat_add(who, cstats::Saves);
+            else if (!strcmp(name, "heal_success")) {
+                stat_add(who, cstats::MedkitsUsed);
+                if (other) stat_add(who, cstats::HealOther);
+            } else if (!strcmp(name, "defibrillator_used")) stat_add(who, cstats::DefibsUsed);
+            else if (!strcmp(name, "player_incapacitated")) stat_add(who, cstats::Incaps);
+            else if (!strcmp(name, "player_death")) stat_add(who, cstats::Deaths);
+        }
         if (!kUseGameScripts || !scripts.ready()) return;
         char b[160] = "{}";
         if (k1 && k2) snprintf(b, sizeof b, "{ %s = %d, %s = %d }", k1, v1, k2, v2);
@@ -1148,10 +1413,22 @@ int main() {
     };  // v0.53.3: options to re-read after the stage hook
     dir.on_stage = [](int num, int type) {
         if (!kUseGameScripts || !scripts.ready()) return;
-        scripts.call_in("LocalScript", "OnBeginCustomFinaleStage", 2, num, type);
+        // v0.56.1 [Bin] called on LocalScript; the finale's function is found in MapScript.
+        scripts.call_in("LocalScript", "OnBeginCustomFinaleStage", 2, num, type, true);
+        if (s_refresh_options) s_refresh_options();  // the stage's options, before it starts
         s_stage_began = true;
-        s_stage_num = num;
     };
+    // v0.56.1 [Bin] a scripted stage: LocalScript emptied, the stage's script run into it.
+    dir.on_scripted_stage = [](const char* script) {
+        if (!kUseGameScripts || !scripts.ready()) return;
+        if (script && *script) {
+            if (!scripts.run_file_into(script, "LocalScript")) LOGI("director: scripted stage script %s: missing or failed", script);
+        } else {
+            scripts.clear_table("LocalScript");
+        }
+    };
+    // v0.57.1 [Bin] Director.ForceSurvivalStart(): "Starts the survival round, even if the
+    // survivors haven't activated the radio".
     scripts.director_call = [](const char* n, float, bool* known) -> float {
         *known = true;
         if (!strcmp(n, "ResetMobTimer")) { s_dir->reset_mob_timer(); return 0; }
@@ -1159,10 +1436,25 @@ int main() {
         if (!strcmp(n, "ForceNextStage")) { s_dir->advance_finale(); return 0; }
         if (!strcmp(n, "GetCommonInfectedCount")) return static_cast<float>(s_living);
         if (!strcmp(n, "GetPendingMobCount")) return static_cast<float>(s_dir->mob_pending());
-        if (!strcmp(n, "GetFurthestSurvivorFlow")) return s_flow;  // [Ours] the player's: bots' flows are not tracked here
+        if (!strcmp(n, "GetFurthestSurvivorFlow")) return s_flow;  // v0.62.4 the furthest survivor's, the bots and other players included
         if (!strcmp(n, "GetAveragedSurvivorSpeed")) return s_speed;
         if (!strcmp(n, "IsTankInPlay")) return s_dir->tanks_alive() > 0 ? 1.f : 0.f;
         if (!strcmp(n, "IsAnySurvivorInCombat")) return s_combat ? 1.f : 0.f;
+        if (!strcmp(n, "L4D1SurvivorGiveItem")) { s_l4d1_give = true; return 0; }  // v0.57.1
+        if (!strcmp(n, "ForceSurvivalStart")) {  // v0.57.1
+            if (s_dir->survival_mode()) s_dir->survival_start();
+            return 0;
+        }
+        // v0.56.1 [SDK] Director.UserDefinedEvent1..4(): the info_director's
+        // OnUserDefinedScriptEvent<N> output (c7m3's "wave over" line).
+        if (!strncmp(n, "UserDefinedEvent", 16) && n[16] >= '1' && n[16] <= '4' && !n[17]) {
+            char out[40];
+            snprintf(out, sizeof out, "OnUserDefinedScriptEvent%c", n[16]);
+            char cn[32];
+            for (uint32_t e = 0; e < s_ents->count(); ++e)
+                if (!strcasecmp(s_ents->classname(static_cast<int>(e), cn, sizeof cn), "info_director")) s_ents->fire_output(static_cast<int>(e), out);
+            return 0;
+        }
         *known = false;
         return 0;
     };
@@ -1218,9 +1510,9 @@ int main() {
         fx_at(effect, at);
         play_at(sound, -1, at);
         const int killed = chars.explode(at, 180.f, 250.f);
-        if (ents.stats().entities) {
+        if (ents.stats().entities && !s_net.client()) {  // v0.62.0 a client: the host's blast breaks them
             const float up[3] = {0, 0, 1};
-            broken_extra += static_cast<unsigned>(ents.damage_breakables_near(at, up, 180.f, -1.f, 100.f));
+            broken_extra += static_cast<unsigned>(ents.damage_breakables_near(at, up, 180.f, -1.f, 100.f, ent::System::kDmgBlast));
         }
         LOGI("blast: %d infected killed", killed);
     };
@@ -1228,6 +1520,7 @@ int main() {
     // can "molotov" (a fire), the fireworks crate "fireworks", propane and oxygen "grenade".
     auto prop_goes_off = [&](const items::Kind* k, const float at[3]) {
         if (!k) return;
+        if (s_net.host()) s_net.go_off(k, at);  // v0.62.0 the players see it go off too
         if (k->cls == "weapon_gascan") {
             fx_at("gas_explosion_pump", at);
             start_fire(at);
@@ -1267,6 +1560,12 @@ int main() {
     // The front end (menu.h): the game's UI strings (the base file, then the update's), the
     // campaigns hudconv listed, which of their chapters are on the memory card, and its art.
     static menu::Menu ui;
+    // v0.56.0: the game mode table ([Data] scripts/gamemodes.txt) and the rules the current
+    // mode's convars set (ModeRules).
+    static modes::Table mode_table;
+    static ModeRules mode_rules;
+    static std::string game_mode = "coop";  // mp_gamemode
+    static std::string round_map;  // the map being played (v0.56.1: declared before the entity start)
     static menu::Strings ui_strings;
     static std::string default_poster;  // v0.51.3 loadingposterdefault.res
     static demo::GameFeed game_feed;
@@ -1284,6 +1583,39 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
         if (!game_feed.load(kDataDir, &ui_strings)) LOGI("feed: no uidefault font (run hudconv)");
         char mp[160];
+        {
+            // v0.56.0 [Data] the game's mode table (hudconv copies scripts/gamemodes.txt).
+            char gp[160];
+            snprintf(gp, sizeof gp, "%s/scripts/gamemodes.txt", kDataDir);
+            plat::FileData gf;
+            if (plat::read_file(gp, &gf) && mode_table.load(reinterpret_cast<const char*>(gf.data), gf.size))
+                LOGI("modes: %u in the mode table", static_cast<unsigned>(mode_table.size()));
+            else LOGI("modes: no %s (run hudconv); Realism stays off", gp);
+            gf.release();
+            for (int i = 0; i < menu::kModeCount; ++i) {
+                const char* g = menu::kModes[i].gamemode;
+                // [Ours] co-op needs no table (as before 0.56.0); other modes must be in it.
+                if (g && strcmp(g, "coop") != 0) ui.set_mode_available(i, mode_table.find(g) != nullptr);
+                // v0.57.1: its base mode picks its maps (the missions' "modes" lists).
+                const modes::Mode* md = g ? mode_table.find(g) : nullptr;
+                std::string base = md ? md->base : std::string("coop");
+                for (char& ch : base) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+                ui.set_mode_base(i, base);
+            }
+            // v0.57.1 [Data] Mutation's choices: the table's mutations and community modes, those
+            // not "hidden" (Realism Versus and Versus Survival have entries of their own).
+            ui.mutations.clear();
+            for (const modes::Mode& md : mode_table.all()) {
+                if (md.hidden || (strncasecmp(md.name.c_str(), "mutation", 8) != 0 && strncasecmp(md.name.c_str(), "community", 9) != 0)) continue;
+                menu::Mutation mu;
+                mu.name = md.name;
+                mu.base = md.base;
+                for (char& ch : mu.base) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+                ui.mutations.push_back(mu);
+            }
+            ui.set_mode_available(menu::kChallengeMode, !ui.mutations.empty());
+            LOGI("modes: %u mutations", static_cast<unsigned>(ui.mutations.size()));
+        }
         snprintf(mp, sizeof mp, "%s/resource/menu_missions.txt", kDataDir);
         plat::FileData f;
         if (plat::read_file(mp, &f)) {
@@ -1292,12 +1624,33 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         } else LOGI("menu: no %s (run hudconv)", mp);
         f.release();
         int avail = 0, total = 0;
-        for (menu::Campaign& c : ui.campaigns)
-            for (menu::Chapter& ch : c.chapters) {
-                ++total;
+        auto mark = [&](std::vector<menu::Chapter>& list, bool count) {
+            for (menu::Chapter& ch : list) {
                 for (int i = 0; i < maps.count && !ch.available; ++i) ch.available = strcmp(maps.names[i], ch.map.c_str()) == 0;
-                avail += ch.available;
+                if (count) {
+                    ++total;
+                    avail += ch.available;
+                }
             }
+        };
+        for (menu::Campaign& c : ui.campaigns) {
+            mark(c.chapters, true);
+            mark(c.coop_chapters, false);  // v0.57.1: every mode's list
+            for (auto& ml : c.mode_lists) mark(ml.second, false);
+        }
+        // v0.57.1: a mode whose maps the missions file does not list (converted before 0.57.1)
+        // can't start.
+        for (int i = 0; i < menu::kModeCount; ++i) {
+            if (i == menu::kChallengeMode) continue;
+            std::string l = ui.mode_base(i);
+            if (l.empty() || l == "realism") l = "coop";
+            bool any = false;
+            for (const menu::Campaign& c : ui.campaigns) any |= c.has_list(l);
+            if (!any && ui.mode_works(i)) {
+                ui.set_mode_available(i, false);
+                LOGI("menu: no %s maps in %s (run hudconv again)", l.c_str(), mp);
+            }
+        }
         const bool art_ok = ui_art.load(kDataDir);
         LOGI("menu: %u strings, %u campaigns, %d of %d chapters converted, art %s", static_cast<unsigned>(ui_strings.size()),
              static_cast<unsigned>(ui.campaigns.size()), avail, total, art_ok ? "ready" : "incomplete (run hudconv)");
@@ -1362,7 +1715,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (c.entity < 0 || static_cast<size_t>(c.entity) >= map_snd.size()) continue;
             int& id = map_snd[static_cast<size_t>(c.entity)];
             if (c.kind == ent::SoundCommand::Play) {
-                if (id) sounds.stop(id);
+                if (id && !c.over) sounds.stop(id);
                 snd::PlayParams p;
                 p.entity = c.entity;
                 p.volume = c.volume;
@@ -1380,8 +1733,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 } else {
                     p.pos = c.pos;
                 }
-                id = sounds.play(c.name.c_str(), p);
-                if (!id)
+                const int played = sounds.play(c.name.c_str(), p);
+                if (!c.over) id = played;
+                if (!played)
                     LOGI("sound: %s %s (entity %d)", c.name.c_str(),
                          sounds.view().find(c.name.c_str()) < 0 ? "not in sounds.vsnd" : "not started (no voice or stream free)", c.entity);
             } else if (id) {
@@ -1435,38 +1789,108 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             return;
         }
         prop_anims.setup(ents, kDataDir, render::TexFilter::Bilinear, &plat::log_printf);
+        {  // v0.62.8 the mounted guns
+            gun_count = 0;
+            mounted = -1;
+            for (int e : ents.mounted_guns()) {
+                if (gun_count == kMaxGuns) break;
+                mgun::Gun& g = mguns[gun_count++];
+                g = mgun::Gun();
+                g.entity = e;
+                g.minigun = ents.value(e, "classname").rfind("prop_minigun", 0) == 0;
+                ents.position(e, g.pos);
+                float roll = 0;
+                sscanf(ents.value(e, "angles").c_str(), "%f %f %f", &g.pitch0, &g.yaw0, &roll);
+                auto num = [&](const char* k) { return static_cast<float>(atof(ents.value(e, k).c_str())); };
+                mgun::limits(g, num("MaxYaw"), num("MinPitch"), num("MaxPitch"));
+            }
+            if (gun_count) LOGI("mounted guns: %d", gun_count);
+        }
         world.set_entity_states(ents.model_states(), ents.model_count(), ents.prop_states(), ents.prop_count());
+        {
+            // v0.56.0 [Bin] info_gamemode's outputs for the mode (no table: co-op, as before).
+            using MO = ent::System::ModeOutputs;
+            const char* gm = game_mode.c_str();
+            MO mo = MO::Coop;
+            if (mode_table.size()) {
+                mo = mode_table.is_survival(gm)   ? MO::Survival
+                     : mode_table.is_versus(gm)   ? MO::Versus
+                     : mode_table.is_coop(gm)     ? MO::Coop
+                     : mode_table.is_scavenge(gm) ? MO::Scavenge
+                                                  : MO::None;
+            }
+            ents.set_mode_outputs(mo);
+        }
         instructor.start(ents);
+        instructor.set_disabled_groups(mode_rules.survivor_glows_disabled, mode_rules.far_glows_disabled);  // v0.56.0
         // v0.52: a fresh script VM per map; the entities' own scripts ("vscripts") run now.
         if (scripts.init(&ents)) {
+            {
+                const modes::Mode* md = mode_table.find(game_mode.c_str());
+                scripts.set_mode(game_mode.c_str(), md ? md->base.c_str() : "coop",
+                                 mode_table.player_controlled_zombies(game_mode.c_str()));  // v0.56.0
+            }
+            dir.set_vm_scripts(kUseGameScripts);  // v0.56.1
+            if (kUseGameScripts) {
+                // v0.56.1 [Bin] the director's script start (server.dll 0x1026f080): fresh
+                // DirectorScript / MapScript / LocalScript scopes, then scriptedmode.nut and
+                // ScriptMode_Init(mp_gamemode, map) (0x102799c0; it includes sm_utilities and
+                // sm_spawn into MapScript and answers whether the mode is a scripted one), then
+                // director_base into DirectorScript. [Ours] before mapspawn: ScriptMode_Init
+                // clears the game event callbacks the map fixes register.
+                scripts.set_map(round_map.c_str(), ui.difficulty());
+                scripts.reset_director_scopes();
+                scripts.run_file("scriptedmode", -1);
+                char smi[256];
+                snprintf(smi, sizeof smi,
+                         "::__scripted_mode <- ScriptMode_Init(\"%s\", \"%s\"); printl(\"scriptedmode: %s \" + (::__scripted_mode ? \"is\" : \"is not\") + \" a scripted mode\");",
+                         game_mode.c_str(), round_map.c_str(), game_mode.c_str());
+                scripts.run_code(smi);
+                scripts.run_file_into("director_base", "DirectorScript");
+                // v0.53.4 [Data] mapspawn.nut runs at every map load in worldspawn's scope (it says
+                // so); it loads the Last Stand update's map fixes, which act on round_start.
+                // v0.56.1 [Bin] before the entities' own scripts, as VScriptServerInit runs it.
+                scripts.run_file("mapspawn", 0);
+            }
             scripts.spawn_entity_scripts();
-            // v0.53.4 [Data] mapspawn.nut runs at every map load in worldspawn's scope (it says so);
-            // it loads the Last Stand update's map fixes, which act on round_start.
-            if (kUseGameScripts) scripts.run_file("mapspawn", 0);
             s_connect_pending = true;
         }
         // [Data] func_simpleladder: a brush volume with its outward normal ("normal.x/y/z") and
         // the team that may climb it. Only 0 and 2 occur in the campaigns; the many team 2
         // ladders on each map stand behind player clips (on c2m1, 12 of 14 tall ones), so 2 is
-        // the infected's and the survivor climbs team 0 (any) [Obs]. Ladders whose normal is not
-        // roughly level are left out (no face to climb along).
+        // the infected's and the survivor climbs team 0 (any) [Obs]. v0.62.8 [Bin] a normal that
+        // points up is a ladder climbed from any side (move::ladder_face); before, those were left out.
         ladders.clear();
         for (uint32_t m = 0; m < map.view.header->brush_models.count; ++m) {
             const int e = static_cast<int>(map.view.brush_models[m].entity);
             if (!ents.is_class(e, "func_simpleladder")) continue;
             const std::string team = ents.value(e, "team");
-            if (!team.empty() && team != "0") continue;
             move::Ladder L;
             L.model = m;
             L.normal[0] = static_cast<float>(atof(ents.value(e, "normal.x").c_str()));
             L.normal[1] = static_cast<float>(atof(ents.value(e, "normal.y").c_str()));
             L.normal[2] = static_cast<float>(atof(ents.value(e, "normal.z").c_str()));
             const float len = sqrtf(L.normal[0] * L.normal[0] + L.normal[1] * L.normal[1] + L.normal[2] * L.normal[2]);
-            if (len < 1e-3f || fabsf(L.normal[2]) / len > 0.7f) continue;
-            for (float& c : L.normal) c /= len;
+            if (len < 1e-3f) continue;
+            L.climb = (team.empty() || team == "0") && (collision.model_contents(m) & vmapfmt::CONTENTS_LADDER);
+            for (float& c : L.normal) c = fabsf(c / len) > 0.9999f ? (c > 0 ? 1.f : -1.f) : c / len;
             ladders.push_back(L);
         }
-        LOGI("ladders: %u", static_cast<unsigned>(ladders.size()));
+        {  // v0.62.8 the survivor bots' ways up and down them
+            std::vector<navm::NavMesh::Ladder> nl(ladders.size());  // (the same numbering)
+            for (size_t i = 0; i < ladders.size(); ++i) {
+                collision.model_bounds(ladders[i].model, nl[i].mn, nl[i].mx);
+                memcpy(nl[i].normal, ladders[i].normal, sizeof nl[i].normal);
+                nl[i].usable = ladders[i].climb;
+            }
+            map.nav.set_ladders(nl.data(), static_cast<int>(nl.size()), [&](const float a[3], const float b[3]) {
+                const float lo[3] = {-16.f, -16.f, 0.f}, hi[3] = {16.f, 16.f, 71.f};
+                coll::Trace tr;
+                collision.trace(a, b, lo, hi, vmapfmt::MASK_PLAYERSOLID, &tr);
+                return !tr.start_solid && tr.fraction >= 1.f;
+            });
+        }
+        LOGI("ladders: %u, %u join nav areas", static_cast<unsigned>(ladders.size()), static_cast<unsigned>(map.nav.ladder_links().size()));
         if (ss_ok) {
             soundscapes.stop(sounds);
             std::vector<snd::Soundscapes::Emitter> ems;
@@ -1493,6 +1917,21 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             LOGI("soundscapes: %u env_soundscape entities", static_cast<unsigned>(ems.size()));
             soundscapes.set_emitters(std::move(ems));
         }
+        // 0.55.12 [Bin] C_World passes the worldspawn's minpropscreenwidth, maxpropscreenwidth to
+        // modelinfo SetLevelScreenFadeRange (the props' screen-size fade; absent keys are 0, which
+        // turns it off: the server's CWorld leaves them unset). c8m4_interior and
+        // c10m3_ranchhouse set them.
+        {
+            float smin = 0.f, smax = 0.f;
+            for (uint32_t e = 0; e < ents.count(); ++e)
+                if (ents.is_class(static_cast<int>(e), "worldspawn")) {
+                    smin = static_cast<float>(std::atof(std::string(ents.value(static_cast<int>(e), "minpropscreenwidth")).c_str()));
+                    smax = static_cast<float>(std::atof(std::string(ents.value(static_cast<int>(e), "maxpropscreenwidth")).c_str()));
+                    break;
+                }
+            world.set_level_screen_fade(smin, smax);
+            if (smin > 0.f) LOGI("props: level screen fade %.0f to %.0f pixels", smin, smax);
+        }
         // [Data] worldspawn "musicpostfix" names the campaign's music: the mission start
         // track (scripts/game_sounds_music.txt Event.MissionStart_<postfix>), whose GameData
         // MusicAutoQueue continues into the base loop. [Bin] client.dll reads the postfix
@@ -1513,6 +1952,49 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     };
     // Task 17: the survivor (movement, health rules, view effects).
     player::Player pl;
+    // v0.62.8 [Bin] a grenade launcher's grenade (CGrenadeLauncher_Projectile): 400 damage within
+    // 180 units, three times that to a Tank, a stumble out to 250; a survivor takes 0.12 of it.
+    auto launcher_blast = [&](const float at[3], int upgrade) {
+        const float zero[3] = {0, 0, 0};
+        // [SDK] the surface under the blast: from 8 above it to 24 below.
+        const float a[3] = {at[0], at[1], at[2] + 8.f}, b[3] = {at[0], at[1], at[2] - 24.f};
+        coll::Trace t;
+        collision.trace(a, b, zero, zero, vmapfmt::MASK_SHOT, &t);
+        const bool hit = !t.start_solid && t.fraction < 1.f;
+        const uint8_t mat = hit && decals_ok && t.model < 0 ? decals.material(t.plane) : 0;
+        const bool soft = mat == 'D' || mat == 'N' || mat == 'J';  // dirt, sand, grass
+        fx_at(soft ? "weapon_grenadelauncher_dirt" : "weapon_grenadelauncher", at);
+        play_at("GrenadeLauncher.Explode", -1, at);
+        if (hit && decals_ok && t.model < 0) {
+            const int g = decals.group("Scorch");
+            if (g >= 0) place_decal(g, t, static_cast<float>(anim::next_random(&decal_rng) % 360u));
+        }
+        if (s_net.client()) return;  // the host's blast does the damage
+        const int killed = chars.explode(at, 180.f, 250.f, 400.f, 3.f);
+        // [Est] incendiary rounds: what it reaches burns, as a bullet's hit does.
+        if (upgrade == 1) chars.ignite(at, 180.f, 30.f);
+        if (ents.stats().entities) {
+            const float up[3] = {0, 0, 1};
+            broken_extra += static_cast<unsigned>(ents.damage_breakables_near(at, up, 180.f, -1.f, 400.f, ent::System::kDmgBlast));
+        }
+        for (int i = -1; i < bots.count(); ++i) {
+            player::Player& p = i < 0 ? pl : bots.body(i);
+            const float mid[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 36.f};
+            const float d[3] = {mid[0] - at[0], mid[1] - at[1], mid[2] - at[2]};
+            const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (dist >= 180.f || p.life == player::Life::Dead) continue;
+            collision.trace(a, mid, zero, zero, vmapfmt::MASK_SHOT, &t);
+            if (!t.start_solid && t.fraction < 1.f) continue;
+            dmg::Info in;
+            in.amount = 400.f * (1.f - dist / 180.f) * 0.12f;
+            in.type = dmg::kBlast;
+            in.attacker = dmg::Attacker::Survivor;
+            in.has_from = true;
+            memcpy(in.from, at, sizeof in.from);
+            player::take_damage(p, in);
+        }
+        LOGI("launcher: burst at %.0f %.0f %.0f, %d infected killed", at[0], at[1], at[2], killed);
+    };
     s_pl = &pl;  // v0.53.6: scripts' player 1
     const move::State& player = pl.mv;
     unsigned claw_hits = 0;  // since the last perf line
@@ -1521,6 +2003,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     // v0.51.1: held by a Hunter, Smoker, Jockey or Charger: the camera behind the survivor, who
     // is drawn playing `self_act` ([Obs] the game shows the pinned survivor in third person).
     bool third_person = false;
+    net::BodyAction self_action = net::BodyAction::None;  // v0.62.8
+    bool s_reviving = false;
     char self_act[48] = {};
     // v0.51.1 the flashlight (render/flashlight.h).
     bool flashlight_on = false;
@@ -1535,46 +2019,63 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     // v0.43.2: the round starts (a new map, or the map started over): the director, the
     // talker's contexts, the wandering population and the survivor's progress all start afresh.
     // Before this, starting over kept a running panic wave, which then came at the start.
-    std::string round_map;
+    // v0.56.0: the game mode (mp_gamemode) the menu started, its table ([Data]
+    // scripts/gamemodes.txt) and the rules its convars set, read each frame (scripts can
+    // change convars too).
+    auto apply_mode = [&](const char* name) {
+        game_mode = name;
+        cvar::reset();
+        // [Bin] the mode's convars from the defaults: its base mode's block, then its own.
+        const auto cv = mode_table.convars(name);
+        for (const auto& kv : cv) cvar::set(kv.first.c_str(), kv.second.c_str());
+        mode_rules.read();
+        mode_rules.witch_shotgun_bonus = !(mode_table.is_realism(name) || !strcasecmp(name, "mutation8") || !strcasecmp(name, "mutation12"));
+        const modes::Mode* md = mode_table.find(name);
+        LOGI("mode: %s (base %s), %u convars%s", name, md ? md->base.c_str() : "?", static_cast<unsigned>(cv.size()),
+             md ? "" : " (not in the mode table)");
+    };
     // v0.53: the director's options from the game's own scripts: MapScript (<map>.nut, run
     // when the round starts) and LocalScript (BeginScript's), read by key name.
     static float script_opts_t = 0;
     auto refresh_script_options = [&]() {
         script_opts_t = 0;
         if (!kUseGameScripts || !scripts.ready()) {
-            dir.set_script_options(nullptr, nullptr);
+            dir.set_script_options(nullptr, nullptr, nullptr, nullptr);
             return;
         }
         const char* names[director::kKeyCount];
         for (int k = 0; k < director::kKeyCount; ++k) names[k] = director::key_name(static_cast<director::Key>(k));
         float v[director::kKeyCount];
         bool has[director::kKeyCount];
-        director::Options local, mapo;
-        const bool hl = scripts.read_numbers("LocalScript", names, director::kKeyCount, v, has);
-        for (int k = 0; k < director::kKeyCount; ++k)
-            if (has[k]) local.set(static_cast<director::Key>(k), v[k]);
-        const bool hm = scripts.read_numbers("MapScript", names, director::kKeyCount, v, has);
-        for (int k = 0; k < director::kKeyCount; ++k)
-            if (has[k]) mapo.set(static_cast<director::Key>(k), v[k]);
-        dir.set_script_options(hl ? &local : nullptr, hm ? &mapo : nullptr);
+        // v0.56.1 [Bin] the four scopes' DirectorOptions, as director_base's GetDirectorOptions()
+        // stacks them (ChallengeScript, LocalScript, MapScript, DirectorScript).
+        director::Options layer[4];
+        bool hl[4];
+        static const char* const kScopes[4] = {"ChallengeScript", "LocalScript", "MapScript", "DirectorScript"};
+        for (int s = 0; s < 4; ++s) {
+            hl[s] = scripts.read_numbers(kScopes[s], names, director::kKeyCount, v, has);
+            for (int k = 0; k < director::kKeyCount; ++k)
+                if (has[k]) layer[s].set(static_cast<director::Key>(k), v[k]);
+        }
+        dir.set_script_options(hl[0] ? &layer[0] : nullptr, hl[1] ? &layer[1] : nullptr, hl[2] ? &layer[2] : nullptr,
+                               hl[3] ? &layer[3] : nullptr);
     };
+    s_refresh_options = refresh_script_options;  // v0.56.1: for the stage hook
     auto start_round = [&]() {
         dir.start(ui.difficulty(), static_cast<uint32_t>(plat::now_us()) | 1u);
-        dir.set_map(round_map.c_str());
-        if (kUseGameScripts && scripts.ready()) {  // v0.53 [SDK] the map's own script, if it has one
-            scripts.set_map(round_map.c_str(), static_cast<int>(ui.difficulty()));
-            scripts.clear_table("LocalScript");
-            scripts.run_file_into(round_map.c_str(), "MapScript");
-            refresh_script_options();
-            // v0.53.4: the round's events; the map fixes make their clips on round_start (made
-            // afresh each round, as the game's entities are).
-            collision.clear_boxes();
-            s_blockers = 0;
-            scripts.run_code("::__left_safe_area <- false;");
-            scripts.fire_event("round_start");
-            scripts.fire_event("round_start_post_nav");
-            if (s_blockers) LOGI("script: %d clips from the map fixes", s_blockers);
+        dir.set_survival(mode_table.size() && mode_table.is_survival(game_mode.c_str()));  // v0.57.1
+        // v0.56.0: the survivor's damage rules follow the chosen difficulty too ([Bin] z_difficulty
+        // is one setting); before this only the director and the scripts used it.
+        pl.difficulty = static_cast<tune::Difficulty>(ui.difficulty());
+        {
+            // [Bin] z_difficulty's values (scripts read Convars.GetStr("z_difficulty")).
+            static const char* const kZd[4] = {"Easy", "Normal", "Hard", "Impossible"};
+            const int di = ui.difficulty() < 0 ? 0 : ui.difficulty() > 3 ? 3 : ui.difficulty();
+            cvar::set("z_difficulty", kZd[di]);
         }
+        dir.set_map(round_map.c_str());
+        collision.clear_boxes();  // the map fixes' clips of the last round (start_round_scripts)
+        s_finale_state = 0;
         chars.set_difficulty(static_cast<int>(ui.difficulty()));  // v0.51: the bosses' numbers
         if (map.ok && map.nav.ok()) {
             // v0.51: the map's place in its campaign ([Data] the missions file's chapter order)
@@ -1584,6 +2085,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 for (size_t k = 0; k < c.chapters.size(); ++k)
                     if (c.chapters[k].map == round_map) kind = k == 0 ? 0 : k + 1 == c.chapters.size() ? 2 : 1;
             dir.plan_bosses(kind, map.nav.max_flow());
+            // v0.59.1 [Bin] the chapter's place in its campaign for the MaxSpecials default.
+            for (const menu::Campaign& c : ui.campaigns)
+                for (size_t k = 0; k < c.chapters.size(); ++k)
+                    if (c.chapters[k].map == round_map) dir.set_progress(static_cast<int>(k), static_cast<int>(c.chapters.size()));
             LOGI("director: bosses for %s (%s map): Tank %s%.0f, Witch %s%.0f of %.0f", round_map.c_str(),
                  kind == 0 ? "first" : kind == 2 ? "finale" : "middle", dir.tank_flow() < 0 ? "none " : "at ",
                  dir.tank_flow() < 0 ? 0.f : dir.tank_flow(), dir.witch_flow() < 0 ? "none " : "at ",
@@ -1595,22 +2100,207 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         if (map.ok && map.nav.ok()) chars.populate_wanderers(map.nav, static_cast<uint32_t>(plat::now_us()) | 1u);
         map_progress_reset = true;
     };
+    // v0.56.1: the round's script work, in the VM start_entities() made. Before 0.56.1 this ran
+    // in start_round(), into the VM start_entities() then replaced, so no map script ever ran
+    // in the live VM and round_start never reached it.
+    auto start_round_scripts = [&]() {
+        if (!kUseGameScripts || !scripts.ready() || round_map.empty()) {
+            dir.set_script_options(nullptr, nullptr, nullptr, nullptr);
+            return;
+        }
+        // v0.53 [SDK] the map's own script, if it has one, into MapScript.
+        scripts.run_file_into(round_map.c_str(), "MapScript");
+        refresh_script_options();
+        // v0.53.4: the round's events; the map fixes make their clips on round_start (made
+        // afresh each round, as the game's entities are; start_round cleared the old ones).
+        s_blockers = 0;
+        scripts.run_code("::__left_safe_area <- false;");
+        scripts.fire_event("round_start");
+        scripts.fire_event("round_start_post_nav");
+        if (s_blockers) LOGI("script: %d clips from the map fixes", s_blockers);
+    };
     // Puts the player on the map's spawn (eye position stored in the .vmap).
+    // v0.60.0 the end of a chapter (app/end_screens.h): [Bin] the change level starts at the
+    // changelevel think after the door shuts; the players stop and the stats panel opens over
+    // the frozen frame as it blurs in (cl_transition_blur_fade_time 2.0, pow(f, 0.7)); the
+    // next map loads ChangeLevelNow's 0.5 s plus changelevel_pause_interval (8) later.
+    constexpr float kTransitionBlurTime = 2.0f, kTransitionBlurPow = 0.7f;
+    constexpr float kTransitionFade = 0.5f + 8.f;
+    static ends::Art end_art;
+    static ends::FreezeFrame freeze;
+    static ends::Crawl crawl;
+    ends::TransitionView transition_view;
+    bool transition_frozen = false;  // the frame was captured
+    // v0.60.0 the escape: [Bin] func_timescale (game/time_scale.h), each entity's started flag;
+    // point_viewcontrol_multiplayer (every player's view through the camera, a cut);
+    // FinaleEscapeForceSurvivorPositions (the survivors held, out of sight [Ours]).
+    timescale::Blend time_scale;
+    std::map<int, bool> timescale_started;
+    int outro_camera = -1;
+    float outro_fov = 90.f;
+    bool escape_held = false;
+    bool crawl_skip = false;
+    // v0.62.8 [Bin] gameui.dll 0x1000bde6: going on to a chapter after the first, the loading
+    // screen draws no poster: the stats panel stays up over the blurred frame until the next
+    // map is in, its highlights changing every 10 s.
+    static bool transition_loading = false;
+    static uint64_t transition_us = 0;  // when the panel opened
+    static ends::TransitionView* s_load_view = nullptr;
+    static ends::Art* s_load_art = nullptr;
+    static ends::FreezeFrame* s_load_freeze = nullptr;
+    struct LoadPanel {
+        static void draw(int swaps) {
+            const uint64_t now = plat::now_us();
+            s_load_view->time = static_cast<double>(now - transition_us) / 1e6;
+            for (int k = 0; k < swaps; ++k) {
+                glViewport(0, 0, kScreenW, kScreenH);
+                glClearColor(0, 0, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                render::hud_begin(kScreenW, kScreenH);
+                s_load_freeze->draw(1.f, kScreenW, kScreenH);
+                ends::draw_transition(*s_load_art, *s_load_view, kScreenW, kScreenH);
+                render::hud_end();
+                vglSwapBuffers(GL_FALSE);
+            }
+        }
+        // Between a map's textures: [SDK] the spinner steps at 10 Hz.
+        static void tick() {
+            static uint64_t last = 0;
+            if (!transition_loading || plat::now_us() - last < 100000) return;
+            draw(1);
+            last = plat::now_us();
+        }
+    };
+    s_load_view = &transition_view;
+    s_load_art = &end_art;
+    s_load_freeze = &freeze;
+    textures.on_texture = &LoadPanel::tick;
+    auto transition_load_begin = [&]() {
+        if (!transition_frozen || !end_art.loaded) return;
+        transition_loading = true;
+        freeze.release_full();
+    };
+    auto transition_load_end = [&]() {
+        transition_loading = false;
+        transition_frozen = false;
+        freeze.release();
+    };
+    // v0.62.8 a survivor's numbers this chapter (-1 the player), in the highlights' order.
+    auto chapter_numbers = [&](int r, int32_t out[ends::kChapterStats]) {
+        const demo::InfectedCrowd::Tally& t = chars.tally(r);
+        out[ends::kTankDamage] = static_cast<int32_t>(t.tank_damage + 0.5f);
+        out[ends::kMeleeKills] = t.melee;
+        out[ends::kWitchDamage] = static_cast<int32_t>(t.witch_damage + 0.5f);
+        out[ends::kInfectedKilled] = t.commons + t.specials;
+        out[ends::kSpecialsKilled] = t.specials;
+        out[ends::kHeadshots] = t.headshots;
+    };
+    // v0.60.0 the stats panel's text ([Data] TransitionStatsSurvivor.res and its strings): the
+    // title, "Loading: "<campaign>" - <next chapter>" (#L4D_s_loading), and the highlights
+    // (v0.62.8 all of them: ends::chapter_highlights).
+    auto build_transition_view = [&](const std::string& next) {
+        ends::TransitionView v;
+        v.title = game_feed.text_for("#L4D_ReportScreen_Title_Safe");
+        v.loading = game_feed.text_for("#L4D360UI_Loading");
+        for (const menu::Campaign& c : ui.campaigns)
+            for (const menu::Chapter& ch : c.chapters)
+                if (ch.map == next) {
+                    const std::string ct = game_feed.text_for(c.title.c_str()), cn = game_feed.text_for(ch.name.c_str());
+                    v.next_map = game_feed.text_for("#L4D_s_loading", ct.c_str(), cn.c_str());
+                }
+        std::vector<ends::ChapterRow> team;
+        const std::string me = plat::user_name();
+        for (int r = -1; r < bots.count() && r < 3; ++r) {
+            const char* who = r < 0 ? survivor_name.c_str() : bots.name(r);
+            ends::ChapterRow row;
+            row.name = r < 0 && !me.empty() ? me : std::string(demo::survivor_shown_name(who));
+            if (!s_net.client() || !s_net.chapter_stats(who, row.v)) chapter_numbers(r, row.v);
+            team.push_back(row);
+        }
+        v.highlights = ends::chapter_highlights(team, [&](const char* t) { return game_feed.text_for(t); });
+        return v;
+    };
+    // v0.60.0: the chapter's tallies into the campaign's statistics, then cleared (before a
+    // respawn, which starts the survivors afresh, and before the stats crawl).
+    auto fold_stats = [&]() {
+        for (int r = -1; r < bots.count() && r + 1 < demo::InfectedCrowd::kTallies; ++r) {
+            const char* who = r < 0 ? survivor_name.c_str() : bots.name(r);
+            if (!who || !*who) continue;
+            const demo::InfectedCrowd::Tally& t = chars.tally(r);
+            using special::Class;
+            auto k = [&](Class c) { return t.killed[static_cast<int>(c)]; };
+            stat_add(who, cstats::CommonKilled, t.commons);
+            // [Est] the Special Infected: the six classes (not the Tank or the Witch).
+            stat_add(who, cstats::SpecialsKilled, k(Class::Smoker) + k(Class::Boomer) + k(Class::Hunter) + k(Class::Spitter) + k(Class::Jockey) +
+                                                      k(Class::Charger));
+            stat_add(who, cstats::HuntersKilled, k(Class::Hunter));
+            stat_add(who, cstats::BoomersKilled, k(Class::Boomer));
+            stat_add(who, cstats::SmokersKilled, k(Class::Smoker));
+            stat_add(who, cstats::ChargersKilled, k(Class::Charger));
+            stat_add(who, cstats::JockeysKilled, k(Class::Jockey));
+            stat_add(who, cstats::SpittersKilled, k(Class::Spitter));
+            stat_add(who, cstats::TanksKilled, k(Class::Tank));
+            stat_add(who, cstats::WitchesKilled, k(Class::Witch));
+            stat_add(who, cstats::MeleeKills, t.melee);
+            stat_add(who, cstats::Shots, t.shots);
+            stat_add(who, cstats::Hits, t.hits);
+            stat_add(who, cstats::Headshots, t.hit_headshots);
+            stat_add(who, cstats::TankDamage, static_cast<int>(t.tank_damage + 0.5f));
+            stat_add(who, cstats::WitchDamage, static_cast<int>(t.witch_damage + 0.5f));
+            player::Player& p = r < 0 ? pl : bots.body(r);
+            stat_add(who, cstats::DamageTaken, static_cast<int>(p.damage_taken + 0.5f));
+            p.damage_taken = 0;
+        }
+        chars.reset_tallies();
+    };
     auto respawn = [&]() {
+        fold_stats();
         if (ents.stats().entities) ents.log_ignored();
         if (!round_map.empty()) start_round();  // before the map's scripts, which talk to the director
         plat::heap_mark("round start: director");
         start_entities();  // the map's scripts start over
+        if (!s_net.client()) start_round_scripts();  // v0.56.1; v0.61.0 a client runs none (the host's inputs come instead)
         plat::heap_mark("entities, animated props, scripts, decals");
         cam = map.spawn;
-        const float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - pl.mp.eye_height};
+        float feet[3] = {map.spawn.pos.x, map.spawn.pos.y, map.spawn.pos.z - pl.mp.eye_height};
+        // v0.57.1 [Data] info_survivor_position "GameMode": in survival and scavenge the team
+        // starts at the positions kept for that mode (c1m4's survival_spawnpoints), the lowest
+        // "Order" first ([Est] the player on the first that fits).
+        if (mode_table.size() && (mode_table.is_survival(game_mode.c_str()) || mode_table.is_scavenge(game_mode.c_str()))) {
+            const char* want = mode_table.is_survival(game_mode.c_str()) ? "survival" : "scavenge";
+            int best = -1, best_order = 1 << 30;
+            for (uint32_t e = 0; e < ents.count(); ++e) {
+                if (!ents.is_class(static_cast<int>(e), "info_survivor_position")) continue;
+                if (strcasecmp(ents.value(static_cast<int>(e), "GameMode").c_str(), want) != 0) continue;
+                const int ord = atoi(ents.value(static_cast<int>(e), "Order").c_str());
+                if (ord < best_order) {
+                    best_order = ord;
+                    best = static_cast<int>(e);
+                }
+            }
+            if (best >= 0) {
+                ents.position(best, feet);
+                float a0 = 0, a1 = 0, a2 = 0;
+                if (sscanf(ents.value(best, "angles").c_str(), "%f %f %f", &a0, &a1, &a2) == 3) cam.yaw_deg = a1;
+                cam.pos.x = feet[0];
+                cam.pos.y = feet[1];
+                cam.pos.z = feet[2] + pl.mp.eye_height;
+                LOGI("spawn: the %s start position", want);
+            }
+        }
         player::spawn(pl, feet, cam.yaw_deg, collision);
         pl.pitch = cam.pitch_deg;
         chars.clear();
+        chars.reset_mob_areas();  // v0.59.1
         chars.reset_tallies();  // v0.50.1: the chapter report counts from here
         if (decals_ok && map.ok && !round_map.empty()) decals.load_map(kDataDir, round_map.c_str(), map.view.header->coll_planes.count);
         intro = Intro();
         cam_parents.clear();
+        // v0.60.0 the escape's state.
+        time_scale.reset();
+        timescale_started.clear();
+        outro_camera = -1;
+        escape_held = false;
         // v0.44: a new round starts with one pistol ([Obs]); the map's weapons and items lie
         // where its spawns are (the choices made again).
         inv.reset(catalog);
@@ -1642,7 +2332,15 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         if (chainsaw_voice && snd_ok) sounds.stop(chainsaw_voice);
         chainsaw_voice = 0;
         plat::heap_mark("round start: inventory, targets");
-        if (pickups_ok && map.ok) pickups.setup(ents, catalog, map.nav.ok() ? &map.nav : nullptr, kDataDir, render::TexFilter::Bilinear, static_cast<uint32_t>(plat::now_us()), &plat::log_printf);
+        // v0.62.8 [Data] the mission's "meleeweapons": the ones this map has.
+        std::string map_melee;
+        {
+            const char* here = map_idx >= 0 && map_idx < maps.count ? maps.names[map_idx] : "";
+            for (const menu::Campaign& mc : ui.campaigns)
+                for (const menu::Chapter& ch : mc.coop_chapters.empty() ? mc.chapters : mc.coop_chapters)
+                    if (ch.map == here && !mc.melee.empty()) map_melee = mc.melee;
+        }
+        if (pickups_ok && map.ok) pickups.setup(ents, catalog, map.nav.ok() ? &map.nav : nullptr, collision, map_melee, kDataDir, render::TexFilter::Bilinear, s_net.active() ? s_round_seed : static_cast<uint32_t>(plat::now_us()), &plat::log_printf);
         plat::heap_mark("pickups: the map's weapons and items");
         // v0.45: the other survivors start at the map's info_survivor_position spots nearest the
         // player's start ([Data] the start positions the game places the team on), else beside
@@ -1682,7 +2380,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (d > 24.f * 24.f && d < 1024.f * 1024.f && survivor_fits(o)) spots.push_back({d, static_cast<int>(e)});
             }
             std::sort(spots.begin(), spots.end());
-            for (int k = 0; k < 4 && n < 3; ++k) {
+            // v0.57.1 [Data] a mode for one player ("maxplayers" 1: Last Man on Earth) has no
+            // other survivors.
+            const int others = mode_table.size() && mode_table.single_player(game_mode.c_str()) ? 0 : 3;
+            for (int k = 0; k < 4 && n < others; ++k) {
                 if (strcasecmp(kWho[k], survivor_name.c_str()) == 0) continue;
                 models[n] = kModel[k];
                 names[n] = kWho[k];
@@ -1720,6 +2421,40 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             for (int k = 0; k < 4; ++k)
                 if (strcasecmp(kWho[k], survivor_name.c_str()) == 0) bots.load_self(kModel[k]);
             plat::heap_mark("the player's own survivor (third person)");
+        }
+        // v0.57.1 [Data] info_l4d1_survivor_spawn "character" ([Bin] 4 NamVet, 5 TeenGirl,
+        // 6 Biker, 7 Manager): each loaded now and kept out of the world until its
+        // SpawnSurvivor input.
+        s_l4d1_give = false;
+        s_give = L4D1Give();
+        if (l4d1_ok && map.ok) {
+            static const char* const kCharWho[4] = {"NamVet", "TeenGirl", "Biker", "Manager"};  // characters 4..7
+            static const char* const kCharModel[4] = {"survivor_namvet", "survivor_teenangst", "survivor_biker", "survivor_manager"};
+            const char* models[3];
+            const char* names[3];
+            float lfeet[3][3], lyaw[3];
+            int n = 0;
+            for (uint32_t e = 0; e < ents.count() && n < 3; ++e) {
+                if (!ents.is_class(static_cast<int>(e), "info_l4d1_survivor_spawn")) continue;
+                const int ch = atoi(ents.value(static_cast<int>(e), "character").c_str());
+                if (ch < 4 || ch > 7) continue;
+                bool dup = false;
+                for (int k = 0; k < n; ++k)
+                    if (strcasecmp(names[k], kCharWho[ch - 4]) == 0) dup = true;
+                if (dup) continue;
+                names[n] = kCharWho[ch - 4];
+                models[n] = kCharModel[ch - 4];
+                ents.position(static_cast<int>(e), lfeet[n]);
+                float a0 = 0, a1 = 0, a2 = 0;
+                lyaw[n] = sscanf(ents.value(static_cast<int>(e), "angles").c_str(), "%f %f %f", &a0, &a1, &a2) == 3 ? a1 : 0.f;
+                ++n;
+            }
+            if (n) {
+                l4d1.spawn(n, models, names, lfeet, lyaw, collision, kDataDir, render::TexFilter::Bilinear, catalog);
+                for (int k = 0; k < l4d1.count(); ++k) l4d1.set_shown(k, false);
+                LOGI("l4d1: %d survivors loaded, waiting for SpawnSurvivor", l4d1.count());
+                plat::heap_mark("the L4D1 survivors");
+            }
         }
         // [Data] anim_gambler.mdl Unholster_Standing_Pistol: Survivor.Unholster_Pistol at its start.
         play_at("Survivor.Unholster_Pistol", kSndPlayer, nullptr);
@@ -1834,6 +2569,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         lp.map.clear();
     };
     auto show_poster = [&](const char* name, float progress) {
+        if (transition_loading) {  // v0.62.8 the stats panel is the loading screen
+            LoadPanel::draw(2);
+            return;
+        }
         const float W = static_cast<float>(kScreenW), H = static_cast<float>(kScreenH);
         if (lp.map != name) {
             hide_poster();
@@ -1946,6 +2685,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     uint32_t vram_min_kb = 0xFFFFFFFFu;  // v0.49: lowest free VRAM since the map loaded
     auto enter_map = [&](const char* name) {
         const uint64_t t_enter = plat::now_us();  // v0.54: the whole load, to ready to play
+        // v0.61.0 the host's players load the same map alongside.
+        if (!s_net.client()) s_round_seed = static_cast<uint32_t>(plat::now_us()) | 1u;  // a client has the host's
+        if (s_net.host()) s_net.host_map(name, !s_net_new_game, s_round_seed, static_cast<double>(plat::now_us()) / 1e6);
+        s_net_new_game = false;
         map_witches.clear();
         if (ents.stats().entities) ents.log_ignored();
         ents.clear();  // points into the old map buffer
@@ -1961,7 +2704,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 for (const menu::Chapter& ch : cp.chapters)
                     if (strcasecmp(ch.map.c_str(), name) == 0) survivor_set = cp.survivor_set;
             const char* const* who = survivor_set == 1 ? kWhoL4D1 : kWhoL4D2;
-            const int c = ui.character();
+            const int c = s_net.active() && s_net_character >= 0 ? s_net_character : ui.character();
             survivor_name = who[(c >= 0 && c < 4) ? c : static_cast<int>(plat::now_us() % 4u)];
             LOGI("survivors: set %d, playing %s", survivor_set, survivor_name.c_str());
             health_panel.set_survivor(survivor_name.c_str());
@@ -1969,6 +2712,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         show_poster(name, 0.f);
         // [SDK] precache per map: free the last map's preloaded sounds before the new map's
         // file takes the heap, then keep the ones this map names.
+        if (snd_ok) boss_music.reset(sounds);  // v0.62.8
         if (snd_ok) sounds.precache(nullptr, 0);
         plat::heap_mark("the last map's sounds released (start of the load)");  // v0.54.5
         const bool loaded = load_map(map, name, world, textures);
@@ -2066,6 +2810,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     };
     // Leaves the map for the main menu: everything that points into it goes, and its sounds.
     auto leave_map = [&]() {
+        if (!transition_loading) {  // v0.60.0
+            freeze.release();
+            transition_frozen = false;
+        }
+        crawl.stop();
         render::anim_usage_report(true);  // v0.54.7: per library, before anything unloads
         round_map.clear();
         if (ents.stats().entities) ents.log_ignored();
@@ -2091,6 +2840,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         // memory they took (they load again when the team is placed). Kept loaded, the second
         // chapter's map could not be read and the game fell back to the main menu.
         bots.clear();
+        l4d1.clear();  // v0.57.1
+        s_l4d1_give = false;
+        s_give = L4D1Give();
         scripts.shutdown();  // v0.52
         ents.clear();
         world.set_entity_states(nullptr, 0, nullptr, 0);
@@ -2188,36 +2940,6 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         bench_apply();
     }
     float world_ms = 0, overlay_ms = 0;
-    // The end of a chapter. v0.50.1 [Obs] once the saferoom door shuts the screen breaks into
-    // static, Event.SafeRoom plays ([Data] game_sounds_music.txt), and the report screen shows
-    // each survivor's kills before the next map. [Ours] 1.5 s of static rising, then the
-    // report for 5 s (or until X), over the static.
-    constexpr float kTransitionFuzz = 1.5f;
-    constexpr float kTransitionReport = 5.f;
-    constexpr float kTransitionFade = kTransitionFuzz + kTransitionReport;
-    bool transition_skip = false;
-    // The static: random grey texels, made once (procedural, not an asset), drawn stretched
-    // with a random offset each frame.
-    static unsigned noise_tex = 0;
-    if (!noise_tex) {
-        static uint8_t px[128 * 128 * 4];
-        uint32_t r = 0x9E3779B9u;
-        for (int i = 0; i < 128 * 128; ++i) {
-            r = r * 1664525u + 1013904223u;
-            const uint8_t g = static_cast<uint8_t>(r >> 24);
-            px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = g;
-            px[i * 4 + 3] = 255;
-        }
-        glGenTextures(1, &noise_tex);
-        glBindTexture(GL_TEXTURE_2D, noise_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
-    uint32_t noise_rng = 1;
     std::string transition_map;
     float campaign_end_t = -1;  // > 0: the rescue left; back to the menu when it runs out
     // The map's info_director / trigger_finale requests go to the director (in both spawning
@@ -2229,6 +2951,42 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         for (const director::Fire& f : fires) {
             ents.post(f.target, f.input, f.param, f.delay);
             LOGI("director: script fires %s.%s(%s) in %.1f s", f.target, f.input, f.param, f.delay);
+        }
+    };
+    // v0.56.1 [Bin] a custom finale's or scripted panic's stages from the game's script, as the
+    // director reads them (server.dll 0x10289a90): A_CustomFinale<N> (the STAGE_ type) and
+    // A_CustomFinaleValue<N> (waves, tanks, seconds, or the script a scripted stage loads), N up
+    // to A_CustomFinale_StageCount, from the options LocalScript, then MapScript, give.
+    auto read_vm_stages = [&](director::ScriptDef* def, std::deque<std::string>* strs) {
+        auto num = [&](const char* key, float* out) {
+            const char* names[1] = {key};
+            bool has[1];
+            for (const char* t : {"LocalScript", "MapScript"}) {
+                scripts.read_numbers(t, names, 1, out, has);
+                if (has[0]) return true;
+            }
+            return false;
+        };
+        auto str = [&](const char* key) {
+            std::string r = scripts.read_string("LocalScript", key);
+            return r.empty() ? scripts.read_string("MapScript", key) : r;
+        };
+        float cv = 0;
+        const int count = num("A_CustomFinale_StageCount", &cv) ? static_cast<int>(cv) : 32;
+        for (int i = 1; i <= count; ++i) {
+            char tn[40], vn[40];
+            snprintf(tn, sizeof tn, "A_CustomFinale%d", i);
+            snprintf(vn, sizeof vn, "A_CustomFinaleValue%d", i);
+            float t = 0, v = 0;
+            if (!num(tn, &t)) break;
+            director::Stage st;
+            st.type = static_cast<director::StageType>(static_cast<int>(t));
+            st.value = num(vn, &v) ? v : 0.f;
+            if (st.type == director::StageType::Scripted) {
+                strs->push_back(str(vn));
+                st.script = strs->back().c_str();
+            }
+            def->stages.push_back(st);
         }
     };
     auto run_director_commands = [&]() {
@@ -2244,7 +3002,22 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             switch (c.kind) {
                 case ent::DirectorCommand::Panic: dir.panic_event(false); break;
                 case ent::DirectorCommand::ForcePanic: dir.panic_event(true); break;
-                case ent::DirectorCommand::ScriptedPanic: dir.scripted_panic(c.param.c_str()); break;
+                case ent::DirectorCommand::ScriptedPanic:
+                    if (dir.vm_scripts() && scripts.ready()) {
+                        // v0.56.1 [Bin] the script runs into LocalScript; its stages come from it.
+                        static director::ScriptDef panic_def;
+                        static std::deque<std::string> panic_strs;
+                        panic_def = director::ScriptDef{};
+                        panic_def.name = "game scripted panic";
+                        panic_strs.clear();
+                        if (scripts.run_file_into(c.param.c_str(), "LocalScript")) read_vm_stages(&panic_def, &panic_strs);
+                        else note = " (no such script)";
+                        refresh_script_options();
+                        dir.scripted_panic_def(&panic_def);
+                    } else {
+                        dir.scripted_panic(c.param.c_str());
+                    }
+                    break;
                 case ent::DirectorCommand::BeginScript:
                     // v0.52: the game's own script runs in the VM. The director's numbers
                     // still come from our versions until it reads DirectorOptions from the VM.
@@ -2271,59 +3044,24 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     break;
                 case ent::DirectorCommand::EndCustomStage: dir.end_custom_stage(); break;
                 case ent::DirectorCommand::FinaleStart:
-                    // v0.53.3 [SDK]/[Data] the finale runs the map's finale script
-                    // (<map>_finale.nut) as the local script; its DirectorOptions give the
-                    // stages: A_CustomFinale<N> (the STAGE_ type), A_CustomFinaleValue<N>
-                    // (waves, tanks, seconds, or the script a scripted stage loads), N up to
-                    // A_CustomFinale_StageCount. Our version still gives its special code.
+                    // v0.56.1 [Bin] (server.dll 0x1028a9b0..): a gauntlet finale (type 1) runs
+                    // director_gauntlet into LocalScript; then the map's finale script
+                    // (<map>_finale) runs into MapScript, beside the map's own script. Its
+                    // DirectorOptions give the stages (read_vm_stages); with none, the standard
+                    // finale runs (none of our versions is used while the game's scripts run).
                     dir.set_finale_override(nullptr);
-                    if (kUseGameScripts && scripts.ready() && c.value != 1) {
+                    if (dir.vm_scripts() && scripts.ready()) {
+                        static director::ScriptDef vm_finale;
+                        static std::deque<std::string> stage_scripts;
+                        vm_finale = director::ScriptDef{};
+                        vm_finale.name = "game finale script";
+                        stage_scripts.clear();
+                        if (c.value == 1) scripts.run_file_into("director_gauntlet", "LocalScript");
                         const std::string fname = round_map + "_finale";
-                        scripts.clear_table("LocalScript");
-                        if (scripts.run_file_into(fname.c_str(), "LocalScript")) {
-                            static director::ScriptDef vm_finale;
-                            static std::deque<std::string> stage_scripts;
-                            const director::ScriptDef* ours = director::finale_script(round_map.c_str(), c.value);
-                            vm_finale = ours ? *ours : director::ScriptDef{};
-                            vm_finale.name = "game finale script";
-                            vm_finale.options.clear();
-                            vm_finale.stages.clear();
-                            vm_finale.stages_hard.clear();
-                            vm_finale.first_stage.clear();
-                            vm_finale.panic_stage.clear();
-                            vm_finale.tank_stage.clear();
-                            vm_finale.stage_options = false;
-                            vm_finale.mega_min = vm_finale.mega_max = 0;
-                            stage_scripts.clear();
-                            const char* cn[1] = {"A_CustomFinale_StageCount"};
-                            float cv[1] = {0};
-                            bool ch[1] = {false};
-                            scripts.read_numbers("LocalScript", cn, 1, cv, ch);
-                            const int count = ch[0] ? static_cast<int>(cv[0]) : 32;
-                            for (int i = 1; i <= count; ++i) {
-                                char tn[40], vn[40];
-                                snprintf(tn, sizeof tn, "A_CustomFinale%d", i);
-                                snprintf(vn, sizeof vn, "A_CustomFinaleValue%d", i);
-                                const char* names[2] = {tn, vn};
-                                float v[2];
-                                bool has[2];
-                                scripts.read_numbers("LocalScript", names, 2, v, has);
-                                if (!has[0]) break;
-                                director::Stage st;
-                                st.type = static_cast<director::StageType>(static_cast<int>(v[0]));
-                                st.value = has[1] ? v[1] : 0.f;
-                                if (st.type == director::StageType::Scripted) {
-                                    stage_scripts.push_back(scripts.read_string("LocalScript", vn));
-                                    st.script = stage_scripts.back().c_str();
-                                }
-                                vm_finale.stages.push_back(st);
-                            }
-                            if (!vm_finale.stages.empty()) {
-                                dir.set_finale_override(&vm_finale);
-                                LOGI("director: finale stages from %s.nut: %zu", fname.c_str(), vm_finale.stages.size());
-                            }
-                            refresh_script_options();
-                        }
+                        if (scripts.run_file_into(fname.c_str(), "MapScript") && c.value != 1) read_vm_stages(&vm_finale, &stage_scripts);
+                        dir.set_finale_override(&vm_finale);
+                        LOGI("director: finale script %s.nut: %u custom stages", fname.c_str(), static_cast<unsigned>(vm_finale.stages.size()));
+                        refresh_script_options();
                     }
                     dir.finale_start(c.value);
                     scripts.fire_event(c.value == 1 ? "gauntlet_finale_start" : "finale_start");  // v0.53.4
@@ -2334,6 +3072,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 case ent::DirectorCommand::ForceSurvivorPositions: intro.held = true; break;
                 case ent::DirectorCommand::ReleaseSurvivorPositions: intro.held = false; break;
                 case ent::DirectorCommand::StartIntro: break;
+                case ent::DirectorCommand::EscapeForcePositions:
+                    escape_held = true;
+                    break;
                 case ent::DirectorCommand::FinishIntro:
                     intro.held = false;
                     if (intro.active() && !intro.moving) intro = Intro();
@@ -2364,7 +3105,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                                                  "RunScriptCode", "EndCustomScriptedStage", "FinaleStart", "GauntletStopPanic",
                                                  "FinaleEscapeFinished", "AdvanceFinaleState", "ForceSurvivorPositions",
                                                  "ReleaseSurvivorPositions", "StartIntro", "FinishIntro", "SpawnZombie",
-                                                 "StartleZombie"};
+                                                 "StartleZombie", "FinaleEscapeForceSurvivorPositions"};
             LOGI("director: map asks %s(%s)%s; script '%s', finale '%s' stage %d, panic %s, finale %s", kNames[c.kind], c.param.c_str(), note,
                  dir.script_name(), dir.finale_script_name(), dir.finale_stage_number(), director::panic_stage_name(dir.panic_stage()),
                  director::finale_stage_name(dir.finale_stage()));
@@ -2416,6 +3157,95 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     LOGI("fade: %s %s over %.1f s", ents.value(c.entity, "targetname").c_str(), (sf & fade::kIn) ? "in" : "out", screen_fade.duration);
                     break;
                 }
+                case ent::ViewCommand::CameraEnable: {
+                    // v0.60.0 point_viewcontrol_multiplayer Enable: every player's view goes
+                    // through it at once ([Obs] a hard cut), with its "fov".
+                    const std::string f = ents.value(c.entity, "fov");
+                    outro_camera = c.entity;
+                    outro_fov = f.empty() ? 90.f : static_cast<float>(atof(f.c_str()));
+                    if (outro_fov <= 1.f) outro_fov = 90.f;
+                    LOGI("camera: the view goes through %s (fov %.0f)", ents.value(c.entity, "targetname").c_str(), outro_fov);
+                    break;
+                }
+                case ent::ViewCommand::CameraDisable:
+                    if (outro_camera == c.entity) {
+                        outro_camera = -1;
+                        LOGI("camera: %s off", ents.value(c.entity, "targetname").c_str());
+                    }
+                    break;
+                case ent::ViewCommand::TimeScale: {
+                    // v0.60.0 [Bin] func_timescale: Start blends to desiredTimescale, Stop back
+                    // to 1 and Reset to 1 at once (Start only while not started, the others only while started).
+                    auto key = [&](const char* k, float d) {
+                        const std::string v = ents.value(c.entity, k);
+                        return v.empty() ? d : static_cast<float>(atof(v.c_str()));
+                    };
+                    const float accel = key("acceleration", 0.05f), min_rate = key("minBlendRate", 0.1f), mul = key("blendDeltaMultiplier", 3.f);
+                    bool& started = timescale_started[c.entity];
+                    if (c.param == "start" && !started) {
+                        started = true;
+                        time_scale.blend_to(key("desiredTimescale", 1.f), accel, min_rate, mul);
+                    } else if (c.param == "stop" && started) {
+                        started = false;
+                        time_scale.blend_to(1.f, accel, min_rate, mul);
+                    } else if (c.param == "reset" && started) {
+                        started = false;
+                        time_scale.reset();
+                    }
+                    LOGI("time scale: %s %s", ents.value(c.entity, "targetname").c_str(), c.param.c_str());
+                    break;
+                }
+                case ent::ViewCommand::StatsCrawl:
+                case ent::ViewCommand::Credits: {
+                    // v0.60.0 [Bin] env_outtro_stats RollStatsCrawl: the stats crawl
+                    // (scripts/stats_crawl.txt, the campaign's OuttroImage). [Ours] RollCredits
+                    // (the Credits map's Valve names) rolls the same crawl.
+                    if (crawl.active()) break;
+                    fold_stats();
+                    for (cstats::Survivor& sv : campaign_stats.survivors) {
+                        sv.alive = false;
+                        sv.local = strcasecmp(sv.character.c_str(), survivor_name.c_str()) == 0;
+                        if (sv.local) sv.player = plat::user_name();
+                        if (sv.local) sv.alive = pl.life != player::Life::Dead;
+                        for (int b = 0; b < bots.count(); ++b)
+                            if (strcasecmp(sv.character.c_str(), bots.name(b)) == 0) sv.alive = bots.body(b).life != player::Life::Dead;
+                    }
+                    for (int r = -1; r < bots.count(); ++r) campaign_stats.at(r < 0 ? survivor_name.c_str() : bots.name(r));
+                    end_art.load(kDataDir);
+                    char path[256];
+                    snprintf(path, sizeof path, "%s/scripts/stats_crawl.txt", kDataDir);
+                    plat::FileData f;
+                    if (!plat::read_file(path, &f)) {
+                        LOGI("stats crawl: no %s (run hudconv)", path);
+                        break;
+                    }
+                    static const char* const kDiff[4] = {"#L4D360UI_Difficulty_easy", "#L4D360UI_Difficulty_normal", "#L4D360UI_Difficulty_hard",
+                                                         "#L4D360UI_Difficulty_impossible"};
+                    const int di = ui.difficulty() < 0 ? 0 : ui.difficulty() > 3 ? 3 : ui.difficulty();
+                    cstats::Params cp;
+                    std::vector<cstats::Line> lines;
+                    cstats::build_crawl(
+                        reinterpret_cast<const char*>(f.data), f.size, campaign_stats, kDiff[di],
+                        [&](const char* t) { return game_feed.text_for(t); }, [](const char* ch) { return std::string(demo::survivor_shown_name(ch)); },
+                        [](const char* ch) { return !strcasecmp(ch, "Producer") || !strcasecmp(ch, "TeenGirl") || !strcasecmp(ch, "TeenAngst"); }, &cp,
+                        &lines);
+                    f.release();
+                    // The campaign's OuttroImage overrides the file's image.
+                    std::string img = cp.image;
+                    const char* here = map_idx >= 0 && map_idx < maps.count ? maps.names[map_idx] : "";
+                    for (const menu::Campaign& mc : ui.campaigns)
+                        for (const menu::Chapter& ch : mc.chapters)
+                            if (ch.map == here && !mc.outtro_image.empty()) img = mc.outtro_image;
+                    static unsigned crawl_image = 0;
+                    static uint32_t ciw = 0, cih = 0;
+                    if (crawl_image) render::release_vtex(crawl_image);
+                    crawl_image = img.empty() ? 0 : render::acquire_vtex(kDataDir, img.c_str(), render::TexFilter::Bilinear, nullptr, nullptr, &ciw, &cih, nullptr, true);
+                    crawl.start(std::move(lines), cp, crawl_image, ciw, cih, end_art, kScreenH);
+                    campaign_end_t = -1;
+                    LOGI("stats crawl: %u survivors, %.0f s played, image %s%s", static_cast<unsigned>(campaign_stats.survivors.size()),
+                         campaign_stats.mission_time, img.c_str(), crawl_image ? "" : " (not converted)");
+                    break;
+                }
                 case ent::ViewCommand::StartMovement:
                     if (c.entity == intro.camera && !intro.moving) {
                         intro.moving = true;
@@ -2434,15 +3264,30 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     // plays its scene's sound on the speaker, fires its entity input and queues its follow-up.
     // v0.47: the bots speak too: speaker ids kBotSpeaker - i.
     constexpr int kBotSpeaker = -1000;
-    auto bot_of = [&](int e) { return e <= kBotSpeaker && kBotSpeaker - e < bots.count() ? kBotSpeaker - e : -1; };
+    auto bot_of = [&](int e) { return e <= kBotSpeaker && e > kBotSpeaker - 100 && kBotSpeaker - e < bots.count() ? kBotSpeaker - e : -1; };
+    // v0.57.1: the L4D1 survivors speak as kL4D1Speaker - i.
+    constexpr int kL4D1Speaker = -1100;
+    auto l4d1_of = [&](int e) { return e <= kL4D1Speaker && e > kL4D1Speaker - 100 && kL4D1Speaker - e < l4d1.count() && l4d1.shown(kL4D1Speaker - e) ? kL4D1Speaker - e : -1; };
     auto speaker_body = [&](int e) -> const player::Player* {
         if (e == ent::kPlayerEntity) return &pl;
         const int b = bot_of(e);
-        return b >= 0 ? &bots.body(b) : nullptr;
+        if (b >= 0) return &bots.body(b);
+        const int l = l4d1_of(e);
+        return l >= 0 ? &l4d1.body(l) : nullptr;
+    };
+    // v0.57.1: a survivor's speaker id by its talker name ("Biker"), or -100.
+    auto speaker_named = [&](const char* name) -> int {
+        if (strcasecmp(name, survivor_name.c_str()) == 0) return ent::kPlayerEntity;
+        for (int b = 0; b < bots.count(); ++b)
+            if (strcasecmp(name, bots.name(b)) == 0) return kBotSpeaker - b;
+        for (int b = 0; b < l4d1.count(); ++b)
+            if (l4d1.shown(b) && strcasecmp(name, l4d1.name(b)) == 0) return kL4D1Speaker - b;
+        return -100;
     };
     auto talk_name = [&](int e) -> std::string {
         if (e == ent::kPlayerEntity) return survivor_name;
         if (bot_of(e) >= 0) return bots.name(bot_of(e));
+        if (l4d1_of(e) >= 0) return l4d1.name(l4d1_of(e));
         if (e < 0) return std::string();
         char tn[96];
         ents.targetname(e, tn, sizeof tn);
@@ -2536,7 +3381,311 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             out->push_back({item.substr(0, c), v});
         }
     };
+    // v0.57.1 [SDK] inputs sent to a survivor by name ("!francis") and info_l4d1_survivor_spawn's
+    // SpawnSurvivor (ent::SurvivorCommand). [Data] c6m1 / c6m3's relays: SpawnSurvivor, then
+    // TeleportToSurvivorPosition <info_survivor_position> (its "HideWeapons" puts the gun
+    // away), ReleaseFromSurvivorPosition, Kill, SpeakResponseConcept, SetGlowEnabled,
+    // RemoveWeaponUpgrades.
+    auto run_survivor_commands = [&]() {
+        std::vector<ent::SurvivorCommand>& sc = ents.survivor_commands();
+        auto yaw_of = [&](int e) {
+            float a0 = 0, a1 = 0, a2 = 0;
+            return sscanf(ents.value(e, "angles").c_str(), "%f %f %f", &a0, &a1, &a2) == 3 ? a1 : 0.f;
+        };
+        for (const ent::SurvivorCommand& c : sc) {
+            if (c.entity >= 0) {
+                const int ch = atoi(ents.value(c.entity, "character").c_str());
+                const int b = l4d1.by_character(ch);
+                if (b < 0) {
+                    LOGI("l4d1: SpawnSurvivor: character %d not loaded", ch);
+                    continue;
+                }
+                float f[3];
+                ents.position(c.entity, f);
+                l4d1.place(b, f, yaw_of(c.entity), false, collision);
+                l4d1.set_shown(b, true);
+                LOGI("l4d1: %s spawned at (%.0f %.0f %.0f)", l4d1.name(b), f[0], f[1], f[2]);
+                continue;
+            }
+            // [Data] the names the maps use, to the talker's.
+            static const char* const kNames[][2] = {{"bill", "NamVet"},  {"zoey", "TeenGirl"},     {"francis", "Biker"}, {"louis", "Manager"},
+                                                    {"nick", "Gambler"}, {"rochelle", "Producer"}, {"coach", "Coach"},   {"ellis", "Mechanic"}};
+            const char* who = nullptr;
+            for (const auto& k : kNames)
+                if (c.who == k[0]) who = k[1];
+            const int sp = who ? speaker_named(who) : -100;
+            const int lb = l4d1_of(sp);
+            if (sp == -100) {
+                LOGI("io: !%s.%s: no such survivor here", c.who.c_str(), c.input.c_str());
+                continue;
+            }
+            if (!strcasecmp(c.input.c_str(), "SpeakResponseConcept")) {
+                const size_t s = c.param.find_first_of(" ,");
+                const std::string concept = c.param.substr(0, s);
+                talker::Facts extra;
+                if (s != std::string::npos) parse_facts(c.param.substr(s + 1), -1, &extra);
+                if (!concept.empty()) talk_ask(sp, who, concept, extra, std::string());
+            } else if (lb >= 0 && !strcasecmp(c.input.c_str(), "TeleportToSurvivorPosition")) {
+                const int pos = ents.find(c.param.c_str());
+                if (pos < 0) {
+                    LOGI("l4d1: %s: no survivor position %s", who, c.param.c_str());
+                    continue;
+                }
+                float f[3];
+                ents.position(pos, f);
+                l4d1.place(lb, f, yaw_of(pos), atoi(ents.value(pos, "HideWeapons").c_str()) != 0, collision);
+                LOGI("l4d1: %s to %s", who, c.param.c_str());
+            } else if (lb >= 0 && !strcasecmp(c.input.c_str(), "ReleaseFromSurvivorPosition")) {
+                l4d1.set_hide_gun(lb, false);
+            } else if (lb >= 0 && !strcasecmp(c.input.c_str(), "Kill")) {
+                l4d1.set_shown(lb, false);
+                if (s_give.giver == lb) {
+                    s_give.giver = -1;
+                    s_give.kind = nullptr;
+                }
+                LOGI("l4d1: %s removed", who);
+            } else if (!strcasecmp(c.input.c_str(), "SetGlowEnabled") || !strcasecmp(c.input.c_str(), "RemoveWeaponUpgrades")) {
+                // [Ours] nothing to do: no survivor outlines are drawn, and these carry no upgrades.
+            } else {
+                LOGI("io: !%s.%s: not handled", c.who.c_str(), c.input.c_str());
+            }
+        }
+        sc.clear();
+    };
+    // v0.57.1 [Bin] what an L4D1 survivor hands out (server.dll 0x103b00e0), over the living
+    // survivors of the players' team (team 2: not the L4D1 survivors):
+    // - more of them under 50 health than carrying a first aid kit: a first aid kit, or pain
+    //   pills when the mode's cm_TempHealthOnly is set;
+    // - else, while neither has been handed out, RandomInt(0, 100) below 2 a chainsaw, below 4
+    //   an M60 ([Est] the limited flag's start: available until one is given);
+    // - else RandomInt(0, 4): a molotov, bile jar, pipe bomb, pain pills or adrenaline.
+    uint32_t give_rng = static_cast<uint32_t>(plat::now_us()) | 1u;
+    auto give_random = [&]() {
+        give_rng ^= give_rng << 13;
+        give_rng ^= give_rng >> 17;
+        give_rng ^= give_rng << 5;
+        return give_rng;
+    };
+    auto script_option_set = [&](const char* key) {
+        const char* names[1] = {key};
+        for (const char* t : {"ChallengeScript", "LocalScript", "MapScript", "DirectorScript"}) {
+            float v = 0;
+            bool has[1] = {false};
+            if (scripts.ready() && scripts.read_numbers(t, names, 1, &v, has) && has[0]) return v != 0;
+        }
+        return false;
+    };
+    auto l4d1_pick_item = [&]() -> const items::Kind* {
+        int kits = 0, hurt = 0;
+        auto tally = [&](const player::Player& p, const items::Inventory& iv) {
+            if (p.life == player::Life::Dead) return;
+            const items::Held& k = iv.slot(items::kKit);
+            if (k.kind && k.kind->cls == "weapon_first_aid_kit") ++kits;
+            if (p.health < 50.f) ++hurt;
+        };
+        tally(pl, inv);
+        for (int b = 0; b < bots.count(); ++b) tally(bots.body(b), bots.inventory(b));
+        const char* cls = nullptr;
+        if (hurt > kits) {
+            cls = script_option_set("cm_TempHealthOnly") ? "weapon_pain_pills" : "weapon_first_aid_kit";
+        } else {
+            if (s_give.limited_left) {
+                const uint32_t r = give_random() % 101u;
+                if (r < 2) cls = "weapon_chainsaw";
+                else if (r < 4) cls = "weapon_rifle_m60";
+                if (cls) s_give.limited_left = false;
+            }
+            static const char* const kPick[5] = {"weapon_molotov", "weapon_vomitjar", "weapon_pipe_bomb", "weapon_pain_pills", "weapon_adrenaline"};
+            if (!cls) cls = kPick[give_random() % 5u];
+        }
+        return catalog.find(cls);
+    };
+    // [SDK] Weapon_Drop toward a target: VecCheckToss(start, target, height ratio 0.2, gravity
+    // x1): an arc whose top is halfway, as high as the space above allows (300 up, 15 under a
+    // ceiling), at most 0.2 of the distance above the higher end. False: no arc (just dropped).
+    auto toss = [&](const float a[3], const float b[3], float out[3]) {
+        const float g = 800.f;  // [SDK] sv_gravity
+        float mid[3] = {(a[0] + b[0]) * 0.5f, (a[1] + b[1]) * 0.5f, (a[2] + b[2]) * 0.5f};
+        const float up[3] = {mid[0], mid[1], mid[2] + 300.f};
+        const float zero[3] = {0, 0, 0};
+        coll::Trace t;
+        collision.trace(mid, up, zero, zero, vmapfmt::CONTENTS_SOLID, &t);  // [SDK] MASK_SOLID_BRUSHONLY
+        mid[2] += 300.f * t.fraction;
+        if (t.fraction < 1.f) mid[2] -= 15.f;
+        const float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        const float hmax = 0.2f * sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        const float hi = a[2] > b[2] ? a[2] : b[2];
+        if (mid[2] - hi > hmax) mid[2] = hi + hmax;
+        if (mid[2] < a[2] || mid[2] < b[2]) return false;
+        const float t1 = sqrtf((mid[2] - a[2]) / (0.5f * g)), t2 = sqrtf((mid[2] - b[2]) / (0.5f * g));
+        if (t1 < 0.1f) return false;
+        for (int k = 0; k < 3; ++k) out[k] = d[k] / (t1 + t2);
+        out[2] = g * t1;
+        return true;
+    };
+    // [Bin] SurvivorGiveItem's aim (server.dll 0x103af8f0): of the info_targets named
+    // "throw_item_target" in sight of the giver's eye (mask 0x2006041), the one whose level
+    // direction lines up best with `dir`.
+    auto pick_throw_target = [&](const float eye[3], const float dir[3], float out[3]) {
+        float best = -1.f;
+        bool found = false;
+        char tn[64];
+        for (uint32_t e = 0; e < ents.count(); ++e) {
+            if (!ents.is_class(static_cast<int>(e), "info_target")) continue;
+            ents.targetname(static_cast<int>(e), tn, sizeof tn);
+            if (strcasecmp(tn, "throw_item_target") != 0) continue;
+            float p[3];
+            ents.position(static_cast<int>(e), p);
+            const float zero[3] = {0, 0, 0};
+            coll::Trace t;
+            collision.trace(eye, p, zero, zero, 0x2006041u, &t);
+            if (t.fraction < 1.f || t.start_solid) continue;
+            float d[3] = {p[0] - eye[0], p[1] - eye[1], 0};
+            const float l = sqrtf(d[0] * d[0] + d[1] * d[1]);
+            if (l > 0) {
+                d[0] /= l;
+                d[1] /= l;
+            }
+            const float dot = d[0] * dir[0] + d[1] * dir[1];
+            if (dot > best) {
+                best = dot;
+                memcpy(out, p, sizeof(float) * 3);
+                found = true;
+            }
+        }
+        return found;
+    };
+    // [Bin] SurvivorAttractAndGiveItem: an L4D1 survivor that took the director's flag holds the
+    // item and calls out (SurvivorAttractForItemGive), looking at the survivor it might give it
+    // to: of the players' team up, not down, within 800 of its eye and in sight, the nearest,
+    // within 450 the one looking most toward it. Once that one looks straight at it (cosine above
+    // 0.9) it says SurvivorBotTakeThisItem and throws 2 s later (SurvivorGiveItem), toward the
+    // throw_item_target that lies their way. Until then it says SurvivorBotAttractPlayerForThrow
+    // every 3 to 5 s (the first after 0.1); after survivor_give_attract_timeout (12 s) "No-one
+    // came to get the item, throwing it anyway" toward the target it faces.
+    auto l4d1_give_update = [&](float dt, const float heye_unused[3], const float hfwd[3]) {
+        (void)heye_unused;
+        auto end_give = [&]() {
+            if (s_give.giver >= 0) l4d1.set_look(s_give.giver, nullptr);
+            s_give.giver = -1;
+            s_give.kind = nullptr;
+            s_give.recipient = -100;
+            s_give.throw_in = -1;
+        };
+        if (s_l4d1_give && s_give.giver < 0) {
+            // [Est] the first L4D1 survivor up takes it (the game: one not busy).
+            for (int i = 0; i < l4d1.count(); ++i)
+                if (l4d1.shown(i) && l4d1.body(i).life == player::Life::Alive) {
+                    s_give.giver = i;
+                    break;
+                }
+            if (s_give.giver >= 0) {
+                s_l4d1_give = false;
+                s_give.kind = l4d1_pick_item();
+                s_give.attract_left = 12.f;  // [Bin] survivor_give_attract_timeout
+                s_give.talk_in = 0.1f;
+                s_give.throw_in = -1;
+                s_give.recipient = -100;
+                LOGI("l4d1: %s will give %s", l4d1.name(s_give.giver), s_give.kind ? s_give.kind->cls.c_str() : "nothing");
+            }
+        }
+        const int g = s_give.giver;
+        if (g < 0) return;
+        if (!s_give.kind || !l4d1.shown(g) || l4d1.body(g).life != player::Life::Alive) {
+            end_give();
+            return;
+        }
+        float geye[3];
+        l4d1.eye(g, geye);
+        auto start_give = [&](int recipient) {
+            s_give.recipient = recipient;
+            s_give.throw_in = 2.f;
+            if (recipient != -100) survivor_say(kL4D1Speaker - g, "SurvivorBotTakeThisItem", {{"GiveTarget", talk_name(recipient)}});
+            else survivor_say(kL4D1Speaker - g, "SurvivorBotTakeThisItem", {});
+        };
+        if (s_give.throw_in >= 0) {
+            const player::Player* rp = s_give.recipient != -100 ? speaker_body(s_give.recipient) : nullptr;
+            if (rp) {
+                const float at[3] = {rp->mv.pos[0], rp->mv.pos[1], rp->mv.pos[2] + move::hull_height(rp->mv, rp->mp) * 0.5f};
+                l4d1.set_look(g, at);
+            }
+            s_give.throw_in -= dt;
+            if (s_give.throw_in > 0) return;
+            float dir[3];
+            if (rp) {
+                const float* f = l4d1.body(g).mv.pos;
+                dir[0] = rp->mv.pos[0] - f[0];
+                dir[1] = rp->mv.pos[1] - f[1];
+                dir[2] = 0;
+                const float l = sqrtf(dir[0] * dir[0] + dir[1] * dir[1]);
+                if (l > 0) {
+                    dir[0] /= l;
+                    dir[1] /= l;
+                }
+            } else {
+                l4d1.forward(g, dir);
+            }
+            float to[3], vel[3] = {0, 0, 0};
+            const bool aimed = pick_throw_target(geye, dir, to);
+            if (aimed && !toss(geye, to, vel)) vel[0] = vel[1] = vel[2] = 0;
+            items::Held h;
+            h.kind = s_give.kind;
+            if (pickups_ok) pickups.throw_item(h, geye, vel, false, kDataDir, render::TexFilter::Bilinear);
+            LOGI("l4d1: %s throws %s%s", l4d1.name(g), s_give.kind->cls.c_str(), aimed ? " to a throw_item_target" : " down (no target in sight)");
+            end_give();
+            return;
+        }
+        s_give.attract_left -= dt;
+        s_give.talk_in -= dt;
+        if (s_give.attract_left <= 0) {
+            LOGI("l4d1: %s: no-one came to get the item, throwing it anyway", l4d1.name(g));
+            start_give(-100);
+            return;
+        }
+        int best = -100;
+        float best_d2 = 3.4e38f, best_dot = -1.f, best_at[3] = {0, 0, 0};
+        auto consider = [&](int id, const player::Player& p, const float fwd[3]) {
+            if (p.life != player::Life::Alive) return;
+            const float c[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + move::hull_height(p.mv, p.mp) * 0.5f};  // [Bin] WorldSpaceCenter
+            const float d[3] = {c[0] - geye[0], c[1] - geye[1], c[2] - geye[2]};
+            const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (d2 > 640000.f) return;                        // [Bin] 800
+            if (d2 > 202500.f && best_dot > -1.f) return;     // [Bin] 450
+            if (best_d2 <= d2) return;
+            const float zero[3] = {0, 0, 0};
+            coll::Trace t;
+            collision.trace(c, geye, zero, zero, 0x2006041u, &t);
+            if (t.fraction < 1.f || t.start_solid) return;
+            if (d2 < 202500.f) {
+                const float l = sqrtf(d2);
+                const float dot = l > 0 ? -(d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) / l : 1.f;
+                if (best_dot > dot) return;
+                best_dot = dot;
+            }
+            best_d2 = d2;
+            best = id;
+            memcpy(best_at, c, sizeof best_at);
+        };
+        consider(ent::kPlayerEntity, pl, hfwd);
+        for (int b = 0; b < bots.count(); ++b) {
+            float f[3];
+            bots.forward(b, f);
+            consider(kBotSpeaker - b, bots.body(b), f);
+        }
+        if (best == -100) return;
+        l4d1.set_look(g, best_at);
+        if (best_dot > 0.9f) {
+            LOGI("l4d1: %s: %s is close enough and looking", l4d1.name(g), talk_name(best).c_str());
+            start_give(best);
+            return;
+        }
+        if (s_give.talk_in <= 0) {
+            survivor_say(kL4D1Speaker - g, "SurvivorBotAttractPlayerForThrow", {{"GiveTarget", talk_name(best)}});
+            s_give.talk_in = 3.f + 2.f * static_cast<float>(give_random() % 10000u) / 10000.f;  // [Bin] RandomFloat(3, 5)
+        }
+    };
     auto run_talk = [&](float dt) {
+        run_survivor_commands();  // v0.57.1
         talk.advance(dt);
         std::vector<ent::TalkCommand>& cmds = ents.talk_commands();
         for (const ent::TalkCommand& c : cmds) {
@@ -2566,11 +3715,18 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         sound.clear();
                     }
                 }
+                // v0.62.0 together: the host's survivors' lines go to everyone; a client's bots
+                // are the host's (their lines come from it).
+                if (!sound.empty() && s_net.host()) {
+                    if (j.ent == ent::kPlayerEntity) s_net.speak(survivor_name.c_str(), sound.c_str());
+                    else if (bot_of(j.ent) >= 0) s_net.speak(bots.name(bot_of(j.ent)), sound.c_str());
+                }
+                if (!sound.empty() && s_net.client() && bot_of(j.ent) >= 0) sound.clear();
                 if (!sound.empty()) {
                     if (j.ent == ent::kPlayerEntity) {
                         play_at(sound.c_str(), kSndPlayer, nullptr);
-                    } else if (bot_of(j.ent) >= 0) {
-                        const player::Player& bp = bots.body(bot_of(j.ent));
+                    } else if (bot_of(j.ent) >= 0 || l4d1_of(j.ent) >= 0) {
+                        const player::Player& bp = *speaker_body(j.ent);
                         const float pos[3] = {bp.mv.pos[0], bp.mv.pos[1], bp.mv.pos[2] + 64.f};
                         play_at(sound.c_str(), -1, pos);
                     } else if (j.ent >= 0) {
@@ -2600,6 +3756,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (strcasecmp(l.then_who.c_str(), "self") == 0) { target = self; tname = who; }
             else if (strcasecmp(l.then_who.c_str(), "from") == 0) {
                 if (strcasecmp(from.c_str(), survivor_name.c_str()) == 0) { target = ent::kPlayerEntity; tname = survivor_name; }
+                else if (!from.empty() && speaker_named(from.c_str()) != -100) { target = speaker_named(from.c_str()); tname = from; }  // v0.57.1
                 else if (!from.empty()) { target = ents.find(from.c_str()); tname = from; }
             } else if (strcasecmp(l.then_who.c_str(), "any") == 0 || strcasecmp(l.then_who.c_str(), "all") == 0) {
                 // v0.47: another survivor still up, the bots included ([Ours] at random).
@@ -2615,19 +3772,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 target = ent::kPlayerEntity;
                 tname = survivor_name;
             } else if ([&] {
-                           for (int b = 0; b < bots.count(); ++b)
-                               if (strcasecmp(l.then_who.c_str(), bots.name(b)) == 0) {
-                                   target = kBotSpeaker - b;
-                                   tname = bots.name(b);
-                                   return true;
-                               }
-                           return false;
+                           const int s = speaker_named(l.then_who.c_str());  // v0.57.1 the L4D1 survivors too
+                           if (s == -100) return false;
+                           target = s;
+                           tname = talk_name(s);
+                           return true;
                        }()) {
             } else {
                 target = ents.find(l.then_who.c_str());
                 tname = l.then_who;
             }
-            if (target == -100 || (target < 0 && target != ent::kPlayerEntity && bot_of(target) < 0)) {
+            if (target == -100 || (target < 0 && target != ent::kPlayerEntity && bot_of(target) < 0 && l4d1_of(target) < 0)) {
                 LOGI("talker: follow-up %s for %s: no such speaker here", l.then_concept.c_str(), l.then_who.c_str());
                 continue;
             }
@@ -2647,7 +3802,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         if (out & director::kEscapeVehicleLeaving) ents.fire_finale("EscapeVehicleLeaving");
         if (out & director::kFinaleWon) {
             ents.fire_finale("FinaleWon");
-            campaign_end_t = 10.f;  // [Ours] the rescue leaves, then back to the menu
+            // v0.60.0 the outro's env_outtro_stats starts the stats crawl; [Ours] a finale
+            // without one goes back to the menu 30 s after it is won.
+            campaign_end_t = 30.f;
         }
         if (out) LOGI("director: outputs 0x%x (finale '%s' stage %d, panic %s, finale %s)", static_cast<unsigned>(out), dir.finale_script_name(),
                       dir.finale_stage_number(), director::panic_stage_name(dir.panic_stage()), director::finale_stage_name(dir.finale_stage()));
@@ -2664,10 +3821,268 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     float gpu_sum = 0, gpu_max = 0;
     int gpu_n = 0;
     GpuBreakdown gb;
+    ParticleCapture pcap;      // 0.55.6
     CircularPoolUse circ_use;  // v0.54
 
+    // v0.61.0 playing together (app/net_game.h): a game the lobby started, on either side.
+    auto net_start_game = [&](const net::Start& st) {
+        char mname[64];
+        snprintf(mname, sizeof mname, "%s", st.map);
+        int idx = -1;
+        for (int i = 0; i < maps.count; ++i)
+            if (strcmp(maps.names[i], mname) == 0) idx = i;
+        if (idx < 0) return false;  // not on this Vita
+        map_idx = idx;
+        ui.set_difficulty(st.difficulty);
+        LOGI("net game: %s %s (difficulty %d, character %d)", st.mode, mname, st.difficulty, s_net_character);
+        chars.reset_tallies();
+        campaign_stats.reset();
+        pl.damage_taken = 0;
+        for (int b = 0; b < bots.count(); ++b) bots.body(b).damage_taken = 0;
+        apply_mode(st.mode);
+        ents.set_follower(s_net.client());
+        ents.set_record(s_net.host());
+        chars.set_puppet(s_net.client());
+        pickups.set_follower(s_net.client());
+        pickups.set_record(s_net.host());
+        s_net_new_game = true;
+        enter_map(mname);
+        if (!map.ok) return false;
+        if (s_net.client()) s_net.client_ready(mname);
+        return true;
+    };
+    demo::NetGame::Hooks net_hooks;
+    net_hooks.load_map = [&](const char* name, bool next_chapter, uint32_t seed) {
+        s_round_seed = seed;
+        if (!next_chapter || !map.ok) {
+            net::Start st;
+            snprintf(st.mode, sizeof st.mode, "%s", s_net_mode.empty() ? game_mode.c_str() : s_net_mode.c_str());
+            snprintf(st.map, sizeof st.map, "%s", name);
+            st.difficulty = static_cast<uint8_t>(ui.difficulty());
+            if (map.ok) leave_map();
+            return net_start_game(st);
+        }
+        int idx = -1;
+        for (int i = 0; i < maps.count; ++i)
+            if (strcasecmp(maps.names[i], name) == 0) idx = i;
+        if (idx < 0) return false;
+        // [Obs] the team keeps its weapons and items into the next chapter (as alone); the
+        // host has the health.
+        stash();
+        items::Inventory keep_inv = inv;
+        keep_inv.slot(items::kCarried) = items::Held();
+        fold_stats();
+        if (!transition_map.empty()) transition_load_begin();  // v0.62.8
+        transition_map.clear();
+        leave_map();
+        map_idx = idx;
+        enter_map(maps.names[idx]);
+        transition_load_end();
+        if (!map.ok) return false;
+        inv = keep_inv;
+        if (!inv.slot(inv.active()).kind) {
+            items::Held none;
+            inv.select(items::kSecondary, &none);
+        }
+        equip();
+        s_net.client_ready(maps.names[idx]);
+        return true;
+    };
+    net_hooks.ended = [&](const char* why) {
+        LOGI("net game: ended (%s)", why);
+        if (map.ok) leave_map();
+        ents.set_follower(false);
+        ents.set_record(false);
+        chars.set_puppet(false);
+        pickups.set_follower(false);
+        pickups.set_record(false);
+        s_mp.leave(static_cast<double>(plat::now_us()) / 1e6);
+        ui.open(menu::Screen::Main);
+    };
+    net_hooks.item_used = [&](player::Player& p, const char* who, net::ItemUse item) {
+        // As the player's own (the numbers above): [Bin] pain_pills_health_value 50,
+        // adrenaline_health_buffer 25, not at pain_pills_health_threshold 99 or more; a kit
+        // heals 80% of the missing health and clears the incaps.
+        if (p.life != player::Life::Alive) return;
+        if (item == net::ItemUse::KitSelf) {
+            if (p.health >= 100.f) return;
+            p.health += (100.f - p.health) * 0.8f;
+            if (p.health > 100.f) p.health = 100.f;
+            if (p.temp_health > 100.f - p.health) p.temp_health = 100.f - p.health;
+            p.incap_count = 0;
+            stat_add(who, cstats::MedkitsUsed);
+        } else {
+            if (p.health + p.temp_health >= 99.f) return;
+            const bool adren = item == net::ItemUse::Adrenaline;
+            p.temp_health += adren ? 25.f : 50.f;
+            if (p.health + p.temp_health > 100.f) p.temp_health = 100.f - p.health;
+            stat_add(who, adren ? cstats::AdrenalinesUsed : cstats::PillsUsed);
+        }
+        LOGI("net game: %s used %s", who, item == net::ItemUse::KitSelf ? "a kit" : item == net::ItemUse::Adrenaline ? "adrenaline" : "pills");
+    };
+    // v0.62.0 together: the host's side of what its players do, and a client's side of the
+    // host's answers.
+    auto net_body = [&](const char* name) -> player::Player* {
+        if (!name) return nullptr;
+        if (strcasecmp(name, survivor_name.c_str()) == 0) return &pl;
+        for (int b = 0; b < bots.count(); ++b)
+            if (strcasecmp(bots.name(b), name) == 0) return &bots.body(b);
+        return nullptr;
+    };
+    auto net_bot_pos = [&](const char* name, float out[3]) {
+        for (int b = 0; b < bots.count(); ++b)
+            if (strcasecmp(bots.name(b), name) == 0) {
+                const player::Player& bp = bots.body(b);
+                out[0] = bp.mv.pos[0], out[1] = bp.mv.pos[1], out[2] = bp.mv.pos[2] + 64.f;
+                return true;
+            }
+        return false;
+    };
+    net_hooks.item_done = [&](const char* who, const net::NetItem& it) {
+        if (it.op == net::ItemOp::Throw && (it.flags & net::NetItem::kLive)) {
+            const std::string c = it.cls;
+            if (c == "weapon_grenade_launcher") return;
+            stat_add(who, c == "weapon_molotov" ? cstats::MolotovsUsed : c == "weapon_pipe_bomb" ? cstats::PipebombsUsed : cstats::BilesUsed);
+            float at[3];
+            if (c == "weapon_molotov" && net_bot_pos(who, at)) play_at("Molotov.Throw", -1, at);
+        }
+    };
+    net_hooks.help = [&](const char* helper, net::HelpKind kind, const char* target) {
+        player::Player* p = net_body(target);
+        if (!p) return;
+        // As the player's own (the numbers there): a kit 80% of the missing health, a revive
+        // and a defibrillator through player::revive / defibrillate.
+        if (kind == net::HelpKind::HealOther) {
+            if (p->life != player::Life::Alive || p->health >= 100.f) return;
+            p->health += (100.f - p->health) * 0.8f;
+            if (p->health > 100.f) p->health = 100.f;
+            if (p->temp_health > 100.f - p->health) p->temp_health = 100.f - p->health;
+            p->incap_count = 0;
+            stat_add(helper, cstats::HealOther);
+            game_feed.notice("#L4D_OnAwardMedic", demo::survivor_shown_name(helper), demo::survivor_shown_name(target));
+        } else if (kind == net::HelpKind::Revive) {
+            if (p->life != player::Life::Incapacitated) return;
+            player::revive(*p);
+            stat_add(helper, cstats::Saves);
+        } else {
+            if (p->life != player::Life::Dead) return;
+            player::defibrillate(*p);
+            stat_add(helper, cstats::DefibsUsed);
+        }
+        LOGI("net game: %s helped %s (%d)", helper, target, static_cast<int>(kind));
+    };
+    net_hooks.go_off = [&](const items::Kind* k, const float at[3]) { prop_goes_off(k, at); };
+    net_hooks.shoot_item = [&](int pk) {
+        // The host's own handling of a shot explosive (see the bullet trace below).
+        const items::Kind* pkk = pickups.kind(pk);
+        float at[3];
+        if (pkk && pkk->cls == "weapon_oxygentank") {
+            bool whining = false;
+            for (const Whine& w : whines) whining |= w.item == pk;
+            if (!whining && pickups.position(pk, ents, at)) {
+                whines.push_back({pk, 2.f});
+                play_at("OxygenTank.Whine", -1, at);
+                chars.set_lure(at);
+                chars.hear_lure(at, 750.f);
+            }
+        } else if (pkk) {
+            pickups.destroy(pk, ents, at);
+            prop_goes_off(pkk, at);
+        }
+    };
+    // v0.62.8 [Bin] a laser sight box: the primary weapon gets one, for good ("Player.LaserOn").
+    auto take_laser = [&]() -> bool {
+        items::Held& p = inv.slot(items::kPrimary);
+        if (!p.kind || p.kind->gun.clip_size <= 0 || p.state.laser) return false;
+        p.state.laser = true;
+        if (inv.active() == items::kPrimary) wstate.laser = true;
+        play_at("Player.LaserOn", kSndPlayer, nullptr);
+        LOGI("upgrade: a laser sight");
+        return true;
+    };
+    net_hooks.took = [&](const net::NetItem& got, const items::Kind* k) {
+        stash();
+        if (got.box == Pickups::kLaserBox) {  // v0.62.8
+            take_laser();
+            return;
+        }
+        if (got.box) {
+            items::Held& p = inv.slot(items::kPrimary);
+            if (p.kind && p.kind->gun.clip_size > 0) {
+                p.state.upgrade = got.box;
+                p.state.upgrade_left = p.kind->gun.clip_size;
+                if (inv.active() == items::kPrimary) {
+                    wstate.upgrade = got.box;
+                    wstate.upgrade_left = p.state.upgrade_left;
+                }
+            }
+            play_at("BaseCombatCharacter.AmmoPickup", kSndPlayer, nullptr);
+            return;
+        }
+        if (got.flags & net::NetItem::kAmmo) {
+            inv.refill();
+            if (inv.active() == items::kPrimary) wstate.reserve = inv.current().state.reserve;
+            play_at("BaseCombatCharacter.AmmoPickup", kSndPlayer, nullptr);
+            return;
+        }
+        if (!k) return;
+        const int was = inv.active();
+        items::Held dropped;  // the host put it down already
+        const bool ammo_only = k->slot == items::kPrimary && inv.slot(k->slot).kind == k;  // v0.62.8
+        if (!inv.take(k, &dropped)) return;
+        items::Held& h = inv.slot(k->slot);
+        if (ammo_only) {
+            if (got.reserve >= 0) h.state.reserve = got.reserve;
+            if (inv.active() == items::kPrimary) wstate.reserve = h.state.reserve;
+            play_at("BaseCombatCharacter.AmmoPickup", kSndPlayer, nullptr);
+            return;
+        }
+        if (got.clip >= 0 || got.reserve != -2) {
+            h.state.clip = got.clip;
+            h.state.reserve = got.reserve;
+            h.state.dual = (got.flags & net::NetItem::kDual) != 0;
+            h.state.upgrade = got.upgrade;
+            h.state.upgrade_left = got.upgrade_left;
+            h.state.laser = (got.flags & net::NetItem::kLaser) != 0;
+        }
+        play_at("Player.PickupWeapon", kSndPlayer, nullptr);
+        if (inv.active() != was || k->slot == inv.active()) equip();
+        LOGI("pickup: %s (the host's)", k->cls.c_str());
+    };
+    net_hooks.speak = [&](const char* who, const char* sound) {
+        float at[3];
+        if (net_bot_pos(who, at)) play_at(sound, -1, at);
+    };
+    net_hooks.feed = [&](int cls, const char* by) {
+        const special::Class c = static_cast<special::Class>(cls);
+        if (cls >= 0 && cls < special::kClassCount && *special::killed_token(c))
+            game_feed.notice(special::killed_token(c), demo::survivor_shown_name(by), nullptr, true);
+    };
+    net_hooks.gunfire = [&](const char* who, const items::Kind* k, const float at[3]) {
+        ents.note_gunfire(at);  // v0.62.8 (a client's does nothing)
+        for (int b = 0; gun_count && b < bots.count(); ++b)  // v0.62.8 on a mounted gun
+            if (strcasecmp(bots.name(b), who) == 0 && bots.action(b) == net::BodyAction::MountedGun) {
+                const int g = mgun::nearest(mguns, gun_count, bots.body(b).mv.pos);
+                if (g < 0) break;
+                play_at(mguns[g].minigun ? "Minigun.Fire" : "50cal.Fire", -1, at);
+                particles::ControlPoint mcp;
+                if (fx_ok && prop_anims.attachment(mguns[g].entity, "muzzle_flash", ents, mcp.pos, mcp.axis))
+                    fx.start(mguns[g].minigun ? "weapon_muzzle_flash_minigun" : "weapon_muzzle_flash_50cal", mcp);
+                return;
+            }
+        play_at(k && !k->snd_shot.empty() ? k->snd_shot.c_str() : "Pistol.Fire", -1, at);
+    };
     for (;;) {
+        {
+            // v0.56.0: the mode's rules from the convars (a script may have changed one).
+            const bool sg = mode_rules.survivor_glows_disabled, fg = mode_rules.far_glows_disabled;
+            mode_rules.read();
+            pl.witch_always_kills = mode_rules.witch_always_kills;
+            if (sg != mode_rules.survivor_glows_disabled || fg != mode_rules.far_glows_disabled)
+                instructor.set_disabled_groups(mode_rules.survivor_glows_disabled, mode_rules.far_glows_disabled);
+        }
         const int gb_cfg = gb.active() ? gb.config() : -1;  // breakdown configuration this frame
+        const bool pcap_frame = pcap.active();  // 0.55.6: frozen capture frames aren't GPU samples
         const bool gpu_sample = gb_cfg >= 0 || frames % kGpuSampleEvery == 0 || time_gpu_next;
         time_gpu_next = false;
         if (gpu_sample) glFinish();  // nothing of the previous frame still on the GPU
@@ -2680,12 +4095,12 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         if (stats.reports() != last_report && stats.reports() % 10 == 0) {
             last_report = stats.reports();
             const Clocks clk = Clocks::now();
-            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks (pvs %s: %u culled, cluster %d), props %u/%u (%u pvs culled; %u draws, %u tris), %u draws, %u tris, "
+            LOGI("perf: %.1f fps, avg %.2f ms, min %.2f, max %.2f, cpu %.2f ms (move %.3f ms) | %u/%u chunks (pvs %s: %u culled, cluster %d), props %u/%u (%u pvs culled, %u fading, %u faded out; %u draws, %u tris), %u draws, %u tris, "
                  "%u binds, %u prog | gpu %.2f ms avg, %.2f max (%d samples) | clocks %d/%d/%d/%d | infected %d (calm %d wander %d chase %d attack %d lost %d) %u tris ai %.2f pose %.2f (%d in view, %d pvs culled, %d threads) draw %.2f, "
                  "events %u footsteps %u | %s%s pos (%.0f %.0f %.0f) yaw %.0f pitch %.0f ground %d | %s%s, %s, overlay %s, vsync %s",
                  stats.fps(), stats.avg_ms(), stats.min_ms(), stats.max_ms(), cpu_ms, move_ms, ds.chunks_drawn, ds.chunks_total,
                  world.tweaks().pvs ? "on" : "off", ds.chunks_pvs_culled, ds.view_cluster, ds.props_drawn, ds.props_total, ds.props_pvs_culled,
-                 ds.prop_draws, ds.prop_triangles,
+                 ds.props_fading, ds.props_faded_out, ds.prop_draws, ds.prop_triangles,
                  ds.draws, ds.triangles, ds.texture_binds, ds.program_switches, gpu_n ? gpu_sum / gpu_n : 0.f, gpu_max, gpu_n, clk.cpu, clk.bus, clk.gpu, clk.xbar, chars.stats().agents, chars.calm(), chars.stats().by_state[1],
                  chars.chasing(), chars.stats().by_state[7], chars.stats().by_state[8], cs.triangles, chars.stats().behaviour_ms,
                  chars.stats().pose_ms, chars.stats().posed, chars.stats().pvs_culled, chars.stats().pose_threads, chars_ms, chars.stats().events, chars.stats().footsteps, walk ? "walk" : "fly", clips ? "+clips" : "", cam.pos.x, cam.pos.y, cam.pos.z,
@@ -2749,6 +4164,40 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     const double work = bots.take_pose_work_ms() / lap_window.frames;  // v0.54.4
                     LOGI("bots by phase (avg ms per frame):%s posework %.2f", sec, work);
                 }
+                {  // 0.55.10: the world section by part, and submission with the GPU busy or idle
+                    render::WorldRenderer::PartTimes busy, idle;
+                    world.take_parts(&busy, &idle);
+                    if (busy.frames) {
+                        size_t at = 0;
+                        double total = 0;
+                        sec[0] = 0;
+                        for (int k = 0; k < render::WorldRenderer::kPartCount && at + 32 < sizeof sec; ++k) {
+                            total += busy.ms[k];
+                            at += static_cast<size_t>(snprintf(sec + at, sizeof sec - at, " %s %.2f/%.1f", render::WorldRenderer::part_name(k),
+                                                               busy.ms[k] / busy.frames, busy.max_ms[k]));
+                        }
+                        LOGI("world parts over %u frames, GPU busy at the start (avg/max ms):%s; total %.2f; %u prop instances looked at a frame",
+                             busy.frames, sec, total / busy.frames, busy.props_visited / busy.frames);
+                        // Per draw, the passes that draw: GPU busy at the frame's start vs idle.
+                        static const int kPassParts[] = {render::WorldRenderer::kPartOpaque, render::WorldRenderer::kPartAlphaTest,
+                                                         render::WorldRenderer::kPartFlashlight, render::WorldRenderer::kPartTranslucent};
+                        at = 0;
+                        sec[0] = 0;
+                        for (int k : kPassParts) {
+                            const double ub = busy.draws[k] ? busy.ms[k] * 1000.0 / busy.draws[k] : 0.0;
+                            const double ui = idle.draws[k] ? idle.ms[k] * 1000.0 / idle.draws[k] : 0.0;
+                            at += static_cast<size_t>(snprintf(sec + at, sizeof sec - at, " %s %.1f/%.1f (%u draws)", render::WorldRenderer::part_name(k), ub,
+                                                               ui, busy.draws[k] / busy.frames));
+                        }
+                        LOGI("world us a draw, GPU busy/idle at the start (%u/%u frames):%s", busy.frames, idle.frames, sec);
+                    }
+                }
+                if (fx_ok && lap_window.frames) {  // 0.55.11
+                    const render::PixelVis::Stats ps = pixel_vis.take_stats();
+                    LOGI("pixel visibility: %u sets now (peak %u); a frame: %.1f proxies drawn, %.1f traced (no query free), %.1f reads not back; end of view %.3f ms avg, %.2f max",
+                         ps.sets, ps.sets_peak, static_cast<double>(ps.issued) / lap_window.frames, static_cast<double>(ps.no_query) / lap_window.frames,
+                         static_cast<double>(ps.not_ready) / lap_window.frames, ps.end_view_ms / lap_window.frames, ps.end_view_ms_max);
+                }
                 plat::heap_trace_report();  // v0.54.5: the heap's growth and who caused it
                 render::anim_usage_report(false);  // v0.54.7
                 if (pickups_ok)  // v0.54.3: the pickup culling, on the window's last frame
@@ -2759,8 +4208,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             plat::log_reset_max();
             gpu_sum = gpu_max = 0;
             gpu_n = 0;
-            LOGI("log io: printf max %.1f ms, write max %.1f ms, %u bytes, %u dropped", ls.printf_max_ms, ls.write_max_ms, ls.bytes,
-                 ls.dropped);
+            LOGI("log io: printf max %.1f ms, write max %.1f ms, %u bytes, %u dropped; a call %.0f us avg, %.2f ms max (%u calls)",
+                 ls.printf_max_ms, ls.write_max_ms, ls.bytes, ls.dropped, static_cast<double>(ls.call_avg_us),
+                 static_cast<double>(ls.call_max_ms), ls.calls);
         }
         laps.lap("report");
         // The perf line covers only its last window: report every long frame.
@@ -2800,8 +4250,88 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             LOGI("exit requested (START+SELECT) after %llu frames", static_cast<unsigned long long>(frames));
             break;
         }
+        // v0.59.0: the menus' multiplayer (app/multiplayer.h) and the on-screen keyboard.
+        static bool s_mp_named = false;
+        if (!s_mp_named) {
+            s_mp_named = true;
+            // The build both ends must share: kVersion's "a.b.c" as a*10000 + b*100 + c.
+            int va = 0, vb = 0, vc = 0;
+            sscanf(kVersion, "%d.%d.%d", &va, &vb, &vc);
+            s_mp.set_identity(static_cast<uint32_t>(va * 10000 + vb * 100 + vc), plat::user_name());
+        }
+        const double mp_now = static_cast<double>(plat::now_us()) / 1e6;
+        if (plat::text_input_active()) {
+            std::string typed;
+            const int r = plat::text_input_poll(&typed);
+            if (r == 1) {
+                ui.lobby = menu::LobbyView();
+                if (s_mp.join_address(typed.c_str(), mp_now)) ui.open_lobby();
+                else ui.notify();
+            }
+            in = plat::InputState();  // the dialog has the pad
+        }
+        laps.lap("menus");  // v0.62.6 (was part of pre-ents)
+        if (s_mp.active()) s_mp.update(mp_now, &ui);
+        {  // v0.61.0 a client: the host started the game (its map comes as a game message)
+            net::Start st;
+            int c = 0;
+            if (s_mp.take_start(&st, &c)) {
+                s_net_character = c;
+                s_net_mode = st.mode;  // v0.62.1 the host's mode, for its maps
+                s_net.begin_client(s_mp.client_session(), net_hooks);
+                ents.set_follower(true);
+                chars.set_puppet(true);
+                pickups.set_follower(true);
+            }
+        }
+        if (s_net.active()) {  // v0.61.0 the game's messages, in and out
+            if (!s_mp.active()) {
+                s_net.end();
+            } else {
+                demo::NetGame::World nw;
+                nw.ents = &ents;
+                nw.crowd = &chars;
+                nw.bots = &bots;
+                nw.self = &pl;
+                nw.self_inv = &inv;
+                nw.catalog = &catalog;
+                nw.stats = &campaign_stats;
+                nw.self_name = survivor_name.c_str();
+                nw.who = survivor_set == 1 ? kWhoL4D1 : kWhoL4D2;
+                nw.pickups = pickups_ok ? &pickups : nullptr;
+                nw.data_dir = kDataDir;
+                nw.self_action = self_action;
+                nw.self_laser = wstate.laser && inv.active() == items::kPrimary;
+                nw.chapter = [&](const char* who, int32_t out[net::kNetChapterStats]) {  // v0.62.8
+                    static_assert(net::kNetChapterStats == ends::kChapterStats, "the panel's numbers");
+                    for (int r = -1; r < bots.count(); ++r)
+                        if (strcmp(r < 0 ? survivor_name.c_str() : bots.name(r), who) == 0) chapter_numbers(r, out);
+                };
+                s_net.set_world(nw);
+                ents.set_follower(s_net.client());
+                ents.set_record(s_net.host());
+                chars.set_puppet(s_net.client());
+                pickups.set_follower(s_net.client());
+                pickups.set_record(s_net.host());
+                s_net.update(mp_now, 0.f);
+                if (map.ok && ui.screen() == menu::Screen::Lobby) ui.close();  // the game is on
+            }
+        }
+        {  // v0.62.8 the players' PSN names, shown for their survivors
+            const char* const* who = survivor_set == 1 ? kWhoL4D1 : kWhoL4D2;
+            for (int c = 0; c < 4; ++c) demo::set_player_name(c, who[c], s_net.active() ? s_mp.name_of(c) : "");
+        }
+        laps.lap("net");  // v0.62.6 the multiplayer's messages, in and out
+        if (!s_net.active()) {  // v0.62.0 alone: every system is its own again
+            ents.set_follower(false);
+            ents.set_record(false);
+            chars.set_puppet(false);
+            pickups.set_follower(false);
+            pickups.set_record(false);
+        }
+        if (net::adhoc_dialog_active()) in = plat::InputState();  // v0.59.2: the dialog has the pad
         // The menus (menu.h) take the pad while open; START in a game opens the pause menu.
-        if (ui.active()) {
+        if (ui.active() && !plat::text_input_active()) {
             menu::Input mi;
             mi.up = (in.pressed & SCE_CTRL_UP) != 0;
             mi.down = (in.pressed & SCE_CTRL_DOWN) != 0;
@@ -2821,16 +4351,91 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 snprintf(mname, sizeof mname, "%s", ui.start_map());
                 for (int i = 0; i < maps.count; ++i)
                     if (strcmp(maps.names[i], mname) == 0) map_idx = i;
-                LOGI("menu: single player %s (difficulty %d, character %d)", mname, ui.difficulty(), ui.character());
+                LOGI("menu: %s %s (difficulty %d, character %d)", ui.game_mode(), mname, ui.difficulty(), ui.character());
+                // v0.60.0 a new campaign: its statistics start here.
+                chars.reset_tallies();
+                campaign_stats.reset();
+                pl.damage_taken = 0;
+                for (int b = 0; b < bots.count(); ++b) bots.body(b).damage_taken = 0;
+                apply_mode(ui.game_mode());  // v0.56.0
                 enter_map(mname);
                 if (!map.ok) ui.open(menu::Screen::Main);
             }
-            if (act == menu::Action::ExitToMain) leave_map();
+            if (act == menu::Action::ExitToMain) {
+                leave_map();
+                if (s_net.active()) {  // v0.61.0 leaving the game leaves the lobby too
+                    s_net.end();
+                    s_mp.leave(mp_now);
+                }
+                ents.set_follower(false);  // v0.62.0 alone again
+                ents.set_record(false);
+                chars.set_puppet(false);
+                pickups.set_follower(false);
+                pickups.set_record(false);
+            }
+            // v0.59.0 multiplayer.
+            switch (act) {
+                case menu::Action::Browse: s_mp.browse(ui.browse_access(), mp_now); break;
+                case menu::Action::CreateLobby:
+                    ui.lobby = menu::LobbyView();
+                    if (!s_mp.host(ui, mp_now)) {
+                        ui.lobby.state = menu::LobbyView::State::Failed;
+                        ui.lobby.failure = "#L4D360UI_WaitScreen_SystemLinkFailed";
+                    }
+                    break;
+                case menu::Action::Join:
+                    ui.lobby = menu::LobbyView();
+                    if (!s_mp.join_found(ui.browse_game(), mp_now)) {
+                        ui.lobby.state = menu::LobbyView::State::Failed;
+                        ui.lobby.failure = "#L4D360UI_WaitScreen_SystemLinkFailed";
+                    }
+                    break;
+                case menu::Action::JoinByAddress:
+                    // [Ours] the dialog's title.
+                    if (!plat::text_input_open("Join by address (IP or IP:port)", "", 21, plat::TextInputType::Url)) ui.notify();
+                    break;
+                case menu::Action::LobbyChanged: s_mp.set_info(ui.character(), ui.ready()); break;
+                case menu::Action::LobbyStart: {
+                    // v0.61.0 the host starts the lobby's game.
+                    net::Start st;
+                    int hc = 0;
+                    if (!s_mp.start_game(mp_now, &st, &hc)) {
+                        ui.notify();
+                        break;
+                    }
+                    int slot_char[net::kMaxPlayers];
+                    for (int k = 0; k < net::kMaxPlayers; ++k) {
+                        const net::LobbyPlayer& lp = s_mp.host_session()->lobby().players[k];
+                        slot_char[k] = lp.present ? lp.character : -1;
+                    }
+                    s_net.begin_host(s_mp.host_session(), net_hooks, slot_char);
+                    s_net_character = hc;
+                    if (!net_start_game(st)) {
+                        s_net.end();
+                        ui.open(menu::Screen::Main);
+                    }
+                    break;
+                }
+                case menu::Action::LeaveLobby: s_mp.leave(mp_now); break;
+                default: break;
+            }
             in = plat::InputState();
         } else if (map.ok && (in.pressed & SCE_CTRL_START) && !(in.held & SCE_CTRL_SELECT) && !benching) {
             ui.open(menu::Screen::Pause);
             in = plat::InputState();
         }
+        // v0.60.0 the end screens have the pad: [Bin] the players stop for the stats panel; the
+        // crawl takes the vote to skip (CROSS, the 360's A).
+        crawl_skip = crawl.active() && (in.pressed & SCE_CTRL_CROSS);
+        // v0.62.0 together: CROSS is this Vita's vote; [Bin] COuttroStats ends the outro when
+        // every player has voted (the host counts; a client takes the host's word).
+        if (s_net.active() && crawl.active()) {
+            if (crawl_skip) s_net.vote_skip();
+            crawl_skip = s_net.skip_now();
+        }
+        if (map.ok && (!transition_map.empty() || crawl.active())) in = plat::InputState();
+        // v0.61.0 held on the host (a special's pin, a throw): it moves this survivor.
+        if (map.ok && s_net.self_held()) in = plat::InputState();
         // v0.51.6 [Bin] engine.dll's main menu music: "*#music/l4d2/l4d2_c%d_pc.mp3", where %d is
         // the menu background's number, 1..5 (the -background option, else a number taken from
         // the clock, mod 5, plus 1; chosen once). [Ours] it plays the same track's .wav (the
@@ -2840,7 +4445,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             static int menu_bg = 0;
             static int menu_music = -1;
             static bool menu_music_done = false;
-            if (!menu_bg) menu_bg = static_cast<int>((sceKernelGetProcessTimeWide() / 1000u) % 5u) + 1;
+            if (!menu_bg) menu_bg = plat::menu_background_number();  // v0.59.2: the video's number too
             if (map.ok) {
                 if (menu_music >= 0) sounds.stop(menu_music, 1.5f);
                 menu_music = -1;
@@ -2854,7 +4459,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 LOGI("menu: music %s (%s)", mw, id > 0 ? "playing" : "not in the sound bank");
             }
         }
-        if (!transition_map.empty() && (!map.ok || transition_t >= kTransitionFade)) {
+        // v0.62.8: a joined player goes on when the host says so (its Map message; before, both
+        // the wait and the message loaded the map).
+        if (!transition_map.empty() && (!map.ok || (transition_t >= kTransitionFade && !(s_net.client() && transition_map[0] != '*')))) {
             const std::string next = transition_map;
             transition_map.clear();
             if (map.ok) {
@@ -2867,6 +4474,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 const bool keep_alive = pl.life == player::Life::Alive && idx >= 0;
                 const float keep_health = pl.health;
                 const int keep_incaps = pl.incap_count;
+                if (idx >= 0) transition_load_begin();  // v0.62.8
                 stash();
                 items::Inventory keep_inv = inv;
                 keep_inv.slot(items::kCarried) = items::Held();
@@ -2879,6 +4487,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 } else {
                     LOGI("next map %s is not on the memory card", next.c_str());
                 }
+                transition_load_end();
                 if (map.ok && keep_alive) {
                     inv = keep_inv;
                     if (!inv.slot(inv.active()).kind) {
@@ -2897,14 +4506,25 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 }
             }
         }
+        // v0.59.2: the background video plays only behind the main menu (no map).
+        if (!(ui.active() && !map.ok) && plat::menu_video_is_open()) plat::menu_video_close();
         // The main menu (no map): its own frame.
         if (ui.active() && !map.ok) {
+            static bool s_video_tried = false;
+            if (!plat::menu_video_is_open() && !s_video_tried) {
+                char vp[128];
+                snprintf(vp, sizeof vp, "%s/media/l4d2_background%02d.mp4", kDataDir, plat::menu_background_number());
+                s_video_tried = !plat::menu_video_open(vp);  // a missing video is not retried
+            }
+            ui_art.video = plat::menu_video_frame();
+            ui_art.time = static_cast<double>(plat::now_us()) / 1e6;
             glViewport(0, 0, kScreenW, kScreenH);
             glClearColor(0.f, 0.f, 0.f, 1.f);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
             if (snd_ok) sounds.update();
             menu::draw(ui, ui_strings, ui_art, kScreenW, kScreenH, false);
-            vglSwapBuffers(GL_FALSE);
+            // v0.59.0: the keyboard; v0.59.2: the ad hoc link's dialog.
+            vglSwapBuffers(plat::text_input_active() || net::adhoc_dialog_active() ? GL_TRUE : GL_FALSE);
             ++frames;
             continue;
         }
@@ -2928,12 +4548,21 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
         // CIRCLE: use while walking and alive; respawn when dead or flying. SELECT+CIRCLE: respawn.
         bool use_pressed = false;
+        // v0.61.0 together: only the host starts the round over (its players load it again); a
+        // client's survivor is the host's to bring back.
+        auto round_again = [&]() {
+            if (s_net.client()) return;
+            s_round_seed = static_cast<uint32_t>(plat::now_us()) | 1u;
+            if (s_net.host() && map.ok && map_idx >= 0 && map_idx < maps.count)
+                s_net.host_map(maps.names[map_idx], false, s_round_seed, static_cast<double>(plat::now_us()) / 1e6);
+            respawn();
+        };
         if ((in.pressed & SCE_CTRL_CIRCLE) && (in.held & SCE_CTRL_SELECT)) {
             select_chord = true;
-            respawn();
+            round_again();
         } else if (in.pressed & SCE_CTRL_CIRCLE) {
             if (walk && pl.life != player::Life::Dead) use_pressed = true;
-            else respawn();
+            else round_again();
         }
         if (walk && map.ok && (in.pressed & SCE_CTRL_SQUARE) && (in.held & SCE_CTRL_SELECT)) {
             select_chord = true;
@@ -2945,6 +4574,19 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             gb.start();
             LOGI("gpu breakdown: started (%d frames)", GpuBreakdown::kConfigs * GpuBreakdown::kRounds);
         }
+        // 0.55.6: SELECT+TRIANGLE: the particle precision before/after capture (ParticleCapture).
+        if ((in.pressed & SCE_CTRL_TRIANGLE) && (in.held & SCE_CTRL_SELECT)) {
+            select_chord = true;
+            if (!map.ok || ui.active() || pcap.active() || gb.active()) {
+                LOGI("particle capture: only in a map, unpaused, with nothing else measuring");
+            } else if (!fx_renderer.prepare_capture()) {
+                LOGI("particle capture: the float and half-precision particle programs aren't both available");
+            } else {
+                pcap.start(fx_renderer.half_inputs());
+            }
+        }
+        if (pcap.active() && !map.ok) fx_renderer.set_half_inputs(pcap.finish() == 1);  // the map went away
+        if (pcap.active() && pcap.step >= 1) fx_renderer.set_half_inputs(pcap.half_this_frame());
         if (walk && (in.pressed & SCE_CTRL_CROSS) && (in.held & SCE_CTRL_SELECT)) {
             select_chord = true;
             chars.clear();
@@ -2956,7 +4598,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             slow_for_s = 0;
             LOGI("infected spawning -> %s", use_director ? "director" : "basic");
         }
-        if (in.pressed & SCE_CTRL_TRIANGLE) {
+        if ((in.pressed & SCE_CTRL_TRIANGLE) && !(in.held & SCE_CTRL_SELECT)) {
             walk = !walk;
             if (walk) {  // drop in where the camera is
                 const float feet[3] = {cam.pos.x, cam.pos.y, cam.pos.z - player::eye_height(pl)};
@@ -2987,7 +4629,15 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
 
         // Paused: the world stands still (single player pauses [Ours]: no other players).
-        const float dt = ui.active() ? 0.f : dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f;
+        // 0.55.6: a particle capture freezes the game as the pause menu does.
+        // v0.62.0 together, the game goes on under the pause menu (as online in the game).
+        const bool paused = (ui.active() && !(s_net.active() && map.ok)) || pcap.active();
+        const float real_dt = paused ? 0.f : dt_ms > 0 && dt_ms < 100 ? dt_ms / 1000.f : 1.f / 60.f;
+        // v0.60.0 [Bin] func_timescale: the game runs at the time scale, blended on real time.
+        // v0.61.0 the host holds the game until its players have the map loaded.
+        const bool net_wait = s_net.waiting(static_cast<double>(plat::now_us()) / 1e6);
+        const float dt = map.ok ? (net_wait ? 0.f : real_dt * time_scale.update(real_dt)) : real_dt;
+        if (map.ok && !crawl.active()) campaign_stats.mission_time += real_dt;  // v0.60.0
         if (!map.ok) campaign_end_t = -1;
         if (campaign_end_t > 0 && map.ok) {
             campaign_end_t -= dt;
@@ -3007,7 +4657,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             pin.look_x = in.rx;
             pin.look_y = in.ry;
             pin.jump = (in.pressed & SCE_CTRL_CROSS) && !(in.held & SCE_CTRL_SELECT);
-            if (intro.held || intro.active()) {  // v0.47: held in place for the intro
+            if (intro.held || intro.active() || escape_held) {  // v0.47: held in place for the intro (v0.60.0 and the escape)
                 pin.forward = pin.right = pin.look_x = pin.look_y = 0;
                 pin.jump = false;
             }
@@ -3049,8 +4699,46 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 pv.team = team_feet;
                 pv.infected_count = chars.living_feet(inf_feet, 256);
                 pv.infected = inf_feet;
+                {
+                    // v0.62.8 [Bin] logic_director_query counts the survivors on their feet.
+                    float hp = pl.life == player::Life::Alive ? static_cast<float>(pl.health) : 0.f;
+                    for (int b = 0; b < bots.count(); ++b)
+                        if (bots.body(b).life == player::Life::Alive) hp += static_cast<float>(bots.body(b).health);
+                    ents.set_team_health(hp);
+                }
                 // v0.44: a weapon or item aimed at within reach is taken before anything else is used.
-                if (use_pressed && pickups_ok && pickups.count()) {
+                if (use_pressed && pickups_ok && pickups.count() && s_net.client()) {
+                    // v0.62.0 together: the host decides who gets it (the answer: net_hooks.took).
+                    const int t = pickups.target(collision, ents, pv.eye, pv.fwd);
+                    if (t >= 0) {
+                        use_pressed = false;
+                        net::NetItem rq;
+                        rq.op = net::ItemOp::Take;
+                        rq.index = static_cast<uint16_t>(t);
+                        // What its slot has now goes down in its place (as the player's own take).
+                        const items::Kind* tk = pickups.kind(t);
+                        bool wants = true;
+                        if (tk && !pickups.is_ammo(t) && !pickups.box_type(t)) {
+                            stash();
+                            // v0.62.8 nothing it would change (the same gun with full ammo, a
+                            // second kit): not asked for. The same gun goes along, for its ammo.
+                            wants = inv.can_take(tk);
+                            const items::Held& cur = inv.slot(tk->slot);
+                            if (cur.kind && (cur.kind != tk || tk->slot == items::kPrimary)) {
+                                if (cur.state.laser) rq.flags |= net::NetItem::kLaser;
+                                snprintf(rq.cls, sizeof rq.cls, "%s", cur.kind->wire().c_str());
+                                rq.clip = static_cast<int16_t>(cur.state.clip < -1 ? -1 : cur.state.clip > 1000 ? 1000 : cur.state.clip);
+                                rq.reserve = static_cast<int16_t>(cur.state.reserve < -2 ? -2 : cur.state.reserve > 2000 ? 2000 : cur.state.reserve);
+                            }
+                        }
+                        if (pickups.box_type(t) == Pickups::kLaserBox) {
+                            const items::Held& p = inv.slot(items::kPrimary);
+                            wants = p.kind && !p.state.laser && !(inv.active() == items::kPrimary && wstate.laser);
+                        }
+                        if (wants) s_net.client_item_req(rq);
+                    }
+                }
+                if (use_pressed && pickups_ok && pickups.count() && !s_net.client()) {
                     const int t = pickups.target(collision, ents, pv.eye, pv.fwd);
                     if (t >= 0) {
                         use_pressed = false;
@@ -3058,7 +4746,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         const int was = inv.active();
                         const items::Kind* tk = pickups.kind(t);
                         const bool ammo = pickups.is_ammo(t);
-                        if (const int bt = pickups.box_type(t)) {
+                        const bool ammo_only = tk && tk->slot == items::kPrimary && inv.slot(items::kPrimary).kind == tk;  // v0.62.8
+                        if (pickups.box_type(t) == Pickups::kLaserBox) {
+                            take_laser();
+                        } else if (const int bt = pickups.box_type(t)) {
                             // [Obs] a deployed upgrade box: the primary's next clip's worth of special rounds.
                             items::Held& p = inv.slot(items::kPrimary);
                             if (p.kind && p.kind->gun.clip_size > 0) {
@@ -3073,8 +4764,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                                 LOGI("upgrade: %s rounds x%d", bt == 1 ? "incendiary" : "explosive", p.state.upgrade_left);
                             }
                         } else if (pickups.take(t, inv, ents, kDataDir, render::TexFilter::Bilinear)) {
-                            play_at(ammo ? "BaseCombatCharacter.AmmoPickup" : "Player.PickupWeapon", kSndPlayer, nullptr);
-                            if (ammo) {
+                            play_at(ammo || ammo_only ? "BaseCombatCharacter.AmmoPickup" : "Player.PickupWeapon", kSndPlayer, nullptr);
+                            if (ammo || ammo_only) {
                                 LOGI("pickup: ammo (primary reserve %d)", inv.slot(items::kPrimary).state.reserve);
                                 if (inv.active() == items::kPrimary) wstate.reserve = inv.current().state.reserve;
                             } else {
@@ -3086,18 +4777,42 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         }
                     }
                 }
+                // v0.62.8 a mounted gun: taken, or let go.
+                if (use_pressed && gun_count) {
+                    const int g = mounted >= 0 ? mounted : pl.life == player::Life::Alive ? mgun::find(mguns, gun_count, pv.eye, pv.fwd) : -1;
+                    bool taken = false;
+                    for (int b = 0; g >= 0 && mounted < 0 && b < bots.count(); ++b)
+                        taken |= bots.action(b) == net::BodyAction::MountedGun && mgun::nearest(mguns, gun_count, bots.body(b).mv.pos) == g;
+                    if (g >= 0 && !taken) {
+                        use_pressed = false;
+                        mounted = mounted >= 0 ? -1 : g;
+                        mounted_for = 0;
+                        LOGI("mounted gun: %s", mounted >= 0 ? "taken" : "let go");
+                    }
+                }
                 pv.use = use_pressed;
                 pv.ground_model = pl.mv.on_ground ? pl.mv.ground_model : -1;
                 ent::Effects fx;
                 laps.lap("pre-ents");
                 ents.update(dt, pv, &fx);
+                if (s_net.client()) s_net.client_use(ents.take_follower_use());  // v0.61.0 the host does it
                 laps.lap("ents");
+                {
+                    static std::vector<float> nav_boxes;  // v0.62.8
+                    if (ents.take_nav_blockers(&nav_boxes) && map.nav.ok()) {
+                        map.nav.set_blockers(nav_boxes);
+                        LOGI("nav: %u blockers closed", static_cast<unsigned>(nav_boxes.size() / 6));
+                    }
+                }
                 run_director_commands();
                 run_view_commands();
                 run_talk(dt);
                 scripts.set_time(ents.now());  // v0.52: RunScriptCode / RunScriptFile / CallScriptFunction
                 scripts.set_frame_time(dt);
                 scripts.run_entity_commands();
+                // v0.56.1: weapon spawns the scripts made (c14m2's gas cans) become pickups.
+                for (int se : ents.take_runtime_spawned())
+                    if (pickups_ok && map.ok) pickups.add_runtime(ents, catalog, se, kDataDir, render::TexFilter::Bilinear);
                 // v0.53.4: the player has joined once the map's first script work ran
                 // (mapspawn's RunScriptFile of the map fixes): player_connect_full.
                 if (s_connect_pending && kUseGameScripts && scripts.ready()) {
@@ -3137,9 +4852,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         if (back) {
                             LOGI("chapter over ignored: %s is not ahead of %s", transition_map.c_str(), here);
                             transition_map.clear();
+                        } else if (mode_table.size() && mode_table.single_chapter(game_mode.c_str())) {
+                            // v0.57.1 [Bin] a one-chapter mode ("singlechapter", 0x102d9d10): the
+                            // game ends with the chapter (the fade, then the menu).
+                            LOGI("chapter over: %s plays one chapter; back to the main menu", game_mode.c_str());
+                            transition_map = "*campaign over*";
+                            transition_view = build_transition_view(std::string());
+                            transition_frozen = false;
                         } else {
                             LOGI("chapter over: next map %s", transition_map.c_str());
-                            transition_skip = false;
+                            transition_view = build_transition_view(transition_map);
+                            transition_frozen = false;
                             if (snd_ok) sounds.music("Event.SafeRoom");
                         }
                     }
@@ -3165,6 +4888,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     char cn[48];
                     LOGI("use: entity %d (%s)", fx.used, ents.classname(fx.used, cn, sizeof cn));
                 }
+                laps.lap("player");  // v0.62.6 the instructor apart
                 instr::View iv;
                 iv.present = true;
                 memcpy(iv.eye, pv.eye, sizeof iv.eye);
@@ -3173,6 +4897,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 iv.health = pl.health;
                 iv.use_target = fx.use_target;
                 run_instructor(dt, iv);
+                laps.lap("instructor");
             }
             const uint64_t tm = plat::now_us();
             const float vel_before[3] = {pl.mv.vel[0], pl.mv.vel[1], pl.mv.vel[2]};
@@ -3181,7 +4906,39 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             demo::InfectedCrowd::PinInfo held;
             const bool pinned_now = walk && chars.pin_of(-1, &held);
             third_person = pinned_now && pl.life != player::Life::Dead;
+            // v0.62.8 [Obs] healing yourself, pouring gas and delivering the cola show your survivor
+            // in third person; the others see the same action.
+            self_action = net::BodyAction::None;
+            if (walk && !pinned_now && pl.life == player::Life::Alive) {
+                const items::Kind* ck = inv.current().kind;
+                if (heal_who == -1) self_action = net::BodyAction::HealSelf;
+                else if (heal_who >= 0) self_action = net::BodyAction::HealFriend;
+                else if (item_target >= 0 && ck && ck->slot == items::kCarried)
+                    self_action = ck->cls == "weapon_gascan" ? net::BodyAction::PourGas : net::BodyAction::PlaceCola;
+                else if (s_reviving) self_action = net::BodyAction::Revive;
+            }
+            if (mounted >= 0 && (pinned_now || !walk || pl.life != player::Life::Alive || heal_who != -2)) mounted = -1;
+            float mount_push[2];
+            if (mounted >= 0 && chars.staggered(-1, mount_push)) mounted = -1;
+            if (mounted >= 0) {
+                mounted_for += dt;
+                // [Bin] from mounted_gun_mount_cooldown_time on, moving or a shove lets go of it.
+                if (mounted_for > mgun::kHoldTime && (fabsf(pin.forward) > 0.3f || fabsf(pin.right) > 0.3f || (in.held & SCE_CTRL_LTRIGGER))) {
+                    mounted = -1;
+                    LOGI("mounted gun: let go");
+                } else {
+                    self_action = net::BodyAction::MountedGun;
+                    pin.forward = pin.right = 0;
+                    pin.jump = false;
+                }
+            }
+            const bool action_view = self_action == net::BodyAction::HealSelf || self_action == net::BodyAction::PourGas ||
+                                     self_action == net::BodyAction::PlaceCola;
             if (third_person) SurvivorBots::held_activity(held.pin, held.speed > 0, pl.mv.on_ground, self_act, sizeof self_act);
+            else if (action_view) {
+                third_person = true;
+                snprintf(self_act, sizeof self_act, "%s", SurvivorBots::action_activity(self_action));
+            }
             else self_act[0] = 0;  // v0.52: the intro draws you with your own movement's activity
             // v0.50 [Obs] healing holds the healer still, and the one being healed.
             const bool being_healed = walk && bots_ok && bots.healing_player(nullptr) >= 0;
@@ -3196,7 +4953,13 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 pl.mv.vel[0] = stagger_vel[0];
                 pl.mv.vel[1] = stagger_vel[1];
             }
+            // v0.62.8 [Bin] past the other players; the bots never push you.
+            if (walk && bots_ok && !pinned_now && heal_who == -2 && !being_healed && !staggered_now) {
+                player::Mate mates[8];
+                player::avoid_teammates(pl, false, mates, bots.mates(-1, nullptr, mates, 8), collision, &pin);
+            }
             player::update(pl, pin, dt, collision);
+            if (mounted >= 0) mgun::aim(mguns[mounted], &pl.yaw, &pl.pitch);  // the view stays in its arc
             if (pinned_now) {
                 float to[3];
                 memcpy(to, pl.mv.pos, sizeof to);
@@ -3240,7 +5003,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 const bool can = pl.life != player::Life::Dead;
                 // v0.44: D-pad left / right step through what is carried ([Ours] the Vita's
                 // buttons for the game's weapon wheel).
-                if (walk && can && !sel && (in.pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) && item_target < 0 && item_hold <= 0 && throw_left < 0 &&
+                if (walk && can && !sel && mounted < 0 && (in.pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) && item_target < 0 && item_hold <= 0 && throw_left < 0 &&
                     item_use_left < 0) {
                     pin_pulled = false;
                     if (chainsaw_voice && snd_ok) sounds.stop(chainsaw_voice, 0.2f);
@@ -3250,12 +5013,21 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     stash();
                     items::Held dropped;
                     if (inv.select(to, &dropped)) {
-                        if (dropped.kind && pickups_ok) pickups.drop(dropped, pl.mv.pos, pl.yaw, kDataDir, render::TexFilter::Bilinear);
+                        if (dropped.kind && pickups_ok && s_net.client()) {  // v0.62.0 the host puts it down
+                            net::NetItem rq;
+                            rq.op = net::ItemOp::Drop;
+                            snprintf(rq.cls, sizeof rq.cls, "%s", dropped.kind->wire().c_str());
+                            memcpy(rq.pos, pl.mv.pos, sizeof rq.pos);
+                            rq.vec[1] = pl.yaw;
+                            s_net.client_item_req(rq);
+                        } else if (dropped.kind && pickups_ok) {
+                            pickups.drop(dropped, pl.mv.pos, pl.yaw, kDataDir, render::TexFilter::Bilinear);
+                        }
                         equip();
                     }
                 }
                 const items::Kind* hk = inv.current().kind;
-                const bool gun = hk && hk->gun_like();
+                const bool gun = hk && hk->gun_like() && mounted < 0;
                 // v0.50: held by a special, the hands are busy too.
                 wi.fire = gun && can && !sel && !pinned_now && !staggered_now && (in.held & SCE_CTRL_RTRIGGER);
                 // v0.50: with the kit out, attack2 at a hurt teammate in reach heals them instead.
@@ -3266,12 +5038,32 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     heal_friend = bots.in_reach(he, hf, 96.f, player::Life::Alive);  // [Bin] player_use_radius
                     if (heal_friend >= 0 && bots.body(heal_friend).health >= 100.f && heal_who != heal_friend) heal_friend = -1;
                 }
-                wi.shove = can && pl.life == player::Life::Alive && !sel && !pinned_now && heal_friend < 0 && (in.held & SCE_CTRL_LTRIGGER);
+                wi.shove = can && pl.life == player::Life::Alive && !sel && !pinned_now && mounted < 0 && heal_friend < 0 && (in.held & SCE_CTRL_LTRIGGER);
                 wi.reload = gun && can && !sel && !pinned_now && !staggered_now && (in.pressed & SCE_CTRL_SQUARE);
                 wi.in_air = !pl.mv.on_ground && pl.mv.ladder < 0;
                 wi.ducking = pl.mv.ducked;
                 wi.speed = sqrtf(pl.mv.vel[0] * pl.mv.vel[0] + pl.mv.vel[1] * pl.mv.vel[1]);
                 weapon::update(&wstate, wscript, shove_tune, wi, dt, &wev);
+                // v0.62.8 the mounted guns: yours fires, the others follow whoever holds them.
+                mount_shots = 0;
+                for (int g = 0; g < gun_count; ++g) {
+                    const bool mine = g == mounted;
+                    for (int b = 0; !mine && b < bots.count(); ++b) {
+                        const player::Player& bp = bots.body(b);
+                        if (bots.action(b) != net::BodyAction::MountedGun || mgun::nearest(mguns, gun_count, bp.mv.pos) != g) continue;
+                        float y = bp.yaw, p = bp.pitch;
+                        mgun::aim(mguns[g], &y, &p);
+                    }
+                    const mgun::Step st = mgun::update(mguns[g], mine && walk && !sel && (in.held & SCE_CTRL_RTRIGGER), dt);
+                    const int ge = mguns[g].entity;
+                    if (st.started) ents.fire_output(ge, "OnFireStart");
+                    if (st.stopped) ents.fire_output(ge, "OnFireStop");
+                    if (mguns[g].minigun && (st.started || st.stopped)) play_at(st.started ? "Minigun.SpinUp" : "Minigun.SpinDown", -1, mguns[g].pos);
+                    if (st.overheated) LOGI("mounted gun: too hot");
+                    if (mine && mguns[g].hot && (in.pressed & SCE_CTRL_RTRIGGER)) play_at("Default.ClipEmpty_Rifle", kSndPlayer, nullptr);
+                    if (mine) mount_shots = st.shots;
+                    prop_anims.set_aim(ge, mguns[g].aim_yaw, mguns[g].aim_pitch);
+                }
                 // [SDK] the bullets leave along the aim as it is when the trigger is pulled
                 // (eye angles plus the punch already there); the shot's own kick comes after
                 // ([Data] VerticalPunch). Applying the kick first put every bullet 2 degrees
@@ -3311,9 +5103,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         vm.play(weapon::anim_activity(wev.anim), wev.anim == weapon::Anim::FireLast ? "fire_last" : nullptr, rate);
                     }
                 }
+                laps.lap("weapon");  // v0.62.6 the gun's own update apart
                 // v0.44: what is in hand when it is not a gun.
                 item_clock += dt;
-                const bool fire_down = walk && can && !sel && !pinned_now && !staggered_now && (in.held & SCE_CTRL_RTRIGGER);  // v0.50: not while pinned
+                const bool fire_down = walk && can && !sel && mounted < 0 && !pinned_now && !staggered_now && (in.held & SCE_CTRL_RTRIGGER);  // v0.50: not while pinned
                 const bool fire_press = fire_down && !item_was_down;
                 item_was_down = fire_down;
                 const bool standing = pl.life == player::Life::Alive;
@@ -3406,7 +5199,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         const int killed = chars.melee(eye_i, fwd_i, 70.f, shove_tune.cone_cos, -1.f, 4, &hits);
                         chars.set_attacker(-2);
                         if (ents.stats().entities)
-                            broken += static_cast<unsigned>(ents.damage_breakables_near(eye_i, fwd_i, 70.f, shove_tune.cone_cos, hk->damage > 0 ? hk->damage : 50.f));
+                            {
+                                const float reach[3] = {eye_i[0] + fwd_i[0] * 70.f, eye_i[1] + fwd_i[1] * 70.f, eye_i[2] + fwd_i[2] * 70.f};
+                                ents.melee_car(eye_i, reach);  // v0.62.8
+                                broken += static_cast<unsigned>(ents.damage_breakables_near(eye_i, fwd_i, 70.f, shove_tune.cone_cos, hk->damage > 0 ? hk->damage : 50.f, ent::System::kDmgMelee));
+                            }
                         const std::string& snd = hits > 0 && !hk->snd_hit.empty() ? hk->snd_hit : hk->snd_miss;
                         if (!snd.empty()) play_at(snd.c_str(), kSndPlayer, nullptr);
                         if (hits) LOGI("melee: %d hit, %d killed", hits, killed);
@@ -3422,7 +5219,16 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             const float yr = pl.yaw * 3.14159265f / 180.f;
                             const float at[3] = {pl.mv.pos[0] + cosf(yr) * 30.f, pl.mv.pos[1] + sinf(yr) * 30.f, pl.mv.pos[2]};
                             const int type = hk->cls == "weapon_upgradepack_incendiary" ? 1 : 2;
-                            pickups.deploy_box(type, at, pl.yaw + 180.f, kDataDir, render::TexFilter::Bilinear);
+                            if (s_net.client()) {  // v0.62.0
+                                net::NetItem rq;
+                                rq.op = net::ItemOp::Deploy;
+                                rq.box = static_cast<uint8_t>(type);
+                                memcpy(rq.pos, at, sizeof rq.pos);
+                                rq.vec[1] = pl.yaw + 180.f;
+                                s_net.client_item_req(rq);
+                            } else {
+                                pickups.deploy_box(type, at, pl.yaw + 180.f, kDataDir, render::TexFilter::Bilinear);
+                            }
                             LOGI("upgrade pack: %s box deployed", type == 1 ? "incendiary" : "explosive");
                             item_hold = 0;
                             inv.consume();
@@ -3440,7 +5246,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             if (item_hold == 0) play_at("Defibrillator.UseStart", kSndPlayer, nullptr);
                             item_hold += dt;
                             if (item_hold >= 3.f) {
-                                player::defibrillate(bots.body(t));
+                                if (s_net.client()) s_net.client_help(net::HelpKind::Defib, bots.name(t));  // v0.62.0 the host does it
+                                else player::defibrillate(bots.body(t));
                                 play_at("Defibrillator.Use", kSndPlayer, nullptr);
                                 LOGI("defibrillator: %s is back", bots.name(t));
                                 script_event("defibrillator_used", "userid", 1, "subject", t + 2);
@@ -3483,7 +5290,15 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             vel[k] = dir[k] * speed + pl.mv.vel[k];
                             from[k] = eye_i[k] + dir[k] * 16.f;
                         }
-                        if (pickups_ok) {
+                        if (pickups_ok && s_net.client()) {  // v0.62.0 the host throws it; it flies here as the host's
+                            net::NetItem rq;
+                            rq.op = net::ItemOp::Throw;
+                            snprintf(rq.cls, sizeof rq.cls, "%s", hk->wire().c_str());
+                            rq.flags = net::NetItem::kLive;
+                            memcpy(rq.pos, from, sizeof rq.pos);
+                            memcpy(rq.vec, vel, sizeof rq.vec);
+                            s_net.client_item_req(rq);
+                        } else if (pickups_ok) {
                             const int it = pickups.throw_item(inv.current(), from, vel, true, kDataDir, render::TexFilter::Bilinear);
                             const char* trail = hk->cls == "weapon_molotov" ? "weapon_molotov_thrown"
                                                 : hk->cls == "weapon_pipe_bomb" ? "weapon_pipebomb_fuse" : nullptr;
@@ -3491,6 +5306,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         }
                         if (hk->cls == "weapon_molotov") play_at("Molotov.Throw", kSndPlayer, nullptr);
                         LOGI("throw: %s at %.0f units/s", hk->cls.c_str(), speed);
+                        stat_add(survivor_name.c_str(), hk->cls == "weapon_molotov"     ? cstats::MolotovsUsed
+                                                        : hk->cls == "weapon_pipe_bomb" ? cstats::PipebombsUsed
+                                                                                         : cstats::BilesUsed);
                     }
                 } else if (hk && hk->slot == items::kKit && hk->cls == "weapon_first_aid_kit") {
                     // [Bin] first_aid_kit_use_duration 5 s held; first_aid_heal_percent 0.8 of the
@@ -3512,6 +5330,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         item_hold += dt;
                         if (item_hold >= 5.f) {
                             player::Player& p = who == -1 ? pl : bots.body(who);
+                            if (s_net.client() && who == -1) s_net.client_item(net::ItemUse::KitSelf);  // v0.61.0
+                            if (s_net.client() && who >= 0) s_net.client_help(net::HelpKind::HealOther, bots.name(who));  // v0.62.0
                             p.health += (100.f - p.health) * 0.8f;
                             if (p.health > 100.f) p.health = 100.f;
                             if (p.temp_health > 100.f - p.health) p.temp_health = 100.f - p.health;
@@ -3535,7 +5355,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     // not taken at pain_pills_health_threshold 99 or more; [Ours] up to 100 in all.
                     const bool adren = hk->cls == "weapon_adrenaline";
                     if (fire_press && standing && pl.health + pl.temp_health < 99.f) {
+                        if (s_net.client()) s_net.client_item(adren ? net::ItemUse::Adrenaline : net::ItemUse::Pills);  // v0.61.0
                         pl.temp_health += adren ? 25.f : 50.f;
+                        stat_add(survivor_name.c_str(), adren ? cstats::AdrenalinesUsed : cstats::PillsUsed);  // v0.60.0
                         if (pl.health + pl.temp_health > 100.f) pl.temp_health = 100.f - pl.health;
                         if (!hk->snd_shot.empty()) play_at(hk->snd_shot.c_str(), kSndPlayer, nullptr);
                         const char* act = adren ? "ACT_VM_USE" : "ACT_VM_USE_PAINPILLS";
@@ -3650,7 +5472,16 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         char act[48];
                         snprintf(act, sizeof act, "ACT_VM_THROW_GASCAN");
                         if (vm.active()) vm.play(act);
-                        pickups.throw_item(inv.current(), from, vel, false, kDataDir, render::TexFilter::Bilinear);
+                        if (s_net.client()) {  // v0.62.0
+                            net::NetItem rq;
+                            rq.op = net::ItemOp::Throw;
+                            snprintf(rq.cls, sizeof rq.cls, "%s", inv.current().kind ? inv.current().kind->wire().c_str() : "");
+                            memcpy(rq.pos, from, sizeof rq.pos);
+                            memcpy(rq.vec, vel, sizeof rq.vec);
+                            s_net.client_item_req(rq);
+                        } else {
+                            pickups.throw_item(inv.current(), from, vel, false, kDataDir, render::TexFilter::Bilinear);
+                        }
                         inv.consume();
                         equip();
                     }
@@ -3673,8 +5504,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     revive_hold = 0;
                     if (t >= 0) LOGI("reviving %s", bots.name(t));
                 }
+                s_reviving = t >= 0;
                 if (t >= 0 && (revive_hold += dt) >= 5.f) {
-                    player::revive(bots.body(t));
+                    if (s_net.client()) s_net.client_help(net::HelpKind::Revive, bots.name(t));  // v0.62.0 the host does it
+                    else player::revive(bots.body(t));
                     LOGI("revived %s", bots.name(t));
                     { script_event("revive_success", "userid", 1, "subject", t + 2); }
                     revive_bot = -1;
@@ -3685,10 +5518,35 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (pickups_ok && map.ok) {
                 pk_events.clear();
                 laps.lap("player");
+                {
+                    // v0.62.8 what a launched grenade bursts on besides the world.
+                    struct BodyCtx {
+                        demo::InfectedCrowd* chars;
+                        ent::System* ents;
+                        SurvivorBots* bots;
+                    };
+                    static BodyCtx body_ctx;
+                    body_ctx = {&chars, &ents, &bots};
+                    pickups.body_ctx = &body_ctx;
+                    pickups.body_hit = [](void* c, const float a[3], const float b[3]) {
+                        BodyCtx& x = *static_cast<BodyCtx*>(c);
+                        float best = 2.f, f = 1.f;
+                        int g = 0, hb = -1;
+                        if (x.chars->trace(a, b, &f, &g, nullptr, 0, &hb) >= 0) best = f;
+                        f = 2.f;
+                        if (x.ents->stats().entities && x.ents->trace_breakable(a, b, &f) >= 0 && f < best) best = f;
+                        f = 2.f;
+                        if (x.bots->count() && x.bots->trace(a, b, &f) >= 0 && f < best) best = f;
+                        return best;
+                    };
+                }
                 pickups.update(dt, collision, ents, &pk_events);
                 {
                     const float ge[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
-                    pickups.glow_update(dt, ge, collision, ents);  // v0.50
+                    const rcam::Basis gb = rcam::basis(cam);
+                    const float gf[3] = {gb.fwd.x, gb.fwd.y, gb.fwd.z};
+                    pickups.set_far_glows(!mode_rules.far_glows_disabled);  // v0.56.0
+                    pickups.glow_update(dt, ge, gf, collision, ents);  // v0.50
                 }
                 laps.lap("pickups");
                 for (const Pickups::Event& e : pk_events) {
@@ -3703,6 +5561,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         if (c == "weapon_pipe_bomb") play_at("PipeBomb.Bounce", -1, e.pos);
                     } else if (e.type == Pickups::Event::Explode) {
                         blast(e.pos, "weapon_pipebomb", "BaseGrenade.Explode");
+                    } else if (c == "weapon_grenade_launcher") {
+                        launcher_blast(e.pos, e.upgrade);
                     } else if (c == "weapon_molotov") {
                         fx_at("molotov_explosion", e.pos);
                         start_fire(e.pos);
@@ -3766,6 +5626,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     return true;
                 };
                 bool in_fire = false;
+                bool bot_in_fire[8] = {};  // v0.56.1: the bots burn too
                 for (int i = 0; i < 4; ++i) {
                     fire::Inferno& inf = infernos[i];
                     if (!inf.active()) continue;
@@ -3783,6 +5644,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     for (int f = 0; f < fire::kMaxFlames; ++f)
                         if (inf.flame(f).alive) chars.ignite(inf.flame(f).pos, fire::kSpacing * 0.5f + 13.f, 30.f);  // [Bin] z_burning_lifetime 30
                     if (inf.burns(pl.mv.pos, 16.f)) in_fire = true;
+                    for (int b = 0; bots_ok && b < bots.count() && b < 8; ++b)
+                        if (inf.burns(bots.body(b).mv.pos, 16.f)) bot_in_fire[b] = true;
+                }
+                for (int b = 0; bots_ok && b < bots.count() && b < 8 && dt > 0; ++b) {
+                    player::Player& bp = bots.body(b);
+                    if (!bot_in_fire[b] || bp.life == player::Life::Dead) continue;
+                    dmg::Info d;  // the same fire damage as on the player, scaled by player::take_damage
+                    d.amount = fire::kDamage * dt;
+                    d.type = dmg::kBurn;
+                    d.attacker = dmg::Attacker::World;
+                    player::take_damage(bp, d);
                 }
                 if (in_fire && pl.life != player::Life::Dead && dt > 0) {
                     dmg::Info d;
@@ -3904,7 +5776,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             }
             if (map.ok && player.pos[2] < map.view.header->bounds_min[2] - 1024.f) {
                 LOGI("fell out of the region at (%.0f %.0f %.0f): respawn", player.pos[0], player.pos[1], player.pos[2]);
-                respawn();
+                round_again();
             }
             // Camera from the survivor's eye, with the hit kick and the incapacitated roll.
             cam.pos = {player.pos[0], player.pos[1], player.pos[2] + player::eye_height(pl)};
@@ -3964,7 +5836,29 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             // v0.51.1 held by a special: [Bin] client.dll's third-person camera, cam_idealdist 150
             // behind the view (cam_idealpitch / cam_idealyaw 0), stopped by the world
             // (cam_collision 1; [SDK, from memory] a 14-unit box, CAM_HULL_OFFSET); no kick or roll.
-            if (third_person && !intro.active()) {
+            // v0.60.0 the escape's camera (point_viewcontrol_multiplayer): where it is now (on its
+            // SetParentAttachment, else where it stands), with its fov.
+            if (outro_camera >= 0 && !intro.active()) {
+                float cp[3], cax[3][3];
+                bool got = false;
+                const auto it = cam_parents.find(outro_camera);
+                if (it != cam_parents.end() && it->second.parent >= 0)
+                    got = prop_anims.attachment(it->second.parent, it->second.attachment.c_str(), ents, cp, cax);
+                if (got) {
+                    cam.yaw_deg = atan2f(cax[0][1], cax[0][0]) * 180.f / 3.14159265f;
+                    cam.pitch_deg = -asinf(fmaxf(-1.f, fminf(1.f, cax[0][2]))) * 180.f / 3.14159265f;
+                } else {
+                    ents.position(outro_camera, cp);
+                    float a0 = 0, a1 = 0, a2 = 0;
+                    sscanf(ents.value(outro_camera, "angles").c_str(), "%f %f %f", &a0, &a1, &a2);
+                    cam.pitch_deg = a0;
+                    cam.yaw_deg = a1;
+                }
+                cam.pos = {cp[0], cp[1], cp[2]};
+                cam.roll_deg = 0;
+                intro.fov = outro_fov;
+            }
+            if (third_person && !intro.active() && outro_camera < 0) {
                 cam.yaw_deg = pl.yaw;
                 cam.pitch_deg = pl.pitch;
                 cam.roll_deg = 0;
@@ -4001,6 +5895,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 scripts.set_time(ents.now());  // v0.52: RunScriptCode / RunScriptFile / CallScriptFunction
                 scripts.set_frame_time(dt);
                 scripts.run_entity_commands();
+                // v0.56.1: weapon spawns the scripts made (c14m2's gas cans) become pickups.
+                for (int se : ents.take_runtime_spawned())
+                    if (pickups_ok && map.ok) pickups.add_runtime(ents, catalog, se, kDataDir, render::TexFilter::Bilinear);
                 // v0.53.4: the player has joined once the map's first script work ran
                 // (mapspawn's RunScriptFile of the map fixes): player_connect_full.
                 if (s_connect_pending && kUseGameScripts && scripts.ready()) {
@@ -4092,23 +5989,41 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         world.tweaks().skip = gb_cfg >= 0 ? GpuBreakdown::kWorldSkip[gb_cfg] : 0;
         const uint64_t tw = plat::now_us();
         laps.lap("update");
+        world.set_gpu_idle_next(gpu_sample);  // 0.55.10: this frame began with glFinish
+        {
+            // 0.55.12: the props' fade inputs. [Bin] the FOV factor is the player's current FOV over
+            // the default one (90, the FOV in play; cameras set their own).
+            const rcam::Basis fb = rcam::basis(cam);
+            const float fup[3] = {fb.up.x, fb.up.y, fb.up.z};
+            world.set_prop_fade_view(propfade::fov_factor(intro.fov, 90.f), fup, static_cast<float>(kScreenH));
+        }
         world.draw(vp, eye, shade, textures, &ds);
         laps.lap("world");
         world_ms = (plat::now_us() - tw) / 1000.f;
 
         // Task 14c: infected (behaviour and posing on the CPU, skinning on the GPU).
         cs = render::CharacterDrawStats();
-        if (!chars.active() && map.ok && walk && map.nav.ok()) {
+        if (!chars.active() && map.ok && walk && map.nav.ok() && !s_net.client()) {
             // No skinning program: the map's events still run their course.
             const director::Orders o = dir.update(dt, director::Events(), 0);
             dir.horde_placed(o.horde);
             dir.mob_placed(o.mob);
             fire_director_outputs(o);
         }
+        // v0.62.3 the same step on a client (before, this whole block ran only on the host, so a
+        // client drew no survivors, infected or items): the host's own parts are skipped, and its
+        // infected stand where the host has them.
         if (chars.active() && map.ok) {
+            if (s_net.client()) {
+                chars.update_puppets(dt, collision, &vp);
+            } else {  // the host (or alone): the director, the spawns and the infected's own step
             static float spawn_timer = 0.f;
             spawn_timer -= dt;
-            const bool can_spawn = walk && map.nav.ok() && pl.life == player::Life::Alive;
+            // v0.62.4 while a player's survivor stands: this Vita's, or one played on another Vita.
+            bool someone_up = pl.life == player::Life::Alive;
+            for (int b = 0; b < bots.count() && !someone_up; ++b)
+                someone_up = bots.control(b) == SurvivorBots::Control::Remote && bots.shown(b) && bots.body(b).life == player::Life::Alive;
+            const bool can_spawn = walk && map.nav.ok() && someone_up;
             // Fallback when the Vita can't keep up with what the director asks for.
             if (use_director && can_spawn && dt > 0) {
                 slow_for_s = dt_ms > 40.f ? slow_for_s + dt : 0.f;
@@ -4118,33 +6033,76 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     LOGI("director: under 25 fps for 10 s, falling back to the basic spawner");
                 }
             }
-            // What happened to the survivor since the last step (the director's input).
-            static float last_health = -1.f;
-            static player::Life last_life = player::Life::Alive;
+            // What happened to the survivors since the last step (the director's input).
+            // v0.62.4 [Bin] the whole team, as the game's director: each survivor has its own
+            // intensity (slot 0 the player, slot 1 + b bot b, a player on another Vita being one
+            // of the bots); the flow is the furthest survivor's (GetFurthestSurvivorFlow) and the
+            // speed the lead survivor's ("the rate at which the lead survivor is moving along the
+            // flow"); the spawns measure from every survivor standing or down.
+            static float last_health[director::kMaxTeam];
+            static player::Life last_life[director::kMaxTeam];
+            static bool team_seen[director::kMaxTeam] = {};
             director::Events ev;
+            float team_feet[director::kMaxTeam][3], team_eye_h[director::kMaxTeam];
+            int team_n = 0;
             {
-                const float h = player::total_health(pl);
-                if (last_health >= 0 && h < last_health) ev.damage = last_health - h;
-                last_health = h;
-                ev.incapacitated = pl.life == player::Life::Incapacitated && last_life == player::Life::Alive;
-                if (ev.incapacitated) survivor_say(ent::kPlayerEntity, "PlayerIncapacitated", {});
-                last_life = pl.life;
+                const player::Player* who[director::kMaxTeam] = {};
+                who[0] = &pl;
+                ev.team_n = 1;
+                for (int b = 0; b < bots.count() && 1 + b < director::kMaxTeam; ++b) {
+                    who[1 + b] = bots.shown(b) ? &bots.body(b) : nullptr;
+                    ev.team_n = 2 + b;
+                }
                 float dpos[32][3];
                 const int nd = chars.take_deaths(dpos, 32);
-                for (int k = 0; k < nd; ++k) {
-                    const float dx = dpos[k][0] - player.pos[0], dy = dpos[k][1] - player.pos[1], dz = dpos[k][2] - player.pos[2];
-                    ev.kill_dist[ev.kills++] = sqrtf(dx * dx + dy * dy + dz * dz);
+                float lead_flow = -1.f, lead_speed = 0;
+                for (int s = 0; s < ev.team_n; ++s) {
+                    director::SurvivorEvents& se = ev.team[s];
+                    const player::Player* sp = who[s];
+                    if (!sp) {
+                        team_seen[s] = false;
+                        continue;
+                    }
+                    const float* feet = s == 0 ? player.pos : sp->mv.pos;
+                    const float h = player::total_health(*sp);
+                    if (team_seen[s] && h < last_health[s]) se.damage = last_health[s] - h;
+                    se.incapacitated = team_seen[s] && sp->life == player::Life::Incapacitated && last_life[s] == player::Life::Alive;
+                    if (s == 0 && se.incapacitated) survivor_say(ent::kPlayerEntity, "PlayerIncapacitated", {});
+                    last_health[s] = h;
+                    last_life[s] = sp->life;
+                    team_seen[s] = true;
+                    if (sp->life == player::Life::Dead) continue;
+                    for (int k = 0; k < nd; ++k) {
+                        const float dx = dpos[k][0] - feet[0], dy = dpos[k][1] - feet[1], dz = dpos[k][2] - feet[2];
+                        se.kill_dist[se.kills++] = sqrtf(dx * dx + dy * dy + dz * dz);
+                    }
+                    se.threat_near = chars.threat_near(feet, dir.tune.decay_threat_range);
+                    memcpy(team_feet[team_n], feet, sizeof team_feet[team_n]);
+                    team_eye_h[team_n++] = player::eye_height(*sp);
+                    if (map.nav.ok()) {
+                        const float f = map.nav.flow(map.nav.find_area(feet));
+                        if (f > lead_flow) {
+                            lead_flow = f;
+                            const float* v = s == 0 ? player.vel : sp->mv.vel;
+                            lead_speed = sqrtf(v[0] * v[0] + v[1] * v[1]);
+                        }
+                    }
                 }
-                ev.threat_near = chars.threat_near(player.pos, dir.tune.decay_threat_range);
+                // The player's own fields, as before (the log and the scripts read them).
+                ev.damage = ev.team[0].damage;
+                ev.incapacitated = ev.team[0].incapacitated;
+                ev.threat_near = false;
+                for (int s = 0; s < ev.team_n; ++s) ev.threat_near = ev.threat_near || ev.team[s].threat_near;
                 chars.specials_alive(ev.specials_alive);
                 for (int k = 0; k < special::kClassCount; ++k) {
                     ev.specials_died[k] = special_died[k];
                     special_died[k] = 0;
                 }
-                if (map.nav.ok()) ev.flow = map.nav.flow(map.nav.find_area(player.pos));
-                ev.speed = sqrtf(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
+                ev.flow = lead_flow;
+                ev.speed = lead_speed;
+                chars.set_team(team_feet, team_eye_h, team_n);
             }
-            static float max_flow_reached = -1.f;  // the survivor's progress: wanderers stay ahead of it
+            static float max_flow_reached = -1.f;  // the survivors' progress: wanderers stay ahead of it
             static bool left_start = false;        // v0.43.2: out of the starting safe area yet
             if (map_progress_reset) {
                 max_flow_reached = -1.f;
@@ -4155,10 +6113,18 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (!left_start && map.nav.ok()) {
                 // [Data] the start room and the saferooms are the nav areas marked PLAYER_START or
                 // CHECKPOINT; the first step onto any other area leaves the start for good.
-                const int here = map.nav.find_area(player.pos);
-                if (here >= 0 && !(map.nav.spawn_attr(here) & (navm::kNavPlayerStart | navm::kNavCheckpoint))) {
+                // v0.62.4 by any player's survivor (this Vita's or another's): [Est] the bots
+                // never lead the way out.
+                int who_left = -1;
+                for (int s = 0; s < 1 + bots.count() && who_left < 0; ++s) {
+                    if (s > 0 && (bots.control(s - 1) != SurvivorBots::Control::Remote || !bots.shown(s - 1))) continue;
+                    const int here = map.nav.find_area(s == 0 ? player.pos : bots.body(s - 1).mv.pos);
+                    if (here >= 0 && !(map.nav.spawn_attr(here) & (navm::kNavPlayerStart | navm::kNavCheckpoint))) who_left = s;
+                }
+                if (who_left >= 0) {
                     left_start = true;
-                    LOGI("director: the survivor has left the starting safe area (flow %.0f)", ev.flow);
+                    LOGI("director: %s has left the starting safe area (flow %.0f)",
+                         who_left == 0 ? "the survivor" : bots.name(who_left - 1), ev.flow);
                     scripts.fire_event("player_left_safe_area");  // v0.53.4
                     scripts.run_code("::__left_safe_area <- true;");
                 }
@@ -4174,18 +6140,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     scripts.call_in("MapScript", "Update");
                     scripts.call_in("LocalScript", "Update");
                 }
-                // v0.53.4 [Data] the finale script's A_CustomFinaleMusic<N>: the stage's music
-                // event ("" none).
-                if (s_stage_began && s_stage_num > 0 && snd_ok) {
-                    char mn[40];
-                    snprintf(mn, sizeof mn, "A_CustomFinaleMusic%d", s_stage_num);
-                    const std::string m = scripts.read_string("LocalScript", mn);
-                    if (!m.empty()) {
-                        sounds.music(m.c_str());
-                        LOGI("director: finale stage %d music %s", s_stage_num, m.c_str());
-                    }
-                }
-                s_stage_began = false;
+                s_stage_began = false;  // v0.56.1: stage music is played by the finale music rule below
                 refresh_script_options();
             }
             s_living = chars.living();
@@ -4199,6 +6154,54 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             s_combat = ev.threat_near;
             if (walk && map.nav.ok()) o = dir.update(dt, ev, chars.living());
             fire_director_outputs(o);
+            // v0.57.1 [Bin] the survival round started (server.dll 0x1028e640): "<map>_survival"
+            // loaded (0x1028e716), survival_round_start fired, Music::OnSurvivalStart's event.
+            if (dir.take_survival_start()) {
+                LOGI("survival: the round starts");
+                if (kUseGameScripts && scripts.ready()) {
+                    const std::string sn = round_map + "_survival";
+                    LOGI("survival: %s.nut %s", sn.c_str(), scripts.run_file_into(sn.c_str(), "MapScript") ? "loaded" : "not found");
+                    refresh_script_options();
+                }
+                script_event("survival_round_start");
+                if (snd_ok && sounds.known("Event.SurvivalStart")) sounds.music("Event.SurvivalStart");
+            }
+            if (dir.take_finale_change() && kUseGameScripts && scripts.ready()) {
+                // v0.56.1 [Bin] the finale's music (server.dll 0x1028a3b0, on every finale state
+                // set): a custom stage with an A_CustomFinaleMusic<N> option plays that event
+                // ("" nothing); otherwise the options' OnChangeFinaleStage(from, to) is called
+                // (director_base's picks from its finaleStageList) and OnChangeFinaleMusic plays.
+                int to = -1;
+                switch (dir.finale_stage()) {
+                    case director::FinaleStage::HordeAttack1: to = 1; break;  // FINALE_HORDE_ATTACK_1
+                    case director::FinaleStage::HalftimeBoss: to = 2; break;
+                    case director::FinaleStage::HordeAttack2: to = 4; break;
+                    case director::FinaleStage::FinalBoss: to = 5; break;
+                    case director::FinaleStage::HordeEscape: to = 6; break;
+                    case director::FinaleStage::CustomPanic: to = 7; break;
+                    case director::FinaleStage::CustomTank: to = 8; break;
+                    case director::FinaleStage::CustomScripted: to = 9; break;
+                    case director::FinaleStage::CustomDelay: to = 10; break;
+                    case director::FinaleStage::Gauntlet: to = 12; break;  // FINALE_GAUNTLET_START
+                    default: break;
+                }
+                if (to >= 0) {
+                    char code[512];
+                    snprintf(code, sizeof code,
+                             "::__finale_music <- \"\"; { local o = DirectorScript.GetDirectorOptions(); if (o != null) {"
+                             " local k = \"A_CustomFinaleMusic%d\"; if (%d > 0 && (k in o)) ::__finale_music <- o[k].tostring();"
+                             " else if (\"OnChangeFinaleStage\" in o) { o.OnChangeFinaleStage(%d, %d);"
+                             " if (\"OnChangeFinaleMusic\" in o) ::__finale_music <- o.OnChangeFinaleMusic.tostring(); } } }",
+                             dir.finale_stage_number(), dir.finale_stage_number(), s_finale_state, to);
+                    scripts.run_code(code);
+                    const std::string m = scripts.read_root_string("__finale_music");
+                    if (!m.empty() && snd_ok && sounds.known(m.c_str())) {
+                        sounds.music(m.c_str());
+                        LOGI("director: finale state %d -> %d, music %s", s_finale_state, to, m.c_str());
+                    }
+                    s_finale_state = to;
+                }
+            }
             static director::Phase last_phase = director::Phase::Relax;
             if (dir.phase() != last_phase) {
                 LOGI("director: %s -> %s (intensity %.2f, flow %.0f)", director::phase_name(last_phase), director::phase_name(dir.phase()),
@@ -4228,15 +6231,26 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     ok = chars.spawn_special(o.boss, collision, map.nav, player.pos, player::eye_height(pl), dir.tune.safety_range, o.spawn_range);
                 dir.boss_placed(o.boss, ok, !have);
                 if (!have) LOGI("director: no %s model (convert it with chrconv); skipped", special::model_name(o.boss));
-                if (ok && o.boss == special::Class::Tank && snd_ok) sounds.music("Event.Tank");  // [Data] the Tank's music
                 if (ok && o.boss == special::Class::Tank) script_event("tank_spawn");  // v0.53.6
             }
             for (int k = chars.take_vomited(); k > 0; --k) dir.vomit_mob();
+            // v0.59.1 [Bin] mobs keep out of every survivor's sight: the player's eyes and the bots'.
+            float mob_eyes[1 + kMaxBotsForMobs][3];
+            int mob_eye_n = 0;
+            mob_eyes[mob_eye_n][0] = player.pos[0], mob_eyes[mob_eye_n][1] = player.pos[1];
+            mob_eyes[mob_eye_n++][2] = player.pos[2] + player::eye_height(pl);
+            for (int b = 0; b < bots.count() && mob_eye_n < 1 + kMaxBotsForMobs; ++b) {
+                if (!bots.shown(b) || bots.body(b).life == player::Life::Dead) continue;
+                const player::Player& bp = bots.body(b);
+                mob_eyes[mob_eye_n][0] = bp.mv.pos[0], mob_eyes[mob_eye_n][1] = bp.mv.pos[1];
+                mob_eyes[mob_eye_n++][2] = bp.mv.pos[2] + player::eye_height(bp);
+            }
+            const mobarea::Rule mob_rule = static_cast<mobarea::Rule>(o.mob_areas);
             if (o.horde > 0) {
                 // A panic wave: wanderers join first, then the rest arrive out of sight.
                 const int grabbed = chars.recruit(player.pos, o.horde, o.spawn_range, o.reserved_wanderers);
-                const int made = grabbed < o.horde ? chars.spawn_mob(collision, map.nav, player.pos, player::eye_height(pl), o.horde - grabbed,
-                                                                     o.horde_behind, dir.tune.safety_range, o.spawn_range)
+                const int made = grabbed < o.horde ? chars.spawn_mob(collision, map.nav, player.pos, mob_eyes, mob_eye_n, o.horde - grabbed,
+                                                                     o.horde_behind, dir.tune.safety_range, o.spawn_range, mob_rule)
                                                    : 0;
                 dir.horde_placed(grabbed + made);
                 LOGI("director: horde of %d asked, %d wanderers grabbed, %d placed; %d still to come, %d living", o.horde, grabbed, made,
@@ -4260,8 +6274,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     int room = o.common_limit - chars.living();
                     int want = o.mob - grabbed;
                     if (want > room) want = room;
-                    const int made = want > 0 ? chars.spawn_mob(collision, map.nav, player.pos, player::eye_height(pl), want, o.mob_behind,
-                                                                dir.tune.safety_range, o.spawn_range)
+                    const int made = want > 0 ? chars.spawn_mob(collision, map.nav, player.pos, mob_eyes, mob_eye_n, want, o.mob_behind,
+                                                                dir.tune.safety_range, o.spawn_range, mob_rule)
                                               : 0;
                     dir.mob_placed(grabbed + made);
                     LOGI("director: mob of %d asked (%s), %d wanderers grabbed, %d placed; %d pending, %d living", o.mob,
@@ -4334,14 +6348,46 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             }
             chars.update(dt, collision, map.nav.ok() ? &map.nav : nullptr, player.pos, player::eye_height(pl),
                              pl.life != player::Life::Alive, &vp);
-            {
-                // v0.51: the Tank's music ends with the last Tank ([Ours]: the track stops).
-                static int tanks_before = 0;
-                int alive[special::kClassCount];
-                chars.specials_alive(alive);
-                const int tanks = alive[static_cast<int>(special::Class::Tank)];
-                if (tanks == 0 && tanks_before > 0 && snd_ok) sounds.music("");
-                tanks_before = tanks;
+            }  // v0.62.3 the host's part
+            if (snd_ok && chars.active()) {
+                // v0.62.8 the bosses' music, worked out on every player's own Vita.
+                demo::BossMusic::Witch ws[8];
+                int nw = 0, tanks = 0;
+                static float walk_at[demo::kMaxAgents];   // [Ours] each Witch's path: twice a second
+                static float walk_len[demo::kMaxAgents];
+                static uint32_t walk_uid[demo::kMaxAgents];
+                for (int i = 0; i < chars.count(); ++i) {
+                    const infected::Agent& a = chars.agent(i);
+                    if (a.state == infected::State::Dead) continue;
+                    if (a.cls == special::Class::Tank) ++tanks;
+                    if (a.cls != special::Class::Witch || nw >= 8) continue;
+                    demo::BossMusic::Witch& w = ws[nw++];
+                    w.attacking = (a.startled || a.state == infected::State::Chase || a.state == infected::State::Attack) && !a.retreating;
+                    w.burning = a.burning;
+                    if (chars.witches_wander() && a.personal_left >= 0)
+                        w.patience = a.personal_left / chars.tuning().sp.witch_wander_personal_time;
+                    const float d0 = a.pos[0] - player.pos[0], d1 = a.pos[1] - player.pos[1], d2 = a.pos[2] - player.pos[2];
+                    const float straight = sqrtf(d0 * d0 + d1 * d1 + d2 * d2);
+                    if (straight >= 1800.f) continue;
+                    if (walk_uid[i] != chars.uid(i) || (walk_at[i] -= dt) <= 0.f) {
+                        walk_uid[i] = chars.uid(i);
+                        walk_at[i] = 0.5f;
+                        walk_len[i] = 1e9f;
+                        static navm::Path wp;
+                        if (map.nav.ok() && map.nav.find_path(player.pos, a.pos, 18.f, 16.f, &wp, 72.f)) {
+                            float len = 0, at[3] = {player.pos[0], player.pos[1], player.pos[2]};
+                            for (int k = 0; k <= wp.count; ++k) {
+                                const float* q = k < wp.count ? wp.pts[k] : a.pos;
+                                len += sqrtf((q[0] - at[0]) * (q[0] - at[0]) + (q[1] - at[1]) * (q[1] - at[1]) + (q[2] - at[2]) * (q[2] - at[2]));
+                                memcpy(at, q, sizeof at);
+                            }
+                            walk_len[i] = len;
+                        }
+                    }
+                    w.distance = walk_len[i];
+                }
+                boss_music.update(dt, sounds, ws, nw, tanks, dir.finale_stage() != director::FinaleStage::None, chars.witches_wander(),
+                                  strstr(chars.special_model(special::Class::Witch), "bride") != nullptr);
             }
             laps.lap("infected");
             {
@@ -4352,6 +6398,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     ++special_died[static_cast<int>(sk[k].cls)];
                     if (sk[k].by == -2) continue;
                     const char* by = sk[k].by < 0 ? survivor_name.c_str() : bots.name(sk[k].by);
+                    if (s_net.host()) s_net.feed(static_cast<int>(sk[k].cls), by);  // v0.62.0
                     if (*special::killed_token(sk[k].cls))
                         game_feed.notice(special::killed_token(sk[k].cls), demo::survivor_shown_name(by), nullptr, true);
                     LOGI("feed: %s killed a %s", by, special::model_name(sk[k].cls));
@@ -4373,12 +6420,25 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 bc.ladders = ladders.empty() ? nullptr : ladders.data();
                 bc.ladder_count = static_cast<int>(ladders.size());
                 bc.difficulty = pl.difficulty;
+                bc.witch_always_kills = pl.witch_always_kills;
+                bc.next_difficulty_damage = mode_rules.next_difficulty_damage;
+                bc.non_head_multiplier = mode_rules.non_head_multiplier;
+                bc.witch_shotgun_bonus = mode_rules.witch_shotgun_bonus;
+                // v0.56.1: the burning flames, for the bots to walk out of fire.
+                static float bot_flames[4 * fire::kMaxFlames][3];
+                int nfl = 0;
+                for (const fire::Inferno& inf : infernos)
+                    if (inf.active())
+                        for (int f = 0; f < fire::kMaxFlames; ++f)
+                            if (inf.flame(f).alive) memcpy(bot_flames[nfl++], inf.flame(f).pos, 12);
+                bc.flames = nfl ? bot_flames : nullptr;
+                bc.flame_count = nfl;
                 if (pickups_ok) {
                     bc.pickups = &pickups;
                     bc.ents = &ents;
                 }
                 bc.data_dir = kDataDir;
-                bc.hold = intro.held || intro.active();
+                bc.hold = intro.held || intro.active() || escape_held || !transition_map.empty();
                 bc.human_inv = &inv;  // v0.49: bots hand the player pills
                 bot_events.clear();
                 const player::Life human_was = pl.life;
@@ -4390,6 +6450,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             // [Data] the gun's SoundData "single_shot".
                             play_at(e.kind && !e.kind->snd_shot.empty() ? e.kind->snd_shot.c_str() : "Pistol.Fire", -1, e.pos);
                             chars.hear_noise(collision, e.pos);  // gunfire is heard, a bot's too
+                            ents.note_gunfire(e.pos);  // v0.62.8
+                            if (s_net.host()) s_net.note_shot(bots.name(e.bot));  // v0.62.0
                             break;
                         case SurvivorBots::Event::Shove: play_at("Weapon.Swing", -1, e.pos); break;
                         case SurvivorBots::Event::Sound:
@@ -4439,6 +6501,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             if (const items::Kind* pk = catalog.find("weapon_pain_pills"))
                                 if (!pk->snd_shot.empty()) play_at(pk->snd_shot.c_str(), -1, e.pos);  // [Data] PainPills.Use
                             LOGI("bots: %s took pills", bots.name(e.bot));
+                            stat_add(bots.name(e.bot), cstats::PillsUsed);  // v0.60.0
                             break;
                         case SurvivorBots::Event::GavePills:  // v0.49
                             LOGI("bots: %s gave the player pills", bots.name(e.bot));
@@ -4449,6 +6512,34 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             break;
                         default: break;
                     }
+                }
+                // v0.57.1 the L4D1 survivors: stationed, their gunfire heard, their calls spoken.
+                if (l4d1_ok && l4d1.count()) {
+                    SurvivorBots::Context lc = bc;
+                    lc.stationed = true;
+                    lc.pickups = nullptr;
+                    lc.ents = nullptr;
+                    lc.human_inv = nullptr;
+                    l4d1_events.clear();
+                    l4d1.update(dt, lc, &l4d1_events);
+                    for (const SurvivorBots::Event& e : l4d1_events) {
+                        switch (e.type) {
+                            case SurvivorBots::Event::Shot:
+                                play_at(e.kind && !e.kind->snd_shot.empty() ? e.kind->snd_shot.c_str() : "Pistol.Fire", -1, e.pos);
+                                chars.hear_noise(collision, e.pos);
+                                ents.note_gunfire(e.pos);  // v0.62.8
+                                break;
+                            case SurvivorBots::Event::Shove: play_at("Weapon.Swing", -1, e.pos); break;
+                            case SurvivorBots::Event::Sound:
+                                if (e.sound) play_at(e.sound, -1, e.pos);
+                                break;
+                            case SurvivorBots::Event::Speak:
+                                if (e.speech) survivor_say(kL4D1Speaker - e.bot, e.speech, {});
+                                break;
+                            default: break;
+                        }
+                    }
+                    l4d1_give_update(dt, heye, hfwd);
                 }
                 if (human_was == player::Life::Incapacitated && pl.life == player::Life::Alive) LOGI("player: revived by a bot");
                 // v0.53.6: the player's own down and death, as game events.
@@ -4463,14 +6554,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         const char* saved = pr[k].saved < 0 ? survivor_name.c_str() : bots.name(pr[k].saved);
                         game_feed.notice("#L4D_OnAwardProtector", demo::survivor_shown_name(by), demo::survivor_shown_name(saved));
                         LOGI("feed: %s protected %s", by, saved);
+                        stat_add(by, cstats::Protects);  // v0.60.0
                     }
-                }
-                // v0.52: the player is eased out of the bots' hulls (SurvivorBots::push_out).
-                if (pl.life == player::Life::Alive) {
-                    float feet[3];
-                    memcpy(feet, pl.mv.pos, sizeof feet);
-                    if (bots.push_out(feet, pl.mp.hull_maxs[0], move::hull_height(pl.mv, pl.mp), collision, pl.mp.hull_mins, pl.mp.hull_maxs, pl.mp.mask, dt))
-                        memcpy(pl.mv.pos, feet, sizeof feet);
                 }
             }
             if (chars.stats().ragdoll_ms > rag_ms_max) rag_ms_max = chars.stats().ragdoll_ms;
@@ -4483,6 +6568,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 static infected::State was[demo::kMaxAgents];
                 static float quiet[demo::kMaxAgents];
                 static int voice[demo::kMaxAgents];
+                static int loop_id[demo::kMaxAgents];          // v0.59.1: a special's looping sound
+                static const char* loop_of[demo::kMaxAgents];
                 static int known = 0;
                 using S = infected::State;
                 auto gap = [&](float lo, float hi) {
@@ -4496,8 +6583,35 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         was[i] = st;
                         quiet[i] = gap(0.5f, 4.f);
                         voice[i] = 0;
+                        if (loop_id[i]) sounds.stop(loop_id[i]);
+                        loop_id[i] = 0;
+                        loop_of[i] = nullptr;
                     }
                     const float head[3] = {a.pos[0], a.pos[1], a.pos[2] + 60.f};  // [Ours] about head height
+                    // v0.59.1: sounds at the body this step (animation sound events; a special's
+                    // tongue, impacts, ...), and a special's loop (BoomerZombie.Gurgle,
+                    // SmokerZombie.TongueFly, JockeyZombie.Ride) while its behaviour keeps it.
+                    const bool six = a.cls != special::Class::None && !special::boss(a.cls);
+                    const char* cls_name = six ? "player" : nullptr;
+                    for (int k = 0; k < a.sfx_n; ++k) play_at(a.sfx[k], kSndInfected + i, head, nullptr, cls_name);
+                    const char* want_loop = st == S::Dead ? nullptr : a.loop;
+                    if (want_loop != loop_of[i] && !(want_loop && loop_of[i] && strcmp(want_loop, loop_of[i]) == 0)) {
+                        if (loop_id[i]) sounds.stop(loop_id[i], 0.1f);
+                        // [Est] a loop has no owner, so the voice lines do not cut it.
+                        loop_id[i] = want_loop ? play_at(want_loop, -1, head, nullptr, cls_name) : 0;
+                        loop_of[i] = want_loop;
+                    } else if (loop_id[i]) {
+                        sounds.move(loop_id[i], head);
+                    }
+                    if (six) {
+                        // v0.59.1 [Bin] a special says what its behaviour picks (infected.cpp
+                        // special_voice), its death line included.
+                        if (a.say) voice[i] = play_at(a.say, kSndInfected + i, head, nullptr, cls_name);
+                        else if (voice[i]) sounds.move(voice[i], head);
+                        chars.consume_sounds(i, voice[i] && sounds.playing(voice[i]));
+                        was[i] = st;
+                        continue;
+                    }
                     const char* line = nullptr;
                     const bool angry_before = was[i] == S::Chase || was[i] == S::Attack || was[i] == S::Climb || was[i] == S::Land ||
                                               was[i] == S::Shoved || was[i] == S::Lost;
@@ -4526,20 +6640,28 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     }
                     if (line) voice[i] = play_at(line, kSndInfected + i, head, chars.gender(i));
                     else if (voice[i]) sounds.move(voice[i], head);
+                    chars.consume_sounds(i, voice[i] && sounds.playing(voice[i]));
                     was[i] = st;
                 }
+                for (int i = n; i < known; ++i)  // v0.59.1: slots gone: their loops stop
+                    if (loop_id[i]) {
+                        sounds.stop(loop_id[i]);
+                        loop_id[i] = 0;
+                        loop_of[i] = nullptr;
+                    }
                 known = n;
             }
             laps.lap("voices");  // v0.54
             // v0.51.3: the mission is lost when no survivor is left standing (all incapacitated or
             // dead): the Tanks' victory ([Bin] the game's mission_lost; our round then waits for
             // the player's respawn). Standing again clears it.
-            if (walk && map.ok) {
+            if (walk && map.ok && !s_net.client()) {  // v0.62.3 the host's
                 static bool lost = false;
                 bool standing = pl.life == player::Life::Alive;
                 for (int b = 0; b < bots.count() && !standing; ++b) standing = bots.body(b).life == player::Life::Alive;
                 if (!standing && !lost) {
                     lost = true;
+                    ++campaign_stats.restarts;  // v0.60.0 [Est] a lost round is restarted
                     const int n = chars.mission_lost();
                     LOGI("mission lost: %d Tank(s) celebrate", n);
                 } else if (standing && lost) {
@@ -4548,7 +6670,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 }
             }
             // Task 19: the infected's claw hits and their hulls.
-            if (walk && pl.life != player::Life::Dead) {
+            if (walk && pl.life != player::Life::Dead && !s_net.client()) {  // v0.62.3 the host's
                 float from[demo::kMaxAgents * 2][3];
                 special::Class hit_cls[demo::kMaxAgents * 2];
                 const int nh = chars.take_hits(from, demo::kMaxAgents * 2, hit_cls);
@@ -4577,7 +6699,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     } else if (hit_cls[h] == special::Class::Witch) {
                         play_at("WitchZombie.ShredVictim", -1, nullptr);  // [Data]
                         d.amount = down ? chars.tuning().sp.witch_kill_hit : chars.tuning().sp.witch_damage;  // [Bin]
+                        d.from_witch = true;  // v0.56.0
                     } else {
+                        if (!player::mob_hit_allowed(pl)) continue;  // v0.56.0 [Bin] z_throttle_hit_interval
                         play_at("Zombie.Punch", -1, nullptr);  // [Data] the claw's hit, on the player
                         d.amount = tune::common_claw_damage(pl.difficulty, down);
                     }
@@ -4603,6 +6727,21 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             }
             laps.lap("claws");  // v0.54: the mission-lost check and the infected's claw hits
             // Task 18/19: this step's shots and shove, against the bones just posed.
+            // v0.62.8 a mounted gun's shots go the way of any gun's, with its own numbers, from the eye.
+            const weapon::Script held_script = wscript;
+            const bool from_mount = walk && mounted >= 0 && mount_shots > 0;
+            if (from_mount) {
+                const mgun::Gun& g = mguns[mounted];
+                wscript = weapon::Script();
+                wscript.damage = g.rules().damage;
+                wscript.range = mgun::kRange;
+                wscript.range_modifier = 1.f;
+                wscript.penetration_layers = g.minigun ? 16 : 1;  // [Bin] the minigun's go through the infected
+                wscript.wound_ammo = true;
+                wev = weapon::Events();
+                wev.shots = mount_shots;
+                wev.spread = g.rules().spread;
+            }
             if (walk && (wev.shots > 0 || wev.shove)) {
                 const rcam::Basis bs = rcam::basis(cam);
                 const float eye_p[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
@@ -4611,22 +6750,80 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 // attachment ([Data] v_pistolA; [Bin] client.dll names it), once per shot.
                 // [Data] the script's "single_shot" sound (Pistol.Fire), on the player.
                 // v0.44: upgrade pack rounds: one used per shot.
-                const int shot_upgrade = wev.shots > 0 && wstate.upgrade_left > 0 ? wstate.upgrade : 0;
+                const int shot_upgrade = !from_mount && wev.shots > 0 && wstate.upgrade_left > 0 ? wstate.upgrade : 0;
                 if (shot_upgrade && --wstate.upgrade_left <= 0) wstate.upgrade = 0;
                 if (wev.shots > 0) {
                     fired_ago = 0;
                     const items::Kind* sk = inv.current().kind;
-                    play_at(sk && !sk->snd_shot.empty() ? sk->snd_shot.c_str() : "Pistol.Fire", kSndPlayer, nullptr);
+                    if (from_mount) play_at(mguns[mounted].minigun ? "Minigun.Fire" : "50cal.Fire", kSndPlayer, nullptr);
+                    else play_at(sk && !sk->snd_shot.empty() ? sk->snd_shot.c_str() : "Pistol.Fire", kSndPlayer, nullptr);
                     chars.hear_noise(collision, eye_p);  // v0.43: gunfire alerts calm infected in earshot
+                    ents.note_gunfire(eye_p);  // v0.62.8 a car with an alarm chirps
+                    if (s_net.active()) s_net.note_shot(survivor_name.c_str());  // v0.62.0 the others hear it
                 }
                 // [Bin] client.dll's shove plays Weapon.Swing.
                 if (wev.shove) play_at("Weapon.Swing", kSndPlayer, nullptr);
-                if (fx_ok && wev.shots > 0) {
+                if (fx_ok && from_mount) {
+                    // [Bin] its muzzle flash, a casing and a tracer from its "muzzle_flash" to the hit.
+                    particles::ControlPoint mcp[2], shell;
+                    const mgun::Gun& g = mguns[mounted];
+                    if (prop_anims.attachment(g.entity, "muzzle_flash", ents, mcp[0].pos, mcp[0].axis)) {
+                        fx.start(g.minigun ? "weapon_muzzle_flash_minigun" : "weapon_muzzle_flash_50cal", mcp[0]);
+                        const float zero[3] = {0, 0, 0};
+                        float end[3];
+                        for (int k = 0; k < 3; ++k) end[k] = eye_p[k] + fwd[k] * mgun::kRange;
+                        coll::Trace t;
+                        collision.trace(eye_p, end, zero, zero, vmapfmt::MASK_SHOT, &t);
+                        memcpy(mcp[1].pos, t.end, sizeof mcp[1].pos);
+                        fx.start(g.minigun ? "weapon_tracers_minigun" : "weapon_tracers_50cal", mcp, 2);
+                    }
+                    if (prop_anims.attachment(g.entity, "shell", ents, shell.pos, shell.axis))
+                        fx.start(g.minigun ? "weapon_shell_casing_minigun" : "weapon_shell_casing_50cal", shell);
+                } else if (fx_ok && wev.shots > 0) {
                     particles::ControlPoint mcp;
                     if (vm.attachment(muzzle_name(), mcp.pos, mcp.axis) || vm.attachment("muzzle_flash", mcp.pos, mcp.axis))
                         muzzle_fx = fx.start(wscript.muzzle_flash_fp, mcp);
                 }
-                for (int sh = 0; sh < wev.shots; ++sh) {
+                // v0.62.8 [Bin] the grenade launcher: a grenade from 16 ahead of the eye and 4 to its
+                // right (nothing if an 8-unit box does not fit there), 1200 along the view and 100
+                // up, each shot a little off.
+                const items::Kind* lk = inv.current().kind;
+                const bool launcher = lk && lk->cls == "weapon_grenade_launcher" && pickups_ok && !from_mount;
+                for (int sh = 0; launcher && sh < wev.shots; ++sh) {
+                    ++shots_fired;
+                    rcam::Camera sc = cam;
+                    sc.pitch_deg = shot_pitch;
+                    sc.yaw_deg = shot_yaw;
+                    const rcam::Basis sb = rcam::basis(sc);
+                    const float f[3] = {sb.fwd.x, sb.fwd.y, sb.fwd.z}, r[3] = {sb.right.x, sb.right.y, sb.right.z},
+                                u[3] = {sb.up.x, sb.up.y, sb.up.z};
+                    const float ru = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f * 20.f - 10.f;
+                    const float rr = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f * 20.f - 10.f;
+                    float from[3], vel[3];
+                    for (int k = 0; k < 3; ++k) {
+                        from[k] = eye_p[k] + f[k] * 16.f + r[k] * 4.f;
+                        vel[k] = f[k] * 1200.f + u[k] * (100.f + ru) + r[k] * rr;
+                    }
+                    const float bmin[3] = {-8, -8, -8}, bmax[3] = {8, 8, 8};
+                    coll::Trace lt;
+                    collision.trace(eye_p, from, bmin, bmax, vmapfmt::MASK_SOLID, &lt);
+                    if (lt.start_solid || lt.fraction < 1.f) continue;
+                    items::Held gh = inv.current();
+                    gh.state.upgrade = shot_upgrade;
+                    if (s_net.client()) {
+                        net::NetItem rq;
+                        rq.op = net::ItemOp::Throw;
+                        snprintf(rq.cls, sizeof rq.cls, "%s", lk->wire().c_str());
+                        rq.flags = net::NetItem::kLive;
+                        rq.upgrade = static_cast<uint8_t>(shot_upgrade);
+                        memcpy(rq.pos, from, sizeof rq.pos);
+                        memcpy(rq.vec, vel, sizeof rq.vec);
+                        s_net.client_item_req(rq);
+                    } else {
+                        pickups.throw_item(gh, from, vel, true, kDataDir, render::TexFilter::Bilinear);
+                    }
+                }
+                for (int sh = 0; !launcher && sh < wev.shots; ++sh) {
                     // [Bin] CTerrorGun::FireBullet: pitch and yaw each get a uniform random offset
                     // within +-spread degrees, on top of the view (which carries the punch).
                     const float r1 = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
@@ -4639,6 +6836,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     float end[3];
                     for (int k = 0; k < 3; ++k) end[k] = eye_p[k] + dir[k] * wscript.range;  // [Data] "Range"
                     ++shots_fired;
+                    chars.note_shot(-1);  // v0.60.0 accuracy
                     // [Bin] CTerrorPlayer::FireBullet: everything along the line, nearest first; each
                     // hit takes the full damage at its distance and uses a layer (an infected within
                     // CharacterPenetrationMaxDistance does not); the bullet stops when the layers
@@ -4678,6 +6876,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             memcpy(d.from, eye_p, sizeof d.from);
                             if (d.amount > 0) player::take_damage(bots.body(sbh), d);
                             LOGI("shot: hit %s (friendly fire, %.1f)", bots.name(sbh), d.amount);
+                            stat_add(survivor_name.c_str(), cstats::FriendlyFire);  // v0.60.0 an incident
                             // [Data] PlayerFriendlyFire: the one shot complains (IsDamageTypeBullet).
                             survivor_say(kBotSpeaker - sbh, "PlayerFriendlyFire", {{"DamageType", "DMG_BULLET"}, {"Subject", survivor_name}});
                             --layers;
@@ -4688,7 +6887,12 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             // v0.44: a gas can, propane or oxygen tank or fireworks crate shot ([Obs] it goes off).
                             const items::Kind* pkk = pickups.kind(pk);
                             float at[3];
-                            if (pkk && pkk->cls == "weapon_oxygentank") {
+                            if (s_net.client()) {  // v0.62.0 the host sets it off (its whine too)
+                                net::NetItem rq;
+                                rq.op = net::ItemOp::Destroy;
+                                rq.index = static_cast<uint16_t>(pk);
+                                s_net.client_item_req(rq);
+                            } else if (pkk && pkk->cls == "weapon_oxygentank") {
                                 // [Data] Metal.OxygenTank: "explosion_delay" 2 s with the
                                 // "explosion_buildup" OxygenTank.Whine first, whose GameData
                                 // Reaction "SeekAndDestroy" draws the commons within [Bin]
@@ -4716,7 +6920,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         if (fi <= fb && fi <= fw && hit >= 0) {
                             const float dist = fi * wscript.range;
                             const bool head = group == 1;  // [Bin] hit group 1 is the head
-                            const float amount = weapon::damage_at(wscript, dist) * (head ? 1.f : tune::non_head_damage_factor(pl.difficulty));
+                            float bonus = 1.f;  // v0.56.1 [Bin] tune::shotgun_bonus
+                            if (wscript.buckshot_ammo) {
+                                const infected::Agent& o = chars.agent(hit);
+                                if (o.cls == special::Class::None || (o.cls == special::Class::Witch && mode_rules.witch_shotgun_bonus)) {
+                                    const float dx = o.pos[0] - pl.mv.pos[0], dy = o.pos[1] - pl.mv.pos[1], dz = o.pos[2] - pl.mv.pos[2];
+                                    bonus = tune::shotgun_bonus(sqrtf(dx * dx + dy * dy + dz * dz));
+                                }
+                            }
+                            const float amount = weapon::damage_at(wscript, dist) * bonus *
+                                                 (head ? 1.f : tune::non_head_damage_factor(pl.difficulty, mode_rules.next_difficulty_damage,
+                                                                                            mode_rules.non_head_multiplier));
                             chars.set_attacker(-1);
                             const bool died = chars.damage(hit, amount, head, eye_p, group);
                             chars.set_attacker(-2);
@@ -4727,7 +6941,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                                     hpw[k] = eye_p[k] + (end[k] - eye_p[k]) * fi;
                                     dirw[k] = (end[k] - eye_p[k]) / wscript.range;
                                 }
-                                chars.bullet_wound(hit, hitbox, hpw, dirw, wscript.wound_ammo, wscript.sniper_ammo, died);
+                                // v0.56.0 [Bin] z_head_damage_causes_wounds: a head hit wounds with any ammo.
+                                chars.bullet_wound(hit, hitbox, hpw, dirw, wscript.wound_ammo || (head && mode_rules.head_wounds),
+                                                   wscript.sniper_ammo, died);
                             }
                             // v0.50.1 [SDK] TraceBleed: blood on the world behind the hit, up to 172
                             // units along the shot: 1 trace (spread 0.1) under 10 damage, 2 (0.2)
@@ -4816,7 +7032,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             continue;
                         }
                         if (fb <= fw && bp >= 0) {
-                            if (ents.damage(bp, weapon::damage_at(wscript, fb * wscript.range))) ++broken;
+                            if (ents.damage(bp, weapon::damage_at(wscript, fb * wscript.range), ent::System::kDmgBullet)) ++broken;
                             --layers;
                             from_f = fb + 1.f / wscript.range;
                             continue;
@@ -4825,7 +7041,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         // model) is damaged; if it breaks it uses a layer and the bullet goes on
                         // (its hull is gone at once). Otherwise the bullet stops (going through world
                         // surfaces is not done, see KNOWN_ISSUES).
-                        if (brush_ent >= 0 && ents.damage(brush_ent, weapon::damage_at(wscript, fw * wscript.range))) {
+                        if (brush_ent >= 0 && ents.damage(brush_ent, weapon::damage_at(wscript, fw * wscript.range), ent::System::kDmgBullet)) {
                             ++broken;
                             if (--layers <= 0) break;
                             collision.trace(eye_p, end, zero, zero, vmapfmt::MASK_SHOT, &wt);
@@ -4846,10 +7062,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     const int n = chars.shove(eye_p, fwd, shove_tune.range, shove_tune.cone_cos);
                     shoved += static_cast<unsigned>(n);
                     if (ents.stats().entities)
-                        broken += static_cast<unsigned>(ents.damage_breakables_near(eye_p, fwd, shove_tune.range, shove_tune.cone_cos, shove_tune.damage));
+                        broken += static_cast<unsigned>(ents.damage_breakables_near(eye_p, fwd, shove_tune.range, shove_tune.cone_cos, shove_tune.damage, ent::System::kDmgClub));
                     if (n) LOGI("shove: %d infected", n);
                 }
             }
+            if (from_mount) wscript = held_script;
             wev = weapon::Events();
             const uint64_t tch = plat::now_us();
             const vmapfmt::Fog& wf = world.fog();
@@ -4857,7 +7074,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             rmath::fog_params(wf.enabled && world.tweaks().fog && shade == render::ShadeMode::Textured, wf.start, wf.end, wf.max_density, fogp);
             laps.lap("shots");  // v0.54: was "misc", now split
             if (gb_cfg < 0 || GpuBreakdown::kDrawInfected[gb_cfg]) chars.draw(vp, fogp, wf.color, &cs);
-            if (bots_ok) bots.draw(vp, fogp, wf.color, &cs);
+            // v0.60.0 [Ours] the survivors held for the escape are out of sight (where the game
+            // puts them is not read yet).
+            if (bots_ok && !escape_held) bots.draw(vp, fogp, wf.color, &cs);
+            if (l4d1_ok && l4d1.count()) l4d1.draw(vp, fogp, wf.color, &cs);  // v0.57.1
             laps.lap("draw chars");
             prop_anims.draw(vp, fogp, wf.color, ents, &cs);
             if (pickups_ok) {
@@ -4945,6 +7165,80 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 const float eye[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
                 fx.set_view(eye, planes);
             }
+            // v0.62.8 the laser sights (laser_sight.h).
+            if (walk) {
+                static laser::Own own;
+                static int own_fx = 0, other_fx[9] = {};
+                const float zero[3] = {0, 0, 0};
+                // Where a line from a to b ends: the world, an infected or a survivor.
+                auto spot = [&](const float a[3], float b[3], int skip_bot, bool* stuck) {
+                    coll::Trace t;
+                    collision.trace(a, b, zero, zero, vmapfmt::MASK_SHOT, &t);
+                    *stuck = t.start_solid;
+                    if (t.start_solid) return false;
+                    const bool world = t.fraction < 1.f;
+                    memcpy(b, t.end, sizeof t.end);
+                    float f = 1.f, best = 2.f;
+                    int g = 0, hb = -1;
+                    if (chars.trace(a, b, &f, &g, nullptr, 0, &hb) >= 0) best = f;
+                    f = 2.f;
+                    const int s = bots.count() ? bots.trace(a, b, &f) : -1;
+                    if (s >= 0 && s != skip_bot && f < best) best = f;
+                    if (best <= 1.f)
+                        for (int k = 0; k < 3; ++k) b[k] = a[k] + (b[k] - a[k]) * best;
+                    return world || best <= 1.f;
+                };
+                float gp[3], gx[3][3];
+                const rcam::Basis lb = rcam::basis(cam);
+                const float e0[3] = {cam.pos.x, cam.pos.y, cam.pos.z}, lf[3] = {lb.fwd.x, lb.fwd.y, lb.fwd.z},
+                            lr[3] = {lb.right.x, lb.right.y, lb.right.z}, lu[3] = {lb.up.x, lb.up.y, lb.up.z};
+                const bool mine = wstate.laser && mounted < 0 && wstate.reload_done < 0 && pl.life != player::Life::Dead && inv.active() == items::kPrimary &&
+                                  inv.current().kind;
+                if (mine && !third_person && vm.active() && vm.attachment_at("flashlight", e0, lf, lr, lu, gp, gx)) {
+                    const float* v = pl.mv.vel;
+                    const float roll = static_cast<float>(anim::next_random(&shot_rng) >> 8) / 16777216.f;
+                    laser::Line l = laser::own_line(own, gp, gx[0], e0, lf, wstate.spread, sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]),
+                                                    static_cast<float>(fmod(plat::now_us() / 1e6, 3600.0)), dt, fired_ago, roll);
+                    bool stuck = false;
+                    const bool hit = spot(l.from, l.to, -2, &stuck);
+                    particles::ControlPoint cp[4];
+                    for (int c = 0; c < 4; ++c) {
+                        memcpy(cp[c].pos, gp, sizeof gp);
+                        memcpy(cp[c].axis, gx, sizeof gx);
+                    }
+                    if (hit && l.dot) memcpy(cp[2].pos, l.to, sizeof l.to);
+                    if (!stuck)
+                        for (int k = 0; k < 3; ++k) cp[3].pos[k] = gp[k] + gx[0][k] * laser::kBeam;
+                    if (!own_fx || !fx.alive(own_fx)) own_fx = fx.start("weapon_laser_sight_FP", cp, 4);
+                    else
+                        for (int c = 0; c < 4; ++c) fx.move(own_fx, c, cp[c]);
+                } else if (own_fx) {
+                    fx.kill(own_fx);
+                    own_fx = 0;
+                }
+                for (int i = -1; i < 8; ++i) {
+                    int& h = other_fx[i + 1];
+                    const bool on = i < 0 ? mine && third_person : i < bots.count() && bots.has_laser(i) && bots.body(i).life != player::Life::Dead;
+                    float f[3];
+                    if (!on || !bots.laser_from(i, gp, f)) {
+                        if (h) fx.kill(h);
+                        h = 0;
+                        continue;
+                    }
+                    float to[3];
+                    for (int k = 0; k < 3; ++k) to[k] = gp[k] + f[k] * laser::kOtherRange;
+                    bool stuck = false;
+                    spot(gp, to, i, &stuck);
+                    if (stuck) memcpy(to, gp, sizeof to);
+                    particles::ControlPoint cp[3];
+                    memcpy(cp[0].pos, gp, sizeof gp);
+                    memcpy(cp[1].pos, gp, sizeof gp);
+                    memcpy(cp[2].pos, to, sizeof to);
+                    if (!h || !fx.alive(h)) h = fx.start("weapon_laser_sight", cp, 3);
+                    else
+                        for (int c = 0; c < 3; ++c) fx.move(h, c, cp[c]);
+                }
+            }
             fx.update(dt);
             const float ms = (plat::now_us() - tp) / 1000.f;
             if (ms > fx_ms_max) fx_ms_max = ms;
@@ -4964,7 +7258,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             memcpy(pv.fog_color, wf.color, sizeof pv.fog_color);
             render::ParticleDrawStats pds;
             const uint64_t tdraw = plat::now_us();
+            pixel_vis.begin_frame(dt, e3);
             fx_renderer.draw(fx, pv, false, &pds);
+            // 0.55.11: [Bin]/[SDK] the main view's pixel visibility tests, after the world, models,
+            // glows and particles and before the view model, against this scene's depth.
+            pixel_vis.end_view(vp, e3, r3, u3, kScreenH);
             const float dms = (plat::now_us() - tdraw) / 1000.f;
             if (dms > fx_draw_ms_max) fx_draw_ms_max = dms;
             if (pds.particles > fx_drawn_max) fx_drawn_max = pds.particles;
@@ -4984,12 +7282,12 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (!(vk && vk->cls == "weapon_pistol"))
                     for (int k = 0; k < n; ++k) play_at(names[k], kSndPlayer, nullptr);
             }
-            if (walk && pl.life != player::Life::Dead && gb_cfg < 0 && !intro.active() && !third_person) {
+            if (walk && pl.life != player::Life::Dead && gb_cfg < 0 && !intro.active() && outro_camera < 0 && !third_person && mounted < 0) {
                 // [Bin] cl_viewmodelfovsurvivor 51 against cl_fov 90: the same ratio of
                 // half-angle tangents as the world's projection.
                 const float world_vfov = rmath::vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect);
                 const float vm_vfov = 2.f * atanf(tanf(world_vfov * 0.5f) * tanf(51.f * 0.5f * 3.14159265f / 180.f));
-                const rmath::Mat4 vproj = rmath::perspective(vm_vfov, aspect, 1.f, 1024.f);
+                const rmath::Mat4 vproj = rmath::perspective(vm_vfov, aspect, 1.f, 32768.f);  // v0.62.8 far enough for the laser's dot
                 rcam::Basis bs = rcam::basis(cam);
                 if (cam.roll_deg != 0) {
                     const float r = cam.roll_deg * 3.14159265f / 180.f, cr = cosf(r), sr = sinf(r);
@@ -5019,9 +7317,24 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 }
             }
         }
-        if (fx_ok) fx.drawn();
+        if (fx_ok) {
+            fx.drawn();
+            pixel_vis.end_scene();  // [Bin] PixelVisibility_EndScene: after the view model
+        }
 
         laps.lap("fx");
+        // 0.55.6: the particle capture reads the 3D scene here, before the fade, HUD and overlay.
+        if (pcap.active()) {
+            const int restore = pcap.after_scene(kScreenW, kScreenH);
+            if (restore >= 0) fx_renderer.set_half_inputs(restore == 1);
+        }
+        // v0.60.0 the stats panel's frozen frame: the world as drawn, before the HUD ([Data]
+        // _rt_SmallFB0 is the scene's).
+        if (!transition_map.empty() && map.ok && !transition_frozen) {
+            end_art.load(kDataDir);
+            transition_frozen = freeze.capture(kScreenW, kScreenH);
+            transition_us = plat::now_us();
+        }
         // v0.52: env_fade's screen fade, under the HUD.
         fade::update(screen_fade, map.ok ? dt : 0.f);
         if (const float fa = fade::alpha(screen_fade); fa > 0.f && map.ok) {
@@ -5192,20 +7505,15 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             render::hud_end();
         }
         // Task 19: the survivor's health panel and weapon slot (bottom right, the game's own layout and images).
-        if (walk && health_panel.ok() && gb_cfg < 0 && !overlay_off && !intro.active()) {
+        if (walk && health_panel.ok() && gb_cfg < 0 && !overlay_off && !intro.active() && outro_camera < 0 && transition_map.empty() && !crawl.active()) {
             render::hud_begin(kScreenW, kScreenH);
             health_panel.draw(pl, kScreenW, kScreenH);
             // v0.48: the teammates, bottom left (CHudTeamDisplay), with the names the game shows.
             for (int b = 0; b < bots.count() && b < 4; ++b) {
-                static const char* const kShown[][2] = {{"Gambler", "Nick"}, {"Producer", "Rochelle"}, {"Coach", "Coach"},
-                                                        {"Mechanic", "Ellis"}, {"NamVet", "Bill"}, {"TeenGirl", "Zoey"},
-                                                        {"Biker", "Francis"}, {"Manager", "Louis"}};
                 demo::HealthPanel::Mate m;
                 m.p = &bots.body(b);
                 m.who = bots.name(b);
-                m.name = bots.name(b);
-                for (const auto& n : kShown)
-                    if (strcasecmp(n[0], m.who) == 0) m.name = n[1];
+                m.name = demo::survivor_shown_name(m.who);  // v0.62.8 a player's PSN name
                 const items::Inventory& bi = bots.inventory(b);
                 // [Data] the small icons mod_textures.txt has: pipe bomb, molotov (also the bile jar
                 // [Ours], which has none), medkit, ammo pack (the upgrade packs and the defibrillator
@@ -5244,7 +7552,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 // the larger of 1/128 of the screen width and 0.2 p, at least twice the gap,
                 // at most 1.25% of the width. [Ours] p = spread / horizontal FOV x width.
                 const float W = static_cast<float>(kScreenW);
-                const float p = W * wstate.spread / 90.f;
+                const float p = W * wstate.spread * (wstate.laser ? 0.4f : 1.f) / 90.f;
                 int gap = static_cast<int>(p * 0.4f);
                 if (gap < 2) gap = 2;
                 float len = p * 2.f * 0.1f;
@@ -5295,6 +7603,23 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 game_feed.draw_name(vp, head, demo::survivor_shown_name(bots.name(b)), kScreenW, kScreenH);
             }
             game_feed.draw(kScreenW, kScreenH);
+            // v0.57.1 [Data] scripts/hudlayout.res HudSurvivalTimer (c-220, y -2 on the 360) and
+            // resource/ui/hud/hudsurvivaltimer.res CurrentTimeDigits (25, 36; 150 x 28, west;
+            // "07:89.00": minutes, seconds, hundredths). [Ours] the clock alone, in the HUD's
+            // number font ("SurvivalNumbers" and the panel's art are not converted yet).
+            if (dir.survival_mode()) {
+                static render::HudFont clock_font;
+                if (!clock_font.ok()) render::hud_load_font(kDataDir, "hudhealth", &clock_font);
+                if (clock_font.ok()) {
+                    const float s = static_cast<float>(kScreenH) / 480.f;
+                    const float t = dir.survival_time();
+                    const int cs = static_cast<int>(t * 100.f);
+                    char clock[16];
+                    snprintf(clock, sizeof clock, "%02d:%02d.%02d", cs / 6000, (cs / 100) % 60, cs % 100);
+                    const float x = static_cast<float>(kScreenW) * 0.5f + (-220.f + 25.f) * s, y = (-2.f + 36.f) * s;
+                    render::hud_text(clock_font, roundf(x), roundf(y + (28.f * s - clock_font.h.cell) * 0.5f), 0xD8D8D8FFu, clock, false);
+                }
+            }
             float healed_frac = 0;
             const int healer = bots_ok ? bots.healing_player(&healed_frac) : -1;
             // v0.51.6 [Data] the carried prop's use bar: "#L4D_progress_using_gas_can" ("POURING
@@ -5312,49 +7637,44 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                                         item_hold / 5.f, kScreenW, kScreenH);
             render::hud_end();
         }
-        // The chapter's end: static, the report, then the next map.
+        // v0.60.0 the chapter's end: the frozen frame blurring in under the stats panel, then
+        // the next map (app/end_screens.h).
         if (!transition_map.empty() && map.ok) {
-            transition_t += dt;
-            if (transition_t > kTransitionFuzz && (in.pressed & SCE_CTRL_CROSS)) transition_skip = true;
-            if (transition_skip && transition_t < kTransitionFade) transition_t = kTransitionFade;
-            float k = transition_t / kTransitionFuzz;
-            if (k > 1.f) k = 1.f;
-            const float W = static_cast<float>(kScreenW), H = static_cast<float>(kScreenH);
+            // v0.62.8 a joined player: the host's last word on the numbers comes within 2 s.
+            if (s_net.client() && transition_t < 2.5f && transition_t + real_dt >= 2.5f && transition_map[0] != '*')
+                transition_view = build_transition_view(transition_map);
+            transition_t += real_dt;
+            const float f = fminf(1.f, transition_t / kTransitionBlurTime);
             render::hud_begin(kScreenW, kScreenH);
-            render::hud_rect(0, 0, W, H, static_cast<uint32_t>(k * 200.f + 0.5f));  // darkening under the grain
-            noise_rng = noise_rng * 1664525u + 1013904223u;
-            const float u0 = static_cast<float>(noise_rng >> 16) / 65536.f;
-            noise_rng = noise_rng * 1664525u + 1013904223u;
-            const float v0 = static_cast<float>(noise_rng >> 16) / 65536.f;
-            const uint32_t grain_a = static_cast<uint32_t>(k * 150.f + 0.5f);
-            render::hud_image(noise_tex, 0, 0, W, H, u0, v0, u0 + W / 256.f, v0 + H / 256.f, 0xFFFFFF00u | grain_a);
-            if (transition_t >= kTransitionFuzz) {
-                // [Data] the report: "We're safe... for now.", each survivor's kills of common
-                // and special infected and headshots ([Data] the report's strings).
-                render::hud_rect(W * 0.1f, H * 0.18f, W * 0.8f, H * 0.6f, 0x000000C0u);
-                const std::string title = game_feed.text_for("#L4D_ReportScreen_Title_Safe");
-                render::hud_text(hint_font, W * 0.14f, H * 0.22f, 0xFFFFFFFFu, title.c_str(), true);
-                const std::string c1 = game_feed.text_for("#L4D_s_Kills");
-                const std::string c2 = game_feed.text_for("#L4D_s_pzs_killed");
-                const std::string c3 = game_feed.text_for("#L4D_Highlight_MostHeadshots_Desc");
-                const float cx[3] = {W * 0.40f, W * 0.52f, W * 0.74f};
-                const float hy = H * 0.32f;
-                render::hud_text(hint_font, cx[0], hy, 0xC8C8C8FFu, c1.c_str(), true);
-                render::hud_text(hint_font, cx[1], hy, 0xC8C8C8FFu, c2.c_str(), true);
-                render::hud_text(hint_font, cx[2], hy, 0xC8C8C8FFu, c3.c_str(), true);
-                for (int r = -1; r < bots.count() && r < 3; ++r) {
-                    const char* who = r < 0 ? survivor_name.c_str() : bots.name(r);
-                    const demo::InfectedCrowd::Tally& t = chars.tally(r);
-                    const float y = hy + 34.f + 30.f * static_cast<float>(r + 1);
-                    char n[3][16];
-                    snprintf(n[0], sizeof n[0], "%d", t.commons + t.specials);
-                    snprintf(n[1], sizeof n[1], "%d", t.specials);
-                    snprintf(n[2], sizeof n[2], "%d", t.headshots);
-                    render::hud_text(hint_font, W * 0.14f, y, 0xFFFFFFFFu, demo::survivor_shown_name(who), true);
-                    for (int c = 0; c < 3; ++c) render::hud_text(hint_font, cx[c], y, 0xFFFFFFFFu, n[c], true);
-                }
-            }
+            freeze.draw(powf(f, kTransitionBlurPow), kScreenW, kScreenH);
+            transition_view.time = static_cast<double>(plat::now_us() - transition_us) / 1e6;
+            ends::draw_transition(end_art, transition_view, kScreenW, kScreenH);
             render::hud_end();
+        }
+        // v0.60.0 the finale's stats crawl, then the main menu.
+        if (crawl.active() && map.ok) {
+            if (!crawl.update(real_dt, crawl_skip)) {
+                LOGI("stats crawl: over%s; back to the main menu", crawl_skip ? " (skipped)" : "");
+                leave_map();
+                ui.open(menu::Screen::Main);
+                if (s_net.active()) {  // v0.62.0 the campaign is over: so is the game together
+                    s_net.end();
+                    s_mp.leave(static_cast<double>(plat::now_us()) / 1e6);
+                    ents.set_follower(false);
+                    ents.set_record(false);
+                    chars.set_puppet(false);
+                    pickups.set_follower(false);
+                    pickups.set_record(false);
+                }
+            } else {
+                render::hud_begin(kScreenW, kScreenH);
+                // [Bin] one player: "Return to Lobby" (the 360's text; more players vote to skip).
+                static const std::string skip_text = game_feed.text_for("#L4D360UI_ReturnToLobby");
+                // v0.62.0 [Data] more players: "Vote to Skip" (#L4D_vote_skip_outtro, the 360's).
+                static const std::string vote_text = game_feed.text_for("#L4D_vote_skip_outtro");
+                crawl.draw(end_art, kScreenW, kScreenH, s_net.active() ? vote_text : skip_text);
+                render::hud_end();
+            }
         }
         // The pause menu over the frozen game.
         if (ui.active()) menu::draw(ui, ui_strings, ui_art, kScreenW, kScreenH, true);
@@ -5376,7 +7696,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (gb.add(g)) {
                     gb.report(cam.pos.x, cam.pos.y, cam.pos.z, cam.yaw_deg, cam.pitch_deg, ds.triangles, chars.stats().posed, cs.triangles);
                 }
-            } else {
+            } else if (!pcap_frame && !pcap.active()) {
                 gpu_sum += g;
                 if (g > gpu_max) gpu_max = g;
                 ++gpu_n;

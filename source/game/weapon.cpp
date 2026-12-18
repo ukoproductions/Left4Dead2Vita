@@ -32,6 +32,7 @@ bool parse_script(const char* text, size_t size, Script* out) {
             out->wound_ammo = false;
             for (const char* w : kWound) out->wound_ammo = out->wound_ammo || !strcasecmp(k.value.c_str(), w);
             out->sniper_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_HUNTINGRIFLE") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_SNIPERRIFLE");
+            out->buckshot_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_SHOTGUN") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_AUTOSHOTGUN");
         }
         else if (!strcasecmp(key, "GainRange")) out->gain_range = f;
         else if (!strcasecmp(key, "PenetrationNumLayers")) out->penetration_layers = atoi(k.value.c_str());
@@ -188,7 +189,7 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
         --s->clip;
         s->next_attack = s->now + w.cycle_time;
         ev->shots = w.bullets;
-        ev->spread = s->spread;
+        ev->spread = s->laser ? s->spread * 0.4f : s->spread;  // v0.62.8 [Bin] upgrade_laser_sight_spread_factor 0.4
         ev->punch = w.vertical_punch;
         ev->anim = s->clip == 0 ? Anim::FireLast : Anim::Fire;
         s->spread += w.spread_per_shot;

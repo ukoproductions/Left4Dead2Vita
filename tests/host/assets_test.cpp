@@ -1,6 +1,7 @@
 // VPK / GameFS / VMT / VTF tests on synthetic files generated at test time
 // (no Valve data in the repository).
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -307,6 +308,56 @@ TEST(gamefs_search_order_vmt_patch_and_library) {
     CHECK_EQ(sz[0].w, 8);
     CHECK_EQ(sz[0].h, 4);
     CHECK_EQ(sz[2].w, 0);
+}
+
+TEST(vmt_base_alpha_mask_follows_the_sdk_shaders) {
+    // [SDK] VertexLitGeneric's output alpha leaves the base alpha out when it is a mask.
+    vmt::Loader loader{};
+    auto mask = [&](const char* text) { return loader.from_text("x", text).base_alpha_is_mask(); };
+    CHECK(!mask("\"VertexLitGeneric\" { \"$basetexture\" \"a\" }"));
+    CHECK(mask("\"VertexLitGeneric\" { \"$basetexture\" \"a\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }"));
+    // With a bump map the bump shader has no base-alpha envmap mask: the alpha is opacity.
+    CHECK(!mask("\"VertexLitGeneric\" { \"$bumpmap\" \"n\" \"$basealphaenvmapmask\" \"1\" }"));
+    CHECK(mask("\"VertexLitGeneric\" { \"$bumpmap\" \"n\" \"$selfillum\" \"1\" }"));
+    CHECK(mask("\"UnlitGeneric\" { \"$selfillum\" \"1\" }"));
+    CHECK(mask("\"VertexLitGeneric\" { \"$blendtintbybasealpha\" \"1\" }"));
+    // Phong (skin shader): $basemapalphaphongmask makes the alpha a mask; without it, opacity.
+    CHECK(mask("\"VertexLitGeneric\" { \"$bumpmap\" \"n\" \"$phong\" \"1\" \"$basemapalphaphongmask\" \"1\" }"));
+    CHECK(!mask("\"VertexLitGeneric\" { \"$bumpmap\" \"n\" \"$phong\" \"1\" }"));
+    CHECK(!mask("\"LightmappedGeneric\" { \"$basealphaenvmapmask\" \"1\" }"));  // not these shaders
+}
+
+TEST(vmt_proxies_hide_infected_only_materials_from_survivors) {
+    // 0.55.13: the game's infected-only tools materials (tools/climb_versus, tools/wrongway) set
+    // $alpha through PlayerTeam; for a survivor (team 2) it is 0, for the infected (3) it is not.
+    vmt::Loader loader{};
+    const char* climb =
+        "UnlitGeneric { $basetexture \"tools/climb\" $additive 1 $proxRange 0.0 $proxTeam 1.0 $one 1.0\n"
+        " Proxies { PlayerTeam { team 3 resultVar $proxTeam }\n"
+        "  Subtract { srcVar1 $one srcVar2 $proxRange resultVar $alpha }\n"
+        "  Multiply { srcVar1 $alpha srcVar2 $proxTeam resultVar $alpha }\n"
+        "  TextureScroll { texturescrollvar $baseTextureTransform texturescrollrate 1 } } }";
+    const vmt::Material c = loader.from_text("x", climb);
+    CHECK_EQ(c.proxies.size(), size_t(4));
+    CHECK(c.hidden_from(2));
+    CHECK(!c.hidden_from(3));
+    CHECK(c.proxy_alpha(3) == 1.f);
+    // PlayerProximity is not evaluated here, but zero times any distance is still zero.
+    const char* wrongway =
+        "UnlitGeneric { $translucent 1 $proxRange 0.0 $proxTeam 1.0 $one 1.0\n"
+        " Proxies { PlayerProximity { scale .004 resultVar $proxRange }\n"
+        "  PlayerTeam { team 3 resultVar $proxTeam }\n"
+        "  Subtract { srcVar1 $one srcVar2 $proxRange resultVar $alpha }\n"
+        "  Multiply { srcVar1 $alpha srcVar2 $proxTeam resultVar $alpha } } }";
+    const vmt::Material w = loader.from_text("x", wrongway);
+    CHECK(w.hidden_from(2));
+    CHECK(!w.hidden_from(3));
+    CHECK(std::isnan(w.proxy_alpha(3)));  // depends on the distance
+    // Plain tools materials the game draws, $no_draw and $alpha 0.
+    CHECK(!loader.from_text("x", "LightmappedGeneric { $basetexture \"tools/toolsblack\" }").hidden_from(2));
+    CHECK(loader.from_text("x", "LightmappedGeneric { $basetexture \"a\" $no_draw 1 }").hidden_from(2));
+    CHECK(loader.from_text("x", "LightmappedGeneric { $basetexture \"a\" $alpha 0 }").hidden_from(2));
+    CHECK(!loader.from_text("x", "LightmappedGeneric { $basetexture \"a\" $alpha 0.5 }").hidden_from(2));
 }
 
 TEST(uv_projection_matches_hammer_formula) {

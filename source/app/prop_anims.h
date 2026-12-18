@@ -30,6 +30,8 @@ public:
     void update(float dt, ent::System& ents);
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], ent::System& ents, render::CharacterDrawStats* stats);
     int count() const { return prop_count_; }
+    // v0.62.8 a mounted gun's aim (degrees from where it rests), for its pose.
+    void set_aim(int e, float yaw, float pitch);
     // v0.47: the attachment `name` of animated prop entity `e` as it is posed now: world
     // position and axes (forward, left, up). False if `e` is not one of ours or has no such
     // attachment ([Data] c1m1's intro cameras ride ghostanim_intro's "Attachment_1").

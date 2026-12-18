@@ -39,12 +39,16 @@ struct Player {
     tune::Survivor tune;
     tune::ViewPunch punch_tune;
     tune::Difficulty difficulty = tune::Difficulty::Normal;
+    // v0.56.0 [Bin] z_witch_always_kills (0; realism sets 1): see take_damage.
+    bool witch_always_kills = false;
+    float mob_hit_wait = 0;  // v0.56.0: seconds before a common's hit can hurt again (mob_hit_allowed)
 
     float yaw = 0, pitch = 0;      // degrees, Source convention
 
     Life life = Life::Alive;
     float health = 100;            // permanent health
     float temp_health = 0;         // temporary health (pills, revive), decays
+    float damage_taken = 0;        // v0.60.0: all take_damage has taken, for the stats (the app empties it)
     float incap_health = 0;        // while incapacitated
     int incap_count = 0;           // times incapacitated since the last health kit
     float slow_for = 0;            // seconds left of the slow-down after an infected hit
@@ -70,7 +74,16 @@ struct Result {
 // Full health, standing at `feet` (nudged out of overlaps).
 void spawn(Player& p, const float feet[3], float yaw, const coll::World& w);
 
+// v0.56.0 [Bin] whether a common's claw hit lands now (tune::mob_hit_interval); one that lands
+// starts the wait again.
+bool mob_hit_allowed(Player& p);
+
 // Applies the game's rules for a hit on this survivor.
+// v0.56.0 [Bin] (server.dll 0x10332d60..0x10332ef3, the survivor's choice between going down
+// and dying): a hit from the Witch that would put the survivor down kills instead on Expert,
+// and with z_witch_always_kills on any difficulty but Easy. With that convar (not on Easy)
+// the Witch's hit also carries a flag (0x1041b742) that makes the choice happen on every hit,
+// whatever health is left: her every hit kills.
 Result take_damage(Player& p, const dmg::Info& d);
 
 // v0.51.1 [Bin] a Tank's punch on a standing survivor: thrown away from `from` along the
@@ -82,6 +95,16 @@ bool controlled(const Player& p);  // not flung and not getting up
 
 // One step: looking, moving (not while down or dead), health decay, view effects.
 void update(Player& p, const Input& in, float dt, const coll::World& w);
+// v0.62.8 a teammate, for avoid_teammates.
+struct Mate {
+    const float* pos = nullptr;  // feet
+    float height = 72.f;
+    bool bot = true;
+};
+// v0.62.8 [Bin] how survivors get past each other (server.dll 0x102ca830, the client's copy for
+// the player): not solid; the first teammate in the list whose hull overlaps shoves the mover
+// sideways to its own movement, through its input. A player is never shoved by a bot.
+void avoid_teammates(const Player& p, bool self_bot, const Mate* mates, int n, const coll::World& w, Input* in);
 
 float total_health(const Player& p);           // permanent + temporary (alive)
 bool limping(const Player& p);

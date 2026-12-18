@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "gamefs.h"
+#include "mounted_gun.h"
 #include "test.h"
 #include "weapon.h"
 
@@ -190,6 +191,55 @@ TEST(desert_rifle_fires_three_round_bursts) {
     }
     std::printf("    %d shots held for 1.05 s\n", shots);
     CHECK(shots >= 9 && shots <= 12);
+}
+
+// v0.62.8 the mounted guns: their rates, heat and arc.
+TEST(mounted_guns_fire_heat_and_turn_like_the_game) {
+    const float dt = 1.f / 60.f;
+    mgun::Gun g;
+    int shots = 0;
+    bool started = false, hot = false;
+    float hot_at = 0;
+    for (int i = 0; i < 60 * 16; ++i) {
+        const mgun::Step s = mgun::update(g, true, dt);
+        if (i < 60) shots += s.shots;
+        started |= s.started;
+        if (s.overheated) { hot = true; hot_at = i * dt; CHECK(s.stopped); }
+        if (hot) CHECK_EQ(s.shots, 0);
+    }
+    CHECK(started && hot);
+    CHECK(shots >= 8 && shots <= 9);
+    CHECK(std::fabs(hot_at - 15.f) < 0.1f);
+    for (int i = 0; i < 60 * 30; ++i) mgun::update(g, false, dt);
+    CHECK(g.hot);  // half cold is not cold
+    for (int i = 0; i < 60 * 31; ++i) mgun::update(g, false, dt);
+    CHECK(!g.hot);
+
+    mgun::Gun m;
+    m.minigun = true;
+    shots = 0;
+    for (int i = 0; i < 57; ++i) shots += mgun::update(m, true, dt).shots;
+    CHECK_EQ(shots, 0);  // spinning up
+    for (int i = 0; i < 60; ++i) shots += mgun::update(m, true, dt).shots;
+    std::printf("    minigun: %d shots in the second after\n", shots);
+    CHECK(shots >= 23 && shots <= 26);
+
+    mgun::Gun a;
+    a.yaw0 = 170;
+    mgun::limits(a, 45, 0, 80);
+    CHECK_EQ(a.max_pitch, 60.f);
+    CHECK_EQ(a.min_pitch, -30.f);
+    float yaw = -170, pitch = 5;  // 20 degrees round the back
+    mgun::aim(a, &yaw, &pitch);
+    CHECK(std::fabs(a.aim_yaw - 20.f) < 0.01f && std::fabs(a.aim_pitch - 5.f) < 0.01f);
+    yaw = 90; pitch = -80;
+    mgun::aim(a, &yaw, &pitch);
+    CHECK(std::fabs(a.aim_yaw + 45.f) < 0.01f && std::fabs(a.aim_pitch + 30.f) < 0.01f);
+    const float eye[3] = {50, 0, 60}, at[3] = {-1, 0, 0}, away[3] = {1, 0, 0};
+    CHECK_EQ(mgun::find(&a, 1, eye, at), 0);
+    CHECK_EQ(mgun::find(&a, 1, eye, away), -1);
+    const float front[3] = {-50, 0, 60};
+    CHECK_EQ(mgun::find(&a, 1, front, away), -1);
 }
 
 TEST_MAIN()

@@ -167,7 +167,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME render_math_test COMMAND render_math_test)
 
   # Collision + movement (source/game) on worlds built through the converter.
-  add_executable(movement_test ${TEST_DIR}/movement_test.cpp
+  add_executable(movement_test ${TEST_DIR}/movement_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
   target_include_directories(movement_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(movement_test PRIVATE l4d2conv_core)
@@ -180,7 +180,7 @@ if(L4D2CONV_TESTS)
   add_executable(player_test ${TEST_DIR}/player_test.cpp ${L4D2VITA_ROOT}/source/game/player.cpp
     ${L4D2VITA_ROOT}/source/game/flashlight_aim.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
-  target_include_directories(player_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_include_directories(player_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
   target_link_libraries(player_test PRIVATE l4d2conv_core)
   target_compile_options(player_test PRIVATE -Wall -Wextra)
   add_test(NAME player_test COMMAND player_test)
@@ -261,6 +261,14 @@ if(L4D2CONV_TESTS)
   target_link_libraries(vscript_test PRIVATE squirrel3)
   add_test(NAME vscript_test COMMAND vscript_test)
 
+  # v0.56.1: a diagnostic, not a test: every converted map's game scripts run as the runtime
+  # runs them (script_audit <converted data dir> [map ...]).
+  add_executable(script_audit ${TEST_DIR}/script_audit.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(script_audit PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared
+    ${L4D2VITA_ROOT}/source/platform)
+  target_link_libraries(script_audit PRIVATE squirrel3)
+
   # v0.52: env_fade's screen fade.
   add_executable(fade_test ${TEST_DIR}/fade_test.cpp)
   target_include_directories(fade_test PRIVATE ${L4D2VITA_ROOT}/source)
@@ -305,11 +313,49 @@ if(L4D2CONV_TESTS)
   target_compile_definitions(menu_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
   add_test(NAME menu_test COMMAND menu_test)
 
+  # 0.59.0: our multiplayer protocol, with the sanitizers on (its decoders face the network).
+  add_executable(net_test ${TEST_DIR}/net_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp)
+  target_include_directories(net_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
+  target_compile_options(net_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(net_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME net_test COMMAND net_test)
+
+  # 0.61.0: the in-game messages: round trips and every truncation / random body rejected.
+  add_executable(game_msgs_test ${TEST_DIR}/game_msgs_test.cpp ${L4D2VITA_ROOT}/source/net/game_msgs.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp)
+  target_include_directories(game_msgs_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
+  target_compile_options(game_msgs_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(game_msgs_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME game_msgs_test COMMAND game_msgs_test)
+  # v0.62.5 interpolation of another Vita's survivors and infected (net/interp.h)
+  add_executable(interp_test ${TEST_DIR}/interp_test.cpp)
+  target_include_directories(interp_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
+  target_compile_options(interp_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(interp_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME interp_test COMMAND interp_test)
+
+  add_executable(mob_areas_test ${TEST_DIR}/mob_areas_test.cpp ${L4D2VITA_ROOT}/source/game/mob_areas.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
+  target_include_directories(mob_areas_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(mob_areas_test PRIVATE l4d2conv_core)
+  target_compile_options(mob_areas_test PRIVATE -Wall -Wextra)
+  add_test(NAME mob_areas_test COMMAND mob_areas_test)
+
+  # v0.62.8: which item spawns a round uses.
+  add_executable(item_placement_test ${TEST_DIR}/item_placement_test.cpp ${L4D2VITA_ROOT}/source/game/item_placement.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
+  target_include_directories(item_placement_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_compile_options(item_placement_test PRIVATE -Wall -Wextra)
+  add_test(NAME item_placement_test COMMAND item_placement_test)
+
   add_executable(director_test ${TEST_DIR}/director_test.cpp ${L4D2VITA_ROOT}/source/game/director.cpp ${L4D2VITA_ROOT}/source/game/wanderers.cpp ${L4D2VITA_ROOT}/source/game/director_scripts.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
   target_include_directories(director_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
   target_compile_options(director_test PRIVATE -Wall -Wextra)
   target_compile_definitions(director_test PRIVATE L4D2VITA_ROOT="${L4D2VITA_ROOT}")
   add_test(NAME director_test COMMAND director_test)
+  # v0.60.0: the finale's stats crawl and func_timescale.
+  add_executable(campaign_stats_test ${TEST_DIR}/campaign_stats_test.cpp ${L4D2VITA_ROOT}/source/game/campaign_stats.cpp)
+  target_include_directories(campaign_stats_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_compile_options(campaign_stats_test PRIVATE -Wall -Wextra -fsanitize=address,undefined)
+  target_link_options(campaign_stats_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME campaign_stats_test COMMAND campaign_stats_test)
   # v0.44: the weapon and item catalog on the game's own weapon scripts.
   add_executable(items_test ${TEST_DIR}/items_test.cpp ${L4D2VITA_ROOT}/source/game/items.cpp ${L4D2VITA_ROOT}/source/game/weapon.cpp ${L4D2VITA_ROOT}/source/game/inferno.cpp)
   target_include_directories(items_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)

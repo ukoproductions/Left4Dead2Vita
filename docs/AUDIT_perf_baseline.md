@@ -316,10 +316,309 @@ Ready to play went from 34.1 to 33.6 s on c1m1 and from 25.5 to 24.5 s on c1m2. 
   - **210 ms** (`@fall_128c`, a c1m1 animated prop). It showed as a 211.6 ms "prop draws" frame. The read was small, so the time was the memory card, most likely busy with the sound loader's reads.
 - The first frames after a load read the most. On the first c1m2 frame, "infected" took 284.7 ms; it took 156.9 ms in 0.54.7.
 
-The engine can avoid this stall [SDK, to be checked before use]:
-- Its model cache can read animation blocks asynchronously.
-- Until the block arrives, the pose uses the zero-frame data kept in the .mdl (`mstudioanimdesc_t` zeroframe).
-- Our converter doesn't carry zero-frame data yet.
+**The PC game stalls the same way.** Checked after this run:
+- L4D2's `datacache.dll` registers `mod_load_anims_async` with default `"0"` and flags 0 [Bin: the ConVar constructor call at 0x10028030 pushes the string "0"]. No config in the install or its VPKs sets it.
+- So the PC game reads an animation block synchronously the first time it's needed, and the frame waits, as 0.55.1 does.
+- The engine's asynchronous mode is an option the PC game leaves off. Using it would be our own deviation, so it isn't proposed. What the mode does, for the record:
+  - Until the block arrives, the pose uses the zero-frame data in the .mdl, faded out over 0.2 s with `SimpleSpline` [SDK: studio.cpp `mstudioanimdesc_t::pAnim`; bone_setup.cpp `CalcAnimation`, `CalcZeroframeData`].
+  - Every streamed animation in the survivor and infected libraries has zero-frame data [Data]. Most libraries flag about 21 bones `0x800000`, a version-49 flag that SDK 2013 (version 48) doesn't define. Only the hunter uses SDK 2013's `0x400000`.
+
+## 1h. 0.55.2 (reverted in 0.55.3 on a wrong reading, reinstated in 0.55.5): the particle fill at the c1m1 spawn
+
+**Which system.** At the spawn (516 5552 2913), facing yaw 184, two active `info_particle_system` entities are in view [Data: c1m1_hotel.bsp entities]. One is `c1m1_fire_particles_2` (`particles/fire_01L4D.pcf`): the burning building, 2,085 units away and 1,341 units below. It's a smoke column [Data]:
+- material `particle/smoke1/smoke1`, `$blendframes 0`;
+- 4 particles a second, each living 15–30 s, so up to about 120 alive (`max_particles` 200);
+- radius 10, scaled from 10× to 75×, so up to 750 units;
+- alpha 100–150, not sorted.
+
+That matches the 0.54.4 log: drawn particles went from 8 to 94 over about 30 s in one draw, while GPU time went from 6 to 28.6 ms.
+
+**What the game does with it.** Its renderer sets "Visibility input distance minimum/maximum" to 5500/5400 and a visibility control point of 0. Our converter drops these attributes. The game's rule [Bin: client.dll, the sprite renderer's visibility function at 0x103c1200]:
+- v starts at 1.
+- Pixel-visibility query: made only when input min ≠ input max. v ×= the clamped remap of the proxy radius over [input min, input max], times the query result.
+- Dot input: only when dot min ≠ dot max.
+- Distance input: only when distance min ≠ distance max. It remaps the camera-to-control-point distance over [min, max], clamped.
+- Alpha and radius scale are lerped from their minimum to maximum by v.
+
+For this system, input min = max = 1, so no query is made. The distance input is 1 below 5,400 units. **The original draws this smoke at full strength from the spawn**, so the fill is the game's own, and the particles stay.
+
+**Not done here:** the visibility inputs themselves. They are faithful behaviour that we didn't implement then: distance and dot fades, and occlusion-faded glows. They needed a converter and format change. They're a fidelity item; they don't fix this case. **Done in 0.55.11 (1l).**
+
+### Change record: one texture read for materials without `$blendframes`
+
+| | |
+|---|---|
+| What | The particle fragment program read the sprite's frame and the next one, then blended them. Without `$blendframes` the blend is always 0, so the second read changed nothing. Six programs now (blend mode × `$blendframes`); a material without it reads once. |
+| Why | `smoke1` (`$blendframes 0`) is the sprite filling the spawn view. Its cost is per pixel: two texture fetches for every pixel of up to about 120 overlapping sprites. |
+| Hardware feature | SGX543MP4 texture units. A fragment program's texture fetches are part of the per-pixel cost of alpha-blended overdraw. |
+| Expected | Less GPU time where `$blendframes 0` sprites fill the screen. The size of the gain isn't known; the bilinear fetch is one part of the per-pixel cost. |
+| Visual | None: `lerp(t, t2, 0)` is `t`. |
+| Measured | **First reading, wrong:** "no change". The mean GPU ms with 90–96 particles drawn was 28.31 for 0.55.2, 28.28 for 0.55.1 and 28.53 for 0.54.4. But the 0.55.2 windows were at yaw 197–200 and the others at the spawn's yaw 184, so the views differed: more of the smoke column is on screen at 197–200.<br>**At the same view** (yaw 184, the same point in the fill-up), 0.55.2 was faster than all three earlier runs:<br>• 47 particles: 10.15 ms against 11.84–13.60<br>• 67: 19.13 against 23.00–23.78<br>• 81: 24.48 against 27.22–28.12<br>That is 3.6–4.3 ms less. Less the view's cost without smoke (about 6 ms), it's 15–22% of the smoke's cost. The fill test (1i) predicts 24%.<br>The cost of keeping it: the particle programs took 1.82 s to compile at start-up instead of 0.97 s, because each of the six programs compiled its own copy of the same vertex program. [Vita logs 0.54.4, 0.54.5, 0.55.1, 0.55.2] |
+| Decision | Reverted in 0.55.3 on the first reading. **That was a mistake: the change saves about 4 ms at the spawn.** Reinstated in 0.55.5 (below). |
+
+### Change record: 0.55.5, one read reinstated, one vertex program
+
+| | |
+|---|---|
+| What | The six particle programs from 0.55.2: by blend mode and by `$blendframes`. One vertex program is compiled once and attached to all six; vitaGL reference-counts shaders, and linking keeps per-program state on the program. |
+| Why | 1i: the second read and the frame blend are 24% of an alpha particle pixel. 0.55.2 at the spawn's view: 3.6–4.3 ms less. |
+| Hardware feature | SGX543MP4 fragment work per pixel: interpolated inputs, texture reads, instructions. |
+| Expected | At the c1m1 spawn, standing still (yaw 184): about 4 ms less GPU time than 0.55.1 at the same particle count. Start-up: 0.55.1 compiled 3 vertex and 3 fragment programs in 0.97 s; 0.55.5 compiles 1 vertex and 6 fragment programs, so roughly the same. |
+| Visual | None: `lerp(t, t2, 0)` is `t`. |
+| Measured | At the c1m1 spawn, standing still at yaw 184, with 84–102 particles drawn in one draw (5 s windows):<br>• 0.54.4: GPU 28.50 ms (sd 0.48, 107 windows), 36.4 fps, frame 27.58 ms<br>• 0.55.1: GPU 28.27 ms (sd 0.78, 339 windows), 36.9 fps, frame 27.24 ms<br>• **0.55.5: GPU 22.26 ms (sd 0.31, 17 windows), 47.0 fps, frame 21.32 ms**<br>So **−6.0 ms GPU (−21%) and +10 fps.** Less the view's cost without smoke (about 6 ms), it's 27% of the smoke's cost. The fill test predicts 24% for one alpha material; other materials in view without `$blendframes` (`fire_particle_4`) also gain.<br>Start-up: the particle programs were ready in 957 ms (0.55.1: about 970 ms for three programs).<br>Nothing new in the log: no crash, no failed link. [Vita log 0.55.5] |
+| Decision | **Kept.** |
+
+**Lesson.** Compare GPU time only at the same view. The perf report's position and yaw are there for this. At the c1m1 spawn, a 15° turn changes the smoke's share of the screen by more than this change saves.
+
+## 1i. 0.55.3–0.55.4: the per-pixel fill test
+
+A measurement only; nothing in the game draws differently. Run once at start-up by `ux0:data/l4d2vita/filltest.txt` (`render/fill_test.cpp`).
+
+- **Setup:**
+  - 960×544 with no MSAA, as the game.
+  - 8 full-screen quads a frame, alpha blended, depth tested and not written, as particles.
+  - The c1m1 smoke texture (`particle/smoke1/smoke1`, bilinear, magnified).
+  - GPU time per frame: glFinish before and after, as the perf report's samples.
+  - 15 rounds after 2 warm-up rounds; the variants take turns frame by frame. Medians less the clear-only frame.
+- **What each variant isolates:**
+
+| Variant | Against | Isolates |
+|---|---|---|
+| particle program now, 8 and 4 layers | each other | that cost per layer is linear, so per-pixel numbers mean something |
+| 1 read, float (0.55.2) | particle program | the second read, in isolation |
+| 1 read, no 2nd uv input | 1 read | the cost of one unused interpolated input |
+| 1 read, half maths | 1 read, no 2nd uv | 16-bit arithmetic |
+| half inputs + maths + output | half maths | 16-bit interpolation and output |
+| fixed maths, half in/out | half all | fixed-point arithmetic |
+| no fog | 1 read, no 2nd uv | the fog blend |
+| texture × colour; texture only | no fog | the remaining arithmetic |
+| constant colour, float / half out | texture only | the floor: rasterising, blending and writing, with no texture or inputs |
+
+- **Results:**
+  - **0.55.3 run: void.** The test swapped after every frame. At about a frame a millisecond, two swaps were always queued (vitaGL keeps three display buffers, vsync on), so each scene waited for a vblank to free its buffer, inside the timer. Clear only measured 12.94 ms, first in every round; 8 layers with no fog measured 8.58 ms. [Vita log 0.55.3]
+    - The in-game GPU samples don't have this problem. A frame there draws into the buffer shown two frames earlier, which is long free, and the sampled frame's CPU build (about 15 ms after the drain) comes before the timed wait.
+  - **0.55.4: valid.** Clear only 1.12 ms. The particle program cost 1.85 ms a layer at 8 layers and 1.86 at 4, so cost is linear in pixels. Every variant's spread over 15 rounds is under 0.1 ms. GPU at 222 MHz. [Vita log 0.55.4]
+
+| Variant | ms a full-screen layer | Per pixel | vs the particle program |
+|---|---|---|---|
+| particle program now (2 reads, float) | 1.85 | 3.54 ns | 1.00 |
+| 1 read, float (0.55.2) | 1.40 | 2.69 ns | 0.76 |
+| 1 read, no 2nd uv input | 1.40 | 2.69 ns | 0.76 |
+| 1 read, half maths (float in and out) | 1.39 | 2.66 ns | 0.75 |
+| 1 read, half inputs + maths + output | 1.12 | 2.14 ns | 0.60 |
+| 1 read, fixed maths, half in/out | 2.43 | 4.65 ns | 1.31 |
+| 1 read, float, no fog | 0.93 | 1.79 ns | 0.50 |
+| texture × colour | 0.77 | 1.48 ns | 0.42 |
+| texture only | 0.32 | 0.62 ns | 0.17 |
+| constant colour, float out | 0.47 | 0.91 ns | 0.26 |
+| constant colour, half out | 0.47 | 0.90 ns | 0.26 |
+
+- **What a pixel costs**, building up the particle program (ms per full-screen layer):
+  - texture read, blend and write: 0.32;
+  - the colour input, times the texture: +0.45;
+  - times the overbright factor: +0.16;
+  - the fog input and the fog blend: +0.47;
+  - the next frame's read and the frame blend: +0.45;
+  - total 1.85.
+- **Findings:**
+  - **Inputs cost; arithmetic precision doesn't.** Half-precision arithmetic alone saves nothing (1.39 vs 1.40), and neither does half output (0.47 vs 0.47). Passing the colour and fog amount in at half precision saves 20% (1.12 vs 1.40).
+  - **Fixed point is slower,** by 74% (2.43 vs 1.40). Avoid it.
+  - **An unused input costs nothing.** The compiler drops it (1.40 with or without it).
+  - **The second read is worth removing.** It and the frame blend are 24% of the particle program for materials without `$blendframes`. In game at the same view, 0.55.2 measured 15–22% of the smoke's cost (1h).
+  - **The floor is low.** Blending and writing a pixel costs 0.32 ms a full screen, a sixth of the particle program, so shader work dominates.
+- **Candidates, by measured per-pixel gain:**
+  1. Reinstate one read for materials without `$blendframes`: −24%, exact. Compile the vertex program once, so start-up isn't slower.
+  2. Half-precision colour and fog inputs for particles: −20% more. Not bit-exact: the colour is about 8-bit data and fp16 carries 11 bits, so at most rare 1-step differences in 8-bit output [Est]. It needs before/after captures under the visual rules.
+  3. The same check for the world and character programs: what their inputs cost.
+
+## 1j. 0.55.6 (trial, kept in 0.55.7): half-precision particle inputs
+
+### Change record
+
+| | |
+|---|---|
+| What | The particle programs take the colour (`COLOR`) and the fog amount and frame blend (`TEXCOORD2`) at half precision, with half arithmetic and output. Texture coordinates stay float. Six more programs; the float six stay as a fallback and for the A/B capture. |
+| Why | 1i: half-precision inputs (with half arithmetic and output) take an alpha particle pixel from 1.40 to 1.12 ms a full-screen layer, −20%. Arithmetic or output precision alone saves nothing, so it's the inputs. |
+| Hardware feature | SGX543MP4: interpolating inputs at 16 bits instead of 32 per component. |
+| Expected | At the c1m1 spawn, standing still at yaw 184: about 20% of the smoke's remaining per-pixel cost, roughly 3 ms of 0.55.5's 22.26 ms [Est]. |
+| Visual | **Not bit-exact.** fp16 carries 11 significant bits. The colour is 8-bit data scaled by fades, so after rounding to the 8-bit screen, at most rare 1-step differences per layer are expected [Est]. Measured by the A/B capture: the same frozen frame with float and with half inputs, and float again as a control. |
+| Measured | **GPU**, at the c1m1 spawn standing still at yaw 184, with 84–102 particles drawn (5 s windows):<br>• 0.55.1: 28.27 ms, 36.9 fps<br>• 0.55.5: 22.26 ms, 47.0 fps<br>• **0.55.6: 18.83 ms (sd 0.38, 44 windows), 53.1 fps, frame 18.84 ms**<br>So −3.43 ms against 0.55.5, and −9.44 ms (−33%) against 0.55.1. Less the view's cost without smoke (about 6 ms), it's 21% of the smoke's remaining cost; the fill test predicted 20%.<br>**Image**, capture 1 of the same frozen frame (the smoke over the fence at the spawn):<br>• float again against float: 0 pixels differ, so the frame is exactly repeatable and the comparison is valid<br>• half against float: 16,873 of 522,240 pixels differ (3.23%), **largest step 1 of 255**; all 17,672 differing channel values are off by exactly 1. They're scattered over the smoke only (`diff_where.png`); the zoomed side-by-side shows no visible difference.<br>The Vita's numbers and `tools/compare_captures.py`'s agree exactly.<br>**Start-up:** the particle programs took 1,872 ms with both sets (12 programs), against 957 ms for the float set alone. [Vita log 0.55.6; captures in build/hwlog/captures/1, not committed: game content] |
+| Decision | **Kept** (0.55.7), on the user's judgement of the images. Start-up builds only the half set; the float set is built when a capture starts or if the half set fails. |
+
+## 1k. 0.55.8: the per-draw CPU cost test
+
+The world takes about 14 µs of CPU per draw (1b, 1c), and every renderer pays the same per-draw cost. Our own per-draw code is a few array lookups and comparisons; the 0.54.2 uniform cache removed the redundant `glUniform*` calls and gained nothing measurable (1c).
+
+**What vitaGL does on every `glDrawElements`** with a program bound [vitaGL source: draw.c, custom_shaders.c `_glDrawElements_CustomShadersIMPL`, shared.h, utils/gxm_utils.c; vitaGL 86a0c90, built with `NO_SPLASHSCREEN=1` only]:
+- Sets the fragment program (`sceGxmSetFragmentProgram`). If the blend state changed since this program was last used, it patches a new fragment program first.
+- For each texture unit the program samples: applies the sampler settings and calls `sceGxmSetFragmentTexture`, whether the texture changed or not.
+- Works out the vertex layout: whether the attributes share one buffer, and their offsets.
+- Looks up the patched vertex program for that layout: a compare against the last one used, else an XXH3 hash and a 64×4 table; the shader patcher only on a miss. Then `sceGxmSetVertexProgram`.
+- If any `glUniform*` or `glUseProgram` came since the last draw: reserves a new default uniform buffer in a 2 MB ring and copies the program's whole vertex (and fragment) uniform buffer into it.
+- `sceGxmSetVertexStream` for each attribute, then `sceGxmDraw`.
+
+vitaGL has build options that skip parts of this (`HAVE_VERTEX_LAYOUT_CACHE`, `SAMPLERS_SPEEDHACK`, `DRAW_SPEEDHACK`). Changing vitaGL's build is a dependency change and needs the user's approval; the test says first whether those parts are what costs.
+
+**The test** (`source/render/draw_test.cpp`, run at start-up when `ux0:data/l4d2vita/drawtest.txt` exists):
+- 512 one-triangle draws a round from a vertex and an index buffer in the map's own vertex layout, with the lit world program's three attributes and vertex uniforms.
+- Twelve variants. Three change nothing between draws, with programs sampling 1, 2 and 4 textures (as plain, lit, and lit with an env map). Nine change one thing before every draw: a fragment uniform, a vertex uniform, the view-projection matrix, the texture, the program (two 1-texture ones, or the 2- and 4-texture ones), the attribute pointers, the vertex buffer, the blend function.
+- Only the CPU time of the 512 calls is timed. The scene starts, and one draw primes the program, before the clock starts; the GPU is drained after it stops. 2 warm-up and 15 counted rounds, variants in turn; medians logged.
+- Generated textures only; nothing from the game's data.
+
+### 0.55.8's run broke the session: the test leaked memory
+
+After the test the menu was broken, and in c1m1 the HUD and particles were missing (seen by the user). The log shows why:
+- Free memory went from VRAM 85,896 KB and RAM 57,804 KB before the test to VRAM 1,298 KB and RAM 460 KB at the first character load (18.6 s). 0.55.6 had VRAM 83,346 KB and RAM 57,804 KB at the same point.
+- So 102 texture loads after the test failed with "out of GPU memory", 70 of them particle materials, and the menu and HUD textures with them. They aren't retried. By the map load (126.7 s) RAM was back (57,356 KB free), but the textures already lost stayed lost for the session.
+
+**Cause [vitaGL source: gxm.c `scene_reset`, vgl.c `vgl_reserve_data_pool`, utils/gpu_utils.c, shared.h]:**
+- At every scene start vitaGL reserves its immediate-mode pool (8 MB in our set-up) from the circular pool. The circular pool's slice for the current frame (10.9 MB) is reset only by a swap.
+- The test ended a scene with `glFinish` 204 times without a swap, so every scene after the first overflowed the slice. Each overflow is a real 8 MB allocation (RAM first, then physically contiguous memory, then VRAM), queued to be freed four swaps later.
+- Start-up swaps only a few times before the menu, HUD and particle textures load, so those loads found no memory.
+- The 0.55.4 fill test had the same flaw: 444 KB of RAM free at the same point. VRAM wasn't touched that time, and textures load into VRAM first, so nothing visibly failed.
+
+**Fix (0.55.9):**
+- Both tests swap after every scene, with vsync off while they run (so a swap doesn't wait for a vblank, which was 0.55.3's fault).
+- They log free VRAM and RAM before and after, and say so if the memory didn't come back.
+- In the draw test the swap comes after the timed region, so the CPU figures aren't affected.
+- The fill test's GPU timing may now include a wait for its display buffer. It must reproduce 0.55.4's clear-only 1.12 ms before any new fill figures are trusted.
+
+**For the game itself:** any extra scene in a frame (a `glReadPixels`, a render to texture, a `glFinish` mid-frame) costs an 8 MB allocation through this path. With memory short, that allocation fails. The capture (0.55.6) adds one scene, four frames apart. The circular pool can't shrink below 8 MB plus a frame's use per display buffer (5, item 8).
+
+### Results (0.55.8; the leak doesn't touch them)
+
+The leak's allocations happen at the scene start, before the clock starts, and the draws use no immediate-mode memory. So the CPU figures stand. The 0.55.9 run repeats them with the fix in place.
+
+CPU 500 MHz, bus 222, GPU 222, crossbar 166 MHz. Median of 15 rounds of 512 draws:
+
+| Variant | µs a draw | Over the first |
+|---|---|---|
+| 1 texture, nothing changes | 2.03 (1.99–2.14) | |
+| 2 textures, nothing changes | 2.15 | +0.12 |
+| 4 textures, nothing changes | 2.36 | +0.33 |
+| + fragment uniform | 2.95 | +0.92 |
+| + vertex uniform (colour) | 2.64 | +0.61 |
+| + view-projection matrix | 2.95 | +0.92 |
+| + texture bind | 2.64 | +0.61 |
+| + program switch (1 texture each) | 3.83 | +1.80 |
+| + program switch (2 / 4 textures) | 4.10 | +2.07 |
+| + attribute pointers, same values | 2.32 | +0.29 |
+| + vertex buffer switch | 2.69 | +0.66 |
+| + blend function | 3.75 | +1.72 |
+
+Findings:
+- **vitaGL's own per-draw cost is 2–4 µs, not 14.** Even a draw that switches program, texture and matrix, all at once, would cost about 5–6 µs here, if the costs add.
+- **Texture units are nearly free:** 0.1 µs each. Uniform uploads cost 0.6–0.9 µs, a program switch about 2 µs, a blend change 1.7 µs.
+- **So most of the world's ~14 µs a draw is somewhere else.** The candidates:
+  - (a) waiting for the GPU inside GXM calls, when its command rings are full. In play the GPU is busy with the previous frame; in the test it was idle.
+  - (b) the section's own culling and sorting, which the per-draw figure divides among the draws.
+  - (c) cache misses on per-draw state. The test's state stays in cache.
+- **Next:** time the world's culling and draw submission separately in play. Also compare the submission time in the frames that start with an idle GPU (the GPU sample frames) against the others. Only then change a draw path.
+
+### 0.55.9: the fix verified, the figures repeated [Vita log 0.55.9]
+
+- **Memory:** free VRAM 83,856 KB and RAM 57,804 KB before the test and after it ("returned"). No texture load ran out of memory. The only two MISSING particle materials are the two 0.55.6 also had. Free memory at the first character load (VRAM 83,346 KB, RAM 57,804 KB) and at the map load matches 0.55.6. No new crash dump.
+- **Draw costs** repeat 0.55.8's to within 0.2 µs: 1.98 / 2.09 / 2.30 µs for 1 / 2 / 4 textures. Program switch +1.63 and +1.97, matrix +0.85, fragment uniform +0.95, blend +1.75, texture +0.59, vertex buffer +0.65, attribute pointers +0.32.
+
+### The world's per-draw figure was mostly a fixed cost [Vita logs 0.55.5, 0.55.6, 0.55.9]
+
+The world section's time fits a straight line in its draw count. That's 80 five-second windows in play, 168–819 draws a frame:
+- **world ms = 2.75 + 0.00416 × draws** (r = 0.70)
+- Mean: 212 draws and 3.63 ms, which is the "17 µs a draw" an average gives.
+
+So a draw adds about 4 µs: vitaGL's 2–4 µs, plus our loop and the cache misses the test doesn't have. **About 2.75 ms a frame doesn't depend on the draw count at all.** That's work done once a frame, or per object rather than per draw. The likeliest candidate is the prop loop: every frame it visits all 3,003 static prop instances in c1m1 (transform, frustum, distance, PVS) to draw 24–185 of them. Others are the chunk loop, the per-frame set-up of about 30 programs, the sorts, and the translucent and flashlight passes.
+
+Fitting draws, binds and programs together is unstable (they rise together), so the split must be timed, not fitted.
+
+Next: time the world section's parts in play: chunk visibility, prop culling and sorting, per-frame program set-up, opaque submission, translucent, flashlight. Measurement only; then reduce the largest without changing what's drawn.
+
+### 0.55.10: the world section timed by part
+
+`WorldRenderer::draw` now times ten parts: chunks, prop-cull, prop-sort, setup, opaque, alphatest, flashlight, translucent, glows, end. Every 5 s the perf report logs two lines:
+- `world parts over N frames, GPU busy at the start (avg/max ms)`. It also gives the parts' total, which should match the `world` section, and the prop instances the cull loop looks at each frame.
+- `world us a draw, GPU busy/idle at the start`, for the opaque, alpha-tested, flashlight and translucent passes. The idle figures come from the GPU sample frames, every 30th, which start with `glFinish`. If submission waits for the GPU, the busy figure will be the higher one.
+
+Measurement only; nothing drawn changes. Results: pending a play log.
+
+## 1l. 0.55.11: the particle visibility inputs (a fidelity item, not an optimisation)
+
+The user asked for the faithful items found during the audit. This is the one from 1h. It changes what's drawn, toward the game.
+
+**The rule** [Bin: client.dll 0x103c1200; defaults from its DMX unpack table at 0x103beb98–0x103bee7c]:
+- It runs only for renderers whose visibility control point is ≥ 0 (default −1).
+- v = 1. Each input runs only when its two ends differ:
+  - **Pixel:** v = remap(proxy radius, input min, input max) × the pixel visibility (defaults 0, 1 and 1, so the visibility itself).
+  - **Dot:** v ×= remap(dot(normalize(CP − camera), CP forward), dot min, dot max).
+  - **Distance:** v ×= remap(|CP − camera|, distance min, distance max).
+- Alpha scale = lerp(alpha min, alpha max, v), defaults 0 and 1. Radius scale = lerp(radius min, radius max, v), defaults 1 and 1.
+- Both renderers apply them in the render list fill (0x103cf6d0, shared by C_OP_RenderSprites and C_OP_RenderSpritesTrail): alpha × alpha2 × alpha scale, clamped to 0..1; radius × radius scale. Both come before the SpriteCard size rules.
+- The camera for the dot input is the query's CurrentViewOrigin (vtable slot 0x40). For the distance input it's the render context's camera position.
+
+**Pixel visibility** [Bin: client.dll 0x100882a0, 0x10087840, 0x10086ea0, 0x10088a20, 0x1015e3b0; materialsystem.dll 0x1002ac90. All match the SDK 2013 `c_pixel_visibility.cpp`, read for the mechanism]:
+- **Queries.** Two per point. The counting pass uses depth range 0–0.01. The visible pass uses the scene's depth.
+- **The proxy.** A camera-facing square:
+  - its corners are the size × √2/2 along right and up;
+  - it's at least 5 pixels across, using ComputePixelDiameterOfSphere's pixels per unit;
+  - it's pulled toward the camera by the size asked for.
+- **The value.** visible ÷ possible, with ≥ 0.95 counting as 1. It moves toward that at 16 a second (fade time 0.0625 s) from 0, and is scaled by the square's on-screen share.
+- **Timing.** The queries are read the next frame without waiting. A result that isn't back keeps the old value and skips the next issue.
+- **Lifetime.** Sets unused for 2 frames are freed.
+- **Where in the frame.** The main view issues them after the world, models, glows and particles, and before the view model (SDK `viewrender.cpp`: after CGlowOverlay::DrawOverlays, before DrawPrecipitation).
+
+**How the game's files use it** [Data: the 47 PCFs, with the binary's defaults]:
+
+| Inputs | Renderers |
+|---|---|
+| distance only | 166 |
+| pixel only | 74 |
+| pixel + distance | 19 |
+| dot only | 12 |
+| dot + distance | 5 |
+| pixel + dot | 4 |
+
+That's 280 with an input on, of 281 with a control point set. Pixel users are in environmental_fx (22), vehicle_fx (22), weapon_fx (14), impact_fx (9) and fire_01/fire_01L4D (8).
+
+### Change record
+
+| | |
+|---|---|
+| What | The converter carries the 12 visibility attributes into the renderer ops (file version 5). The particle renderer applies the alpha and radius scales. `PixelVis` does the occlusion queries. |
+| Why | Fidelity: the game fades these effects by distance, facing and occlusion. We drew them at full strength everywhere, including glows through walls. |
+| Hardware feature | GXM visibility test (vitaGL's `GL_SAMPLES_PASSED` queries), read without stalling (`GL_QUERY_RESULT_AVAILABLE` first). vitaGL's `glGetQueryObject*(GL_QUERY_RESULT)` on a result that isn't back ends the scene and waits. We never call it that way: per 1k, an extra scene start costs 8 MB. |
+| Expected | CPU: two small draws a point, about 2–4 µs each plus one colour-mask change (1k), so well under 0.1 ms for a few dozen points [Est]. GPU: two 5-pixel-plus squares a point, negligible fill [Est]. Visual: glows hidden behind walls fade out over 1/16 s; distant fire glows and up-close steam fade as in the game. |
+| Measured | Pending a play log. New perf line: `pixel visibility: N sets now (peak P); a frame: proxies drawn, traced (no query free), reads not back; end of view avg/max ms`. |
+| Visual | Changes toward the game, by design. Not an optimisation trade. |
+| Limits | vitaGL has 128 query records, so 64 points. Beyond that, a point gets the engine's own no-query answer: a sight trace (MASK_OPAQUE + debris), 1 if clear. [Ours] Two differences: a freed query pair is reused only once the GPU has finished with it; and a point whose last test is still running isn't re-tested that frame. Both exist because vitaGL clears a query's count on the CPU when it begins. Version 4 particle files still load, without the inputs. |
+| Decision | Pending the user's look in game. |
+
+## 1m. 0.55.12: prop fades (a fidelity item, not an optimisation)
+
+The vmap has always carried each prop's fade keys, but nothing used them. Props drew at full strength out to the far clip and then vanished there. The game's rule [Bin]:
+
+- **engine.dll, CStaticProp::Init:** each static prop gets an alpha property and `SetFade(scale, 0, 0)`.
+  - It gets the lump's distances only when STATIC_PROP_FLAG_FADES is set without the obsolete screen-space flag.
+  - The scale is the lump's forced fade scale, or 0 for models with NO_FORCED_FADE.
+- **client.dll, SetFade (0x100b8990):** ends in order; a negative start counts back from the end; stored as 16-bit integers.
+- **client.dll, the leaf system (0x100bebf0):** runs in views other than the 3D sky and the shadow depth view.
+  - **Distance (0x100bbe40):** measured to the closest point of the bounds, squared, × (FOV factor)².
+    - The view's far fade runs from 0.9025·zFar² to zFar². zFar is the fog farz, or 16384 × 1.73205.
+    - A prop's own range is clipped to it.
+    - The fade is linear in squared distance.
+  - **Screen size (0x100bc8e0):** run with the level's range (worldspawn minpropscreenwidth/maxpropscreenwidth), then the view's. The view's is 0/0 at the default cpu_level 2. Only c8m4_interior and c10m3_ranchhouse set the level keys.
+  - **Alpha:** `(int)(alpha × fade)`. 0 is not drawn; under 255 is drawn blended.
+
+### Change record
+
+| | |
+|---|---|
+| What | `render/prop_fade.h` holds the rule. The prop cull loop computes each prop's alpha. Faded props go through the existing blended path (the one break pieces use). The converter writes static props' fade keys as the engine reads them. |
+| Why | Fidelity: props should fade out where the game fades them, not pop out at the far clip. |
+| Hardware feature | None new. The blended prop path already exists. |
+| Expected | CPU: a few multiplies per prop that survives culling [Est]. On the two maps with a level range, one 2-point projection per prop. GPU: props in their fade band draw blended instead of opaque, usually few at once [Est]. |
+| Measured | Pending a play log. The perf line now has `N fading, N faded out` in its props section. |
+| Visual | Changes toward the game, by design: far props fade instead of popping, and props with fade distances fade out. Not an optimisation trade. |
+| Limits | 0.55.13 closed the two gaps: materials whose base alpha is a mask (by the SDK's VertexLitGeneric rule) blend by the fade alone, and static props carry their lump diffuse alpha. Maps converted before 0.55.13 have neither; maps converted before 0.55.12 give static props their raw lump distances whether or not they were marked to fade. Entity props' rendermode, renderamt and rendercolor and static props' diffuse RGB are still not applied. |
+| Decision | Pending the user's look in game. |
 
 ## 2. Hitches [Vita log]
 
@@ -395,17 +694,21 @@ None of these lowers image quality. Each is to be done as its own small, reversi
 - the bot gun bone-merge map;
 - pickup culling;
 - bot posing on the job workers;
-- animation data read when first used: about 38 MB less heap.
+- animation data read when first used: about 38 MB less heap;
+- one particle texture read for materials without `$blendframes`: GPU −6.0 ms (−21%) and +10 fps at the c1m1 spawn, with the same image;
+- half-precision particle colour and fog inputs: GPU −3.4 ms and +6 fps more there. At most 1 step of 255 on 3.2% of pixels, judged by the user from the same-frame capture.
 
-See 1c to 1g.
+See 1c to 1j.
 
-1. **Animation read stalls.** Reads are usually 2–10 ms, but up to 210 ms (1g).
-   - Read in the background, the engine's way: verify the SDK's asynchronous path and its zero-frame fallback first.
-   - The converter would need to carry each animation's zero-frame data.
+1. ~~Animation read stalls.~~ The PC game reads synchronously too (`mod_load_anims_async` 0), so 0.55.1 matches it. See 1g.
 2. **Particle fill rate.** One system at the c1m1 spawn took GPU time from 6 to 28.6 ms.
-   - Identify it.
-   - Implement the game's own operators that bound its fill: near-camera fade or cull, screen-size clamp, if it has them.
-3. **vitaGL per-draw cost** (about 14 µs). An on-device microbenchmark that changes one piece of state at a time, then reduce whichever is expensive.
+   - Identified: `c1m1_fire_particles_2`. The game draws it in full too (1h).
+   - 0.55.2 halved its texture reads. It was reverted on a wrong reading that compared different views; at the same view it saved 3.6–4.3 ms (1h).
+   - The fill test (0.55.4, 1i) measured what a particle pixel costs. The second read is 24% of it, and half-precision inputs would save 20% more.
+   - 0.55.5 reinstated the one-read programs, with the vertex program compiled once: at the spawn, GPU 28.27 → 22.26 ms and 36.9 → 47.0 fps, with no start-up cost (1h).
+   - 0.55.6–0.55.7: half-precision inputs, kept on the user's judgement. GPU 22.26 → 18.83 ms at the spawn (53.1 fps). Off by at most 1 step of 255 on 3.2% of pixels, all in the smoke (1j).
+   - At the spawn, 0.55.1 → 0.55.7: GPU 28.27 → 18.83 ms, 36.9 → 53.1 fps.
+3. **World section fixed cost**, about 2.75 ms a frame. The "14 µs a draw" was mostly a fixed cost spread over the draws: a draw adds about 4 µs, and vitaGL's share is 2–4 µs (1k). Suspect: the loop over all 3,003 c1m1 prop instances every frame. Next: time the world section's parts in play.
 4. **Bot goal spikes,** p90 1.2–3.0 ms.
 5. **Weapon-switch hitches.** Cache viewmodels, their animation libraries and arms.
 6. **Diagnostics hitch.** Run the largest-block probe only at load points.

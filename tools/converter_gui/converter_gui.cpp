@@ -220,11 +220,11 @@ struct Job {
 // is skipped. When a tool's output changes in a new version, its version here changes too, so
 // those steps run again.
 const wchar_t* tool_version(const std::wstring& tool) {
-    if (tool == L"mapconv") return L"mapconv 0.53.6";  // v0.53.6: map-fix props, door health
-    if (tool == L"sndconv") return L"sndconv 0.43.0";
-    if (tool == L"chrconv") return L"chrconv 0.43.0";
-    if (tool == L"pcfconv") return L"pcfconv 0.43.0";
-    if (tool == L"hudconv") return L"hudconv 0.43.0";
+    if (tool == L"mapconv") return L"mapconv 0.62.8";  // every tool writes something new for 0.62.8
+    if (tool == L"sndconv") return L"sndconv 0.62.8";
+    if (tool == L"chrconv") return L"chrconv 0.62.8";
+    if (tool == L"pcfconv") return L"pcfconv 0.62.8";
+    if (tool == L"hudconv") return L"hudconv 0.62.8";
     return L"gamefile 0.53.1";
 }
 
@@ -253,20 +253,6 @@ void write_small(const std::wstring& path, const std::string& s) {
     DWORD put = 0;
     WriteFile(f, s.data(), static_cast<DWORD>(s.size()), &put, nullptr);
     CloseHandle(f);
-}
-
-// A map converted before steps were remembered: its .vmap exists and was written by the 0.43
-// converter (on or after 2026-12-09, the day it came out).
-bool map_already_converted(const std::wstring& vmap) {
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExW(vmap.c_str(), GetFileExInfoStandard, &a) || (a.nFileSizeLow == 0 && a.nFileSizeHigh == 0)) return false;
-    SYSTEMTIME st = {};
-    st.wYear = 2026;
-    st.wMonth = 12;
-    st.wDay = 9;
-    FILETIME since;
-    SystemTimeToFileTime(&st, &since);
-    return CompareFileTime(&a.ftLastWriteTime, &since) >= 0;
 }
 
 // The steps, in the order the files depend on nothing else (each tool reads the game only).
@@ -335,11 +321,7 @@ void convert(Job job) {
         for (wchar_t c : st.title) file += (iswalnum(c) || c == L'_' || c == L'-') ? c : L'_';
         const std::wstring done_path = done_dir + L"\\" + file + L".done";
         const std::string rec8 = utf8(rec);
-        bool done = read_small(done_path) == rec8;
-        if (!done && !st.map.empty() && map_already_converted(O + L"\\maps\\" + st.map + L".vmap")) {
-            done = true;
-            write_small(done_path, rec8);
-        }
+        const bool done = read_small(done_path) == rec8;
         if (done && !job.redo) {
             ++skipped;
             post_log(L"[" + std::to_wstring(i + 1) + L"/" + std::to_wstring(steps.size()) + L"] " + st.title + L": already done, skipped");

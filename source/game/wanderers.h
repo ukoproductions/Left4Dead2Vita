@@ -40,8 +40,15 @@ public:
     // Areas still holding wanderers whose nearest point is min_dist..max_dist from `feet`
     // (straight line), whose flow is known and not below `cleared_flow` (< 0: none cleared),
     // nearest first. Returns how many were written to `out`.
+    // v0.62.4 the survivor team: `feet` holds `team` survivors; an area counts within max_dist of
+    // any of them and no nearer than min_dist to every one of them, nearest (to any) first.
+    int candidates(const navm::NavMesh& nav, const float (*feet)[3], int team, float min_dist, float max_dist, float cleared_flow,
+                   int* out, int max) const;
     int candidates(const navm::NavMesh& nav, const float feet[3], float min_dist, float max_dist, float cleared_flow, int* out,
-                   int max) const;
+                   int max) const {
+        const float one[1][3] = {{feet[0], feet[1], feet[2]}};
+        return candidates(nav, one, 1, min_dist, max_dist, cleared_flow, out, max);
+    }
     // `n` of an area's wanderers were spawned.
     void take(int area, int n);
     // A wanderer that never noticed the survivor was removed far away: it goes back to its area.

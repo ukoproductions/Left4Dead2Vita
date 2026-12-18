@@ -590,9 +590,11 @@ void InfectedCrowd::populate_wanderers(const navm::NavMesh& nav, uint32_t seed) 
 int InfectedCrowd::maintain_wanderers(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height,
                                       int n, float min_dist, float max_dist, float cleared_flow) {
     if (model_count_ == 0 || !nav.ok() || n <= 0) return 0;
+    // v0.62.4 around the survivor team: no nearer than min_dist to any, out of every one's sight.
+    float tf[kMaxTeam][3], te[kMaxTeam][3];
+    const int tn = team_or(feet, eye_height, tf, te);
     int areas[64];
-    const int na = wanderers_.candidates(nav, feet, min_dist, max_dist, cleared_flow, areas, 64);
-    const float eye[3] = {feet[0], feet[1], feet[2] + eye_height};
+    const int na = wanderers_.candidates(nav, tf, tn, min_dist, max_dist, cleared_flow, areas, 64);
     int made = 0, traced = 0;
     for (int k = 0; k < na && made < n && traced < 24; ++k) {  // [Ours] at most 24 areas tested per call
         const int ai = areas[k];
@@ -608,12 +610,16 @@ int InfectedCrowd::maintain_wanderers(const coll::World& world, const navm::NavM
                 c[0] = a.x0 + (a.x1 - a.x0) * random01();
                 c[1] = a.y0 + (a.y1 - a.y0) * random01();
                 c[2] = nav.height(ai, c[0], c[1]);
-                const float dx = c[0] - feet[0], dy = c[1] - feet[1], dz = c[2] - feet[2];
-                const float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < min_dist * min_dist) continue;
+                bool near = false;
+                for (int s = 0; s < tn && !near; ++s) {
+                    const float dx = c[0] - tf[s][0], dy = c[1] - tf[s][1], dz = c[2] - tf[s][2];
+                    near = dx * dx + dy * dy + dz * dz < min_dist * min_dist;
+                }
+                if (near) continue;
                 ++traced;
                 const float head[3] = {c[0], c[1], c[2] + 64.f}, knee[3] = {c[0], c[1], c[2] + 16.f};
-                ok = blocked(world, eye, head) && blocked(world, eye, knee);
+                ok = true;
+                for (int s = 0; s < tn && ok; ++s) ok = blocked(world, te[s], head) && blocked(world, te[s], knee);
             }
             if (!ok) break;  // in sight now: this area waits
             if (!add_agent(c, set_at(nav, ai, false))) return made;
@@ -630,62 +636,46 @@ int InfectedCrowd::maintain_wanderers(const coll::World& world, const navm::NavM
     return made;
 }
 
-int InfectedCrowd::spawn_mob(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n,
-                             bool behind, float min_dist, float max_dist) {
+int InfectedCrowd::spawn_mob(const coll::World& world, const navm::NavMesh& nav, const float feet[3], const float (*eyes)[3],
+                             int eye_count, int n, bool behind, float min_dist, float max_dist, mobarea::Rule rule) {
     if (model_count_ == 0 || !nav.ok() || n <= 0) return 0;
-    const int start = nav.find_area(feet);
-    if (start < 0) return 0;
-    const float here = nav.flow(start);
+    struct Ctx {
+        InfectedCrowd* self;
+        const coll::World* world;
+        const navm::NavMesh* nav;
+        const float (*eyes)[3];
+        int eye_count;
+        int set_area = -1, set = 0;
+    } ctx{this, &world, &nav, eyes, eye_count};
+    mobarea::Host host;
+    host.ctx = &ctx;
+    host.in_sight = [](void* c, const float p[3]) {
+        const Ctx& x = *static_cast<Ctx*>(c);
+        for (int e = 0; e < x.eye_count; ++e)
+            if (!blocked(*x.world, x.eyes[e], p)) return true;
+        return false;
+    };
+    host.place = [](void* c, const float p[3], int area) {
+        Ctx& x = *static_cast<Ctx*>(c);
+        if (area != x.set_area) {
+            x.set_area = area;
+            x.set = x.self->set_at(*x.nav, area, true);
+        }
+        if (!x.self->add_agent(p, x.set)) return false;
+        infected::rush(&x.self->agents_[x.self->agent_count_ - 1], x.self->tuning_);
+        return true;
+    };
     uint32_t rng = anim::next_random(&seed_) | 1u;
-    const float eye[3] = {feet[0], feet[1], feet[2] + eye_height};
-    // Side: 0 the wanted one, 1 the other, 2 any. [Ours] of the valid areas found on a side,
-    // the farthest is used.
-    for (int side = 0; side < 3; ++side) {
-        int best = -1;
-        float best_d = -1, best_c[3] = {0, 0, 0}, best_f = 0;
-        for (int tries = 0; tries < 24; ++tries) {
-            const int ai = nav.random_reachable(start, max_dist * 1.5f, &rng);
-            if (ai < 0 || ai == start) continue;
-            if (nav.spawn_attr(ai) & (navm::kNavNoMobs | navm::kNavPlayerStart | navm::kNavCheckpoint)) continue;
-            const float f = nav.flow(ai);
-            if (side < 2 && here >= 0 && f >= 0) {
-                const bool is_behind = f < here;
-                if (is_behind != (side == 0 ? behind : !behind)) continue;
-            }
-            const vnavfmt::VnavArea& a = nav.area(ai);
-            float c[3] = {a.x0 + (a.x1 - a.x0) * random01(), a.y0 + (a.y1 - a.y0) * random01(), 0};
-            c[2] = nav.height(ai, c[0], c[1]);
-            const float dx = c[0] - feet[0], dy = c[1] - feet[1], dz = c[2] - feet[2];
-            const float d = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (d < min_dist || d > max_dist || d <= best_d) continue;
-            const float head[3] = {c[0], c[1], c[2] + 64.f}, knee[3] = {c[0], c[1], c[2] + 16.f};
-            if (!blocked(world, eye, head) || !blocked(world, eye, knee)) continue;
-            best = ai;
-            best_d = d;
-            best_f = f;
-            memcpy(best_c, c, sizeof best_c);
-        }
-        if (best < 0) continue;
-        int made = 0;
-        const int set = set_at(nav, best, true);
-        for (int k = 0; k < n; ++k) {
-            float spot[3];
-            bool ok = false;
-            for (int t = 0; t < 6 && !ok; ++t)
-                ok = infected::find_spot(world, best_c, random01() * 360.f, 48.f + 160.f * random01(), tuning_, spot);
-            if (!ok) memcpy(spot, best_c, sizeof spot), ok = k == 0;
-            if (ok && add_agent(spot, set)) {
-                infected::rush(&agents_[agent_count_ - 1], tuning_);
-                ++made;
-            }
-        }
-        if (made) {
-            LOGI("director: mob of %d at nav area %d (flow %.0f, player %.0f, %s), %.0f units away", made, best, best_f, here,
-                 side == 2 ? "any side" : (best_f < here) ? "behind" : "ahead", best_d);
-            return made;
-        }
+    float tf[kMaxTeam][3], te[kMaxTeam][3];
+    const int tn = team_or(feet, 0.f, tf, te);  // v0.62.4 every survivor's own areas
+    const int made = mob_areas_.spawn(nav, rule, tf, tn, behind, min_dist, max_dist, n, mob_clock_, &rng, host);
+    if (made) {
+        LOGI("director: mob of %d in nav areas %d / %d (%s)", made, mob_areas_.chosen(0), mob_areas_.chosen(1),
+             rule == mobarea::Rule::Normal ? (behind ? "behind" : "ahead")
+             : rule == mobarea::Rule::Any  ? "any area"
+                                            : "finale areas");
     }
-    return 0;
+    return made;
 }
 
 int InfectedCrowd::take_deaths(float (*pos)[3], int max) {
@@ -717,6 +707,9 @@ int InfectedCrowd::recruit(const float feet[3], int n, float range, int reserve)
         for (int i = 0; i < agent_count_; ++i) free += wanderer(agents_[i]);
         if (n > free) n = free;
     }
+    // v0.62.4 the nearest to any survivor of the team.
+    float tf[kMaxTeam][3], te[kMaxTeam][3];
+    const int tn = team_or(feet, 0.f, tf, te);
     int made = 0;
     while (made < n) {
         int best = -1;
@@ -724,9 +717,11 @@ int InfectedCrowd::recruit(const float feet[3], int n, float range, int reserve)
         for (int i = 0; i < agent_count_; ++i) {
             const infected::Agent& a = agents_[i];
             if (!wanderer(a)) continue;
-            const float dx = a.pos[0] - feet[0], dy = a.pos[1] - feet[1], dz = a.pos[2] - feet[2];
-            const float d = dx * dx + dy * dy + dz * dz;
-            if (d < best_d) { best_d = d; best = i; }
+            for (int s = 0; s < tn; ++s) {
+                const float dx = a.pos[0] - tf[s][0], dy = a.pos[1] - tf[s][1], dz = a.pos[2] - tf[s][2];
+                const float d = dx * dx + dy * dy + dz * dz;
+                if (d < best_d) { best_d = d; best = i; }
+            }
         }
         if (best < 0) break;
         infected::rush(&agents_[best], tuning_);
@@ -736,13 +731,42 @@ int InfectedCrowd::recruit(const float feet[3], int n, float range, int reserve)
     return made;
 }
 
+void InfectedCrowd::set_team(const float (*feet)[3], const float* eye_height, int n) {
+    team_n_ = n < 0 ? 0 : n > kMaxTeam ? kMaxTeam : n;
+    for (int s = 0; s < team_n_; ++s) {
+        memcpy(team_feet_[s], feet[s], sizeof team_feet_[s]);
+        memcpy(team_eye_[s], feet[s], sizeof team_eye_[s]);
+        team_eye_[s][2] += eye_height[s];
+    }
+}
+
+int InfectedCrowd::team_or(const float feet[3], float eye_height, float (*f)[3], float (*e)[3]) const {
+    if (team_n_ > 0) {
+        memcpy(f, team_feet_, sizeof(float) * 3 * static_cast<size_t>(team_n_));
+        memcpy(e, team_eye_, sizeof(float) * 3 * static_cast<size_t>(team_n_));
+        return team_n_;
+    }
+    memcpy(f[0], feet, sizeof(float) * 3);
+    memcpy(e[0], feet, sizeof(float) * 3);
+    e[0][2] += eye_height;
+    return 1;
+}
+
 int InfectedCrowd::cull_far(const float feet[3], float dist) {
+    // v0.62.4 [Bin] z_discard_range "Discard Zombies farther away than this": from every
+    // survivor (the team), not from one.
+    float tf[kMaxTeam][3], te[kMaxTeam][3];
+    const int tn = team_or(feet, 0.f, tf, te);
     int removed = 0;
     for (int i = agent_count_ - 1; i >= 0; --i) {
         const infected::Agent& a = agents_[i];
         if (visible_[i]) continue;
-        const float dx = a.pos[0] - feet[0], dy = a.pos[1] - feet[1], dz = a.pos[2] - feet[2];
-        if (dx * dx + dy * dy + dz * dz < dist * dist) continue;
+        bool near = false;
+        for (int s = 0; s < tn && !near; ++s) {
+            const float dx = a.pos[0] - tf[s][0], dy = a.pos[1] - tf[s][1], dz = a.pos[2] - tf[s][2];
+            near = dx * dx + dy * dy + dz * dz < dist * dist;
+        }
+        if (near) continue;
         using S = infected::State;
         if (home_[i] >= 0 && infected::alive(&a) &&
             (a.state == S::Idle || a.state == S::Wander || a.state == S::Shamble || a.state == S::Sit || a.state == S::Lie))
@@ -773,6 +797,7 @@ void InfectedCrowd::remove(int i) {
 
 void InfectedCrowd::clear() {
     agent_count_ = 0;
+    snaps_.clear();  // v0.62.5
     gib_count_ = gib_next_ = 0;  // v0.50.2
     // v0.50: nothing holds anyone; no bile, spit or acid left.
     for (int k = 0; k < kSurvivors; ++k) surv_slot_pinned_[k] = 0, surv_bile_[k] = surv_damage_[k] = surv_acid_t_[k] = stagger_t_[k] = 0;
@@ -854,6 +879,7 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
                            float player_eye_height, bool player_down, const rmath::Mat4* vp) {
     step_gibs(dt, world);  // v0.50.2
     step_rocks(dt, world);  // v0.51
+    mob_clock_ += dt;  // v0.59.1
     infected::Context ctx;
     ctx.world = &world;
     ctx.nav = nav;
@@ -939,10 +965,10 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
                 const float full = tuning_.sp.health[c] * (a.cls == special::Class::Tank ? tuning_.sp.tank_health_scale : 1.f);
                 const float secs = a.cls == special::Class::Tank ? tuning_.sp.tank_burn_time[difficulty_] : tuning_.sp.witch_burn_time;
                 burn_left_[i] = 1e9f;
-                damage(i, full / secs * dt, false, a.pos, 0);
+                damage(i, full / secs * dt, false, a.pos, 0, false);
             } else {
                 burn_left_[i] -= dt;
-                damage(i, 40.f * dt, false, a.pos, 0);
+                damage(i, 40.f * dt, false, a.pos, 0, false);
             }
         }
         if (biled_left_[i] > 0) biled_left_[i] -= dt;
@@ -1140,6 +1166,11 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     }
     specials_step(dt, world);
     infected::separate(agents_, agent_count_, world, tuning_);
+    s.behaviour_ms = (plat::now_us() - t0) / 1000.f;
+    pose_visible(vp, s);
+}
+
+void InfectedCrowd::pose_visible(const rmath::Mat4* vp, CrowdStats& s) {
     const uint64_t t1 = plat::now_us();
     int n = 0;
     for (int i = 0; i < agent_count_; ++i) {
@@ -1166,9 +1197,211 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     s.agents = agent_count_;
     s.ragdolls = rag_count_;
     s.ragdolls_awake = rag_awake_;
-    s.behaviour_ms = (t1 - t0) / 1000.f;
     s.pose_ms = (plat::now_us() - t1) / 1000.f;
     stats_ = s;
+}
+
+// ---- v0.61.0 multiplayer ------------------------------------------------------------------
+
+int InfectedCrowd::export_net(NetAgent* out, int max) const {
+    int n = 0;
+    for (int i = 0; i < agent_count_ && n < max; ++i) {
+        const infected::Agent& a = agents_[i];
+        NetAgent& o = out[n++];
+        o.uid = uid_[i];
+        memcpy(o.pos, a.pos, sizeof o.pos);
+        if (rag_on_[i]) ragdoll::root_origin(rag_[i], o.pos);
+        o.yaw = a.yaw_deg;
+        o.cur = a.anim.current();
+        o.cycle = a.anim.cycle();
+        o.rate = a.anim.rate();
+        o.gest = a.anim.gesture();
+        o.gcycle = a.anim.gesture_cycle();
+        o.dead = !infected::alive(&a);
+        o.burning = burn_left_[i] > 0;
+    }
+    return n;
+}
+
+void InfectedCrowd::net_look(int i, const char** model, uint8_t* cls, uint8_t* variant, uint32_t* body) const {
+    const infected::Agent& a = agents_[i];
+    *model = models_[a.model].name;
+    *cls = static_cast<uint8_t>(a.cls);
+    *variant = static_cast<uint8_t>(a.variant);
+    *body = a.body;
+}
+
+bool InfectedCrowd::puppet_spawn(uint32_t uid, const char* model, uint8_t cls, uint8_t variant, uint32_t body) {
+    if (cls >= special::kClassCount) return false;
+    // The model by its name among those this Vita has loaded (the same map's), else loaded now
+    // from this Vita's own files: a common into a free slot, a special into its class's.
+    int mi = -1;
+    const int slot = cls == 0 ? -1 : kMaxCommonModels + cls;
+    if (slot >= 0) {
+        if (models_[slot].name[0] && strcmp(models_[slot].name, model) == 0) mi = slot;
+    } else {
+        for (int k = 0; k < model_count_; ++k)
+            if (strcmp(models_[k].name, model) == 0) mi = k;
+    }
+    if (mi < 0) mi = load_model(model, slot);
+    if (mi < 0) return false;
+    for (PuppetSpawn& p : puppet_looks_)
+        if (p.uid == uid) {
+            p = {uid, mi, cls, variant, body};
+            return true;
+        }
+    if (puppet_looks_.size() >= 256) puppet_looks_.erase(puppet_looks_.begin());  // [Ours] bounded
+    puppet_looks_.push_back({uid, mi, cls, variant, body});
+    return true;
+}
+
+void InfectedCrowd::puppet_apply(const NetAgent* in, int n) {
+    // Gone from the host's list: gone here.
+    for (int i = 0; i < agent_count_;) {
+        bool kept = false;
+        for (int k = 0; k < n && !kept; ++k) kept = in[k].uid == uid_[i];
+        if (!kept) remove(i);
+        else ++i;
+    }
+    for (int k = 0; k < n; ++k) {
+        const NetAgent& na = in[k];
+        int i = -1;
+        for (int j = 0; j < agent_count_ && i < 0; ++j)
+            if (uid_[j] == na.uid) i = j;
+        if (i < 0) {
+            // New: its appearance must have come first.
+            const PuppetSpawn* look = nullptr;
+            for (const PuppetSpawn& p : puppet_looks_)
+                if (p.uid == na.uid) look = &p;
+            if (!look || agent_count_ == kMaxAgents) continue;
+            i = agent_count_;
+            infected::Agent& a = agents_[i];
+            a = infected::Agent();
+            if (!infected::spawn(&a, &rigs_[look->model], na.pos, na.yaw, na.uid | 1u, tuning_)) continue;
+            a.model = look->model;
+            a.cls = static_cast<special::Class>(look->cls);
+            a.variant = look->variant;
+            a.body = look->body;
+            rag_on_[i] = false;
+            visible_[i] = false;
+            home_[i] = -1;
+            burn_left_[i] = biled_left_[i] = 0;
+            lured_[i] = lure_heard_[i] = false;
+            died_at_[i] = 0;
+            uid_[i] = na.uid;
+            ++agent_count_;
+        }
+        infected::Agent& a = agents_[i];
+        if (rag_on_[i]) continue;  // fallen: the ragdoll here has it
+        // v0.62.5 its place is set every frame (puppet_place). The animation: the host's
+        // sequence; its cycle only when this one has drifted from the host's by more than 0.05
+        // ([Ours]: setting it every snapshot made the limbs step back and forth).
+        if (na.cur.valid() && a.anim.valid_ref(na.cur)) {
+            if (!(a.anim.current() == na.cur)) {
+                a.anim.play(na.cur);
+                a.anim.set_cycle(na.cycle);
+            } else {
+                float d = fabsf(a.anim.cycle() - na.cycle);
+                if (d > 0.5f) d = 1.f - d;  // round the loop
+                if (d > 0.05f) a.anim.set_cycle(na.cycle);
+            }
+        }
+        a.anim.set_rate(na.rate);
+        if (na.gest.valid() && a.anim.valid_ref(na.gest)) {
+            if (!(a.anim.gesture() == na.gest)) a.anim.play_gesture(na.gest);
+            a.anim.set_gesture_cycle(na.gcycle);
+        } else if (a.anim.gesture_active()) {
+            a.anim.stop_gesture();
+        }
+        burn_left_[i] = na.burning ? 1.f : 0.f;
+        if (na.dead && infected::alive(&a)) {
+            a.state = infected::State::Dead;
+            a.death_clip = true;  // the host's death clip plays, then the ragdoll ([Data] as on the host)
+        }
+    }
+}
+
+void InfectedCrowd::puppet_push(double t, const NetAgent* in, int n) {
+    if (snaps_.size() > 0 && t + 1.0 < snaps_.newest().t) snaps_.clear();  // the host started over
+    PuppetSnap sn;
+    sn.t = t;
+    sn.n = n < kMaxAgents ? n : kMaxAgents;
+    for (int k = 0; k < sn.n; ++k) sn.a[k] = in[k];
+    snaps_.push(sn);  // a late or doubled one is dropped
+}
+
+void InfectedCrowd::puppet_place() {
+    int a, z;
+    float f;
+    snaps_.around(puppet_show_, &a, &z, &f);
+    if (a < 0) return;
+    const PuppetSnap& A = snaps_.at(a);
+    const PuppetSnap& B = snaps_.at(z);
+    const PuppetSnap* P = a > 0 ? &snaps_.at(a - 1) : nullptr;  // before A: a velocity past the newest
+    auto find = [](const PuppetSnap& s, uint32_t uid) -> const NetAgent* {
+        for (int k = 0; k < s.n; ++k)
+            if (s.a[k].uid == uid) return &s.a[k];
+        return nullptr;
+    };
+    for (int i = 0; i < agent_count_; ++i) {
+        if (rag_on_[i]) continue;
+        const NetAgent* pa = find(A, uid_[i]);
+        if (!pa) continue;
+        infected::Agent& ag = agents_[i];
+        const NetAgent* pb = a != z ? find(B, uid_[i]) : nullptr;
+        if (pb) {
+            for (int k = 0; k < 3; ++k) ag.pos[k] = pa->pos[k] + (pb->pos[k] - pa->pos[k]) * f;
+            ag.yaw_deg = netinterp::lerp_angle(pa->yaw, pb->yaw, f);
+            continue;
+        }
+        memcpy(ag.pos, pa->pos, sizeof ag.pos);
+        ag.yaw_deg = pa->yaw;
+        // Past the newest snapshot (one late): carried on at its last speed, 0.1 s at most [Ours].
+        const NetAgent* pp = P ? find(*P, uid_[i]) : nullptr;
+        if (a == snaps_.size() - 1 && pp && A.t > P->t && puppet_show_ > A.t) {
+            const float span = static_cast<float>(A.t - P->t);
+            const float ahead = static_cast<float>(puppet_show_ - A.t < 0.1 ? puppet_show_ - A.t : 0.1);
+            for (int k = 0; k < 3; ++k) ag.pos[k] += (pa->pos[k] - pp->pos[k]) / span * ahead;
+        }
+    }
+}
+
+void InfectedCrowd::update_puppets(float dt, const coll::World& world, const rmath::Mat4* vp) {
+    // v0.62.5 the snapshots whose time has come, in order; then every puppet in its place.
+    for (int k = 0; k < snaps_.size(); ++k) {
+        PuppetSnap& sn = snaps_.at(k);
+        if (sn.t > puppet_show_) break;
+        if (!sn.applied) {
+            puppet_apply(sn.a, sn.n);
+            sn.applied = true;
+        }
+    }
+    puppet_place();
+    step_gibs(dt, world);
+    CrowdStats s;
+    rag_awake_ = rag_count_ = 0;
+    rag_params_.mask = vmapfmt::MASK_SOLID;
+    for (int i = 0; i < agent_count_; ++i) {
+        infected::Agent& a = agents_[i];
+        if (rag_on_[i]) {
+            ragdoll::step(&rag_[i], models_[a.model].view, dt, world, rag_params_);
+            ++rag_count_;
+            continue;
+        }
+        const anim::Animator before = a.anim;
+        a.anim.advance(dt, nullptr);
+        if (!infected::alive(&a) && (!a.death_clip || a.anim.finished())) start_ragdoll(i, before, dt);
+        ++s.by_state[static_cast<int>(a.state)];
+    }
+    s.agents = agent_count_;
+    s.ragdolls = rag_count_;
+    pose_visible(vp, s);
+}
+
+bool InfectedCrowd::damage_uid(uint32_t uid, float amount, bool headshot, const float from[3], int group) {
+    for (int i = 0; i < agent_count_; ++i)
+        if (uid_[i] == uid) return infected::alive(&agents_[i]) && damage(i, amount, headshot, from, group, false);
+    return false;
 }
 
 void InfectedCrowd::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats) {
@@ -1276,11 +1509,27 @@ int InfectedCrowd::trace(const float a[3], const float b[3], float* frac, int* g
     return best;
 }
 
-bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[3], int group) {
+bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[3], int group, bool short_pain) {
     if (i < 0 || i >= agent_count_) return false;
+    if (puppet_) {  // v0.61.0 a client: the host does the damage
+        if (net_damage && infected::alive(&agents_[i]) && amount > 0) net_damage(uid_[i], amount, headshot, from, group);
+        return false;
+    }
     const bool attacking = agents_[i].state == infected::State::Attack && !plan_[i].lured;
     const int victim = plan_[i].who;  // the survivor it goes for (-1 the player)
-    const bool died = infected::damage(&agents_[i], amount, headshot, from, tuning_, group);
+    const float health_before = agents_[i].health;
+    const bool died = infected::damage(&agents_[i], amount, headshot, from, tuning_, group, short_pain);
+    if (attacker_ >= -1 && attacker_ + 1 < kTallies) {
+        Tally& t = tally_[attacker_ + 1];
+        if (!melee_) {
+            ++t.hits;
+            if (headshot) ++t.hit_headshots;
+        }
+        // v0.60.0 the damage done: the health it took away. [Est] capped at the health left.
+        const float done = amount < health_before ? amount : health_before > 0 ? health_before : 0.f;
+        if (agents_[i].cls == special::Class::Tank) t.tank_damage += done;
+        if (agents_[i].cls == special::Class::Witch) t.witch_damage += done;
+    }
     if (died && attacking && attacker_ != -2 && victim != attacker_ && protect_count_ < 8) protects_[protect_count_++] = {attacker_, victim};
     if (died) {
         ++kills_;
@@ -1290,6 +1539,8 @@ bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[
             if (agents_[i].cls == special::Class::None) ++t.commons;
             else ++t.specials;
             if (headshot) ++t.headshots;
+            ++t.killed[static_cast<int>(agents_[i].cls)];
+            if (melee_) ++t.melee;
         }
         died_at_[i] = ++deaths_;
         rag_on_[i] = false;
@@ -1337,6 +1588,7 @@ int InfectedCrowd::hear_noise(const coll::World& world, const float src[3]) {
 
 int InfectedCrowd::shove(const float eye[3], const float fwd[3], float range, float cone_cos) {
     int n = 0;
+    if (puppet_ && net_shove) net_shove(eye, fwd);  // v0.61.0 the host shoves; counted here for the sound
     for (int i = 0; i < agent_count_; ++i) {
         infected::Agent& ag = agents_[i];
         if (!infected::alive(&ag)) continue;
@@ -1348,7 +1600,7 @@ int InfectedCrowd::shove(const float eye[3], const float fwd[3], float range, fl
         const float dist = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (dist > range + tuning_.hull_radius) continue;
         if (dist > tuning_.hull_radius && (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]) / dist < cone_cos) continue;
-        infected::shove(&ag, eye, tuning_);
+        if (!puppet_) infected::shove(&ag, eye, tuning_);
         ++n;
     }
     return n;
@@ -1357,6 +1609,11 @@ int InfectedCrowd::shove(const float eye[3], const float fwd[3], float range, fl
 int InfectedCrowd::melee(const float eye[3], const float fwd[3], float range, float cone_cos, float damage_amount, int max_hits,
                          int* hit_count) {
     int killed = 0, hits = 0;
+    struct Melee {
+        bool& f;
+        explicit Melee(bool& m) : f(m) { f = true; }
+        ~Melee() { f = false; }
+    } in_melee(melee_);
     for (int i = 0; i < agent_count_ && hits < max_hits; ++i) {
         const infected::Agent& ag = agents_[i];
         if (!infected::alive(&ag)) continue;
@@ -1414,6 +1671,7 @@ void InfectedCrowd::set_lure(const float* pos) {
 
 int InfectedCrowd::hear_lure(const float pos[3], float range) {
     int n = 0;
+    if (puppet_) return 0;  // v0.62.0 a client: the host does it to its infected
     for (int i = 0; i < agent_count_; ++i) {
         const infected::Agent& a = agents_[i];
         if (!infected::alive(&a) || lure_heard_[i]) continue;
@@ -1440,6 +1698,7 @@ int InfectedCrowd::alert_within(const float src[3], float range) {
 
 int InfectedCrowd::bile(const float pos[3], float radius, float seconds, float range) {
     int n = 0;
+    if (puppet_) return 0;  // v0.62.0 a client: the host does it to its infected
     bile_range_ = range;
     for (int i = 0; i < agent_count_; ++i) {
         const infected::Agent& a = agents_[i];
@@ -1454,6 +1713,7 @@ int InfectedCrowd::bile(const float pos[3], float radius, float seconds, float r
 
 int InfectedCrowd::ignite(const float pos[3], float radius, float seconds) {
     int n = 0;
+    if (puppet_) return 0;  // v0.62.0 a client: the host does it to its infected
     for (int i = 0; i < agent_count_; ++i) {
         infected::Agent& a = agents_[i];
         if (!infected::alive(&a) || burn_left_[i] > 0) continue;
@@ -1471,17 +1731,22 @@ int InfectedCrowd::ignite(const float pos[3], float radius, float seconds) {
     return n;
 }
 
-int InfectedCrowd::explode(const float pos[3], float kill_radius, float shove_radius) {
+int InfectedCrowd::explode(const float pos[3], float kill_radius, float shove_radius, float amount, float tank_scale) {
     int killed = 0;
+    if (puppet_) return 0;  // v0.62.0 a client: the host does it to its infected
     for (int i = 0; i < agent_count_; ++i) {
         infected::Agent& a = agents_[i];
         if (!infected::alive(&a)) continue;
         const float d[3] = {a.pos[0] - pos[0], a.pos[1] - pos[1], a.pos[2] + 36.f - pos[2]};
         const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         if (d2 <= kill_radius * kill_radius) {
-            if (damage(i, 10000.f, false, pos, 0)) {
+            float hurt = 10000.f;
+            if (amount >= 0) hurt = amount * (1.f - sqrtf(d2) / kill_radius) * (a.cls == special::Class::Tank ? tank_scale : 1.f);
+            if (hurt > 0 && damage(i, hurt, false, pos, 0, false)) {
                 ++killed;
                 blast_wound(i, pos);  // v0.50.2
+            } else if (amount >= 0 && infected::alive(&a)) {
+                infected::shove(&a, pos, tuning_);
             }
         } else if (d2 <= shove_radius * shove_radius) {
             infected::shove(&a, pos, tuning_);
@@ -1526,26 +1791,46 @@ bool InfectedCrowd::spawn_special(special::Class c, const coll::World& world, co
     const int mi = special_model_[static_cast<int>(c)];
     if (mi < 0 || !nav.ok()) return false;
     if (agent_count_ == kMaxAgents && !retire_corpse()) return false;
-    const int start = nav.find_area(feet);
-    if (start < 0) return false;
+    // v0.62.4 around the survivor team (the game's spawn areas are collected around the
+    // survivors): tries from each survivor in turn; no nearer than min_dist to any of them, within
+    // max_dist of one, and out of every one's sight.
+    float tf[kMaxTeam][3], te[kMaxTeam][3];
+    const int tn = team_or(feet, eye_height, tf, te);
+    int starts[kMaxTeam];
+    int ns = 0;
+    for (int s = 0; s < tn; ++s) {
+        const int a = nav.find_area(tf[s]);
+        if (a >= 0) starts[ns++] = a;
+    }
+    if (ns == 0) return false;
     uint32_t rng = anim::next_random(&seed_) | 1u;
-    const float eye[3] = {feet[0], feet[1], feet[2] + eye_height};
     // [Ours] like a mob's place (out of sight, not in a start or checkpoint area), the nearest
-    // of a few tries so it finds the survivors soon.
+    // (to the nearest survivor) of a few tries so it finds the survivors soon.
     int best = -1;
     float best_d = 1e30f, best_c[3] = {0, 0, 0};
-    for (int tries = 0; tries < 24; ++tries) {
-        const int ai = nav.random_reachable(start, max_dist * 1.5f, &rng);
-        if (ai < 0 || ai == start) continue;
+    const int tries_n = 24 > 8 * ns ? 24 : 8 * ns;
+    for (int tries = 0; tries < tries_n; ++tries) {
+        const int from = starts[tries % ns];
+        const int ai = nav.random_reachable(from, max_dist * 1.5f, &rng);
+        if (ai < 0) continue;
+        bool own = false;
+        for (int s = 0; s < ns; ++s) own = own || ai == starts[s];
+        if (own) continue;
         if (nav.spawn_attr(ai) & (navm::kNavPlayerStart | navm::kNavCheckpoint)) continue;
         const vnavfmt::VnavArea& ar = nav.area(ai);
         float cc[3] = {ar.x0 + (ar.x1 - ar.x0) * random01(), ar.y0 + (ar.y1 - ar.y0) * random01(), 0};
         cc[2] = nav.height(ai, cc[0], cc[1]);
-        const float dx = cc[0] - feet[0], dy = cc[1] - feet[1], dz = cc[2] - feet[2];
-        const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        float d = 1e30f;
+        for (int s = 0; s < tn; ++s) {
+            const float dx = cc[0] - tf[s][0], dy = cc[1] - tf[s][1], dz = cc[2] - tf[s][2];
+            const float ds = sqrtf(dx * dx + dy * dy + dz * dz);
+            d = ds < d ? ds : d;
+        }
         if (d < min_dist || d > max_dist || d >= best_d) continue;
         const float head[3] = {cc[0], cc[1], cc[2] + 64.f}, knee[3] = {cc[0], cc[1], cc[2] + 16.f};
-        if (!blocked(world, eye, head) || !blocked(world, eye, knee)) continue;
+        bool hidden = true;
+        for (int s = 0; s < tn && hidden; ++s) hidden = blocked(world, te[s], head) && blocked(world, te[s], knee);
+        if (!hidden) continue;
         best = ai;
         best_d = d;
         memcpy(best_c, cc, 12);
@@ -1568,7 +1853,7 @@ bool InfectedCrowd::spawn_special(special::Class c, const coll::World& world, co
     lured_[agent_count_] = lure_heard_[agent_count_] = false;
     uid_[agent_count_] = next_uid_++;
     ++agent_count_;
-    LOGI("director: %s at nav area %d, %.0f units away", special::model_name(c), best, best_d);
+    LOGI("director: %s at nav area %d, %.0f units from the nearest of %d survivor(s)", special::model_name(c), best, best_d, tn);
     return true;
 }
 

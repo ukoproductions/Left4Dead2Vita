@@ -37,7 +37,9 @@ bool cube_origin(const std::string& texture, float out[3]) {
 }
 
 bool material_params(const vmt::Material& m, const std::string& map_base, Params* out) {
-    if (!m.found || m.shader != "lightmappedgeneric") return false;
+    // v0.62.8: WindowImposter draws its $envmap (venvfmt::MASK_IMPOSTER).
+    const bool imposter = m.found && m.shader == "windowimposter";
+    if (!m.found || (m.shader != "lightmappedgeneric" && !imposter)) return false;
     auto get = [&](const char* k) -> const std::string* {
         auto it = m.params.find(k);
         return it == m.params.end() ? nullptr : &it->second;
@@ -50,6 +52,11 @@ bool material_params(const vmt::Material& m, const std::string& map_base, Params
         if (c == '\\') c = '/';
     if (e.size() > 4 && e.compare(e.size() - 4, 4, ".vtf") == 0) e.resize(e.size() - 4);
     p.texture = e == "env_cubemap" ? "maps/" + map_base + "/cubemapdefault" : e;
+    if (imposter) {
+        p.mask = venvfmt::MASK_IMPOSTER;
+        *out = p;
+        return true;
+    }
     if (const std::string* t = get("$envmaptint")) parse_color(*t, p.tint);
     // [SDK] LightmappedGeneric: $basealphaenvmapmask masks by one minus the base alpha;
     // $normalmapalphaenvmapmask by the bump map's alpha; else an $envmapmask texture.

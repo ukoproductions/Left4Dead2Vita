@@ -66,6 +66,28 @@ private:
     std::vector<Line> lines_;
 };
 
+// v0.62.8 together, a player's survivor goes by the player's name ([Obs] the game's HUD, name
+// tags and notices), set per survivor; "" = the character's own name again.
+struct PlayerName {
+    std::string character, name;
+};
+inline PlayerName (&player_names())[4] {
+    static PlayerName names[4];
+    return names;
+}
+inline void set_player_name(int i, const char* character, const char* name) {
+    PlayerName& p = player_names()[i];
+    if (p.name != name) p.name = name;
+    if (p.character != character) p.character = character;
+}
+
+// v0.62.8 whether a player (with a name) drives that survivor.
+inline bool survivor_has_player(const char* character) {
+    for (int i = 0; character && i < 4; ++i)
+        if (!player_names()[i].name.empty() && player_names()[i].character == character) return true;
+    return false;
+}
+
 // The name the game shows for a survivor character ("Gambler" -> "Nick"; [Data] the
 // l4d360ui strings the team panel uses), or the character itself if unknown.
 inline const char* survivor_shown_name(const char* character) {
@@ -73,6 +95,8 @@ inline const char* survivor_shown_name(const char* character) {
                                             {"NamVet", "Bill"},  {"TeenGirl", "Zoey"},      {"TeenAngst", "Zoey"}, {"Biker", "Francis"},
                                             {"Manager", "Louis"}};
     if (!character) return "";
+    for (const PlayerName& p : player_names())
+        if (!p.name.empty() && strcasecmp(p.character.c_str(), character) == 0) return p.name.c_str();
     for (const auto& n : kShown)
         if (strcasecmp(n[0], character) == 0) return n[1];
     return character;

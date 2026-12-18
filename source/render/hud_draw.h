@@ -57,6 +57,9 @@ void hud_begin(int screen_w, int screen_h);
 void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t rgba, float angle = 0);
 // A flat rectangle of colour `rgba` (vgui FillRect).
 void hud_rect(float x, float y, float w, float h, uint32_t rgba);
+// v0.59.2 [SDK] vgui DrawFilledRectFade: colour `rgb` (0xRRGGBB00), its alpha going from a0 to
+// a1 (0-255) left to right (horizontal) or top to bottom.
+void hud_rect_fade(float x, float y, float w, float h, uint32_t rgb, int a0, int a1, bool horizontal);
 // v0.50: a solid line from (x0, y0) to (x1, y1), `width` pixels wide.
 void hud_line(float x0, float y0, float x1, float y1, float width, uint32_t rgba);
 void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t rgba, float angle = 0);

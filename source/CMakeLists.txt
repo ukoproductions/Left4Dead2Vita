@@ -44,6 +44,9 @@ add_executable(l4d2vita
   render/hud_draw.cpp
   render/world_renderer.cpp
   render/particle_renderer.cpp
+  render/draw_test.cpp
+  render/pixel_vis.cpp
+  render/fill_test.cpp
   render/decals.cpp
   render/texture_cache.cpp
   render/sky_renderer.cpp
@@ -53,11 +56,13 @@ add_executable(l4d2vita
   anim/animator.cpp
   game/director.cpp
   game/director_scripts.cpp
+  game/campaign_stats.cpp
   game/talker.cpp
   game/vscript.cpp
   game/population.cpp
   game/cutouts.cpp
   game/wanderers.cpp
+  game/item_placement.cpp
   game/items.cpp
   game/survivor_bot.cpp
   game/survivor_legs.cpp
@@ -69,16 +74,23 @@ add_executable(l4d2vita
   game/soundscape.cpp
   game/soundmix.cpp
   game/navmesh.cpp
+  game/mob_areas.cpp
   app/bench.cpp
   app/infected_crowd.cpp
   app/prop_anims.cpp
   app/pickups.cpp
   app/survivor_bots.cpp
+  app/boss_music.cpp
   app/viewmodel.cpp
   app/health_panel.cpp
   app/game_feed.cpp
   app/menu.cpp
   app/menu_draw.cpp
+  app/end_screens.cpp
+  app/multiplayer.cpp
+  app/net_game.cpp
+  platform/text_input.cpp
+  platform/menu_video.cpp
   game/collision.cpp
   game/movement.cpp
   game/player.cpp
@@ -86,6 +98,11 @@ add_executable(l4d2vita
   game/entities.cpp
   game/weapon.cpp
   game/instructor.cpp
+  net/protocol.cpp
+  net/connection.cpp
+  net/session.cpp
+  net/game_msgs.cpp
+  net/socket_vita.cpp
 )
 # v0.52: the script VM (Squirrel 3.0.5, MIT).
 file(GLOB SQUIRREL_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/squirrel3/squirrel/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/squirrel3/sqstdlib/*.cpp)
@@ -100,7 +117,12 @@ target_compile_options(l4d2vita PRIVATE -Wall -Wextra -O2 -mtune=cortex-a9 -mfpu
 target_link_libraries(l4d2vita
   squirrel3 vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
-  SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAppUtil_stub stdc++ m c)
+  SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAppUtil_stub
+  # 0.59.2: the menu's background video (platform/menu_video.cpp).
+  SceAvPlayer_stub
+  # 0.59.0: multiplayer (source/net). Weak, so the game starts even where they never load.
+  SceNet_stub_weak SceNetCtl_stub_weak ScePspnetAdhoc_stub_weak
+  stdc++ m c)
 # v0.54.5: heap diagnostics (platform/heap_trace.cpp): the allocation entry points and newlib's
 # heap growth go through wrappers that record who asked; nothing is allocated differently.
 target_link_options(l4d2vita PRIVATE -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=_Znwj,--wrap=_Znaj,--wrap=_sbrk_r)

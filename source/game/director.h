@@ -85,8 +85,11 @@ struct Tuning {
     float special_initial_max = 60.f;        // director_special_initial_spawn_delay_max
     float special_respawn = 45.f;            // director_special_respawn_interval: a class after its last one died
     // [Ours, your brief] at most two of the pinning classes (Smoker, Hunter, Jockey, Charger) at once.
-    int max_dominators = 2;
-    float special_gap = 1.f;                 // [Ours] seconds between two specials spawning
+    int max_dominators = 2;                  // v0.59.1 [Bin] DominatorLimit's default
+    // v0.59.1 [Bin] a class not allowed now is looked at again 20 s later; one with no place found, 5 s.
+    float special_class_retry = 20.f;
+    float special_place_retry = 5.f;
+    float special_battlefield_respawn = 10.f;  // director_special_battlefield_respawn_interval
 };
 
 // [Bin] stage names (server.dll's director log text).
@@ -113,7 +116,26 @@ enum class Phase : uint8_t { BuildUp, SustainPeak, PeakFade, Relax };
 const char* phase_name(Phase p);
 
 // What happened to the survivor this step.
+// v0.62.4 the survivors the director watches at most (4, and the L4D1 set beside them).
+constexpr int kMaxTeam = 8;
+
+// v0.62.4 [Bin] one survivor's part of a step: each survivor has its own intensity
+// (CTerrorPlayer's m_flIntensity, the bots' too: sb_force_max_intensity), and the director goes
+// by the highest ("tempo: PEAK_FADE (%3.2f max intensity)"; director_intensity_relax_threshold:
+// "All survivors must be below this intensity before a Peak is allowed to switch to Relax").
+struct SurvivorEvents {
+    float damage = 0;
+    bool incapacitated = false;
+    float kill_dist[32];
+    int kills = 0;
+    bool threat_near = false;
+};
+
 struct Events {
+    // v0.62.4 every survivor, by a fixed slot each (the same survivor in the same slot every
+    // step). With team_n 0, the single survivor's fields below stand for slot 0.
+    SurvivorEvents team[kMaxTeam];
+    int team_n = 0;
     float damage = 0;           // health lost
     bool incapacitated = false; // went down this step
     // Infected killed this step, by distance from the survivor.
@@ -132,12 +154,21 @@ struct Events {
 };
 
 // What the app should do this step.
+// v0.59.1 [Bin] where a mob may come from (ZombieManager's spawn area collection):
+// - Normal: the areas around the survivors, never a FINALE area;
+// - NearFinale: the same areas, only FINALE ones (a gauntlet finale);
+// - FinaleList: the map's FINALE areas, wherever they are (a finale);
+// - FinaleListOrNormal: the same, else the areas around the survivors (a survival round);
+// - Any: the areas around the survivors (EnforceFinaleNavSpawnRules 0).
+enum class MobAreas : uint8_t { Normal, NearFinale, FinaleList, FinaleListOrNormal, Any };
+
 struct Orders {
     int mob = 0;                // mob infected to place now (they rush); report with mob_placed
     bool mob_behind = true;     // from behind (lower flow) or ahead
     int wanderers = 0;          // at most this many wandering infected around (0: none spawn now)
     int horde = 0;              // panic / finale infected to place now (they rush); report with horde_placed
     bool horde_behind = true;
+    MobAreas mob_areas = MobAreas::Normal;  // v0.59.1: for both mob and horde
     int common_limit = 30;      // CommonLimit: never more commons than this
     float spawn_range = 1500;   // ZombieSpawnRange: how far away infected appear
     int reserved_wanderers = 0; // NumReservedWanderers: wanderers a mob may not take
@@ -158,7 +189,9 @@ public:
     void start(int difficulty, uint32_t seed);
     Orders update(float dt, const Events& ev, int living_commons);
 
-    float intensity() const { return intensity_; }
+    // v0.62.4 the highest of the survivors' intensities.
+    float intensity() const;
+    float intensity_of(int slot) const { return slot >= 0 && slot < kMaxTeam ? intensity_[slot] : 0.f; }
     Phase phase() const { return phase_; }
     float phase_time() const { return phase_t_; }
     float mob_timer() const { return mob_timer_; }
@@ -167,13 +200,48 @@ public:
     // Map events.
     void set_map(const char* map) { map_ = map ? map : ""; }  // finds "<map>_finale"
     void panic_event(bool forced);            // PanicEvent (ignored while one runs) / ForcePanicEvent
+    // v0.57.1 [Bin] survival (server.dll 0x1028e640 / 0x1028eee0): in a survival mode the
+    // info_director's PanicEvent starts the round (0x1028e9f0) instead of a panic.
+    void set_survival(bool on) { survival_mode_ = on; }
+    bool survival_mode() const { return survival_mode_; }
+    bool survival_running() const { return sv_.on; }
+    float survival_time() const { return sv_.clock; }   // seconds since the round started
+    int survival_wave() const { return sv_.wave; }
+    bool take_survival_start() {                         // the round just started (once)
+        const bool s = sv_started_now_;
+        sv_started_now_ = false;
+        return s;
+    }
+    void survival_start();
     void scripted_panic(const char* name);    // ScriptedPanicEvent: the script's stages
+    // v0.56.1: a ScriptedPanicEvent whose stages the game's script gave (main.cpp reads them from
+    // the VM); null or no stages: a plain panic event.
+    void scripted_panic_def(const ScriptDef* s);
+    // v0.56.1 [Bin] the game's own scripts run in the VM and are the only source of scripts:
+    // options and stages come from them (set_script_options, set_finale_override,
+    // scripted_panic_def), a scripted stage's script is loaded by on_scripted_stage, and none of
+    // our hand-written versions (director_scripts.cpp: options, fires, special code) is used.
+    void set_vm_scripts(bool on) { vm_scripts_ = on; }
+    // v0.56.1: true once after the finale state was set (a stage began or the finale moved on),
+    // for the game's finale music rule (main.cpp; [Bin] server.dll 0x1028a3b0 runs on every set).
+    bool take_finale_change() {
+        const bool c = finale_changed_;
+        finale_changed_ = false;
+        return c;
+    }
+    bool vm_scripts() const { return vm_scripts_; }
+    // v0.56.1 [Bin] a scripted stage's script (A_CustomFinaleValue<N>): LocalScript is emptied
+    // and the script runs into it (server.dll 0x1026af40), before OnBeginCustomFinaleStage.
+    void (*on_scripted_stage)(const char* script) = nullptr;
     bool begin_script(const char* name);      // replaces the running script; false: no such script
     void end_script();
     // v0.53: DirectorOptions read from the game's own scripts in the VM (game/vscript.h).
     // `local`: the running script's (LocalScript); replaces our version's options while set.
     // `map`: the map script's (MapScript), under the local and finale ones, over director_base.
     void set_script_options(const Options* local, const Options* map);
+    // v0.56.1 [Bin] all four layers, as director_base's GetDirectorOptions() stacks them:
+    // ChallengeScript over LocalScript over MapScript over DirectorScript (director_base).
+    void set_script_options(const Options* challenge, const Options* local, const Options* map, const Options* dir);
     void finale_start(int type);              // trigger_finale "type"
     void gauntlet_stop();                     // GauntletStopPanic
     void escape_finished();                   // FinaleEscapeFinished
@@ -209,7 +277,13 @@ public:
     // v0.50 [Obs] a survivor vomited on by a Boomer calls a mob ([Ours] the largest mob size the
     // scripts allow, within the Vita cap), from any side, at once.
     void vomit_mob();
-    float special_timer() const { return special_initial_; }
+    // v0.59.1: the soonest a special class's own timer runs out (< 0 before they start).
+    float special_timer() const;
+    // v0.59.1 [Bin] the chapter's place in its campaign, for MaxSpecials' default: index 0-based,
+    // count the campaign's chapters (0: not in a campaign).
+    void set_progress(int chapter_index, int chapter_count);
+    int max_specials_now() const { return max_specials(); }
+    float special_respawn_now() const { return special_respawn(); }
     // EntFire calls the scripts made since the last call.
     void take_fires(std::vector<Fire>* out) { out->insert(out->end(), fires_.begin(), fires_.end()); fires_.clear(); }
 
@@ -231,8 +305,9 @@ private:
     void enter(Phase p);
     int difficulty_ = 1;
     uint32_t rng_ = 0x9E3779B9u;
-    float intensity_ = 0;
-    float since_threat_ = 1e9f;
+    float intensity_[kMaxTeam] = {};      // v0.62.4 by survivor
+    float since_threat_[kMaxTeam] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
+    float since_any_threat_ = 1e9f;         // since a threat was near any survivor
     Phase phase_ = Phase::BuildUp;
     float phase_t_ = 0, phase_len_ = 0;
     float relax_flow_ = -1;
@@ -241,6 +316,35 @@ private:
     float mob_charge_ = 0;
     // Map events.
     void start_panic(int waves);  // waves < 0: until stopped
+    // v0.57.1 [Bin] the survival round's state (server.dll's at director+0x640), cvar defaults
+    // from its ConVars.
+    struct Survival {
+        bool on = false;
+        float clock = 0;               // round time
+        float horde_t = 0;             // next STAGE_MEGA_MOB
+        float tank_t = 0;              // next Tank
+        float special_stage_t = 0;     // next rise of the special limits
+        float lull_t = -1;             // a lull's time left; < 0 none
+        // smoker, boomer, hunter, charger, spitter, jockey, all specials
+        int limit[7] = {1, 1, 1, 1, 1, 1, 3};
+        int max_tank_stages = 3;
+        float horde_interval = 60.f;   // survival_horde_stage_interval
+        float tank_interval = 80.f;    // survival_tank_stage_interval
+        float special_interval = 20.f; // survival_special_spawn_interval
+        float lull_time = 15.f;        // survival_lull_time
+        int wave = 1;
+        int tanks_this_stage = 1;
+        int tanks_spawned = 0;
+        int tank_stages_per_lull = 1;
+        int tank_stages_done = 0;
+        int stage = 0;
+        bool tank_pending = false;     // a Tank asked for, not yet placed
+    };
+    Survival sv_;
+    bool survival_mode_ = false, sv_started_now_ = false;
+    void step_survival(float dt);
+    void survival_tank_placed();
+    void plain_panic(bool forced);  // a panic wave (not survival's start)
     void next_finale_stage();
     void step_events(float dt, int living);
     void clamp_mob_timer();
@@ -254,6 +358,12 @@ private:
     std::string map_;
     Options base_, stage_opts_, finale_opts_, local_opts_;
     Options vm_local_, vm_map_;  // v0.53
+    Options vm_challenge_, vm_dir_;  // v0.56.1
+    bool has_vm_challenge_ = false, vm_scripts_ = false, finale_changed_ = false;
+    void set_finale(FinaleStage s) {
+        finale_ = s;
+        finale_changed_ = true;
+    }
     const ScriptDef* finale_override_ = nullptr;
     bool has_vm_local_ = false;
     const ScriptDef* local_ = nullptr;      // BeginScript (or a scripted stage's script)
@@ -280,11 +390,16 @@ private:
     float since_threat_for_events_ = 0;
     bool warning_ = false;
     float speed_avg_ = 0;
-    // v0.50: specials. The first one's delay, each class's respawn time, the gap between two.
+    // v0.59.1 [Bin] specials: each class's own timer (started 30..60 s on leaving the start
+    // area), the time since each class last died (< 0: never), the chapter's progress.
     void step_specials(float dt, const Events& ev, Orders* o);
-    float special_initial_ = 0;
-    float class_wait_[special::kClassCount] = {};
-    float special_gap_t_ = 0;
+    int max_specials() const;
+    float special_respawn() const;
+    int event_kind() const;  // [Bin] the finale controller's event type: 0..4 finales (1 gauntlet), 3 scripted panic, 5 none
+    bool class_started_ = false;
+    float class_t_[special::kClassCount] = {};
+    float since_death_[special::kClassCount] = {};
+    int progress_ = 0;
     // v0.50.1 [Bin] the special slots: at least 3; a slot is held while its special lives and
     // counts down SpecialRespawnInterval after it dies. kSlotHeld marks a held slot.
     static constexpr int kMaxSlots = 8;

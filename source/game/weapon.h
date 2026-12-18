@@ -45,6 +45,9 @@ struct Script {
     // ones carry the flag that lets a bullet wound the commons (not the pistol's or SMG's).
     bool wound_ammo = false;
     bool sniper_ammo = false;      // AMMO_TYPE_HUNTINGRIFLE / AMMO_TYPE_SNIPERRIFLE
+    // v0.56.1 [Bin] AMMO_TYPE_SHOTGUN / AMMO_TYPE_AUTOSHOTGUN: their damage type (0xa0000002)
+    // carries DMG_BUCKSHOT (0x20000000), which gets tune::shotgun_bonus on the infected.
+    bool buckshot_ammo = false;
     bool semi_auto = true;         // pistols fire once per press [Ours: by "WeaponType" pistol]
     char viewmodel[96] = "models/v_models/v_pistolA.mdl";
     char muzzle_flash_fp[64] = "weapon_muzzle_flash_pistol_FP";  // "MuzzleFlashEffect_1stPerson"
@@ -92,6 +95,7 @@ struct State {
     bool dual = false;          // v0.44: two pistols, twice the clip
     int upgrade = 0;            // v0.44: upgrade pack ammo: 1 incendiary, 2 explosive
     int upgrade_left = 0;       // rounds of it left
+    bool laser = false;         // v0.62.8: a laser sight ([Bin] upgrade_laser_sight_spread_factor 0.4)
     float next_attack = 0;      // time the gun can fire again
     float next_shove = 0;
     float reload_done = -1;     // >= 0 while reloading

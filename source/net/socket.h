@@ -1,0 +1,49 @@
+// A datagram transport: where packets go and come from. [Ours]
+//
+// Implementations: the Vita's UDP socket (Direct IP and LAN), the Vita's ad hoc PDP socket
+// (a MAC address and a port), and an in-memory hub for the host tests.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+namespace net {
+
+struct Address {
+    bool adhoc = false;   // an ad hoc peer: `mac`; otherwise IPv4: `ip`
+    uint32_t ip = 0;      // IPv4, host byte order (a.b.c.d is a << 24 | ... | d)
+    uint8_t mac[6] = {};  // ad hoc
+    uint16_t port = 0;
+    bool valid() const {
+        if (port == 0) return false;
+        if (!adhoc) return ip != 0;
+        static const uint8_t zero[6] = {};
+        return memcmp(mac, zero, 6) != 0;
+    }
+    bool operator==(const Address& o) const {
+        return adhoc == o.adhoc && port == o.port && (adhoc ? memcmp(mac, o.mac, 6) == 0 : ip == o.ip);
+    }
+    bool operator!=(const Address& o) const { return !(*this == o); }
+};
+
+// "a.b.c.d" or "a.b.c.d:port" (a missing port is `default_port`). False for anything else.
+bool parse_address(const char* text, uint16_t default_port, Address* out);
+// "a.b.c.d:port", or "aa:bb:cc:dd:ee:ff/port" for ad hoc, into out (at least 24 bytes).
+void format_address(const Address& a, char* out, size_t cap);
+
+class Socket {
+public:
+    virtual ~Socket() {}
+    // One datagram (at most kMaxPacket bytes). False if it could not be sent now.
+    virtual bool send(const Address& to, const uint8_t* data, size_t n) = 0;
+    // The next waiting datagram, without blocking: its size, or -1 when none waits. Longer
+    // datagrams than `cap` are dropped.
+    virtual int recv(Address* from, uint8_t* buf, size_t cap) = 0;
+    // To everyone on the local link on `port` (discovery).
+    virtual bool broadcast(uint16_t port, const uint8_t* data, size_t n) = 0;
+    // This end's address (its port is the one bound).
+    virtual Address local() const = 0;
+};
+
+}  // namespace net

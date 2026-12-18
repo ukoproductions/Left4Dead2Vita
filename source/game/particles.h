@@ -29,6 +29,7 @@ struct Particle {
     float rot, spin;            // radians
     float color[3], color0[3];
     float alpha, alpha0;
+    float alpha2;               // v0.62.8 field 16: a second alpha, multiplied in when drawn
     float life, age;            // seconds
     float created;              // system time at creation
     float trail;                // trail length (seconds of travel)
@@ -56,6 +57,7 @@ struct Instance {
     float step_acc = 0;         // time held back by "minimum simulation time step"
     float bmin[3] = {0, 0, 0}, bmax[3] = {0, 0, 0};  // particle bounds after the last step (radius included)
     uint32_t seed = 0;          // random per instance: operators' time offset, time scale, strength
+    uint32_t uid = 0;           // unique per instance, never 0: keys its pixel visibility query
     uint32_t next_id = 0;
     int cp_count = 1;           // control points supplied (the highest is cp_count - 1)
     ControlPoint cp[vpcf::kMaxControlPoints], cp_prev[vpcf::kMaxControlPoints];
@@ -105,6 +107,7 @@ private:
     vpcf::View v_;
     std::vector<Instance> inst_;
     uint32_t rng_ = 0x9e3779b9u;
+    uint32_t next_uid_ = 1;
     bool have_view_ = false;
     float eye_[3] = {0, 0, 0}, planes_[6][4] = {};
     int next_effect_ = 1;
@@ -119,5 +122,23 @@ const vpcf::Op* screen_rotate_op(const vpcf::View& v, const vpcf::System& s);
 // animation): out uv (u0 v0 u1 v1) and the next frame's uv2; returns how far toward the next
 // frame to blend (0 unless the material has $blendframes).
 float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4]);
+
+// [Bin] client.dll 0x103c1200: how visible a sprite or trail renderer's control point is, as
+// scales of its particles' alpha and radius (vpcf::VisParam). The renderer multiplies them in
+// before the material's size rules, the alpha clamped to 0..1.
+struct VisScales {
+    float alpha = 1.f, radius = 1.f;
+};
+// The renderer has visibility inputs: its control point number is 0 or more (and the file
+// carries them: a version 4 file draws as before).
+bool vis_enabled(const vpcf::View& v, const vpcf::Op& r);
+// Its pixel input is on (input minimum and maximum differ): it needs the point's pixel
+// visibility, the share of a proxy there that is not hidden (render/pixel_vis).
+bool vis_uses_pixels(const vpcf::Op& r);
+// The point the pixel and distance inputs measure: the control point, at most the highest supplied.
+const float* vis_point(const vpcf::Op& r, const Instance& in);
+// The scales seen from the camera at `eye`; `pixels` is the point's pixel visibility (used only
+// when the pixel input is on).
+VisScales vis_scales(const vpcf::Op& r, const Instance& in, const float eye[3], float pixels);
 
 }  // namespace particles

@@ -707,6 +707,11 @@ vmf::Map entity_map(const Map& m) {
     auto vec = [&](const vmf::Vec3& v) { return num(v.x) + " " + num(v.y) + " " + num(v.z); };
     for (size_t spi = 0; spi < m.static_props.size(); ++spi) {
         const Map::StaticProp& sp = m.static_props[spi];
+        // [Bin] engine CStaticProp::Init: the alpha property gets SetFade(scale, 0, 0), then
+        // SetFade(scale, lump min, lump max) only when STATIC_PROP_FLAG_FADES (1) is set and
+        // STATIC_PROP_SCREEN_SPACE_FADE (0x20) is not (that one only warns "obsolete"). The keys
+        // below are those SetFade arguments.
+        const bool fades = (sp.flags & 0x01) && !(sp.flags & 0x20);
         vmf::Entity e;
         e.classname = "prop_static";
         e.origin = sp.origin;
@@ -716,8 +721,8 @@ vmf::Map entity_map(const Map& m) {
                   {"model", sp.model},
                   {"skin", std::to_string(sp.skin)},
                   {"solid", std::to_string(sp.solid)},
-                  {"fademindist", num(sp.fade_min)},
-                  {"fademaxdist", num(sp.fade_max)},
+                  {"fademindist", num(fades ? sp.fade_min : 0.f)},
+                  {"fademaxdist", num(fades ? sp.fade_max : 0.f)},
                   {"fadescale", num(sp.fade_scale)},
                   {"disableshadows", (sp.flags & 0x10) ? "1" : "0"},  // STATIC_PROP_NO_SHADOW
                   {"mincpulevel", std::to_string(sp.min_cpu)},
@@ -726,6 +731,8 @@ vmf::Map entity_map(const Map& m) {
                   {"maxgpulevel", std::to_string(sp.max_gpu)},
                   {"rendercolor", std::to_string(sp.diffuse & 0xFF) + " " + std::to_string((sp.diffuse >> 8) & 0xFF) + " " +
                                       std::to_string((sp.diffuse >> 16) & 0xFF)},
+                  // [Bin] CStaticProp::Init: SetAlphaModulation(diffuse alpha), render mode 2.
+                  {"renderamt", std::to_string((sp.diffuse >> 24) & 0xFF)},
                   {"_sprp_index", std::to_string(spi)}};
         out.entities.push_back(std::move(e));
     }

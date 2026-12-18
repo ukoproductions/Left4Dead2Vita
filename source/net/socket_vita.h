@@ -1,0 +1,49 @@
+// The Vita's transports for our protocol (source/net/socket.h). [Ours]
+//
+// - UDP over Wi-Fi: Direct IP and LAN games (an access point's network).
+// - Ad hoc: the Vitas' own link with no access point, the PSP-style PDP datagram sockets
+//   (a MAC address and a port), as vitaQuake uses on the Vita.
+//
+// Nothing is set up until a multiplayer screen asks: the network stack takes a memory pool of
+// its own (kNetPoolSize), which is freed again when multiplayer is left.
+#pragma once
+
+#include <stdint.h>
+
+#include "socket.h"
+
+namespace net {
+
+// [Est] vitaQuake's figure (1 MiB) for sceNetInit's pool.
+constexpr int kNetPoolSize = 1024 * 1024;
+
+// Brings up the network stack (the Net module, sceNetInit, sceNetCtlInit). True when it is up.
+bool vita_net_up();
+// Takes it down again (after every socket is closed).
+void vita_net_down();
+// Wi-Fi's IPv4 address (host byte order), or 0 when not connected to an access point.
+uint32_t vita_wifi_ip();
+
+// A UDP socket on `port` (0: any free port), non-blocking, allowed to broadcast. Null on failure.
+Socket* open_udp(uint16_t port);
+// v0.59.2 [vitaQuake] The ad hoc link: the PSP ad hoc module, sceNetAdhocInit,
+// sceNetAdhocctlInit with our title id, then the system's network check dialog in PSP ad hoc
+// mode, which joins (or forms) the link. Until it has, nothing sent reaches the other Vitas.
+// adhoc_connect starts it (true: already joined, or the dialog opened); adhoc_poll each frame:
+// 0 still connecting, 1 joined, -1 failed or cancelled. While adhoc_dialog_active(), the frame
+// must be swapped with vglSwapBuffers(GL_TRUE).
+bool adhoc_connect();
+int adhoc_poll();
+bool adhoc_dialog_active();
+// A PDP socket on `port` (the link must be joined). Null on failure.
+Socket* open_adhoc(uint16_t port);
+// v0.59.2: packets sent, failed and received by the open sockets, and the last send error (for
+// the log; no addresses).
+struct Traffic {
+    uint32_t sent = 0, send_failed = 0, received = 0;
+    int last_error = 0;
+};
+Traffic traffic();
+void close_socket(Socket* s);
+
+}  // namespace net

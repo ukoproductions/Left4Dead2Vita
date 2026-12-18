@@ -70,6 +70,7 @@ public:
     void trace_model(uint32_t m, const float start[3], const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
     // Current world bounds of model m's brushes.
     void model_bounds(uint32_t m, float mn[3], float mx[3]) const;
+    uint32_t model_contents(uint32_t m) const;  // v0.62.8 of all its brushes
     // Number of brush tests done by the last trace (broadphase effectiveness, for stats).
     uint32_t last_tests() const { return last_tests_[par::slot()]; }
 

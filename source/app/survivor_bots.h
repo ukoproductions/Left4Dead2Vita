@@ -4,7 +4,10 @@
 // the player's survivor.
 #pragma once
 
+#include "../net/interp.h"  // v0.62.5
+#include "../net/game_msgs.h"
 #include <stdint.h>
+#include <string.h>
 
 #include <vector>
 
@@ -52,6 +55,11 @@ public:
         const move::Ladder* ladders = nullptr;
         int ladder_count = 0;
         tune::Difficulty difficulty = tune::Difficulty::Normal;
+        bool witch_always_kills = false;  // v0.56.0 [Bin] z_witch_always_kills
+        // v0.56.0 [Bin] the non-head damage factor's convars (tune::non_head_damage_factor).
+        bool next_difficulty_damage = false;
+        float non_head_multiplier = 1.f;
+        bool witch_shotgun_bonus = true;  // v0.56.1 [Bin] tune::shotgun_bonus on the Witch
         // v0.45: the world's items, for the bots to take.
         Pickups* pickups = nullptr;
         ent::System* ents = nullptr;
@@ -60,6 +68,14 @@ public:
         bool hold = false;  // v0.47: held in place (a map's intro)
         items::Inventory* human_inv = nullptr;  // v0.49: for a bot to hand the player pills
         bool tank_alive = false;                // v0.49: [Bin] no healing while a Tank is up
+        // v0.56.1: burning flames (fire::Inferno), for a bot standing in fire to walk out.
+        const float (*flames)[3] = nullptr;
+        int flame_count = 0;
+        // v0.57.1 [Bin] L4D1SurvivorBehavior / L4D1SurvivorLegsBattleStations: a team that holds
+        // where it was put and fights from there (the L4D1 survivors of The Passing). No
+        // revives, items, following or bringing back; the crowd's claws and pins (indexed by
+        // the player's team) and the kill feed leave it out.
+        bool stationed = false;
     };
 
     bool init();  // the skinning program; false (logged) on error
@@ -80,6 +96,119 @@ public:
     int carry(Carried* out, int max) const;
     void restore(const Carried* in, int n);
     int count() const { return count_; }
+    // v0.57.1: a bot in the world or not; put at `feet` facing `yaw` (a survivor position),
+    // its gun hidden or not. Its index by character number, or -1.
+    // v0.61.0 multiplayer. A survivor played on another Vita: on the host its body follows
+    // that player's commands (Remote) instead of the bot's brain, and still takes the
+    // infected's hits, pins and the rest; on a client every other survivor is a Puppet, shown
+    // where the host's snapshot puts it.
+    enum class Control : uint8_t { Brain, Remote, Puppet };
+    struct NetState {
+        double t = 0;  // v0.62.5 the sender's clock (seconds) when it was so
+        float pos[3] = {}, vel[3] = {};
+        float yaw = 0, pitch = 0;
+        bool ducked = false, on_ground = true;
+        const items::Kind* weapon = nullptr;
+        net::BodyAction action = net::BodyAction::None;  // v0.62.8
+        bool laser = false;  // v0.62.8 its gun has a laser sight
+        // Puppets only: the host's word on its health.
+        player::Life life = player::Life::Alive;
+        float health = 100.f, temp_health = 0, incap_health = 0;
+        int incap_count = 0;
+    };
+    // v0.62.8 what bot i's body is doing (healing, reviving, pouring), and the activity for it.
+    net::BodyAction action(int i) const;
+    // v0.62.8 survivor i's gun has a laser sight; and where its beam leaves the gun drawn ([Bin]
+    // the gun's "flashlight" attachment) and which way it points. i -1: the player's own body in
+    // third person. False when the gun is not drawn.
+    bool has_laser(int i) { return i >= 0 && i < count_ && gun(bots_[i]).state.laser; }
+    bool laser_from(int i, float pos[3], float fwd[3]) const;
+    static const char* action_activity(net::BodyAction a);
+    void set_control(int i, Control c) { if (i >= 0 && i < count_) bots_[i].control = c; }
+    const items::Kind* weapon(int i) { return i >= 0 && i < count_ ? gun(bots_[i]).kind : nullptr; }
+    // v0.61.0 held by a special or flung: its body is not its player's to move.
+    bool held(int i) const { return i >= 0 && i < count_ && bots_[i].pin_act[0] != 0; }
+    Control control(int i) const { return i >= 0 && i < count_ ? bots_[i].control : Control::Brain; }
+    // v0.62.4 a survivor played on another Vita fired: its body plays the gun's firing gesture
+    // (ACT_PRIMARYATTACK_<gun>, the same one a bot's own shot plays).
+    void play_shot(int i);
+    // v0.62.5 each state is kept (net::interp's History) and the body shown where the sender
+    // had it at the time given by set_net_time: between the two states around that time.
+    void set_net_state(int i, const NetState& n) {
+        if (i < 0 || i >= count_) return;
+        Bot& b = bots_[i];
+        if (b.hist.size() > 0 && n.t + 1.0 < b.hist.newest().t) {  // the sender started over
+            b.hist.clear();
+            b.net_checked = false;
+        }
+        if (!b.hist.push(n)) return;  // late or doubled
+        b.net = n;
+        b.net_held.kind = n.weapon;
+        b.net_held.state.clip = 1;
+        b.net_held.state.laser = n.laser;
+        b.has_net = true;
+    }
+    void set_net_time(int i, double t) { if (i >= 0 && i < count_) bots_[i].net_show = t; }
+    void clear_net() {
+        for (int i = 0; i < count_; ++i) {
+            bots_[i].hist.clear();
+            bots_[i].has_net = false;
+            bots_[i].net_checked = false;
+        }
+    }
+    // v0.62.6 how the other players' survivors moved on screen since the last call: frames
+    // where one stepped back against its own motion (more than 1 unit), the worst such step,
+    // frames whose step across the ground was more than 4 units off what its velocity gives,
+    // and how often its animation's activity changed. For the log.
+    struct NetMotion {
+        unsigned frames = 0, back_steps = 0, act_changes = 0, uneven = 0;
+        float worst_back = 0;
+        // v0.62.7 reversals frame to frame (more than 0.25 units up then down, or 0.5 degrees
+        // one way then the other), the main sequence's cycle stepping back without a new
+        // sequence, and gestures started.
+        unsigned z_flips = 0, yaw_flips = 0, cycle_back = 0, gestures = 0;
+        float worst_z = 0, worst_yaw = 0;
+        // The last activity changes: who, when (seconds), from and to.
+        struct Change {
+            int bot = -1;
+            float t = 0;
+            char from[48] = {}, to[48] = {};
+        };
+        static constexpr int kChanges = 6;
+        Change change[kChanges];
+        int changes = 0;  // kept (the newest last)
+    };
+    NetMotion take_net_motion() {
+        const NetMotion m = motion_;
+        motion_ = NetMotion();
+        return m;
+    }
+    void set_shown(int i, bool on) { if (i >= 0 && i < count_) bots_[i].shown = on; }
+    void set_hide_gun(int i, bool on) { if (i >= 0 && i < count_) bots_[i].hide_gun = on; }
+    bool shown(int i) const { return i >= 0 && i < count_ && bots_[i].ok && bots_[i].shown; }
+    void place(int i, const float feet[3], float yaw, bool hide_gun, const coll::World& w);
+    // v0.57.1: bot i looks at `at` when it has no threat ([Bin] SurvivorAttractForItemGive
+    // "Looking at who I might give an item to"); null = its own glances again.
+    void set_look(int i, const float* at) {
+        if (i < 0 || i >= count_) return;
+        bots_[i].look_set = at != nullptr;
+        if (at) memcpy(bots_[i].look_at, at, sizeof bots_[i].look_at);
+    }
+    // Bot i's eye (as think() aims from it) and its view direction.
+    void eye(int i, float out[3]) const;
+    void forward(int i, float out[3]) const;
+    int by_character(int character) const {
+        for (int i = 0; i < count_; ++i)
+            if (bots_[i].ok && bots_[i].character == character) return i;
+        return -1;
+    }
+    // Where bot i's hand is about ([Ours] its chest, for a throw).
+    void chest(int i, float out[3]) const {
+        const float* f = bots_[i].p.mv.pos;
+        out[0] = f[0];
+        out[1] = f[1];
+        out[2] = f[2] + 48.f;
+    }
     const char* name(int i) const { return bots_[i].name; }
     player::Player& body(int i) { return bots_[i].p; }
     const player::Player& body(int i) const { return bots_[i].p; }
@@ -103,10 +232,8 @@ public:
     // The first living or downed bot whose hull (a 16-unit capsule, feet to eye) the segment
     // a->b crosses: its index and `frac` along the segment; -1 if none.
     int trace(const float a[3], const float b[3], float* frac) const;
-    // Survivors are solid to each other ([SDK] player hulls): pushes `feet` (a hull of radius
-    // `r`) sideways out of the bots' hulls, as far as the world lets it. True if it moved.
-    bool push_out(float feet[3], float r, float height, const coll::World& w, const float mins[3], const float maxs[3], uint32_t mask,
-                  float dt) const;
+    // v0.62.8 the survivors other than bot `self` (-1: the player), for player::avoid_teammates.
+    int mates(int self, const player::Player* human, player::Mate* out, int max) const;
     // A bot reviving the player: its progress 0..1, or -1 when none is.
     float reviving_player() const;
 
@@ -129,7 +256,7 @@ public:
     // which hands the sums over and clears them.
     // v0.54.4: pose is the main thread's time for posing, skinning and the gun merge of every
     // bot, across the job workers; take_pose_work_ms() is the work itself, summed over workers.
-    enum Phase { kPhasePre, kPhaseReact, kPhaseTargets, kPhaseGoals, kPhaseSteer, kPhaseAct, kPhasePush, kPhaseAnimate, kPhasePose, kPhaseCount };
+    enum Phase { kPhasePre, kPhaseReact, kPhaseTargets, kPhaseGoals, kPhaseSteer, kPhaseAct, kPhaseAnimate, kPhasePose, kPhaseCount };
     static const char* phase_name(int k);
     void take_phase_ms(double out[kPhaseCount]);
     double take_pose_work_ms();
@@ -155,13 +282,20 @@ private:
         // v0.48: the legs (game/survivor_legs) and what they read.
         sbot::LegsBrain legs;
         int character = 0;          // [Bin] survivor character number (regroup range)
+        bool shown = true;          // v0.57.1: in the world (the L4D1 survivors wait for SpawnSurvivor)
+        bool hide_gun = false;      // v0.57.1 [Data] info_survivor_position "HideWeapons": no gun, no firing
         float seen_mate_at = 0;     // clock_ when a teammate was last in sight
         bool reach = true;          // the human can be walked to (cached)
         float reach_at = -100.f;    // clock_ of that answer
         float legs_goal[3] = {0, 0, 0};
+        float room_goal[3] = {0, 0, 0};  // v0.62.8 where it walks to inside the end saferoom
+        float room_next = 0;
+        bool room_walk = false;
         float look_next = 0;        // v0.49: idle glances: clock_ of the next choice
         float look_yaw = 0;         // the glance's direction, when not at the player
         bool look_player = false;   // glancing at the player
+        bool look_set = false;      // v0.57.1: looking at look_at (set_look) when not fighting
+        float look_at[3] = {};
         int station = -1;           // v0.48: its battle-station nav area, -1 none
         float station_next = 0;     // clock_ of the next station choice
         float lonely_since = -1;    // v0.48: clock_ since no other survivor was near, -1 when one is
@@ -169,6 +303,9 @@ private:
         navm::Path path;
         int path_next = 0;
         float repath_in = 0;
+        bool climbing = false;          // v0.62.8 on (or getting onto) a ladder: it looks along it
+        float climb_yaw = 0, climb_pitch = 0;
+        float climb_for = 0;
         int target = -1;          // infected index being shot
         float noticed_for = 0;    // seconds the current target has been in sight
         uint32_t target_uid = 0;  // v0.49: the target's stable id (InfectedCrowd::uid)
@@ -196,6 +333,9 @@ private:
         uint32_t rng = 1;
         float skin[render::kMaxSkinBones * 12];
         float gun_skin[render::kMaxSkinBones * 12];
+        int laser_att = -1;       // v0.62.8 the gun's "flashlight" attachment, -1 none
+        bool laser_ok = false;    // laser_m holds its place this frame
+        float laser_m[12];
         // v0.54.3: the gun's bone-merge map (gun bone -> survivor bone of the same name, -1 none),
         // built when the gun or the body changes instead of matched by name every frame.
         int merge_gun = -1;
@@ -203,7 +343,24 @@ private:
         int16_t merge_map[render::kMaxSkinBones];
         float world_m[12];  // v0.54.4: the body's model matrix for pose_bot (set by advance_anim)
         char pin_act[48] = {};    // v0.51.1: held or flung: this activity instead (see held_activity)
+        Control control = Control::Brain;  // v0.61.0
+        NetState net;  // the newest
+        bool has_net = false;
+        netinterp::History<NetState, 16> hist;  // v0.62.5
+        double net_show = 0;                    // the sender's time shown now
+        // v0.62.6 a remote player's samples are checked once, as they come (follow_net): the
+        // newest checked one's time and where it was put.
+        bool net_checked = false;
+        double net_checked_t = 0;
+        float net_checked_pos[3] = {};
+        float shown_pos[3] = {};  // where it was drawn last frame (NetMotion)
+        bool shown_once = false;
+        float shown_dz = 0, shown_yaw = 0, shown_dyaw = 0, shown_cycle = 0;  // v0.62.7
+        anim::SeqRef shown_seq;
+        items::Held net_held;
     };
+    void follow_net(Bot& b, const Context& c, float dt);
+    bool net_at(const Bot& b, NetState* out) const;  // v0.62.5 the state at b.net_show  // v0.61.0 Remote: the client's movement, checked
     void place(Bot& b, const float feet[3], float yaw, const coll::World& w);
     items::Held& gun(Bot& b);  // the gun in hand: the primary while it has ammo, else the pistol
     int gun_model(const items::Kind* k);  // index in guns_ (loaded on first use), -1 if none
@@ -232,6 +389,7 @@ private:
     static constexpr int kSelf = kMax;  // v0.51.1 bots_[kSelf]: the player's survivor
     int drawn_gun_[kMax + 1] = {-1, -1, -1, -1};
     bool self_shown_ = false;
+    NetMotion motion_;  // v0.62.6
     sbot::Tuning tune_;
     weapon::ShoveTuning shove_;
     Bot bots_[kMax + 1];

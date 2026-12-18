@@ -71,10 +71,18 @@ float flash_alpha(const Player& p) {
     return (p.tune.screen_fade_alpha / 255.f) * (p.flash / p.tune.screen_fade_duration);
 }
 
+bool mob_hit_allowed(Player& p) {
+    if (p.mob_hit_wait > 0) return false;
+    p.mob_hit_wait = tune::mob_hit_interval(p.difficulty);
+    return true;
+}
+
 Result take_damage(Player& p, const dmg::Info& d) {
     Result r;
     if (p.life == Life::Dead || d.amount <= 0) return r;
     float amount = d.amount;
+    // v0.56.0 [Bin] fire on a survivor: times survivor_burn_factor_<difficulty>.
+    if ((d.type & dmg::kBurn) && !(d.type & dmg::kBullet)) amount *= tune::survivor_burn_factor(p.difficulty);
     const bool infected = d.attacker == dmg::Attacker::Infected;
     if (infected && d.has_from) {
         // From behind: the attacker lies behind the survivor's facing.
@@ -86,6 +94,7 @@ Result take_damage(Player& p, const dmg::Info& d) {
     }
     if (infected && p.life == Life::Incapacitated) amount *= p.tune.hit_incap_factor[static_cast<int>(p.difficulty)];
     r.taken = amount;
+    p.damage_taken += amount;  // v0.60.0 the stats' damage taken
 
     if (p.life == Life::Incapacitated) {
         p.incap_health -= amount;
@@ -98,8 +107,12 @@ Result take_damage(Player& p, const dmg::Info& d) {
         const float from_temp = amount < p.temp_health ? amount : p.temp_health;
         p.temp_health -= from_temp;
         p.health -= amount - from_temp;
-        if (p.health + p.temp_health <= 0) {
-            if ((d.type & dmg::kFall) && amount > p.tune.incap_max_fall_damage) {
+        const bool always = d.from_witch && p.witch_always_kills && p.difficulty != tune::Difficulty::Easy;
+        if (p.health + p.temp_health <= 0 || always) {
+            if (d.from_witch && (p.difficulty == tune::Difficulty::Impossible || always)) {
+                die(p);  // the Witch kills instead of putting the survivor down
+                r.died = true;
+            } else if ((d.type & dmg::kFall) && amount > p.tune.incap_max_fall_damage) {
                 die(p);
                 r.died = true;
             } else if (p.incap_count >= p.tune.max_incapacitated_count) {
@@ -147,6 +160,56 @@ void fling(Player& p, const float from[3], float force, float getup, const coll:
 
 bool controlled(const Player& p) { return !p.flung && p.getup <= 0; }
 
+void avoid_teammates(const Player& p, bool self_bot, const Mate* mates, int n, const coll::World& w, Input* in) {
+    if (p.life != Life::Alive || !controlled(p) || p.mv.ladder >= 0) return;
+    const float w2 = p.mp.hull_maxs[0] * 2.f, h = move::hull_height(p.mv, p.mp);
+    const float* a = p.mv.pos;
+    for (int i = 0; i < n; ++i) {
+        const float* b = mates[i].pos;
+        // Both boxes raised by half their own height.
+        if (fabsf(a[0] - b[0]) >= w2 || fabsf(a[1] - b[1]) >= w2) continue;
+        const float lo = a[2] + h * 0.5f, hi = lo + h, mlo = b[2] + mates[i].height * 0.5f, mhi = mlo + mates[i].height;
+        if (lo > mhi || mlo > hi) continue;
+        // Only the first overlapping teammate counts.
+        if (!self_bot && mates[i].bot) return;
+        const float d[3] = {b[0] - a[0], b[1] - a[1], b[2] + mates[i].height * 0.5f - (a[2] + h * 0.5f)};
+        const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        // [Bin] 0 at a hull's diagonal apart, sv_player_max_separation_force 500 at no distance
+        // (a bot off a player also times sb_pushscale 1).
+        float force = (1.f - dist / (w2 * 1.41421356f)) * 500.f;
+        if (force < 0.01f) return;
+        // Along the right of the movement, or of the view when standing still.
+        float rx = p.mv.vel[1], ry = -p.mv.vel[0];
+        const float v2 = rx * rx + ry * ry;
+        const float yaw = p.yaw * 0.01745329252f, cy = cosf(yaw), sy = sinf(yaw);
+        if (v2 > 0.1f) rx /= sqrtf(v2), ry /= sqrtf(v2);
+        else rx = sy, ry = -cy;
+        if (rx * d[0] + ry * d[1] >= 0.f) rx = -rx, ry = -ry;  // away from the teammate
+        const float top = current_max_speed(p);
+        const float cap = p.mv.ducked && p.mv.on_ground ? top * 1.33333f : top;
+        if (force > cap) force = cap;
+        // Not where there is no ground 20 units that way within a step down.
+        const float from[3] = {a[0] + rx * 20.f, a[1] + ry * 20.f, a[2]};
+        const float to[3] = {from[0], from[1], a[2] - p.mp.step_height};
+        const float hmax[3] = {p.mp.hull_maxs[0], p.mp.hull_maxs[1], h};
+        coll::Trace tr;
+        w.trace(from, to, p.mp.hull_mins, hmax, p.mp.mask, &tr);
+        if (tr.fraction >= 1.f && !tr.start_solid) return;
+        // Added to the command, whose full stick is z_forwardspeed / z_sidespeed 450; the move
+        // then tops out at the survivor's speed.
+        const float own = sqrtf(in->forward * in->forward + in->right * in->right);
+        const float f = in->forward * 450.f + (rx * cy + ry * sy) * force;
+        const float r = in->right * 450.f + (rx * sy - ry * cy) * force;
+        const float len = sqrtf(f * f + r * r);
+        if (len < 1e-3f || top < 1.f) return;
+        float want = fmaxf(fminf(own, 1.f), fminf(force / top, 1.f));
+        if (want * top > len) want = len / top;
+        in->forward = f / len * want;
+        in->right = r / len * want;
+        return;
+    }
+}
+
 void update(Player& p, const Input& in, float dt, const coll::World& w) {
     // Looking (the same rates as the fly camera).
     p.yaw -= in.look_x * 150.f * dt;
@@ -166,6 +229,7 @@ void update(Player& p, const Input& in, float dt, const coll::World& w) {
     }
     if (p.slow_for > 0) p.slow_for -= dt;
     if (p.flash > 0) p.flash -= dt;
+    if (p.mob_hit_wait > 0) p.mob_hit_wait -= dt;
 
     // Moving: down or dead survivors only fall; v0.51.1 nor do the flung, nor while getting up.
     move::Input mi;

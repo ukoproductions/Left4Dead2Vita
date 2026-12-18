@@ -1088,6 +1088,8 @@ struct SpecialRun {
     infected::Pin first_pin = infected::Pin::None, last_pin = infected::Pin::None;
     float damage = 0, pin_time = 0;
     int shots = 0;
+    std::vector<std::string> said, sfx;  // v0.59.1: its voice lines and other sounds, in order
+    std::vector<std::string> loops;      // the loops it started
 };
 SpecialRun run_special(const char* name, special::Class cls, float from_x, float seconds, infected::Agent* out = nullptr) {
     SpecialRun r;
@@ -1115,6 +1117,10 @@ SpecialRun run_special(const char* name, special::Class cls, float from_x, float
         }
         r.damage += a.pin_damage;
         if (a.shots) ++r.shots;
+        if (a.say) r.said.push_back(a.say);
+        for (int k = 0; k < a.sfx_n; ++k) r.sfx.push_back(a.sfx[k]);
+        if (a.loop && (r.loops.empty() || r.loops.back() != a.loop)) r.loops.push_back(a.loop);
+        infected::consume_sounds(&a, false);  // [Ours] the test's lines end at once
     }
     if (out) *out = a;
     return r;
@@ -1134,6 +1140,65 @@ TEST(hunter_pounces_and_shreds_at_the_game_rate) {
     const float from[3] = {300, 0, 0};
     infected::shove(&a, from, t);
     CHECK(a.pin == infected::Pin::None);
+}
+
+// v0.59.1 [Bin] the specials' own sounds: the spawn's Alert, the Hunter's growl while it
+// crouches, HunterZombie.Pounce on the lunge, Pounce.Hit on landing on the survivor and the
+// shred while it holds them; the Smoker's warning, tongue launch and hit, its tongue loop.
+TEST(specials_say_their_own_lines) {
+    if (!have_game()) return;
+    auto has = [](const std::vector<std::string>& v, const char* s) {
+        for (const std::string& x : v)
+            if (x == s) return true;
+        return false;
+    };
+    const SpecialRun h = run_special("hunter", special::Class::Hunter, -250, 8);
+    std::printf("    hunter: %zu lines (first %s), %zu sounds\n", h.said.size(), h.said.empty() ? "-" : h.said[0].c_str(), h.sfx.size());
+    CHECK(!h.said.empty() && h.said[0] == "HunterZombie.Alert");
+    CHECK(has(h.said, "HunterZombie.Pounce"));
+    CHECK(has(h.said, "HunterZombie.Pounce.shred"));
+    CHECK(has(h.sfx, "HunterZombie.Pounce.Hit"));
+    for (const std::string& l : h.said) CHECK(l.rfind("Zombie.", 0) != 0);  // no common lines
+    const SpecialRun s = run_special("smoker", special::Class::Smoker, -500, 6);
+    std::printf("    smoker: %zu lines (%s, %s), %zu sounds, %zu loops\n", s.said.size(), s.said.size() > 0 ? s.said[0].c_str() : "-", s.said.size() > 1 ? s.said[1].c_str() : "-", s.sfx.size(), s.loops.size());
+    // [Bin] it aims at once: the warning (on the voice channel) replaces the spawn's Alert.
+    CHECK(!s.said.empty() && s.said[0] == "SmokerZombie.Warn");
+    CHECK(has(s.sfx, "SmokerZombie.TongueAttack"));
+    CHECK(has(s.sfx, "SmokerZombie.TongueHit"));
+    CHECK(has(s.loops, "SmokerZombie.TongueFly"));
+    const SpecialRun b = run_special("boomer", special::Class::Boomer, -250, 4);
+    CHECK(has(b.loops, "BoomerZombie.Gurgle"));
+    CHECK(has(b.said, "BoomerZombie.Warn"));
+    CHECK(has(b.said, "Vomit.Use"));
+}
+
+// v0.59.1 [Bin] pain at most every 0.7 s: PainShort for bullets, Pain for fire; the death line.
+TEST(special_pain_is_throttled_and_death_is_said) {
+    if (!have_game()) return;
+    Character& c = load_character("models/infected/spitter.mdl", "models/infected/anim_spitter.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Agent a;
+    const float from[3] = {0, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, from, 0.f, 5, t));
+    infected::make_special(&a, special::Class::Spitter, t);
+    int pains = 0;
+    for (int i = 0; i < 30; ++i) {  // 1 s of 1-damage hits every frame
+        infected::damage(&a, 1.f, false, from, t, 2, true);
+        if (a.say) {
+            ++pains;
+            CHECK(std::strcmp(a.say, "SpitterZombie.PainShort") == 0);
+        }
+        infected::consume_sounds(&a, false);
+        a.pain_in -= 1.f / 30.f;
+    }
+    CHECK_EQ(pains, 2);
+    a.pain_in = 0;
+    infected::damage(&a, 1.f, false, from, t, 2, false);
+    CHECK(a.say && std::strcmp(a.say, "SpitterZombie.Pain") == 0);
+    infected::consume_sounds(&a, false);
+    infected::damage(&a, 1000.f, false, from, t, 2, true);
+    CHECK(a.say && std::strcmp(a.say, "SpitterZombie.Death") == 0);
 }
 
 TEST(smoker_tongue_drags_then_chokes) {

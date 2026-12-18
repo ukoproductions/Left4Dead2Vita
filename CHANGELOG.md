@@ -3569,3 +3569,472 @@ The rest of 0.45's list. **Reconvert** (the Survivors step and the menu step cha
   - Cause: frame strides are only multiples of 2. The cut-out animation data ended 2 bytes short of a 4-byte boundary, so every float after it (pose keys, bone weights) sat 2 bytes off, and the Vita's word loads fault on that. x86 doesn't, so the host test passed.
   - Fix: the cut now covers whole 4-byte units, including the zero padding the converter writes after each animation. The parser refuses a cut that isn't on 4-byte boundaries.
   - The host test checks the cut's alignment and every kept pointer's alignment. It fails on the 0.55.0 code (hole length 2 mod 4) and passes now.
+
+## 0.55.2
+- Particles: one texture read per pixel for SpriteCard materials without `$blendframes`.
+  - The fragment program read the sprite's frame and the next one, then blended them by the frame blend. Without `$blendframes` that blend is always 0 (`particles::frame_uv`), and `lerp(t, t2, 0)` is `t`. So the second read changed nothing, and it cost a texture fetch for every pixel of every sprite.
+  - There are now six programs, by blend mode and by `$blendframes`. A material without it reads its frame once. The image is the same [Ours: exact rewrite].
+  - Why now: at the c1m1 spawn, `c1m1_fire_particles_2` (`particle/smoke1/smoke1`, `$blendframes 0`) fills much of the view. It emits 4 particles a second, each lives 15–30 s and grows to 750 units across. GPU time climbed from 6 to 28.6 ms as it filled in (0.54.4 log).
+- Checked, and not a cause: the renderer's visibility inputs.
+  - That system sets "Visibility input distance minimum/maximum" (5500/5400) and a visibility control point.
+  - In the game, distance only fades it beyond 5,400 units, and with input minimum = maximum no occlusion query is made [Bin: client.dll sprite renderer, 0x103c1200]. So the original draws it at full strength from the spawn too.
+
+## 0.55.3
+- Reverted 0.55.2's particle change. It made no measurable difference.
+  - Measured at the c1m1 spawn with 90–96 particles drawn, mean GPU per 5 s window: 0.55.2 28.31 ms (29 windows), 0.55.1 28.28 ms (278), 0.54.4 28.53 ms (99).
+  - Its cost: compiling six particle programs instead of three took the particle programs from 0.97 s to 1.82 s at start-up.
+  - On this GPU the second texture read was effectively free for these sprites. The fill cost is elsewhere in the per-pixel work (see `docs/AUDIT_perf_baseline.md` 1h).
+- Per-pixel fill test (diagnostic, `render/fill_test.cpp`).
+  - It runs once at start-up when `ux0:data/l4d2vita/filltest.txt` exists, then deletes the file. It takes about 10 s and shows as flicker before the menu.
+  - Each frame clears the screen and draws 8 full-screen quads, alpha blended and depth tested like particles, with the c1m1 smoke texture. 13 variants take turns over 15 counted rounds. The GPU is drained before each frame and waited for after it. Each variant's median is logged less the clear-only frame, as ms a layer, ns a pixel and GPU clocks a pixel, and as a multiple of the particle program now.
+  - Variants:
+    - the particle program as drawn (its own source, via `particle_vs_source` / `particle_fs_source`), at 8 and at 4 layers;
+    - one texture read; without the second coordinate input;
+    - half-precision arithmetic; half inputs, arithmetic and output; fixed-point arithmetic;
+    - no fog; texture × colour; texture only; a constant colour with float and with half output.
+  - Variants that don't compile or link are logged and skipped.
+
+## 0.55.4
+- Fill test fix: 0.55.3's results were void, because the test timed waits for the display.
+  - It swapped after every test frame. At about a frame a millisecond, two swaps were always queued (vitaGL keeps three display buffers, vsync on), so each scene waited for a vblank to free its buffer, and that wait was inside the timer.
+  - The symptoms: clear only measured 12.94 ms (it was first in every round), and some 8-layer variants measured less than that, down to 8.58 ms.
+  - Now the timed frames all draw into the same back buffer and none is shown. One swap follows the test.
+- The in-game GPU samples aren't affected: a frame there draws into the buffer shown two frames earlier, long free, after a CPU build of about 15 ms.
+- Fill test results (0.55.4 run; `docs/AUDIT_perf_baseline.md` 1i):
+  - The particle program costs 1.85 ms a full-screen layer at 222 MHz, linear in layers.
+  - Reading once instead of twice: −24%. Half-precision colour and fog inputs: −20% more. Half-precision arithmetic or output: no change. Fixed point: +74%.
+- Correction to 0.55.3: the 0.55.2 change did save GPU time. The "no change" reading compared 0.55.2 at yaw 197–200 with earlier runs at yaw 184. At yaw 184 and the same point in the fill-up, 0.55.2 measured 3.6–4.3 ms less than 0.54.4, 0.54.5 and 0.55.1.
+
+## 0.55.5
+- Reinstated 0.55.2: particle materials without `$blendframes` read their texture once per pixel. The image is the same (`lerp(t, t2, 0)` is `t`).
+  - The fill test measured the second read and the frame blend at 24% of an alpha particle pixel.
+  - At the c1m1 spawn's own view (yaw 184), 0.55.2 measured 3.6–4.3 ms less GPU time than earlier builds at the same point in the smoke's fill-up.
+- One particle vertex program, attached to all six programs. 0.55.2 compiled it once per program, and start-up took 1.82 s for the particle programs against 0.97 s for three. vitaGL counts a shader's programs, so one shader can serve several. The start-up time is logged: `particle programs ready in N ms`.
+- The fill test times the particle programs themselves, with and without `$blendframes` (`particle_fs_source(blend, blendframes)`).
+- Measured at the c1m1 spawn, standing still at yaw 184, with 84–102 particles drawn: GPU 22.26 ms against 28.27 ms in 0.55.1 (−21%); 47.0 fps against 36.9; frame 21.32 ms against 27.24. The particle programs were ready in 957 ms at start-up.
+
+## 0.55.6 (trial)
+- Particles: the colour and the fog amount are passed to the fragment programs at half precision, with half-precision arithmetic and output. Texture coordinates stay float.
+  - The fill test measured −20% per alpha particle pixel (1.40 → 1.12 ms a full-screen layer). The saving comes from the inputs: half-precision arithmetic or output alone saved nothing.
+  - Not bit-exact, so it's a trial: on by default in this build, to be kept or reverted on the GPU measurement and the before/after capture.
+  - The float programs stay, and particles fall back to them if any half program fails to compile or link (`half-precision inputs UNAVAILABLE` in the log).
+- KNOWN_ISSUES: the character flashlight fragment program fails to compile on the Vita (every log since at least 0.54.0), so characters aren't lit by the flashlight.
+- Before/after capture, SELECT+TRIANGLE in a map (diagnostic). TRIANGLE alone still switches walk/fly.
+  - It freezes the game for four frames, as the pause menu does. One frame settles, then the same frame is read three times after the 3D scene (before the fade, HUD and overlay): float inputs, half inputs, float again.
+  - Writes `ux0:data/l4d2vita/captures/particles_N_{float,half,float2}.ppm`.
+  - Logs, for half against float and for float again against float (which must be 0): pixels that differ, the largest step, and counts of values off by 1, 2, 3 and 4+.
+  - Frozen frames aren't counted as GPU samples.
+- `tools/compare_captures.py BEFORE.ppm AFTER.ppm --out DIR` (Pillow): the same statistics, plus `before.png`, `after.png`, `diff_x32.png` and `zoom_2x.png` (the region with the most differing pixels, side by side at 2×).
+- Result:
+  - GPU at the c1m1 spawn, standing still at yaw 184: 18.83 ms against 22.26 in 0.55.5; 53.1 fps against 47.0.
+  - The capture of the same frozen frame: float again against float, 0 pixels differ. Half against float: 16,873 pixels (3.23%), all in the smoke, all off by exactly 1 step of 255.
+
+## 0.55.7
+- Kept 0.55.6's half-precision particle inputs, on the user's judgement of the before/after images.
+- Start-up builds only the half-precision particle programs. The float set is built if the half set fails, or when a capture starts (logged with its time). 0.55.6 built both: 1,872 ms.
+- The capture writes its images 64 rows a write; 0.55.6 wrote a row at a time, which took 3.2–4.5 s a frame.
+
+## 0.55.8
+- A per-draw CPU cost test (`source/render/draw_test.cpp`), run once at start-up when `ux0:data/l4d2vita/drawtest.txt` exists; the file is then deleted. It times 512 one-triangle draws through vitaGL for twelve variants: 1, 2 or 4 textures with nothing changing, then one kind of state change before every draw (uniforms, the matrix, texture, program, attribute pointers, vertex buffer, blend function). It logs the median CPU time per draw. Diagnostic only; nothing else changes. Design and what vitaGL does per draw: docs/AUDIT_perf_baseline.md 1k.
+- Result: vitaGL's CPU cost per draw is 2.0–2.4 µs (1–4 textures). State changes add 0.3 µs (attribute pointers) to 2.1 µs (program switch). That's far below the world's ~14 µs a draw, so most of that is elsewhere (audit 1k).
+- Fault: the test leaked memory. It ended 204 scenes without a swap, and each scene start then allocated vitaGL's 8 MB immediate-mode pool anew. RAM and VRAM ran out, and the menu, HUD and particle textures loaded at start-up after it failed for the session.
+
+## 0.55.9
+- The draw test and the fill test swap after every scene, with vsync off while they run, so vitaGL's circular pool is reset between scenes. Both log free VRAM and RAM before and after, and warn if the memory didn't come back. The 0.55.4 fill test had the same flaw; it took the free RAM but not the VRAM, so nothing visibly failed.
+- The draw test no longer logs a GPU figure (the swap would be in it).
+- Result: memory came back exactly (free VRAM 83,856 KB and RAM 57,804 KB before and after). No texture load failed, and memory at the first character load and the map load matches 0.55.6. The draw costs repeat 0.55.8's to within 0.2 µs.
+- Found from 80 play windows: the world section takes 2.75 ms plus 4.2 µs a draw. So the "14 µs a draw" was mostly a fixed cost a frame, not the draws (audit 1k).
+
+## 0.55.10
+- The world section is timed by part (chunk visibility, prop culling, prop sorting, set-up, opaque, alpha-tested, flashlight, translucent, glows, clean-up). Submission time per draw is kept apart for frames that start with the GPU busy and with it idle. Two report lines every 5 s; measurement only (audit 1k).
+
+## 0.55.11
+- The particle renderers' visibility inputs (render_animated_sprites and render_sprite_trail), as the game does them. Each renderer can fade and scale its particles by how visible a control point is, from three inputs:
+  - distance from the camera;
+  - the camera's direction against the control point's forward axis (the dot input);
+  - pixel visibility, the share of a small camera-facing square at the point that the scene doesn't hide (an occlusion test).
+
+  The result moves the alpha and radius between the renderer's minimum and maximum scales. The rule, its defaults and the order it's applied in are from client.dll (0x103c1200, its attribute table, and the list fill at 0x103cf6d0). 280 renderers in the game's files have an input on: fire and window glows that fade with distance, steam and fog that fade up close, the witch's eye glow, and occlusion-faded glows (headlights, flares, fire glows, muzzle-flash glows).
+- Pixel visibility (`source/render/pixel_vis.cpp`, `pixel_vis_math.h`) follows client.dll's PixelVisibility code, which matches the public 2013 SDK:
+  - two occlusion queries a point: a counting pass at depth range 0–0.01, then a visible pass, issued after the main view's particles and before the view model;
+  - visible ÷ possible, with 0.95 and over counting as all of it;
+  - read a frame later and never waited for: a result that isn't back keeps the last value, and the next test is skipped;
+  - faded at 1 / 0.0625 s, starting from 0 for a new effect;
+  - scaled by the share of the square that's on screen;
+  - the square at least 5 pixels across (materialsystem.dll's ComputePixelDiameterOfSphere), pulled toward the camera by its size.
+- vitaGL has 128 query records (64 points). Beyond that, a point gets the engine's own answer without hardware queries: a sight trace from the camera (1 if clear, else 0). The perf report logs how often that happens, the sets in use, and the time spent.
+- Particle file version 5. Re-convert the particles (pcfconv, or the converter's particles step) to get the inputs. A version 4 file still loads and draws as before.
+- The converter no longer lists the visibility attributes as ignored. "Visibility Camera Depth Bias" and the two bounding-box attributes stay ignored: L4D2's client.dll has no such attributes.
+- Tests: the proxy's shape, size floor and on-screen share; the read, fade and skip rules; steam_doorway's distance fade and burning_character_glow's pixel input, converted from the game's files.
+
+## 0.55.12
+- Props fade as they do in the game. The rule is from the game's binaries:
+  - engine.dll: CStaticProp::Init sets each static prop's fade.
+  - client.dll: the leaf system applies the fades each frame (0x100bbe40 distance, 0x100bc8e0 screen size, 0x100bee51 alpha).
+  - server.dll: the world's key defaults.
+
+  There are three parts:
+  - **A prop's own distance range** (its fademindist and fademaxdist, through SetFade).
+    - Static props only use it when the map compiler marked them as fading; otherwise they have none.
+    - The fade is linear in squared distance, measured to the closest point of the prop's bounds.
+    - Zoom changes the distance by current FOV ÷ default FOV.
+  - **The view's far fade.** Every prop fades out between 95% and 100% of the far clip: the fog's farz, or 16384 × 1.732 without one. Props used to vanish at the far clip.
+  - **The level's screen-size fade** (the worldspawn's minpropscreenwidth and maxpropscreenwidth). Only c8m4_interior (16) and c10m3_ranchhouse (10 to 30 pixels) set it. The view's own screen-size range is 0 at the default CPU level, which turns it off.
+- A faded prop draws blended in the translucent pass, the way break pieces fading out already do. At alpha 0 it isn't drawn. Break pieces multiply their own fade-out by it.
+- The converter writes static props' fade keys the way the engine reads them:
+  - 0 and 0 unless the lump has STATIC_PROP_FLAG_FADES without the obsolete screen-space flag;
+  - fade scale 0 for models flagged NO_FORCED_FADE.
+
+  Re-convert the maps to get the static props' own ranges. Older maps still get the far fade, and their static props use the unflagged lump distances.
+- The perf report counts props fading and props faded out.
+- Tests: SetFade's ordering, negative start and 16-bit storage; the distance fade (own range, far fade, FOV factor, an end past zFar); the screen-size fade, including both maps' values; the alpha byte.
+
+## 0.55.13
+- Fading props keep their texture's alpha out when it's a mask, as the SDK's VertexLitGeneric does:
+  - unbumped: with $basealphaenvmapmask, $selfillum or $blendtintbybasealpha;
+  - bumped: with $selfillum or $blendtintbybasealpha (the bump shader has no base-alpha envmap mask);
+  - phong (the skin shader): $basemapalphaphongmask decides.
+
+  The converter marks those materials (material flag 0x40), and the blended prop shader then takes its alpha from the fade alone. Older maps have no mark and draw as in 0.55.12.
+- Static props carry their lump's diffuse alpha, as CStaticProp::Init's SetAlphaModulation does. The converter writes it as the prop's "renderamt", and prop flags bits 8..15 hold 255 minus it (0 in older files reads as opaque). A prop below 255 draws blended; it multiplies with the fade.
+- Faces with tools materials are drawn when the game draws them. The converter used to drop every tools/ face. It now drops a face only when its material is never seen by a survivor:
+  - $no_draw, or $alpha 0;
+  - or proxies that make $alpha 0 for team 2. The converter evaluates PlayerTeam (client.dll: 1 when the local player's team matches), Add, Subtract, Multiply and Equals. tools/climb_versus and tools/wrongway are infected-only this way.
+
+  tools/toolsblack (about 5,300 faces in 57 of the 62 official maps), tools/toolswhite (272 in 21) and tools/toolswarmlight now draw. fog_volume's tools/fogvolume faces stay out: fog_volume is a server-only entity, client.dll has no class for it.
+- What the converter still skips, all as the game does:
+  - faces flagged nodraw, sky, hint, skip or trigger (the game draws the sky box, not sky faces);
+  - faces with no area, or that collapse when vertices 1/256 unit apart are welded.
+
+  The face line now names these: "flags (nodraw, sky, hint, skip, trigger)", "never seen by a survivor", "degenerate or outside --bbox". The old "outside" count was the last one; without --bbox it is only degenerate faces.
+- Re-convert the maps to get all three.
+- Tests: the mask rule per shader and flag; the infected-only tools materials (hidden for team 2, shown for team 3), $no_draw and $alpha; the render alpha in the prop flags.
+
+## 0.56.0
+- Game modes. The engine reads the game's mode table (scripts/gamemodes.txt; hudconv now copies it). Starting a game sets the mode (mp_gamemode). As server.dll does, it resets the convars and applies the mode's base mode's "convar" block, then the mode's own; "360_" keys are left out.
+  - Mode questions follow server.dll: co-op is base coop or realism; versus, survival and scavenge go by base; single player is maxplayers 1; player-controlled infected is playercontrolledzombies above 0; single chapter comes from the mode, or its base.
+  - Scripts: Director.GetGameMode(), GetGameModeBase(), g_BaseMode and HasPlayerControlledZombies() answer for the mode. Convars.GetFloat/GetStr read the engine's convar store and SetValue writes it, so a script's change reaches the engine.
+  - info_gamemode fires the mode's own output pair (OnSurvival, OnVersus, OnCoop for coop and realism, OnScavenge, each then its PostIO), in server.dll's order.
+- Menu: Campaign and Realism now start games. Their settings screens are titled "CAMPAIGN SETTINGS" and "REALISM SETTINGS" (the game's strings). Realism needs the mode table: without it, it stays "Coming soon". The other modes are still "Coming soon".
+- Realism's convars now change the game:
+  - z_use_next_difficulty_damage_factor and z_non_head_damage_factor_multiplier 0.5: away from the head, survivors' shots on commons use the next difficulty's factor (Expert stays Expert) times 0.5. This applies to the player and the bots.
+  - z_head_damage_causes_wounds: a head hit wounds a common with any ammo.
+  - z_witch_always_kills: every hit by the Witch kills, except on Easy. The flag makes the lethal choice happen on any hit, as the Witch's hit does in server.dll.
+  - sv_disable_glow_faritems: only the item the survivor could pick up right now glows. The instructor's "item_glows" lessons are turned off.
+  - sv_disable_glow_survivors: the instructor's "survivor_glows" lessons are turned off. We draw no survivor glows anyway.
+  - sv_rescue_disabled: we have no rescue closets, so it changes nothing yet.
+- Difficulty is now one setting for everything:
+  - The menu's difficulty now reaches the player's damage rules. Before, only the director, the scripts and the bosses used it, and the player stayed on Normal. That affected common claws, friendly fire, damage while incapacitated, the non-head factor, and the bots, which copy the player's difficulty.
+  - On Expert, a Witch hit that would put a survivor down kills instead (server.dll).
+  - z_throttle_hit_interval_<difficulty> (0.5 / 0.33 / 0.5 / 1 s): a survivor takes at most one common's hit per interval, for the player and the bots. Before, every claw landed.
+  - survivor_burn_factor_<difficulty> (0.2 / 0.2 / 0.4 / 1): fire on a survivor is scaled. Before, molotov fire did its full 40 a second.
+  - Scripts can read z_difficulty (Easy / Normal / Hard / Impossible).
+- Tests:
+  - the mode table (questions, the order of convars, "360_" keys, single chapter);
+  - the Witch rule on Normal, Expert, realism and Easy;
+  - mob hit spacing and the fire factor;
+  - the realism non-head factor;
+  - the Campaign and Realism menu entries;
+  - the mode and convars as scripts see them.
+
+## 0.57.0
+- The game's own scripts now run the director, as server.dll does. Our hand-written copies of the scripts (director_scripts.cpp) are no longer used while the game's scripts are on.
+  - The director's script scopes follow server.dll. DirectorScript holds director_base. MapScript holds the map's script and then the finale's. LocalScript holds a BeginScript's or a scripted stage's script, and ChallengeScript a mode's. Each scope falls back to the one above it. LocalScript is emptied, not removed, when a script begins or ends.
+  - So I/O calls such as `DirectorScript.MapScript.LocalScript.GasCanPoured()` reach the finale's functions, and the counters they change are MapScript's.
+  - At map start, as server.dll does: scriptedmode.nut and ScriptMode_Init(mode, map), which includes sm_utilities and sm_spawn into MapScript; then director_base; then mapspawn; then the entities' scripts.
+  - Before this, the map's script and round_start ran in a VM that start_entities() then replaced. No map script ran in the live VM, and the map fixes' round_start never reached it. Fixed.
+  - Options come from ChallengeScript, LocalScript, MapScript and DirectorScript, in that order (director_base's GetDirectorOptions), then the defaults.
+- Finales:
+  - `<map>_finale` now runs into MapScript, beside the map's script. Before, it ran into LocalScript.
+  - Its A_CustomFinale<N> / A_CustomFinaleValue<N> options give the stages.
+  - A scripted stage runs its script (A_CustomFinaleValue<N>) into LocalScript before OnBeginCustomFinaleStage, as server.dll does. Before, our copy ran instead and the stage script never ran. So c1m4_delay's EndDelay() and AbortDelay() stayed the finale's empty placeholders, and the C1 finale stalled at its first delay.
+  - OnBeginCustomFinaleStage is looked up from LocalScript through to MapScript.
+  - A scripted stage's MinimumStageTime defaults to 1 s (server.dll).
+  - Gauntlet finales run director_gauntlet into LocalScript. ScriptedPanicEvent runs its script into LocalScript, and the panic's stages come from that script.
+- Finale music, by server.dll's rule: on each finale state, a custom stage with an A_CustomFinaleMusic<N> option plays that ("" plays nothing). Otherwise OnChangeFinaleStage(from, to) from director_base picks the music: Event.FinaleStart, TankMidpoint, FinaleWave4 or TankBrothers. Before, the standard finale states had no music, and only non-empty A_CustomFinaleMusic<N> played.
+- Script bindings:
+  - Constants: HUD_*, HUD_FLAG_*, HUD_SPECIAL_*, TIMER_*, SPAWN_FINALE and SPAWN_SURVIVORS (scriptedmode needs it). ZOMBIE_JOCKEY is now 5, not 1 (server.dll).
+  - ClearGameEventCallbacks().
+  - A logic_script's EntityGroup, MyEntityGroup and MyEntityGroupArray, from its Group00..Group15. This fixes the c2m2 shooting gallery and the jukebox scripts on c3m1, c5m1, c6m2, c6m3 and c7m3.
+  - SpawnEntityFromTable makes weapon spawns at run time, with their connections, and the pickups take them. This makes c14m2's finale gas cans.
+  - DoEntFire's caller ("!self"), and an entity's GetAngles() and Kill().
+  - Director.UserDefinedEvent1..4 fire the info_director's OnUserDefinedScriptEvent<N> (c7m3's "wave over" line).
+  - NavMesh.UnblockRescueVehicleNav() (our nav never blocks the rescue vehicle).
+- The shotgun bonus, from server.dll. Buckshot within z_shotgun_bonus_damage_range (100) of the target does more damage: dmg × (1 + (z_shotgun_bonus_damage_multiplier (5) − 1) × (1 − d/100)²). It applies before the head/body factor, to commons always. On the Witch it applies except in realism, mutation8 and mutation12. This covers the player and the bots.
+- Bots take fire damage (the difficulty's burn factor), and step out of fire.
+- The main menu keeps the mode you last chose.
+- Tools: script_audit (not a test) runs every converted map's scripts in the runtime's order. It lists script errors and calls to unbound APIs. Run it as `script_audit <converted data dir> [map ...]`. Across the 62 maps it now reports only: calls the game makes too (functions no script defines, scripts the game doesn't ship); scavenge-only outputs; and L4D1SurvivorGiveItem.
+- Tests: the director scopes (fall-back, write-through, LocalScript reset); a scripted stage's load before its begin call with script-only options; the shotgun bonus falloff.
+
+## 0.58.0
+- Every game mode starts from the main menu: Campaign, Mutation, Realism, Versus, Realism Versus, Survival, Versus Survival and Scavenge. Each starts with the game's mode table (scripts/gamemodes.txt): its convars and its ChallengeScript.
+  - Mutation's settings have a Mutation row. It lists the table's mutations and community modes that are not "hidden", in the file's order, with their names, titles and tips from the game's strings.
+  - Each mode plays its own maps: the missions files' "modes" lists (versus, survival, scavenge, mutation10). A mode with no list of its own plays its base mode's (Realism Versus plays versus's), and Realism plays the co-op list.
+  - hudconv writes the other modes' chapters to menu_missions.txt as `modechapter` lines. **Run hudconv (or the converter package) again**: data converted before 0.58.0 has only the co-op lists, so the other modes stay greyed out.
+  - One-chapter modes (singlechapter) go back to the menu at the end of the chapter.
+  - Modes for one player (maxplayers 1, Last Man on Earth) have no bots.
+- Survival, from server.dll:
+  - In a survival mode the info_director's PanicEvent (the radio) starts the round. So does Director.ForceSurvivalStart(). The round loads `<map>_survival`, fires survival_round_start and plays Event.SurvivalStart.
+  - The round's schedule follows server.dll. A mega mob at once, then every survival_horde_stage_interval (60 s, 2 s less each time, at least 10). The first Tank at half survival_tank_stage_interval (40 s). Each stage's Tanks from the game's table, the second of a stage 10 s after the first. A lull after each set of Tank stages, growing by 15 s up to 60 s for the first 10 minutes and shrinking after. Every second wave one more Tank stage per lull and 20 s off the tank interval.
+  - The specials' limits start at 1 each (3 in all) and rise every 60 s by the game's survival increases up to its survival maximums. Their spawn interval starts at 20 s and drops 1 s each time.
+  - No mob timer, wanderers or flow Tanks and Witches in survival.
+  - The team starts at the info_survivor_positions kept for the mode (GameMode survival, or scavenge).
+  - The round clock is drawn where the game's HudSurvivalTimer puts its digits (mm:ss.cc).
+- The L4D1 survivors on c6m3 (Zoey, Francis and Louis):
+  - info_l4d1_survivor_spawn's SpawnSurvivor brings them in. The map's "!zoey"-style targets reach them: TeleportToSurvivorPosition, ReleaseFromSurvivorPosition, SpeakResponseConcept and Kill.
+  - Director.L4D1SurvivorGiveItem() runs server.dll's give: an item by its rule (a kit for a hurt survivor, else rarely the chainsaw or M60, else a throwable, pills or adrenaline). The giver calls you over, gives it when you are close and looking at them, or throws it after 12 s. The throw aims at the map's throw_item_target, with their lines (SurvivorBotAttractPlayerForThrow, SurvivorBotTakeThisItem).
+  - They shoot from where they stand, as the map's positions hold them.
+- Tests: every mode's map list and the Mutation row (menu_test); the survival schedule (director_test); the mode table's "hidden".
+
+## 0.59.0
+- Multiplayer, first step: two to four Vitas can find each other and meet in a lobby. Playing the game together comes in the next step: START THE GAME says so for now. The plan is in docs/PLAN_multiplayer.md.
+- All the networking is our own code (source/net). Source's networking was read only to see how it is laid out. Nothing of its code or wire format is used, because of the exploit found in Source's joining of games and parties.
+  - No code, scripts or files cross the network. A host sends only a map name, which a Vita takes only if that map is in its own converted data.
+  - Every incoming packet is checked against fixed limits, and anything malformed is dropped whole. Nothing is sized from the network, and messages are never split across packets.
+  - Joining needs the answer to a challenge tied to the joiner's own address, so faked addresses can't take a slot. Each address's join requests are rate-limited, and requests are padded so a host never sends back more than it got.
+  - The handshake checks the protocol version and the game's build: both Vitas must run the same version.
+  - Reliable messages (the lobby) arrive once and in order over a lossy link. Idle connections time out after 10 s.
+- Transports: UDP over Wi-Fi (Public games, Direct IP), and the Vitas' own ad hoc link with no access point (LAN games), using the PSP-style ad hoc sockets as vitaQuake does. The network stack takes a 1 MB pool only while a multiplayer screen is open.
+- The menu follows the game's 360 layout:
+  - X on a mode opens its flyout (CampaignFlyout.res): Quick Match (needs a matchmaking service; disabled), Single Player, Play Online (the PC's name for the custom match) and Play With Friends. Single Player in the mode carousel still goes straight to its settings.
+  - Play Online opens the create screen (gamesettings_coopcreate.res): Mission, Chapter, Difficulty, PERMISSIONS (Game Access: "LAN Game", ad hoc, or "Public Game", Direct IP), then CREATE LOBBY.
+  - Play With Friends lists the games found (FoundGames.res): on the LAN, the ad hoc link; on Public, the Wi-Fi network, plus Join by address with the Vita's keyboard (IP or IP:port, port 27015 by default). Left/right switches between the two.
+  - The lobby (gamelobby.res): the players, the mode, campaign, chapter and difficulty, CHOOSE CHARACTER, START THE GAME (host) or VOTE TO START (the others), and LEAVE THIS LOBBY.
+  - The LAN wording is the PC build's ("LAN Game", "LAN GAMES FOUND", "Joining a LAN Game..."), by your choice. The strings loader now keeps the PC variants too.
+  - Players are shown by their PSN names (the Vita's account name), never by address. The one exception: a Public game's host sees their own address, to give to friends.
+  - Failures use the game's own messages ("Game is Full", "Incompatible Version", "Failed to Join Game", "Lost Connection to Server", "Disconnected").
+- Tests: net_test, built with AddressSanitizer and UBSan, covers:
+  - the codec and string checks, and the SipHash test vectors;
+  - joining, the fifth player turned away, a different build refused, and spoofed join attempts and request floods;
+  - the lobby kept in step over 30% loss with reordering, and 2,000 reliable messages in order over 40% loss;
+  - timeouts and quitting, and finding games on the network;
+  - 200,000 fuzzed packets.
+- Also tests for the menu's flyout, create screen, found games and lobby, and the PC strings.
+
+## 0.59.2
+- LAN (ad hoc) now joins the Vitas' own link first. Choosing LAN opens the system's ad hoc connection dialog (PSP ad hoc mode, as vitaQuake does); the socket opens only once it is joined. Before, no link was ever formed, so nothing reached the other Vita.
+- LAN games no longer show under Public. Each game's advert now says which network it was made on, and the list keeps only games from the network you're looking on (protocol version 2, so older builds are refused).
+- The log now has a line every 5 s while multiplayer is active, with packet counts only (sent, failed, received, last error) and no addresses.
+- The main menu's background is now the game's video. [Bin] engine.dll plays media/l4d2_background%02d.bik, one of five chosen per session from the start time. The menu music already uses the same number, and now shares it.
+  - hudconv converts the five Bink files to H.264 (960 x 544, Main profile) through the user's own FFmpeg (on PATH, or --ffmpeg). Measured against the source at the same size: luma PSNR 49.7 dB on average, 48.3 dB at worst. Without FFmpeg the step says so and the menu keeps its still picture.
+  - The Vita plays it on its hardware decoder (sceAvPlayer), following vitaGL's video sample. Frames are shown as textures without a copy, from vitaGL's contiguous memory pool. The player stops when a map loads.
+- The Play With Friends and lobby screens follow the game's 360 layout:
+  - Dialog frame. [SDK] Alien Swarm's shared 360 UI code, checked against L4D2's gameui.dll: centred above the footer, a title band of 21 + title + subtitle + 21 units, title at 0.10 of the width in ScreenTitle, text in 200 grey, smeared with the frame's border images.
+  - Play With Friends: title "<MODE> GAMES FOUND" over "Select an active game to begin playing with a friend."; the games list box with 30-tall rows (name, "Campaign - Normal", players); the game's red selected row from gameui.dll; "Searching for Games..." and the 10 Hz spinner; "Create New <Mode> Lobby", which opens the mode's settings on that network; and the selected game's details.
+  - Lobby: "<MODE> LOBBY"; "Lobby Leader: <name>"; the map picture; the summary lines (access, campaign, chapter, difficulty, server type); EDIT GAME SETTINGS, CHOOSE CHARACTER (with the flyout's portrait), INVITE FRIENDS, PERMISSIONS and START THE GAME, with their icons; four player rows with ready marks and "Player Slot Available". Circle leaves, as on the 360.
+  - hudconv adds the ScreenTitle font and the band, icon, ready and Random portrait images.
+- The Difficulty and Character rows no longer say "Coming soon"; both have been used by the game since 0.56.0 and 0.51.
+- Tests: menu rows (create lobby, the 360 lobby rows) and a browser that keeps to its own network.
+
+## 0.59.1
+- Survival now sends common infected. Mobs come from the nav areas the game uses (game/mob_areas, from server.dll's ZombieManager):
+  - In a finale, a gauntlet and a survival round, mobs come from the map's FINALE areas, wherever they are; otherwise from the areas around the survivors. Survival falls back to the areas around the survivors when a map has no usable FINALE area.
+  - Never from NO_MOBS, start, checkpoint, rescue, crouch or jump areas, nor from an area a survivor (the player or a bot) can see. Outside events, FINALE areas are not used unless EnforceFinaleNavSpawnRules is 0.
+  - Two areas are chosen at random by floor area and filled at z_mob_population_density (0.0064 a square unit); a full area hands over to the nearest one not used lately (the last 10), and the areas are chosen again every 5-15 s.
+  - c1m4's atrium was the case: its floor is FINALE and NO_MOBS, so our old random walk from the survivors never left it and every horde placed 0.
+- Special infected timing follows server.dll's special spawn update:
+  - Each class has its own first timer, 30-60 s at random, so the first specials come one by one instead of three a second apart.
+  - A class comes back the respawn interval after its death: 45 s, 10 s during a finale or scripted panic (director_special_battlefield_respawn_interval), and survival_special_spawn_interval 20 s in survival.
+  - A class that can't spawn waits 20 s; a failed placement 5 s. DominatorLimit (2): a pinning class waits while more than that many are alive.
+  - Specials come in Relax too (the game has no tempo gate for them).
+  - MaxSpecials when no script sets it: the game's table by difficulty and the chapter's place in its campaign. In VM script mode, options fall back to the game's defaults, not this port's copy of director_base.
+- Special infected sounds, from server.dll and the game's sound scripts. They used the common infected's voices before.
+  - Voices: the spawn's Alert; Recognize (the Boomer's Rage) on turning alert; the idle lines by class and mood (Smoker Breathe, or Attack while its tongue holds someone; Boomer Groan or Voice; Spitter and Charger Voice; Hunter Growl, or Warn when looked at while crouched; Jockey Recognize); the voice lock and timers as the game sets them.
+  - Pain at most every 0.7 s (PainShort for bullets and clubs, Pain for fire and blasts), and each class's Death; the Smoker's Explode and the Boomer's Detonate.
+  - Abilities: the Smoker's Warn, TongueAttack, TongueHit, TongueRetract and the TongueFly loop; the Boomer's Warn, Vomit.Use and gurgle loop; the Hunter's Pounce (Lunge within 1.5 s), Pounce.Hit, Pounce.Miss with LungeLand, the shred while pinning and Pounce.Cancel; the Spitter's Spit; the Charger's Charge, HitPerson, ImpactHard, Pummel and VocalizePummel; the Jockey's Ride loop.
+  - Animation sound events (AE_CL_PLAYSOUND) now play for every infected, as the survivors' already did.
+  - A special's sounds use the "player" mixer class, as specials are players in the game.
+- Tests: mob_areas_test (the area rules on a made-up nav mesh); director_test (the first specials one by one, the MaxSpecials table); infected_test (the specials' lines, pain throttle and death line).
+
+## 0.60.0
+- The end of a chapter now follows the game, replacing the placeholder static and report:
+  - [Bin] the saferoom check runs as server.dll's changelevel think, once a second, so the end comes up to a second after the door shuts.
+  - The players stop, and the frame freezes and blurs in over cl_transition_blur_fade_time (2.0 s, pow(f, 0.7)). The frozen frame is copied on the GPU (glBlitFramebuffer) at full and quarter size.
+  - The stats panel from TransitionStatsSurvivor.res ($X360):
+    - black header and footer with their grey borders;
+    - the clock, "We're safe... for now.", and "Loading: "<campaign>" - <next chapter>";
+    - Loading and the spinner;
+    - the highlight panel (TransitionStatsSurvivorHighlight.res): GENERAL DEFENSE / "Killed the most Infected" with its icon, the red-outlined panel, the splatters and four survivor rows, the best in gold.
+  - The next chapter loads 0.5 + 8 s later (ChangeLevelNow, changelevel_pause_interval). Event.SafeRoom plays as before.
+- The finale's escape (c1m4 and the others' outros):
+  - point_viewcontrol_multiplayer Enable / Disable cut every view to the outro cameras, riding their SetParentAttachment with the camera's fov.
+  - func_timescale Start / Stop / Reset slow the game as server.dll does (game/time_scale.h).
+  - FinaleEscapeForceSurvivorPositions holds the survivors and takes them out of sight.
+  - The view model and HUD are hidden while a camera has the view.
+- The stats crawl (env_outtro_stats RollStatsCrawl; client.dll CStatsCrawl with scripts/stats_crawl.txt):
+  - "The Survivors have escaped!" or "In Memory of:" and the dead;
+  - the survivors "as Nick" / "as Himself", with "(Deceased)";
+  - Gameplay Stats: mission time, difficulty, restarts, and every statblock in the file, with your rows in the file's local colour;
+  - the "zombies were harmed" tagline.
+  - It scrolls up over the fade to black, with the campaign's OuttroImage title. It is skippable after 8 s with CROSS ("Return to Lobby"), fades after its 5 s hold, then returns to the main menu.
+- Campaign statistics (game/campaign_stats), kept by survivor across chapters:
+  - kills by class, melee kills, accuracy and headshots;
+  - damage to Tanks and Witches, damage taken;
+  - items used (kits, pills, adrenaline, defibrillators, pipe bombs, molotovs, bile);
+  - revives, heals of others, protects, friendly fire, incaps, deaths;
+  - time and restarts.
+- hudconv adds:
+  - the panel's images (checkpointclock, tipgraphic, the scalable panel, the six splatters);
+  - each campaign's OuttroImage (a ninth field in menu_missions.txt);
+  - scripts/stats_crawl.txt;
+  - the client scheme's 12-unit DefaultMedium. The crawl's other fonts are the same face and size as ones already converted.
+- Tests: campaign_stats_test (the crawl from a stats_crawl.txt layout, ranks and formats, mission time, and the time scale blend).
+
+## 0.61.0 — playing together: co-op in the game
+
+- START THE GAME in a lobby starts the lobby's game on every Vita. Each player gets their lobby survivor; a survivor two players chose goes to the earlier slot, and the other player gets one left over [Ours].
+- The host runs the game: the director, the scripts, the map's entities, the infected, and every survivor's health and life. A player on another Vita takes the place of their survivor's bot:
+  - that body follows their movement and look (clamped to 1000 units/s plus 64 and swept through the world);
+  - it still takes the infected's claws, pins, spit and charges as the bot would;
+  - their hits, shoves, +use and pills, adrenaline and kits on themselves are done by the host.
+- A client loads the same map from its own files:
+  - its entities follow the host's: no outputs, timers or chapter ends of its own; the host's inputs, door, button and breakable changes are applied in order;
+  - no director and no scripts;
+  - the infected are shown as the host has them (position, sequence, cycle, rate, gesture; deaths go to a ragdoll here);
+  - the other survivors are shown from the host's snapshots;
+  - its own survivor's health and life are the host's, and it can't move while the host has it held (a pin, a Tank's throw).
+- Chapters: the host's next map goes to everyone. The host waits (game time stopped) until every player has it loaded, or 60 s. A restart on the host (SELECT+CIRCLE, CIRCLE when dead, falling out of the map) restarts everyone's map. A client can't restart on its own.
+- The campaign statistics come from the host every 2 s, so a client's saferoom panel and stats crawl show the team's numbers.
+- The network (source/net/game_msgs): 12 new messages, all ours. Every decoder is strict (exact length, ranges, finite numbers, unit directions, printable names). Map entities are named by their index in the receiver's own map and inputs by name. Nothing is run as code or opened as a file outside this Vita's own lists. In a game, a link times out after 60 s (a map load blocks).
+- Entities: a host records what it delivers; a client follows (ent::System set_record / set_follower / apply_net / use_entity).
+- InfectedCrowd puppet mode; SurvivorBots Remote and Puppet control; Animator cycle setters.
+- Menu background video: it never played on the Vita. The player's handle is an address above 0x80000000, and we took it for an error. Only 0 or an SCE error code (0x80xxxxxx) counts as a failure now.
+- Tests: game_msgs_test (round trips, every cut-short and one-byte-long body refused, 20,000 random bodies).
+
+## 0.62.0 — playing together: shared items, help, lines, the outro vote
+
+- One item list for everyone. The host's round picks the items with a seed it sends with the map, so every Vita lays out the same weapons and items. Every change to the list afterwards goes to the clients in order: items put down, thrown, deployed boxes, run-time weapon spawns, taken, used up.
+  - A client asks the host for a take. The host gives it, or doesn't if someone took it first, and puts the client's old item down in its place.
+  - A client's drops, throws (molotov, pipe bomb, bile, carried props), upgrade boxes and shots at gas cans, propane, oxygen and fireworks go to the host, which does them as its own. An oxygen tank still whines first.
+  - A thrown item still flies and bursts on every screen, but only the host's blast and fire touch the infected and the map.
+- A client's heal of a teammate, revive and defibrillator go to the host, as do its damage to doors and breakables and its pours (OnUseStarted, OnUseFinished, OnUseCancelled, OnTeamScored).
+- Entities the host's scripts make at run time are sent whole (class and keys) and made at the same index on each client.
+- Everyone hears everyone's gunfire: each survivor's shots are counted in the snapshots, with up to 3 sounds per snapshot.
+- A client's hits count for its survivor on the host: the kills, the kill feed line and the statistics. The host's kill feed lines go to every Vita.
+- Survivors' lines: the host's survivors' lines play on every Vita at the speaker. A client's bots don't speak for themselves.
+- The pause menu no longer stops the game when playing together (as online in the game).
+- Smoothing: the others' survivors carry on with their velocity for up to 0.1 s after a snapshot, then ease to it. The infected ease to the host's place and turn the shorter way. A jump of more than 96 units is taken at once [Ours].
+- The outro: with more players, CROSS is a vote ("Vote to Skip", #L4D_vote_skip_outtro). [Bin] server.dll's COuttroStats counts the players and the skips and ends the outro when the skips reach the players. The host counts and tells everyone. The end of the campaign ends the game together.
+- Network: 11 new messages, all strict and fuzzed, protocol 4. A client's request names an item or an entity by index, and the host checks the request is near the survivor (256 units; a shot 4096). Outputs a client may ask for come from a fixed list. Entity keys with quotes are refused. Sound names can't contain "..".
+- Tests: game_msgs_test (the new messages and 20,000 more random bodies) and entities_test (a host's records bring a follower to the same state; a run-time spawn lands at the same index; a follower's outputs wait for the host).
+
+## 0.62.1 — playing together: fixes from the first two-Vita test
+
+- Every snapshot gets through. A flush sent one packet (1,200 bytes), and anything left over was thrown away. A frame's infected snapshot (~965 bytes) and survivors snapshot (~370) don't fit in one packet together, so the survivors' snapshot was lost every time, and queued map events and item changes pushed out the infected's. A flush now writes as many packets as it takes (at most 16), on both ends.
+- The client's survivor starts where the host has it. Both Vitas placed it on their own before: the client at the map's start, the host's copy at a survivor start spot. When the two are more than 256 units apart, the host's place counts.
+- On the host, a remote player's survivor goes where the client says whenever its hull fits there. A straight hull sweep stopped at every stair step and ledge, so the host's copy fell behind.
+- A client uses the host's game mode for every map the host sends.
+- A traffic line every 5 s in the log: messages by type, the round trip, the reliable queue. A client also logs whether it is loaded and placed, the infected shown, and inputs not applied.
+- Tests: net_test a_flush_sends_every_snapshot_of_the_frame.
+
+## 0.62.2 — playing together: in step from the first frame
+
+- From the host's log of the first two-Vita test (0.61.0): the host spent 32 s loading c1m1 without pumping the network. A client that finished loading first ran its own game the whole time, so its clock and its survivor were ahead of the host's from the start.
+  - A client now waits after loading until the host's first snapshot. The host sends none while it waits for its players.
+- A client used to drop the host's reliable messages that came while it was loading: the map's inputs, the infected's looks and item changes. An infected whose look was lost never showed. They now wait, in order (at most 2,048), and are applied once the map is loaded. A new map clears them.
+- The log line "the host's game is on; this Vita starts too" marks the start on a client.
+- From the client's log: the host's moves of func_movelinear (c1m1 entity 53) were refused on the client, which took that move only for doors. Both now move.
+
+## 0.62.3 — playing together: the client draws the world
+
+- From both Vitas' logs (0.62.2): the client was in step (the infected's snapshots came 15 a second, 20 infected known), but it drew nothing. The frame's whole character step (the bots, the events, the shots, and drawing the infected, survivors, animated props and items) sat inside a block that ran only on the host. The client's log had no "draw chars" section and "pickups: 0 drawn of 0".
+  - The block now runs on a client too. Only the host's parts are skipped: the director, the spawns, the infected's own step (a client poses them where the host has them), the mission-lost check and the infected's claw hits.
+- The traffic lines used %zu, which the Vita's printf doesn't know, so every number after it was wrong. They use %u now, and the client's line also says "in step" and how many messages are held.
+
+## 0.62.4 — playing together: the director watches every survivor
+
+- From the logs and the test (0.62.3): the network was in step (no messages held or lost, 20 infected on both Vitas), but two things were not the game's.
+- Shots: a survivor played on another Vita now plays its gun's firing gesture (ACT_PRIMARYATTACK_<gun>, the bots' own) each time its shot counter goes up. This shows the client's survivor on the host and the host's survivor on the client.
+- The director measured everything from the host's own survivor. Player 2 couldn't affect the spawns: a Smoker could appear right in front of player 2, out of the host's sight. Now the whole survivor team counts, as in the game (the bots too, as the game's bots are survivors):
+  - [Bin] Intensity is each survivor's own (CTerrorPlayer's m_flIntensity; the bots have one too: sb_force_max_intensity). The director goes by the highest ("tempo: PEAK_FADE (%3.2f max intensity)"). A peak relaxes, and relax allows wanderers, only when all survivors are below the threshold, as the cvars' help says ("All survivors must be below this intensity...").
+    - Damage, going down, nearby kills and threats count for each survivor. Combat (IsAnySurvivorInCombat) is any survivor's.
+  - [Bin] The flow is the furthest survivor's (GetFurthestSurvivorFlow), and the speed is the lead survivor's ("the rate at which the lead survivor is moving along the flow").
+  - Specials: tried from around each survivor in turn. A spot must be no nearer than z_spawn_safety_range to any survivor, within the spawn range of one, and out of every survivor's sight.
+  - Mobs: [Est] each survivor's own nearby areas (the union), none within the safety range of any survivor; they already kept out of every survivor's sight.
+  - Wanderers: the nearest areas to any survivor, out of every survivor's sight.
+  - Recruiting wanderers for a mob: the nearest to any survivor.
+  - [Bin] z_discard_range ("Discard Zombies farther away than this") is from every survivor: infected near player 2 are no longer removed for being far from the host.
+  - Leaving the start area: any player's survivor (this Vita's or another's; [Est] the bots never lead the way out).
+  - The director keeps spawning while any player's survivor is standing, not only while the host's is.
+- Tests: director_test each_survivor_has_an_intensity_and_the_highest_counts; mob_areas_test mob_areas_come_from_every_survivor_and_keep_clear_of_each.
+
+## 0.62.5 — playing together: smooth movement
+
+- The others' survivors and the infected are now shown the way Source shows other players ([SDK, from memory] cl_interp): a moment in the past, between two snapshots already in hand, instead of easing toward the newest one (net/interp.h, our own code).
+  - Snapshots and commands carry the sender's clock (protocol 5). Each Vita follows the other's clock from the packets that arrive soonest, so a late packet counts as late, not as the clock moving.
+  - The delay behind is one send interval, plus twice the usual lateness, plus 8 ms ([Ours]), between 40 and 200 ms. The time shown runs on with the frames and is eased by at most 10%, so it never jumps or goes back.
+  - On a client, the host's survivors (its own and the bots) are placed between the two snapshots around the time shown, and turn the shorter way. Past the newest they carry on with their velocity for 0.1 s at most.
+  - On a client, the infected's snapshots are kept (a third of a second). Each one is applied when its time comes (who is there, their animation, death), and the infected glide between it and the next. An infected's animation cycle is only corrected when it has drifted more than 0.05 from the host's: setting it every snapshot made limbs step back and forth.
+  - On the host, a player's survivor is shown between two of that player's commands on that player's clock. Before, it jumped to each new command.
+- [SDK, from memory] 30 snapshots and 30 commands a second, as Source's cl_updaterate and cl_cmdrate defaults (snapshots were 20). Both now keep a steady beat: the next one is due a fixed step after the last, not after the frame that sent it. At 30-40 frames a second that had sent only about one frame in two, unevenly.
+- Tests: interp_test.
+  - Over a 15-75 ms link with 3% lost: frame steps within 8.4 ms of walking, 139 ms behind on average, 1 late snapshot in 2,700 frames.
+  - Over an 8-20 ms link (as the two Vitas' logs): within 1.3 ms, 84 ms behind, none late.
+  - game_msgs_test also round-trips the new clock stamps.
+
+## 0.62.6 — steadier frames; the other player drawn once, not twice
+
+From the 0.62.5 two-Vita logs (the second Vita hosting).
+- **The log's writer thread never started.** It asked for the default priority plus 40. [SDK, from memory] user threads run from 64 (highest) to 191 (lowest), and [Obs] the thread report shows the default as 160, so plus 40 is 200: refused. With no writer, every log line was written to the memory card on the spot, 4-6 ms each on both Vitas (the lines were almost never under 4 ms apart). That stalled the game for 80-130 ms at every 5-second report, and cost each line logged in play (a spawn, a bot's state, a pickup).
+  - Now: the default plus 20, then plus 10, then the default, on cores 1 and 2. The log's first lines say which priority started, and whether plus 40 was refused (a thread is made at that priority to see, then deleted unstarted).
+  - The log io line now includes the game thread's own cost of a log call (average and worst). The thread report lists the writer.
+  - The ring copies in at most two pieces instead of a byte at a time, so the lock is held as briefly as possible.
+- **Sound off the game thread's core** ([Ours]). The mixer (above the game thread's priority) and the loader (equal to it) could run on any core. The thread report found them on core 0 at times, where the mixer took the game thread's time outright and the loader shared it. Both now run on cores 1 and 2. The game thread already had core 0 pinned to itself.
+- **More frame steps timed**, to place the host's remaining spikes (35-40 ms in "player" every 2 s or so, and 20 ms in "pre-ents"): menus, net (the multiplayer's messages), instructor, weapon. They appear in the cpu sections and hitch lines.
+- **The other player's survivor seen twice (host).** Since 0.62.5 the host showed a client's body at a point between two of the client's places, and checked that point against the world every frame. On stairs, slopes and corners the point between two good places can cut a step's edge or a wall. The check then failed and the body was swept from where it was instead, so it stalled one frame and jumped the next, at two heights: a doubled body.
+  - Now each of the client's places is checked once, as it comes, from the last one checked, with the same rules: no faster than 1000 units/s plus 64; where the hull fits, there; else as far as a sweep goes (net/interp.h check_place). The body is then placed exactly between two checked places. Carried on past the newest, it is swept from that place, so it never goes through the world.
+  - interp_test climbs a client up stairs (8 high, 12 deep) shown on the host at an uneven 25-40 frames a second. The 0.62.5 way gives 29 of 279 frames uneven, the new way 0.
+- **The other player's survivor, counted (both Vitas):** every 5 s the log has a line on how the others' survivors moved on screen. It counts frames with an uneven step (more than 4 units off what its velocity gives), steps back against its own motion, and changes of its animation's activity. The client shows the host's survivor without such a check, so if a doubled body shows there too, this line says whether it is the body's place or its animation.
+- **Clocks:** the 0.62.5 logs read the second Vita at stock clocks (333/222/111/111) for a whole session, against 500/222/222/166 on the first. The host does every AI's thinking at that CPU clock, and with a big smoke effect in view (about 1,000 particles drawn) its GPU took 45-87 ms a frame (7 fps for 10 seconds), where the first Vita's took 17 ms. In the next session the overclock was on a few minutes in, and the host held 50-60 fps in c1m4_atrium.
+
+## 0.62.7 — playing together: the other player's survivor measured
+
+From the 0.62.6 two-Vita logs.
+- The log writer starts (first line: priority 0x10000114; the default plus 40 refused with 0x80028023, illegal priority, as 0.62.6 expected).
+- The host no longer sees the client's survivor doubled. The client still sees the host's survivor doubled. In the client's counters, the host's survivor and its bots had 0 steps back across thousands of frames, so their places across the ground don't jump back and forth. But 0.62.6's uneven-step test couldn't see a stall at 60 frames a second: a whole frame's walk there is under its 4-unit threshold. The activity changes were up to 26 in 5 seconds, which is high for walking.
+- The 5-second line on the others' survivors now counts, at any frame rate:
+  - uneven steps: moving, with the step across the ground under half or over 1.5 times what its velocity gives;
+  - up-then-down flips (over 0.25 units) and one-way-then-the-other turns (over 0.5 degrees), with the worst of each;
+  - the main sequence's cycle stepping back with no new sequence;
+  - shot gestures started.
+- A second line names the last six activity changes: whose, when, and from which to which.
+
+## 0.62.8 — mounted guns, car alarms, doors that splinter, pickups and ladders like the game
+
+Not run on hardware yet. Protocol 6: both Vitas need this version.
+
+Playing together
+- A melee weapon is held with its own script's third-person activities (it was drawn with the pistol's). Weapons have wire names, so each Vita shows the right one.
+- Healing yourself, pouring gas and delivering the cola show your survivor in third person, and the others see it. Healing a friend and reviving play on the others' Vitas too.
+- The players' PSN names show over their survivors and on the HUD.
+- A survivor someone chose in the lobby is locked for the others.
+- The other player's laser sight, launcher grenades and mounted guns are shown.
+
+Weapons and items
+- Picking up a weapon only switches to it when its script's weight says so. A gun you already have with full ammo is left where it is. The start weapons don't run out. Random spawns pick among what the map allows. Items settle onto what is under them.
+- Laser sight: the box, the beam and its dot, and 0.4 of the spread.
+- Grenade launcher: [Bin] a grenade at 0.4 gravity that bursts on touch, 400 damage falling to 180 units out.
+- Mounted guns ([Bin] CPropMountedGun, CPropMinigun; game/mounted_gun.h). The 50-calibre: 8 shots a second, 50 damage, too hot after 15 s, cold after 60 s. The minigun: spins up for a second, then 25 shots a second at 32 damage, 7 degrees of spread, hot after 20 s, cold after 3 s. Use takes one and lets go; moving or shoving lets go too after half a second. OnFireStart and OnFireStop fire (c5m5's finale needs them).
+
+Maps
+- Alarm cars ([Bin] CCarProp): a shot within 350 units chirps them, a hit on the car or its glass or standing on it sets the alarm off, once, for 15 s, with the director's panic.
+- Doors break the way the game's do ([Bin] CPropDoorRotatingBreakable). With n damaged models ([Data] door_options' "damageN"), the next one shows each time the health falls by 1/(n+1). Its pieces come off, and you can see and shoot through its holes. A blast of 40 or more breaks a door at once. Spawnflag 524288 and SetUnbreakable make one unbreakable, and SetBreakable undoes that.
+- Doors have their sounds ([SDK] CalcDoorSounds, [Data] door_options): the lock, moving, opened, closed, and the pounding.
+- A melee swing finds an open door where it has turned to, not where it was shut.
+- Windows and doorways: func_areaportalwindow fades ([SDK]), so doorways aren't black and windows aren't white.
+- Props that start without collision no longer block the way (c1m3's invisible walls). Nav blockers work.
+- logic_compare, logic_branch, logic_branch_listener, math_remap, damage filters, func_breakable health.
+- Ladders like the game's: climbed at 100 units a second, solid, and the survivor bots use them.
+- The bots go all the way into elevators and saferooms.
+- The saferoom's end screen: blurred, all the highlights, up through the load; the other player gets the statistics.
+- Sounds for the Witch, the Tank and the rest that were missing, and the boss music: a second bank, sound/sounds2.vsnd.
+
+Particles: ropes, paths, noise, and remaps by distance (the laser and the launcher use them).
+
+Converters: needed for all of the above.
+- mapconv: damaged doors and their sounds, alarm cars, mounted guns, windows, nav blockers. c5m2_park's .vmap is 3% bigger.
+- chrconv: `--survivors` (melee and mounted gun poses), `--dir props --map` (the guns), `--weapons world` (laser box, grenade).
+- pcfconv (laser, launcher, 50-calibre and minigun effects), hudconv (melee lists).
+
+Tests: 41 of 41 suites pass on the host. New ones: the guns' rates, heat and arc; a car's alarm; a real door of c5m2_park taken through its 7 damaged models (holes open in it) to breaking on the 17th blow of 60.
+- Windows converter: rebuilt with all of this. Its steps count as not done for this version, so it redoes them without the "Convert finished steps again" tick. Before, a map whose .vmap was newer than 2026-12-09 was skipped whatever had changed.

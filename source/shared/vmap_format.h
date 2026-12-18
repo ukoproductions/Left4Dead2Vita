@@ -118,6 +118,7 @@ struct VmapHeader {
 enum BrushModelFlags : uint32_t {
     BM_TRIGGER = 1u << 0,  // a trigger volume: never solid, never drawn
     BM_MOVER   = 1u << 1,  // a class that moves (button, door, movelinear, elevator, ...)
+    BM_STAGE_SHIFT = 8,   // v0.62.8 bits 8..11, with BM_PROP: the damaged door model (PROP_STAGE_SHIFT) it belongs to
     BM_PROP    = 1u << 2,  // v10 (task 24b): the .phy hulls of an entity prop; no chunks, bsp_model = kNone
 };
 
@@ -160,11 +161,22 @@ enum PropFlags : uint32_t {
     PROP_DAMAGE_GLASS = 1u << 2,
     // v11: a piece of a breakable prop (a PropBreak's `piece`): not drawn until its prop breaks.
     PROP_BREAK_PIECE = 1u << 3,
+    // v0.62.8: bits 4..7, with PROP_BREAK_PIECE: a door's damaged model ([Data] the "damageN" of
+    // its model's door_options), N. The door is drawn as it and has its hulls (the BM_PROP model
+    // with the same stage) once damaged that far. Its bits 16..31 hold its own prop_data:
+    // dmg.bullets, dmg.club and dmg.explosive x 8 in 5 bits each, then blocklos.
+    PROP_STAGE_SHIFT = 4,
     // Task 19: bits 16..31 hold an entity prop's health from its model's prop_data [Data]
     // (scripts/propdata.txt, following "base"); 0 = not breakable by damage.
     PROP_HEALTH_SHIFT = 16,
+    // 0.55.13: bits 8..15 hold 255 minus the prop's render alpha ([Bin] a static prop's alpha
+    // modulation, the lump's diffuse alpha; client 0x100b89e0 uses it for render mode 2). 0 reads
+    // as opaque, so files written before 0.55.13 draw as they did.
+    PROP_ALPHA_SHIFT = 8,
 };
 inline uint32_t prop_health(uint32_t flags) { return flags >> PROP_HEALTH_SHIFT; }
+inline uint32_t prop_stage(uint32_t flags) { return (flags >> PROP_STAGE_SHIFT) & 0xFu; }
+inline uint32_t prop_render_alpha(uint32_t flags) { return 255u - ((flags >> PROP_ALPHA_SHIFT) & 0xFFu); }
 
 // A placed prop. World position = R * p + t with xform rows {R[0][0..2], t.x}, {R[1].., t.y},
 // {R[2].., t.z}.
@@ -176,8 +188,12 @@ struct PropInstance {
     uint32_t first_color;    // into prop_colors; the model's vertex_count entries
     uint32_t first_cluster;  // into chunk_clusters; cluster_count 0 = always drawn
     uint32_t cluster_count;
-    // [SDK] the entity's fade keys, unchanged (fademindist, fademaxdist, fadescale); applied in
-    // phase C.
+    // The arguments of the prop's alpha property SetFade(scale, min, max) ([Bin] client
+    // 0x100b8990): the entity's fademindist, fademaxdist, fadescale keys. For prop_static the
+    // converter resolves the engine's CStaticProp::Init: min = max = 0 unless the lump's
+    // STATIC_PROP_FLAG_FADES is set without SCREEN_SPACE_FADE (converted with 0.55.12 or later),
+    // and scale 0 for models with STUDIOHDR_FLAGS_NO_FORCED_FADE. Applied by
+    // source/render/prop_fade.h.
     float    fade_min, fade_max, fade_scale;
     uint32_t flags;          // PropFlags
     uint32_t entity;         // v10: entity index in the lump (prop_dynamic, ...), kNone = static
@@ -249,6 +265,10 @@ enum MaterialFlags : uint32_t {
     // texture is the tint base, texture2 the palette, color[0] the skin row and color[1] the
     // clothing row (0-based within the palette's lower half). Older maps bake these instead.
     MAT_TINTED      = 1u << 5,
+    // 0.55.13: [SDK] the base texture's alpha is a mask, not opacity: VertexLitGeneric/UnlitGeneric
+    // leave it out of the output alpha ($selfillum, $blendtintbybasealpha, $basealphaenvmapmask
+    // without a bump map, or phong's $basemapalphaphongmask). A faded prop is then the fade alone.
+    MAT_ALPHA_MASK  = 1u << 6,
 };
 
 struct Material {

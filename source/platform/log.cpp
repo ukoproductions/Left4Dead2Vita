@@ -27,14 +27,21 @@ SceUID g_fd = -1;
 SceUInt64 g_t0 = 0;
 LogStats g_stats;
 
-// Takes everything queued (up to `cap` bytes) into `out`.
+// v0.62.6 the main thread's own cost of each log call (formatting and queueing).
+SceUInt64 g_call_max_us = 0, g_call_sum_us = 0;
+unsigned g_calls = 0;
+int g_writer_note = 0;  // the refused priority's error, for log_init's line
+
+// Takes everything queued (up to `cap` bytes) into `out`. v0.62.6 in at most two copies, so
+// the lock is held as briefly as possible (the main thread waits on it to queue a line).
 int take(char* out, int cap) {
     sceKernelLockLwMutex(&g_mutex, 1, nullptr);
-    int n = 0;
-    while (g_tail != g_head && n < cap) {
-        out[n++] = g_ring[g_tail];
-        g_tail = (g_tail + 1) % kRing;
-    }
+    int n = (g_head - g_tail + kRing) % kRing;
+    if (n > cap) n = cap;
+    const int first = n < kRing - g_tail ? n : kRing - g_tail;
+    memcpy(out, g_ring + g_tail, first);
+    memcpy(out + first, g_ring, n - first);
+    g_tail = (g_tail + n) % kRing;
     sceKernelUnlockLwMutex(&g_mutex, 1);
     return n;
 }
@@ -91,13 +98,33 @@ void log_init(const char* path) {
     g_fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     sceKernelCreateLwMutex(&g_mutex, "log", 0, 0, nullptr);
     // Lower priority than the main thread (larger number = lower), on any core.
-    g_thread = sceKernelCreateThread("log_writer", writer, 0x10000100 + 40, 0x4000, 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, nullptr);
-    if (g_thread >= 0) sceKernelStartThread(g_thread, 0, nullptr);
+    // v0.62.6 the default plus 40 was refused on hardware, it seems ([SDK, from memory] user
+    // threads run from 64, the highest, to 191; the default 0x10000100 is 160): with no writer,
+    // every line was written to the memory card on the spot, 4-6 ms each (an 80-130 ms stall at
+    // each 5-second report). Recorded here: that priority is tried and its thread never started.
+    {
+        const SceUID t = sceKernelCreateThread("log_probe", writer, 0x10000100 + 40, 0x4000, 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, nullptr);
+        if (t >= 0) sceKernelDeleteThread(t);
+        g_writer_note = t >= 0 ? 0 : t;
+    }
+    // On cores 1 and 2, off the game thread's core 0 (audio.cpp, jobs.cpp).
+    static const int kPrio[] = {0x10000100 + 20, 0x10000100 + 10, 0x10000100};
+    for (int p : kPrio) {
+        g_thread = sceKernelCreateThread("log_writer", writer, p, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+        if (g_thread >= 0) {
+            sceKernelStartThread(g_thread, 0, nullptr);
+            log_printf("log: writer thread at priority 0x%08X (the default plus 40: %s 0x%08X)", static_cast<unsigned>(p),
+                       g_writer_note ? "refused," : "accepted", static_cast<unsigned>(g_writer_note));
+            return;
+        }
+    }
+    log_printf("log: no writer thread (0x%08X): every line is written as it comes", static_cast<unsigned>(g_thread));
 }
 
 void log_printf(const char* fmt, ...) {
     char line[512];
-    const SceUInt64 ms = (sceKernelGetProcessTimeWide() - g_t0) / 1000;
+    const SceUInt64 call_t0 = sceKernelGetProcessTimeWide();
+    const SceUInt64 ms = (call_t0 - g_t0) / 1000;
     int n = snprintf(line, sizeof line, "[%6llu.%03llu] ", ms / 1000, ms % 1000);
     va_list ap;
     va_start(ap, fmt);
@@ -110,28 +137,39 @@ void log_printf(const char* fmt, ...) {
     line[n] = 0;
     if (g_thread < 0) {  // no writer thread (before init, or it failed): write directly
         write_out(line, n);
-        return;
-    }
-    sceKernelLockLwMutex(&g_mutex, 1, nullptr);
-    const int used = (g_head - g_tail + kRing) % kRing;
-    if (used + n >= kRing) {
-        ++g_dropped;
     } else {
-        for (int i = 0; i < n; ++i) {
-            g_ring[g_head] = line[i];
-            g_head = (g_head + 1) % kRing;
+        sceKernelLockLwMutex(&g_mutex, 1, nullptr);
+        const int used = (g_head - g_tail + kRing) % kRing;
+        if (used + n >= kRing) {
+            ++g_dropped;
+        } else {
+            const int first = n < kRing - g_head ? n : kRing - g_head;
+            memcpy(g_ring + g_head, line, first);
+            memcpy(g_ring, line + first, n - first);
+            g_head = (g_head + n) % kRing;
         }
+        sceKernelUnlockLwMutex(&g_mutex, 1);
     }
-    sceKernelUnlockLwMutex(&g_mutex, 1);
+    const SceUInt64 us = sceKernelGetProcessTimeWide() - call_t0;
+    if (us > g_call_max_us) g_call_max_us = us;
+    g_call_sum_us += us;
+    ++g_calls;
 }
+
+int log_thread() { return g_thread; }
 
 LogStats log_stats() {
     LogStats s = g_stats;
     s.dropped = g_dropped;
+    s.call_max_ms = g_call_max_us / 1000.f;
+    s.call_avg_us = g_calls ? static_cast<float>(g_call_sum_us) / g_calls : 0.f;
+    s.calls = g_calls;
     return s;
 }
 
 void log_reset_max() {
+    g_call_max_us = g_call_sum_us = 0;
+    g_calls = 0;
     g_stats.printf_max_ms = 0;
     g_stats.write_max_ms = 0;
 }

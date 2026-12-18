@@ -73,6 +73,14 @@ int main(int argc, char** argv) {
         names.push_back(n);
     // v0.51 [Data] particles/tank_fx: the rock's burst ([Bin] CTankRock names it).
     for (const char* n : {"tank_rock_throw_impact"}) names.push_back(n);
+    // v0.62.8 [Bin] the laser sights (client.dll: the player's own, another survivor's) and the
+    // grenade launcher's blasts (server.dll CGrenadeLauncher_Projectile).
+    for (const char* n : {"weapon_laser_sight_FP", "weapon_laser_sight", "weapon_grenadelauncher", "weapon_grenadelauncher_dirt",
+                          "weapon_grenadelauncher_water", "weapon_grenadelauncher_water_splash",
+                          // the mounted guns
+                          "weapon_muzzle_flash_50cal", "weapon_tracers_50cal", "weapon_shell_casing_50cal",
+                          "weapon_muzzle_flash_minigun", "weapon_tracers_minigun", "weapon_shell_casing_minigun"})
+        names.push_back(n);
     gamefs::GameFS fs;
     std::string err;
     if (!fs.mount_gameinfo(game_dir, mod, &err)) {

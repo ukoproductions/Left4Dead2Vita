@@ -95,6 +95,40 @@ TEST(intensity_rises_with_damage_kills_and_going_down_and_decays) {
     CHECK(std::fabs(d.intensity() - 0.5f) < 0.02f);
 }
 
+// v0.62.4 [Bin] each survivor's own intensity; the director goes by the highest, and every
+// survivor must be calm before a peak relaxes.
+TEST(each_survivor_has_an_intensity_and_the_highest_counts) {
+    director::Director d;
+    d.start(1, 3);
+    director::Events ev;
+    ev.team_n = 3;
+    ev.team[1].damage = 50;  // a bot (or another Vita's player) hurt: 0.5
+    ev.team[1].threat_near = true;
+    d.update(0.1f, ev, 0);
+    CHECK(std::fabs(d.intensity() - 0.5f) < 1e-3f);
+    CHECK(d.intensity_of(0) == 0.f);
+    CHECK(std::fabs(d.intensity_of(1) - 0.5f) < 1e-3f);
+    ev.team[1].damage = 0;
+    ev.team[2].incapacitated = true;  // another goes down (a threat near it: no decay yet)
+    ev.team[2].threat_near = true;
+    d.update(0.1f, ev, 0);
+    CHECK(d.intensity() == 1.f);
+    CHECK(std::fabs(d.intensity_of(1) - 0.5f) < 1e-3f);
+    // A kill counts by its distance from each survivor.
+    director::Events k;
+    k.team_n = 2;
+    k.team[0].kills = 1;
+    k.team[0].kill_dist[0] = 100;
+    k.team[0].threat_near = true;
+    k.team[1].kills = 1;
+    k.team[1].kill_dist[0] = 1000;
+    director::Director d2;
+    d2.start(1, 3);
+    d2.update(0.1f, k, 0);
+    CHECK(std::fabs(d2.intensity_of(0) - 0.05f) < 1e-3f);
+    CHECK(d2.intensity_of(1) == 0.f);
+}
+
 TEST(peak_sustains_fades_then_relaxes) {
     director::Director d;
     d.start(1, 11);
@@ -342,6 +376,54 @@ TEST(a_scripted_panic_runs_its_stages_then_finishes) {
     CHECK(r.out & director::kPanicEventFinished);
 }
 
+// v0.56.1 [Bin] with the game's scripts in charge: a scripted stage's script is loaded (into
+// LocalScript) before OnBeginCustomFinaleStage, only the scripts' options count, and none of
+// our hand-written versions runs.
+static std::vector<std::string> g_calls;
+TEST(game_scripts_load_a_scripted_stage_before_its_begin_call) {
+    director::Director d;
+    d.start(1, 20);
+    d.set_map("c1m4_atrium");
+    d.set_vm_scripts(true);
+    g_calls.clear();
+    d.on_scripted_stage = [](const char* s) { g_calls.push_back(std::string("load ") + s); };
+    d.on_stage = [](int n, int t) { g_calls.push_back("begin " + std::to_string(n) + " " + std::to_string(t)); };
+    static director::ScriptDef def;
+    def = director::ScriptDef{};
+    def.name = "vm";
+    director::Stage st;
+    st.type = director::StageType::Scripted;
+    st.script = "c1m4_delay";
+    def.stages.push_back(st);
+    st.type = director::StageType::Panic;
+    st.value = 1;
+    st.script = "";
+    def.stages.push_back(st);
+    d.set_finale_override(&def);
+    director::Options map, dir;
+    map.set(director::kCommonLimit, 5);
+    dir.set(director::kMaxSpecials, 2);
+    d.set_script_options(nullptr, nullptr, &map, &dir);
+    d.finale_start(4);
+    CHECK(d.finale_stage() == director::FinaleStage::CustomScripted);
+    CHECK(g_calls.size() == 2 && g_calls[0] == "load c1m4_delay" && g_calls[1] == "begin 1 3");
+    CHECK_EQ(d.common_limit(), 5);  // the map script's, not our c1m4 version's
+    CHECK(std::string(d.script_name()).empty());  // none of ours loaded
+    std::vector<director::Fire> fires;
+    d.take_fires(&fires);
+    CHECK(fires.empty());  // the script makes its own EntFires
+    // MinimumStageTime: the stage script's own (LocalScript), else 1 s.
+    director::Options local;
+    local.set(director::kMinimumStageTime, 15);
+    d.set_script_options(nullptr, &local, &map, &dir);
+    d.end_custom_stage();
+    run(d, 5, 1.f);
+    CHECK_EQ(d.finale_stage_number(), 1);
+    run(d, 11, 1.f);
+    CHECK_EQ(d.finale_stage_number(), 2);
+    CHECK(d.take_finale_change());
+}
+
 TEST(a_scavenge_finale_waits_on_its_delay_timer) {
     director::Director d;
     d.start(1, 19);
@@ -558,13 +640,60 @@ TEST(c1m1_wandering_population_fills_the_map_but_not_the_start) {
     CHECK_EQ(pop.count(one), 1);
 }
 
+// v0.57.1 [Bin] survival: PanicEvent starts the round; a mega mob at once, the first Tank at
+// half the tank interval (40 s), the special limits up after 60 s, a lull after the first
+// Tank stage, no wanderers or mob timer.
+TEST(survival_rounds_follow_the_games_schedule) {
+    director::Director d;
+    d.start(1, 7);
+    d.set_survival(true);
+    director::Events ev;
+    ev.in_start_area = true;
+    for (int i = 0; i < 100; ++i) {
+        const director::Orders o = d.update(0.1f, ev, 0);
+        CHECK(o.wanderers == 0 && o.mob == 0 && o.horde == 0 && o.special == special::Class::None);
+    }
+    CHECK(!d.survival_running());
+    d.panic_event(false);
+    CHECK(d.survival_running() && d.take_survival_start() && !d.take_survival_start());
+    CHECK(d.panic_stage() == director::PanicStage::None);  // the horde comes on the next update
+    int hordes = 0, tanks = 0, specials = 0;
+    float first_tank = -1, second_tank = -1;
+    int wave_after_first = 0;
+    for (int i = 0; i < 1300; ++i) {  // 130 s
+        const director::Orders o = d.update(0.1f, ev, 0);
+        if (o.horde > 0) ++hordes;
+        if (o.special != special::Class::None) {
+            ++specials;
+            d.special_placed(o.special, true);
+        }
+        if (o.boss == special::Class::Tank) {
+            if (first_tank >= 0 && second_tank < 0) second_tank = d.survival_time();
+            if (first_tank < 0) first_tank = d.survival_time();
+            ++tanks;
+            d.boss_placed(o.boss, true);
+            if (tanks == 1) wave_after_first = d.survival_wave();
+        }
+        CHECK(o.wanderers == 0 && o.mob == 0);
+        if (i == 0) CHECK(d.panic_stage() != director::PanicStage::None);
+    }
+    CHECK(hordes > 0);
+    CHECK(first_tank > 39.8f && first_tank < 40.3f);
+    // Stage 0 has one Tank and one stage per lull: wave 2 and a 15 s lull; wave 2 is even, so the
+    // tank interval drops 80 -> 60 and the next Tank comes 15 + 60 s later.
+    CHECK_EQ(wave_after_first, 2);
+    CHECK(second_tank > 114.8f && second_tank < 115.4f);
+    CHECK_EQ(tanks, 2);
+    CHECK(specials > 0);
+    std::printf("  survival: first Tank at %.1f s, %d Tanks, %d specials in %.0f s\n", first_tank, tanks, specials, d.survival_time());
+}
+
 TEST_MAIN()
 
 // v0.50: special infected pacing. [Bin] the first after director_special_initial_spawn_delay
-// (30..60 s out of the start area), at most MaxSpecials alive ([Data] director_base: 2 in coop;
-// z_minion_limit 3 without it), one of each class, a class
-// back director_special_respawn_interval (45 s) after its death; [Ours, the brief] at most two
-// of the pinning classes at once; none while relaxing.
+// (30..60 s out of the start area), at most MaxSpecials alive ([Data] director_base: 2 in coop),
+// one of each class, a class back director_special_respawn_interval (45 s) after its death;
+// DominatorLimit 2.
 TEST(specials_come_by_the_game_limits) {
     director::Director d;
     d.start(1, 5);
@@ -625,6 +754,78 @@ TEST(specials_come_by_the_game_limits) {
     std::printf("  most specials spawned in 45 s: %d (%d in all)\n", most, spawned);
     CHECK(most <= 3);
     CHECK(spawned <= 10);
+}
+
+// v0.59.1 [Bin] each class has its own start timer (30..60 s), so the first specials come one by
+// one: over many rounds the first two are on average several seconds apart (the old shared timer
+// sent them 1 s apart every time). And they come while the tempo relaxes too.
+TEST(first_specials_arrive_one_by_one) {
+    float gap_sum = 0;
+    int rounds = 0, relax_spawns = 0;
+    for (uint32_t seed = 1; seed <= 300; ++seed) {
+        director::Director d;
+        d.start(1, seed * 13);
+        director::Events ev;  // calm: the director relaxes
+        int alive[special::kClassCount] = {};
+        float first = -1, second = -1, t = 0;
+        for (int i = 0; i < 1200 && second < 0; ++i, t += 0.1f) {
+            for (int k = 0; k < special::kClassCount; ++k) ev.specials_alive[k] = alive[k], ev.specials_died[k] = 0;
+            const director::Orders o = d.update(0.1f, ev, 0);
+            if (o.special == special::Class::None) continue;
+            if (d.phase() == director::Phase::Relax) ++relax_spawns;
+            ++alive[static_cast<int>(o.special)];
+            d.special_placed(o.special, true);
+            if (first < 0) first = t;
+            else second = t;
+        }
+        if (first < 0 || second < 0) continue;
+        CHECK(first >= 30.f - 0.2f && first <= 60.f + 0.2f);
+        gap_sum += second - first;
+        ++rounds;
+    }
+    const float mean_gap = rounds ? gap_sum / rounds : 0;
+    std::printf("  first two specials: %.1f s apart on average (%d rounds), %d spawned while relaxing\n", mean_gap, rounds, relax_spawns);
+    CHECK(rounds > 250);
+    CHECK(mean_gap > 3.f);
+    CHECK(relax_spawns > 0);
+}
+
+// v0.59.1 [Bin] MaxSpecials' default (no script setting it) by difficulty and the chapter's place;
+// the finale and scripted panics bring classes back after 10 s instead of 45.
+TEST(special_defaults_follow_the_game) {
+    director::Director d;
+    d.start(1, 3);
+    d.set_progress(0, 5);
+    CHECK_EQ(d.max_specials_now(), 2);  // director_base's MaxSpecials = 2 over the default
+    // The game's scripts only, director_base not loaded: the table.
+    d.set_vm_scripts(true);
+    const int easy[5] = {1, 1, 1, 2, 2}, expert[5] = {3, 3, 3, 3, 3}, normal5[5] = {1, 2, 2, 3, 3};
+    for (int p = 0; p < 5; ++p) {
+        // A 5-chapter campaign: chapter index i gives progress min(i, 4), the last 4.
+        director::Director e;
+        e.set_vm_scripts(true);
+        e.start(0, 1);
+        e.set_progress(p, 5);
+        CHECK_EQ(e.max_specials_now(), easy[p == 4 ? 4 : p]);
+        e.start(3, 1);
+        e.set_progress(p, 5);
+        CHECK_EQ(e.max_specials_now(), expert[p]);
+        e.start(1, 1);
+        e.set_progress(p, 5);
+        CHECK_EQ(e.max_specials_now(), normal5[p]);
+    }
+    // A 4-chapter campaign: index + 1 in between (chapter 2 of 4 is progress 2), the last 4.
+    director::Director f;
+    f.set_vm_scripts(true);
+    f.start(1, 1);
+    f.set_progress(1, 4);
+    CHECK_EQ(f.max_specials_now(), 2);
+    f.set_progress(2, 4);
+    CHECK_EQ(f.max_specials_now(), 3);
+    f.set_progress(3, 4);
+    CHECK_EQ(f.max_specials_now(), 3);
+    // Outside a finale the respawn interval is 45 s.
+    CHECK(fabsf(d.special_respawn_now() - 45.f) < 0.01f);
 }
 
 // v0.51 [Bin] the boss plan: a Witch on a first or finale map means no Tank; flows within the

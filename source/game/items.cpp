@@ -86,6 +86,7 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
         k.melee = lower(name.substr(6));
         k.slot = kSecondary;
         k.type = "melee";
+        k.weight = 5;  // [Data] scripts/weapon_melee.txt "weight" (their class's script)
     } else {
         k.cls = lower(name);
         weapon::parse_script(text, size, &k.gun);
@@ -145,6 +146,14 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
         else if (!strcasecmp(key, "refire_delay")) k.refire = static_cast<float>(atof(n.value.c_str()));
         else if (!strcasecmp(key, "PlayerAnimationExtension")) k.anim_ext = lower(n.value);
         else if (!strcasecmp(key, "Tier")) k.tier = atoi(n.value.c_str());
+        else if (!strcasecmp(key, "weight")) k.weight = atoi(n.value.c_str());
+        else if (melee && !strcasecmp(key, "activity_idle")) k.melee_acts.idle = n.value;
+        else if (melee && !strcasecmp(key, "activity_run")) k.melee_acts.run = n.value;
+        else if (melee && !strcasecmp(key, "activity_crouchidle")) k.melee_acts.crouchidle = n.value;
+        else if (melee && !strcasecmp(key, "activity_crouchrun")) k.melee_acts.crouchrun = n.value;
+        else if (melee && !strcasecmp(key, "activity_idleinjured")) k.melee_acts.idleinjured = n.value;
+        else if (melee && !strcasecmp(key, "activity_runinjured")) k.melee_acts.runinjured = n.value;
+        else if (melee && !strcasecmp(key, "activity_jump")) k.melee_acts.jump = n.value;
     }
     if (k.slot < 0 || k.slot >= kSlots) return false;
     if (melee && k.print.empty()) k.print = k.melee;
@@ -240,18 +249,30 @@ bool Inventory::take(const Kind* k, Held* dropped) {
         h.state.clip = weapon::clip_cap(h.state, k->gun);
         return true;
     }
+    if (!can_take(k)) return false;
     if (h.kind == k && k->slot == kPrimary) {
-        const int m = ammo_max(k->ammo);  // [Obs] the same gun again: full ammo
-        if (m >= 0) h.state.reserve = m;
-        h.state.clip = k->gun.clip_size;
+        h.state.reserve = ammo_max(k->ammo);
         return true;
     }
-    if (h.kind == k && k->slot != kPrimary) return false;  // already have one
     if (h.kind) *dropped = h;
     if (k->slot == kCarried && active_ != kCarried) last_weapon_ = active_;
     h = fresh(k);
-    if (k->slot == kCarried || !slots_[active_].kind) active_ = k->slot;
+    const Kind* in_hand = k->slot == active_ ? nullptr : slots_[active_].kind;  // (dropped: not in hand)
+    if (k->slot == kCarried || !in_hand || k->weight > in_hand->weight) {
+        active_ = k->slot;
+        if (k->slot != kCarried) last_weapon_ = k->slot;
+    }
     return true;
+}
+
+bool Inventory::can_take(const Kind* k) const {
+    if (!k) return false;
+    const Held& h = slots_[k->slot];
+    if (h.kind != k) return true;
+    if (k->slot == kSecondary) return k->cls == "weapon_pistol" && !h.state.dual;
+    if (k->slot != kPrimary) return false;  // already have one
+    const int m = ammo_max(k->ammo);
+    return m > 0 && h.state.reserve < m;
 }
 
 bool Inventory::select(int s, Held* dropped) {

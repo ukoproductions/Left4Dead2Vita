@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../platform/log.h"
+#include "../platform/timer.h"
 #include "fog_math.h"
 #include "infected_tint.h"
 
@@ -136,11 +137,13 @@ const char* kFsFake =
 const char* kFsFakeAlpha =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex) : COLOR\n"
     "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n";
-// Break pieces fading out ([SDK] SUB_PerformFadeOut: kRenderTransTexture): the texture's alpha
-// times uFade, drawn blended in the translucent pass.
+// Props drawn blended by their render alpha (break pieces fading out, [SDK] SUB_PerformFadeOut;
+// 0.55.12 distance and screen fades): uFade.x is the alpha. [SDK] VertexLitGeneric multiplies it
+// by the base texture's alpha unless that alpha is a mask (0.55.13, MAT_ALPHA_MASK): uFade.y is 1
+// to use the texture's alpha, 0 not to.
 const char* kFsFakeFade =
-    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex, uniform float uFade) : COLOR\n"
-    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, t.a * uFade/*FOGA*/);\n}\n";
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0/*FOGIN*/, uniform sampler2D uTex, uniform float2 uFade) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb/*FOGADD*/, lerp(1.0, t.a, uFade.y) * uFade.x/*FOGA*/);\n}\n";
 // v0.49: Infected-shader props (source/shared/infected_tint.h): the tint base's alpha is the
 // luminance, its colour the skin mask; uTex2 is the palette and uTint = (skin row v, cloth row
 // v, u scale, u offset). Two palette reads per pixel; only the corpse-pile props use it.
@@ -211,6 +214,27 @@ const char* kVsLitEnv =
     "    return float4(t.rgb * vColor.rgb * lit + s * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n"
 const char* kFsLitEnv = WR_FS_ENV_IN "{\n    float4 t = tex2D(uTex, vTex);\n" WR_FS_ENV_BODY;
 const char* kFsLitEnvAlpha = WR_FS_ENV_IN "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n" WR_FS_ENV_BODY;
+
+// v0.62.8 brush models an areaportal window draws faded ([SDK] C_FuncAreaPortalWindow sets the
+// render blend): the lit program with its alpha times uFade.x; uFade.y is 1 for a translucent
+// material (its texture alpha counts), 0 for an opaque one (only the blend).
+const char* kFsLitFade =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1/*FOGIN*/,\n"
+    "            uniform sampler2D uTex, uniform sampler2D uLightmap, uniform float2 uFade) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n"
+    "    return float4(t.rgb * vColor.rgb * lit/*FOGADD*/, lerp(1.0, t.a, uFade.y) * uFade.x/*FOGA*/);\n}\n";
+// v0.62.8 [SDK] WindowImposter (windowimposter_vs20.fxc, windowimposter_ps2x.fxc): the cube map
+// sampled along the world-space vector from the eye to the vertex, times the modulation colour
+// (uColor), with alpha 1 times the modulation alpha (uFade.x: the window's blend, else 1).
+const char* kVsWindow =
+    "void main(\n    float3 aPosition,\n    uniform float4x4 uMVP,\n    uniform float4 uColor,\n    uniform float3 uEye,\n/*FOGIN*/"
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float3 out vEye : TEXCOORD0/*FOGOUT*/)\n"
+    "{\n"
+    "    vColor = uColor;\n    vEye = aPosition - uEye;\n" WR_VS_POS
+    "}\n";
+const char* kFsWindow =
+    "float4 main(float4 vColor : COLOR, float3 vEye : TEXCOORD0/*FOGIN*/, uniform samplerCUBE uEnv, uniform float2 uFade) : COLOR\n"
+    "{\n    float3 s = texCUBE(uEnv, vEye).rgb;\n    return float4(s * vColor.rgb/*FOGADD*/, uFade.x/*FOGA*/);\n}\n";
 
 // Marker replacements: off (fog off) and on. The fog programs are only used in the textured
 // view, where uColor is white, so vColor.a (otherwise uColor.a) is free to carry the fog amount
@@ -394,6 +418,9 @@ bool WorldRenderer::init() {
         {kVsVcol, kFsTint, "vertex-lit tint", kVcolTint},
         {kVsLitEnv, kFsLitEnv, "lit reflect", kLitEnv},
         {kVsLitEnv, kFsLitEnvAlpha, "lit reflect alphatest", kLitEnvAlpha},
+        {kVsFake, kFsFakeFade, "base fade", kBaseFade},
+        {kVsLit, kFsLitFade, "lit fade", kLitFade},
+        {kVsWindow, kFsWindow, "window imposter", kWindow},
     };
     auto link_set = [&](bool fog, const char* semantic) {
         for (const Def& d : defs) {
@@ -404,6 +431,16 @@ bool WorldRenderer::init() {
             bool ok = link(vs, fs, name, prog_[fog ? 1 : 0][d.index]);
             free(vs);
             free(fs);
+            if (d.index == kWindow) {
+                // v0.62.8: optional (it has no base texture, so link() calls it incomplete);
+                // without it window imposters draw as their flat colour.
+                Program& w = prog_[fog ? 1 : 0][d.index];
+                if (!w.id || w.mvp == -1 || w.env == -1 || w.eye == -1 || w.fade == -1) {
+                    LOGI("%s: unavailable", name);
+                    w = Program();
+                }
+                continue;
+            }
             if ((d.index == kLitEnv || d.index == kLitEnvAlpha) && (!ok || prog_[fog ? 1 : 0][d.index].env == -1)) {
                 // v0.49: optional; without them reflecting surfaces draw as plain lit ones.
                 LOGI("%s: unavailable", name);
@@ -492,6 +529,8 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
     chunks_ = static_cast<ChunkInfo*>(malloc(sizeof(ChunkInfo) * (chunk_count_ ? chunk_count_ : 1)));
     visible_ = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * (chunk_count_ ? chunk_count_ : 1)));
     visible_dist_ = static_cast<float*>(malloc(sizeof(float) * (chunk_count_ ? chunk_count_ : 1)));
+    calpha_ = static_cast<float*>(malloc(sizeof(float) * (chunk_count_ ? chunk_count_ : 1)));
+    for (uint32_t c = 0; c < chunk_count_; ++c) calpha_[c] = 1.f;
     visible_count_ = 0;
     for (uint32_t i = 0; i < chunk_count_; ++i) {
         const vmapfmt::Chunk& c = v.chunks[i];
@@ -577,6 +616,7 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
         pvis_ = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * pinst_count_));
         ptrans_ = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * pinst_count_));
         ptrans_dist_ = static_cast<float*>(malloc(sizeof(float) * pinst_count_));
+        palpha_ = static_cast<float*>(malloc(sizeof(float) * pinst_count_));
         for (uint32_t i = 0; i < pdraw_count_; ++i)
             pdraws_[i] = {v.prop_draws[i].material, v.prop_draws[i].lightmap, v.prop_draws[i].first_index, v.prop_draws[i].index_count};
         glGenBuffers(1, &prop_ibo_);
@@ -626,6 +666,7 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
             o.first_cluster = pi.first_cluster;
             o.cluster_count = pi.cluster_count;
             o.flags = pi.flags;
+            o.fade = propfade::set_fade(pi.fade_scale, pi.fade_min, pi.fade_max);
             if (pi.flags & vmapfmt::PROP_TRANSLUCENT) any_prop_translucent_ = true;
             const uint32_t cbytes = v.prop_models[pi.model].vertex_count * 4u;
             const uint8_t* pc = fetch(v.prop_colors, 4, size_t(pi.first_color) * 4, cbytes);
@@ -712,6 +753,7 @@ uint32_t WorldRenderer::load_envmaps(const venvfmt::View& v, const char* data_di
         e.params[1] = vm.contrast;
         e.params[2] = vm.saturation;
         e.params[3] = vm.fresnel;
+        e.imposter = vm.mask == venvfmt::MASK_IMPOSTER;
         mats_[vm.material].env = static_cast<int32_t>(envs_.size());
         envs_.push_back(e);
         ++used;
@@ -744,11 +786,14 @@ void WorldRenderer::unload() {
     free(pvis_); pvis_ = nullptr; pvis_count_ = 0;
     free(ptrans_); ptrans_ = nullptr;
     free(ptrans_dist_); ptrans_dist_ = nullptr; ptrans_count_ = 0;
+    free(palpha_); palpha_ = nullptr;
     any_prop_translucent_ = false;
     vis_ = vmapfmt::VmapView();
     pvs_cluster_ = -2;
     free(visible_); visible_ = nullptr;
     free(visible_dist_); visible_dist_ = nullptr;
+    free(calpha_); calpha_ = nullptr;
+    fading_chunks_ = 0;
     visible_count_ = 0;
     free(draws_); draws_ = nullptr; draw_count_ = 0;
     free(mats_); mats_ = nullptr; material_count_ = 0;
@@ -787,10 +832,18 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
             const MatInfo& m = mats_[dr.material];
             const bool is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
             const bool is_alpha = textured && !is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
-            switch (pass) {
-                case Pass::Opaque: if (is_trans || is_alpha) continue; break;
-                case Pass::AlphaTest: if (!is_alpha) continue; break;
-                case Pass::Translucent: if (!is_trans) continue; break;
+            // v0.62.8: a brush model an areaportal window draws faded: every draw of it, blended,
+            // in the translucent pass only.
+            const float wblend = calpha_ ? calpha_[c] : 1.f;
+            const bool wfade = wblend < 1.f && textured;
+            if (wfade) {
+                if (pass != Pass::Translucent) continue;
+            } else {
+                switch (pass) {
+                    case Pass::Opaque: if (is_trans || is_alpha) continue; break;
+                    case Pass::AlphaTest: if (!is_alpha) continue; break;
+                    case Pass::Translucent: if (!is_trans) continue; break;
+                }
             }
             if ((tweaks_.skip & SKIP_PROPS) && dr.lightmap == vmapfmt::kVertexColor) continue;
             if (!pointers_set) {
@@ -813,8 +866,14 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
             const bool two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
             const bool vcol = use_lightmaps && dr.lightmap == vmapfmt::kVertexColor && !two;
             const bool lit = use_lightmaps && dr.lightmap != vmapfmt::kNone && dr.lightmap != vmapfmt::kVertexColor;
-            const bool env = textured && lit && !two && m.env >= 0 && have_env_ && prog_[set_][kLitEnv].id;
-            const int pi = env ? (is_alpha ? kLitEnvAlpha : kLitEnv)
+            // v0.62.8 WindowImposter materials: the cube map along the eye ray (any pass).
+            const bool imposter = textured && m.env >= 0 && envs_[static_cast<size_t>(m.env)].imposter && prog_[set_][kWindow].id;
+            const bool env = !imposter && textured && lit && !two && m.env >= 0 && have_env_ && prog_[set_][kLitEnv].id &&
+                             !envs_[static_cast<size_t>(m.env)].imposter && !wfade;
+            const bool fade_prog = wfade && !imposter && prog_[set_][lit ? kLitFade : kBaseFade].id;
+            const int pi = imposter    ? kWindow
+                         : fade_prog   ? (lit ? kLitFade : kBaseFade)
+                         : env ? (is_alpha ? kLitEnvAlpha : kLitEnv)
                          : vcol ? (is_alpha ? kVcolBaseAlpha : kVcolBase)
                                 : (two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase)) + (lit ? kLitBase : 0);
             const Program& p = prog_[set_][pi];
@@ -849,6 +908,20 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                     ++s.texture_binds;
                 }
             }
+            if (imposter || fade_prog) {  // v0.62.8 the window's blend (1 when not faded)
+                if (p.fade != -1)
+                    glUniform2f(p.fade, wfade ? wblend : 1.f, is_trans ? 1.f : 0.f);
+            }
+            if (imposter) {  // v0.62.8 the cube map on unit 3
+                const EnvInfo& e = envs_[static_cast<size_t>(m.env)];
+                if (e.cube != bound_env) {
+                    glActiveTexture(GL_TEXTURE3);
+                    glBindTexture(GL_TEXTURE_CUBE_MAP, e.cube);
+                    glActiveTexture(GL_TEXTURE0);
+                    bound_env = e.cube;
+                    ++s.texture_binds;
+                }
+            }
             if (env) {  // v0.49: the cube map on unit 3 and this material's envmap parameters
                 const EnvInfo& e = envs_[static_cast<size_t>(m.env)];
                 if (e.cube != bound_env) {
@@ -873,7 +946,12 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                 glUniformMatrix4fv(p.mvp, 1, GL_FALSE, off ? cmvp.m : vp.m);
                 mvp_state_[pi] = want;
             }
-            set_vec4(pi, p.color, mode == ShadeMode::Chunks ? cc : textured ? white : m.color, &UniformCache::color,
+            // v0.62.8: the Black shader's materials (no texture, colour 0 0 0 from the converter)
+            // draw black in the textured view too ([SDK] Black: a flat black surface).
+            const bool black = textured && !imposter && (m.flags & vmapfmt::MAT_NO_TEXTURE) && m.color[0] == 0.f && m.color[1] == 0.f &&
+                               m.color[2] == 0.f;
+            const float black4[4] = {0.f, 0.f, 0.f, 1.f};
+            set_vec4(pi, p.color, mode == ShadeMode::Chunks ? cc : black ? black4 : textured ? white : m.color, &UniformCache::color,
                      &UniformCache::has_color);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
@@ -903,8 +981,9 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
     for (uint32_t k = 0; k < n; ++k) {
         const PropInstInfo& in = pinst_[list[k]];
         const PropModelInfo& pm = pmodels_[in.model_index];
-        // A fading piece: every draw of it, blended, in the translucent pass only.
-        const float fade = pstate_ && list[k] < pstate_n_ ? pstate_[list[k]].alpha : 1.f;
+        // A fading prop (0.55.12: faded by distance or screen size, or a break piece fading out):
+        // every draw of it, blended, in the translucent pass only.
+        const float fade = palpha_[list[k]];
         const bool fading = fade < 1.f && pass == Pass::Translucent && textured;
         bool inst_ready = false;
         rmath::Mat4 mvp;
@@ -961,9 +1040,10 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
             set_vec4(pi, p.color, textured ? white : m.color, &UniformCache::color, &UniformCache::has_color);
             if (fading && p.fade != -1) {
                 UniformCache& u = ucache_[set_][pi];
-                if (!u.has_fade || memcmp(&u.fade, &fade, sizeof fade) != 0) {
-                    glUniform1f(p.fade, fade);
-                    u.fade = fade;
+                const float fv[2] = {fade, (m.flags & vmapfmt::MAT_ALPHA_MASK) ? 0.f : 1.f};
+                if (!u.has_fade || memcmp(u.fade, fv, sizeof fv) != 0) {
+                    glUniform2f(p.fade, fv[0], fv[1]);
+                    memcpy(u.fade, fv, sizeof fv);
                     u.has_fade = true;
                 }
             }
@@ -1200,15 +1280,43 @@ void WorldRenderer::draw_glows(const rmath::Mat4& vp, DrawStats& s) {
     for (int a = 1; a <= 4; ++a) glEnableVertexAttribArray(a);
 }
 
+const char* WorldRenderer::part_name(int k) {
+    static const char* const kNames[kPartCount] = {"chunks", "prop-cull", "prop-sort", "setup", "opaque",
+                                                   "alphatest", "flashlight", "translucent", "glows", "end"};
+    return k >= 0 && k < kPartCount ? kNames[k] : "?";
+}
+
+void WorldRenderer::take_parts(PartTimes* busy, PartTimes* idle) {
+    if (busy) *busy = parts_[0];
+    if (idle) *idle = parts_[1];
+    parts_[0] = PartTimes();
+    parts_[1] = PartTimes();
+}
+
 void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* st) {
     DrawStats s;
     s.chunks_total = chunk_count_;
+    const bool gpu_idle = gpu_idle_next_;
+    gpu_idle_next_ = false;
     if (!vbo_ || (tweaks_.skip & SKIP_WORLD)) { if (st) *st = s; return; }
+    // 0.55.10: the part timers (part_name). Each mark closes the running part.
+    float part_ms[kPartCount] = {};
+    uint32_t part_draws[kPartCount] = {};
+    uint64_t part_t = plat::now_us();
+    uint32_t part_d = 0;
+    auto mark = [&](int k) {
+        const uint64_t n = plat::now_us();
+        part_ms[k] += static_cast<float>(n - part_t) / 1000.f;
+        part_t = n;
+        part_draws[k] += s.draws - part_d;
+        part_d = s.draws;
+    };
     const rmath::Frustum fr = rmath::frustum_from(vp);
 
     // Visible chunks, optionally sorted front to back by the distance from the eye to the
     // nearest point of each chunk's box (translucent draws walk the list backwards).
     visible_count_ = 0;
+    fading_chunks_ = 0;
     const float far = far_z(0.f);
     // PVS: the camera's cluster and its row (decompressed only when the cluster changes). No
     // cluster (outside the world or in solid): everything is potentially visible, as in the
@@ -1234,6 +1342,27 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
             d2 += v * v;
         }
         if (far > 0 && d2 > far * far) continue;  // wholly beyond the far clip
+        // v0.62.8 [SDK] C_FuncAreaPortalWindow::GetDistanceBlend: the distance from the eye to
+        // the window's box (0 inside; times the FOV distance factor, 1 at the default FOV, and
+        // there is no zoom), RemapValClamped onto TranslucencyLimit..1. A blend of 0 draws
+        // nothing.
+        calpha_[c] = 1.f;
+        if (ch.model >= 0 && mstate_ && static_cast<uint32_t>(ch.model) < mstate_n_ && mstate_[ch.model].window) {
+            const ent::ModelState& ms = mstate_[ch.model];
+            float w2 = 0;
+            for (int a = 0; a < 3; ++a) {
+                const float v = eye[a] < ms.box_mn[a] ? ms.box_mn[a] - eye[a] : (eye[a] > ms.box_mx[a] ? eye[a] - ms.box_mx[a] : 0.f);
+                w2 += v * v;
+            }
+            const float dist = sqrtf(w2);
+            float t;
+            if (ms.fade_end == ms.fade_start) t = dist >= ms.fade_end ? 1.f : 0.f;
+            else t = fminf(fmaxf((dist - ms.fade_start) / (ms.fade_end - ms.fade_start), 0.f), 1.f);
+            const float blend = ms.fade_limit + (1.f - ms.fade_limit) * t;
+            if (blend <= 0.f) continue;
+            calpha_[c] = blend;
+            if (blend < 1.f) ++fading_chunks_;
+        }
         visible_dist_[visible_count_] = d2;
         visible_[visible_count_++] = c;
     }
@@ -1250,11 +1379,14 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
             visible_dist_[j] = d;
         }
     s.chunks_drawn = visible_count_;
+    mark(kPartChunks);
 
     // Visible prop instances: frustum, far clip, PVS. Sorted by model so each model's vertex
     // buffer is bound once; the translucent ones also far to near.
     s.props_total = pinst_count_;
     pvis_count_ = ptrans_count_ = 0;
+    const float zfar_view = propfade::zfar(fog_.far_z);  // the view's zFar ([Bin]; the fog farz, else the extents)
+    const float zfar_sq = zfar_view * zfar_view;
     for (uint32_t i = 0; i < pinst_count_; ++i) {
         const PropInstInfo& in = pinst_[i];
         // Task 24: entity props can be hidden or moved (then their spawn clusters no longer
@@ -1274,13 +1406,33 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         }
         if (far > 0 && d2 > far * far) continue;
         if (!off && !vmapfmt::vis_clusters_visible(vis_, in.first_cluster, in.cluster_count, pvs)) { ++s.props_pvs_culled; continue; }
-        const bool fading = pstate_ && i < pstate_n_ && pstate_[i].alpha < 1.f;
+        // 0.55.12: [Bin] the client leaf system's fades (render/prop_fade.h): the distance fade,
+        // then the screen-size fade with the level's range and with the view's (cpu_level "2":
+        // 0, 0, which returns before measuring anything, so it is not called); the render alpha
+        // (break pieces fading out: below 1) times the fade, as a byte. 0 is not drawn; under
+        // 255 is drawn blended in the translucent pass.
+        float fade = propfade::distance(d2, pf_fov_sq_, in.fade, zfar_sq);
+        if (fade > 0.f && level_fade_min_ > 0.f && in.fade.scale > 0.f)
+            fade = propfade::screen(fade, propfade::sphere_pixels(vp, pf_up_, pf_viewport_h_, mn, mx), in.fade.scale, level_fade_min_,
+                                    level_fade_max_);
+        // The render alpha: a static prop's alpha modulation (0.55.13), times a break piece's
+        // fade-out.
+        const float render_alpha = static_cast<float>(vmapfmt::prop_render_alpha(in.flags)) * (pstate_ && i < pstate_n_ ? pstate_[i].alpha : 1.f);
+        const int ab = propfade::alpha(render_alpha, fade);
+        if (ab <= 0) {
+            if (fade < 1.f) ++s.props_faded_out;
+            continue;
+        }
+        palpha_[i] = static_cast<float>(ab) / 255.f;
+        const bool fading = ab < 255;
+        if (fading && fade < 1.f) ++s.props_fading;
         if (!fading) pvis_[pvis_count_++] = (in.model_index << 16) | i;
         if ((in.flags & vmapfmt::PROP_TRANSLUCENT) || fading) {
             ptrans_dist_[ptrans_count_] = d2;
             ptrans_[ptrans_count_++] = i;
         }
     }
+    mark(kPartPropCull);
     if (pvis_count_) {
         qsort(pvis_, pvis_count_, sizeof(uint32_t), [](const void* a, const void* b) {
             const uint32_t x = *static_cast<const uint32_t*>(a), y = *static_cast<const uint32_t*>(b);
@@ -1300,6 +1452,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         ptrans_dist_[j] = d;
     }
     s.props_drawn = pvis_count_;
+    mark(kPartPropSort);
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -1340,16 +1493,20 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
     glEnableVertexAttribArray(4);
+    mark(kPartSetup);
 
     // PowerVR order: opaque, then alpha-tested (punch-through), then blended.
     draw_pass(Pass::Opaque, mode, tex, vp, s);
     draw_props(Pass::Opaque, mode, tex, vp, s);
+    mark(kPartOpaque);
     if (!(tweaks_.skip & SKIP_ALPHATEST)) {
         draw_pass(Pass::AlphaTest, mode, tex, vp, s);
         draw_props(Pass::AlphaTest, mode, tex, vp, s);
     }
+    mark(kPartAlphaTest);
     if (mode == ShadeMode::Textured) draw_flashlight(tex, vp, fog, s);  // v0.51.1
-    if ((any_translucent_ || any_prop_translucent_ || ptrans_count_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
+    mark(kPartFlashlight);
+    if ((any_translucent_ || any_prop_translucent_ || ptrans_count_ || fading_chunks_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
@@ -1359,7 +1516,9 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         glDisable(GL_BLEND);
     }
 
+    mark(kPartTranslucent);
     if (mode == ShadeMode::Textured || mode == ShadeMode::MaterialLit) draw_glows(vp, s);
+    mark(kPartGlows);
 
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
@@ -1375,6 +1534,15 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glUseProgram(0);
     glDisable(GL_CULL_FACE);
+    mark(kPartEnd);
+    PartTimes& pt = parts_[gpu_idle ? 1 : 0];
+    ++pt.frames;
+    pt.props_visited += pinst_count_;
+    for (int k = 0; k < kPartCount; ++k) {
+        pt.ms[k] += part_ms[k];
+        if (part_ms[k] > pt.max_ms[k]) pt.max_ms[k] = part_ms[k];
+        pt.draws[k] += part_draws[k];
+    }
     if (st) *st = s;
 }
 

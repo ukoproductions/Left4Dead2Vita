@@ -30,6 +30,10 @@ enum Key : uint8_t {
     // Kept for the special infected and bosses (not spawned yet).
     kProhibitBosses, kSpecialRespawnInterval, kMaxSpecials, kTankLimit, kWitchLimit, kBoomerLimit, kSmokerLimit,
     kHunterLimit, kSpitterLimit, kJockeyLimit, kChargerLimit, kEscapeSpawnTanks, kCustomTankKiteDistance,
+    // v0.59.1 [Bin] the special infected's own timers (CDirector's special spawn update).
+    kSpecialInitialSpawnDelayMin, kSpecialInitialSpawnDelayMax, kDominatorLimit,
+    // v0.59.1 [Bin] the mob spawn areas' finale rules (ZombieManager's spawn area filter).
+    kEnforceFinaleNavSpawnRules,
     kKeyCount
 };
 const char* key_name(Key k);

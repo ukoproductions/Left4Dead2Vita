@@ -85,7 +85,17 @@ bool survivor_keeps(const studio::Sequence& s) {
     if (s.label == "ragdoll") return true;
     if (a.empty()) return false;
     if (a.find("ZOOMED") != std::string::npos) return false;  // the scope view: the bots do not zoom
+    // v0.62.8: and the melee weapons' third-person sets ([Data] scripts/melee/*.txt "activity_*":
+    // _BAT, _AXE, _FRYINGPAN, _GUITAR, _KATANA), so another player's melee is held as it is;
+    // and the gas can and cola being poured or placed (ACT_TERROR_USE_GAS_CAN, _USE_COLA).
     static const char* const kGun[] = {"PISTOL", "ELITES", "SMG", "RIFLE", "SHOTGUN", "_M4", "M3S90", "XM1014", "SNIPER"};
+    static const char* const kMelee[] = {"_BAT", "_AXE", "_FRYINGPAN", "_GUITAR", "_KATANA"};  // every set the scripts name
+    for (const char* m : kMelee) {
+        const size_t at = a.rfind(m);
+        if (at != std::string::npos && at + strlen(m) == a.size() && a.rfind("ACT_MELEE_", 0) != 0) return true;
+    }
+    if (a == "ACT_TERROR_USE_GAS_CAN" || a == "ACT_TERROR_USE_COLA") return true;
+    if (a == "ACT_IDLE_MINIGUN") return true;  // v0.62.8 at a mounted gun
     const bool gun = std::any_of(std::begin(kGun), std::end(kGun), [&](const char* k) { return a.find(k) != std::string::npos; });
     if (gun && a.find("MELEE_") == std::string::npos) return true;
     static const char* const kKeep[] = {"ACT_DIE", "ACT_IDLE_INCAP", "ACT_CLIMB_", "ACT_FALL", "ACT_TERROR_INCAP_",
@@ -357,7 +367,8 @@ int main(int argc, char** argv) {
         }
         // v0.44: a deployed upgrade pack's box ([Bin] server.dll names the models).
         if (weapons_mode == "world")
-            for (const char* m : {"models/props/terror/incendiary_ammo.mdl", "models/props/terror/exploding_ammo.mdl"}) weapon_models.insert(m);
+            for (const char* m : {"models/props/terror/incendiary_ammo.mdl", "models/props/terror/exploding_ammo.mdl",
+                                  "models/w_models/Weapons/w_laser_sights.mdl", "models/w_models/weapons/w_HE_grenade.mdl"}) weapon_models.insert(m);
         int found = 0;
         for (const std::string& wm : weapon_models) {
             if (!gfs.exists(wm)) {
@@ -422,9 +433,11 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 for (const vmf::Entity& e : ents) {
-                    if (e.classname != "prop_dynamic" && e.classname != "prop_dynamic_override") continue;
+                    // v0.62.8 the mounted guns: posed by whoever aims them.
+                    const bool mounted = e.classname == "prop_mounted_machine_gun" || e.classname.rfind("prop_minigun", 0) == 0;
+                    if (!mounted && e.classname != "prop_dynamic" && e.classname != "prop_dynamic_override") continue;
                     const std::string tn = lower(std::string(e.get("targetname")));
-                    bool want = !e.get("DefaultAnim").empty() || (!tn.empty() && targets.count(tn));
+                    bool want = mounted || !e.get("DefaultAnim").empty() || (!tn.empty() && targets.count(tn));
                     for (const std::string& t : targets)  // trailing-* wildcards
                         if (!want && !tn.empty() && !t.empty() && t.back() == '*' && tn.compare(0, t.size() - 1, t, 0, t.size() - 1) == 0) want = true;
                     if (!want) continue;

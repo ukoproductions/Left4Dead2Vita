@@ -1,0 +1,320 @@
+// [Ours] See socket_vita.h.
+#include "socket_vita.h"
+
+#include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
+#include <psp2/pspnet_adhoc.h>
+#include <psp2/pspnet_adhocctl.h>
+#include <psp2/netcheck_dialog.h>
+#include <psp2/sysmodule.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../platform/log.h"
+#include "wire.h"
+
+namespace net {
+
+namespace {
+
+void* s_pool = nullptr;
+bool s_net = false, s_ctl = false, s_adhoc = false;
+bool s_linked = false, s_dialog = false;  // v0.59.2: joined the ad hoc link; its dialog open
+Traffic s_traffic;
+
+int count_send(int r, size_t n) {
+    if (r == static_cast<int>(n) || (r >= 0 && n == 0)) {
+        ++s_traffic.sent;
+        return 1;
+    }
+    ++s_traffic.send_failed;
+    s_traffic.last_error = r;
+    return 0;
+}
+
+class UdpSocket : public Socket {
+public:
+    explicit UdpSocket(int fd, uint16_t port) : fd_(fd), port_(port) {}
+    ~UdpSocket() override { sceNetSocketClose(fd_); }
+    bool send(const Address& to, const uint8_t* data, size_t n) override {
+        if (to.adhoc || n > kMaxPacket) return false;
+        SceNetSockaddrIn a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = SCE_NET_AF_INET;
+        a.sin_port = sceNetHtons(to.port);
+        a.sin_addr.s_addr = sceNetHtonl(to.ip);
+        return count_send(sceNetSendto(fd_, data, static_cast<unsigned>(n), 0, reinterpret_cast<SceNetSockaddr*>(&a), sizeof a), n) != 0;
+    }
+    int recv(Address* from, uint8_t* buf, size_t cap) override {
+        SceNetSockaddrIn a;
+        unsigned int len = sizeof a;
+        const int n = sceNetRecvfrom(fd_, buf, static_cast<unsigned>(cap), 0, reinterpret_cast<SceNetSockaddr*>(&a), &len);
+        if (n < 0) return -1;  // nothing waiting (non-blocking), or an error
+        ++s_traffic.received;
+        *from = Address();
+        from->ip = sceNetNtohl(a.sin_addr.s_addr);
+        from->port = sceNetNtohs(a.sin_port);
+        return n;
+    }
+    bool broadcast(uint16_t port, const uint8_t* data, size_t n) override {
+        Address to;
+        to.ip = SCE_NET_INADDR_BROADCAST;
+        to.port = port;
+        return send(to, data, n);
+    }
+    Address local() const override {
+        Address a;
+        a.ip = vita_wifi_ip();
+        a.port = port_;
+        return a;
+    }
+
+private:
+    int fd_;
+    uint16_t port_;
+};
+
+class AdhocSocket : public Socket {
+public:
+    AdhocSocket(int id, const SceNetEtherAddr& mac, uint16_t port) : id_(id), mac_(mac), port_(port) {}
+    ~AdhocSocket() override { sceNetAdhocPdpDelete(id_, 0); }
+    bool send(const Address& to, const uint8_t* data, size_t n) override {
+        if (!to.adhoc || n > kMaxPacket) return false;
+        SceNetEtherAddr dst;
+        memcpy(dst.data, to.mac, 6);
+        const int r = sceNetAdhocPdpSend(id_, &dst, to.port, data, static_cast<int>(n), 0, SCE_NET_ADHOC_F_NONBLOCK);
+        return count_send(r >= 0 ? static_cast<int>(n) : r, n) != 0;
+    }
+    int recv(Address* from, uint8_t* buf, size_t cap) override {
+        SceNetEtherAddr src;
+        SceUShort16 port = 0;
+        int len = static_cast<int>(cap);
+        const int r = sceNetAdhocPdpRecv(id_, &src, &port, buf, &len, 0, SCE_NET_ADHOC_F_NONBLOCK);
+        if (r < 0 || len < 0) return -1;
+        ++s_traffic.received;
+        *from = Address();
+        from->adhoc = true;
+        memcpy(from->mac, src.data, 6);
+        from->port = port;
+        return len;
+    }
+    bool broadcast(uint16_t port, const uint8_t* data, size_t n) override {
+        Address to;
+        to.adhoc = true;
+        memset(to.mac, 0xFF, 6);
+        to.port = port;
+        return send(to, data, n);
+    }
+    Address local() const override {
+        Address a;
+        a.adhoc = true;
+        memcpy(a.mac, mac_.data, 6);
+        a.port = port_;
+        return a;
+    }
+
+private:
+    int id_;
+    SceNetEtherAddr mac_;
+    uint16_t port_;
+};
+
+}  // namespace
+
+bool vita_net_up() {
+    if (s_net && s_ctl) return true;
+    if (sceSysmoduleLoadModule(SCE_SYSMODULE_NET) < 0) {
+        LOGI("net: the Net module did not load");
+        return false;
+    }
+    if (!s_net) {
+        if (!s_pool) s_pool = malloc(kNetPoolSize);
+        if (!s_pool) {
+            LOGI("net: no memory for the network pool");
+            return false;
+        }
+        SceNetInitParam p;
+        p.memory = s_pool;
+        p.size = kNetPoolSize;
+        p.flags = 0;
+        const int r = sceNetInit(&p);
+        if (r < 0) {
+            LOGI("net: sceNetInit failed (0x%08X)", static_cast<unsigned>(r));
+            free(s_pool);
+            s_pool = nullptr;
+            return false;
+        }
+        s_net = true;
+    }
+    if (!s_ctl) {
+        const int r = sceNetCtlInit();
+        if (r < 0) {
+            LOGI("net: sceNetCtlInit failed (0x%08X)", static_cast<unsigned>(r));
+            return false;
+        }
+        s_ctl = true;
+    }
+    LOGI("net: up (pool %d KB)", kNetPoolSize / 1024);
+    return true;
+}
+
+void vita_net_down() {
+    if (s_dialog) {
+        sceNetCheckDialogAbort();
+        sceNetCheckDialogTerm();
+        s_dialog = false;
+    }
+    if (s_linked) {
+        sceNetCtlAdhocDisconnect();
+        s_linked = false;
+    }
+    if (s_adhoc) {
+        sceNetAdhocctlTerm();
+        sceNetAdhocTerm();
+        s_adhoc = false;
+    }
+    if (s_ctl) {
+        sceNetCtlTerm();
+        s_ctl = false;
+    }
+    if (s_net) {
+        sceNetTerm();
+        s_net = false;
+    }
+    free(s_pool);
+    s_pool = nullptr;
+    LOGI("net: down");
+}
+
+uint32_t vita_wifi_ip() {
+    if (!s_ctl) return 0;
+    int state = 0;
+    if (sceNetCtlInetGetState(&state) < 0 || state != SCE_NETCTL_STATE_CONNECTED) return 0;
+    SceNetCtlInfo info;
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) < 0) return 0;
+    SceNetInAddr a;
+    if (sceNetInetPton(SCE_NET_AF_INET, info.ip_address, &a) <= 0) return 0;
+    return sceNetNtohl(a.s_addr);
+}
+
+Socket* open_udp(uint16_t port) {
+    if (!vita_net_up()) return nullptr;
+    const int fd = sceNetSocket("l4d2vita", SCE_NET_AF_INET, SCE_NET_SOCK_DGRAM, SCE_NET_IPPROTO_UDP);
+    if (fd < 0) {
+        LOGI("net: no UDP socket (0x%08X)", static_cast<unsigned>(fd));
+        return nullptr;
+    }
+    int on = 1;
+    sceNetSetsockopt(fd, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &on, sizeof on);
+    sceNetSetsockopt(fd, SCE_NET_SOL_SOCKET, SCE_NET_SO_BROADCAST, &on, sizeof on);
+    SceNetSockaddrIn a;
+    memset(&a, 0, sizeof a);
+    a.sin_len = sizeof a;
+    a.sin_family = SCE_NET_AF_INET;
+    a.sin_port = sceNetHtons(port);
+    a.sin_addr.s_addr = 0;  // any
+    if (sceNetBind(fd, reinterpret_cast<SceNetSockaddr*>(&a), sizeof a) < 0) {
+        LOGI("net: UDP port %u is taken", static_cast<unsigned>(port));
+        sceNetSocketClose(fd);
+        return nullptr;
+    }
+    unsigned int len = sizeof a;
+    if (sceNetGetsockname(fd, reinterpret_cast<SceNetSockaddr*>(&a), &len) >= 0) port = sceNetNtohs(a.sin_port);
+    LOGI("net: UDP socket on port %u", static_cast<unsigned>(port));
+    return new UdpSocket(fd, port);
+}
+
+bool adhoc_connect() {
+    if (s_linked) return true;
+    if (s_dialog) return true;
+    if (!vita_net_up()) return false;
+    if (!s_adhoc) {
+        if (sceSysmoduleLoadModule(SCE_SYSMODULE_PSPNET_ADHOC) < 0) {
+            LOGI("net: the ad hoc module did not load");
+            return false;
+        }
+        int r = sceNetAdhocInit();
+        if (r < 0) {
+            LOGI("net: sceNetAdhocInit failed (0x%08X)", static_cast<unsigned>(r));
+            return false;
+        }
+        // [vitaQuake] the title id as the ad hoc id (reserved type), so only this game's Vitas meet.
+        SceNetAdhocctlAdhocId id;
+        memset(&id, 0, sizeof id);
+        id.type = SCE_NET_ADHOCCTL_ADHOCTYPE_RESERVED;
+        memcpy(id.data, "LFDV00010", SCE_NET_ADHOCCTL_ADHOCID_LEN);
+        r = sceNetAdhocctlInit(&id);
+        if (r < 0) {
+            LOGI("net: sceNetAdhocctlInit failed (0x%08X)", static_cast<unsigned>(r));
+            sceNetAdhocTerm();
+            return false;
+        }
+        s_adhoc = true;
+    }
+    // [vitaQuake] the system's dialog joins the link: PSP ad hoc mode, no group name, no
+    // time-out, the title id as the communication id.
+    static SceNetAdhocctlGroupName group;
+    memset(group.data, 0, sizeof group.data);
+    SceNetCheckDialogParam p;
+    sceNetCheckDialogParamInit(&p);
+    p.groupName = &group;
+    memcpy(&p.npCommunicationId.data, "LFDV00010", 9);
+    p.npCommunicationId.term = '\0';
+    p.npCommunicationId.num = 0;
+    p.mode = SCE_NETCHECK_DIALOG_MODE_PSP_ADHOC_CONN;
+    p.timeoutUs = 0;
+    const int r = sceNetCheckDialogInit(&p);
+    if (r < 0) {
+        LOGI("net: the ad hoc dialog did not open (0x%08X)", static_cast<unsigned>(r));
+        return false;
+    }
+    s_dialog = true;
+    LOGI("net: joining the ad hoc link");
+    return true;
+}
+
+int adhoc_poll() {
+    if (s_linked) return 1;
+    if (!s_dialog) return -1;
+    if (sceNetCheckDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) return 0;
+    SceNetCheckDialogResult res;
+    memset(&res, 0, sizeof res);
+    sceNetCheckDialogGetResult(&res);
+    sceNetCheckDialogTerm();
+    s_dialog = false;
+    int state = 0;
+    sceNetCtlAdhocGetState(&state);
+    LOGI("net: ad hoc dialog done (result 0x%08X, state %d)", static_cast<unsigned>(res.result), state);
+    if (res.result < 0) return -1;
+    s_linked = true;
+    return 1;
+}
+
+bool adhoc_dialog_active() { return s_dialog; }
+
+Traffic traffic() { return s_traffic; }
+
+Socket* open_adhoc(uint16_t port) {
+    if (!s_linked) {
+        LOGI("net: not on the ad hoc link yet");
+        return nullptr;
+    }
+    SceNetEtherAddr mac;
+    if (sceNetAdhocctlGetEtherAddr(&mac) < 0) {
+        LOGI("net: no ad hoc address");
+        return nullptr;
+    }
+    // [vitaQuake] a PDP socket with a 0x2000-byte buffer.
+    const int sock = sceNetAdhocPdpCreate(&mac, port, 0x2000, 0);
+    if (sock < 0) {
+        LOGI("net: no ad hoc socket on port %u (0x%08X)", static_cast<unsigned>(port), static_cast<unsigned>(sock));
+        return nullptr;
+    }
+    LOGI("net: ad hoc socket on port %u", static_cast<unsigned>(port));
+    return new AdhocSocket(sock, mac, port);
+}
+
+void close_socket(Socket* s) { delete s; }
+
+}  // namespace net

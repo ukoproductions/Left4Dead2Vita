@@ -50,6 +50,9 @@ public:
     // Reads the bank's tables. The file stays open for the loader. Nothing is preloaded until
     // precache().
     bool open(const char* path, const char** err);
+    // v0.62.8 adds a second bank's scripts and waves (sound/sounds2.vsnd) to the open one; a
+    // name both have stays the first's. Before anything plays. False (and *err) changes nothing.
+    bool add(const char* path, const char** err);
     // [SDK] per-map precache: the waves of the named scripts that are "preload_file" stay in
     // memory; every other preloaded wave nobody is playing is freed. Call it with no names before
     // loading a map (frees the last map's), then with the new map's names. Unknown names are
@@ -68,6 +71,7 @@ public:
     // Music ([Data] GameData): plays `name` on the music voice, fading the current track by its
     // MusicFadeOut; at its end a track's MusicAutoQueue follows.
     void music(const char* name);
+    bool known(const char* name) const;  // v0.56.1: a sound script of that name exists
     void update();                 // game thread, once a frame: music queue
     // [Data] the mix groups' volumes (soundmix.h), applied to sounds started from now on. The
     // object must outlive the calls; nullptr: none (every sound at its script volume).
@@ -120,6 +124,9 @@ private:
     FILE* f_ = nullptr;
     int fd_ = -1;  // Vita: the same file for 64-bit positioned reads
     uint32_t samples_offset_ = 0;
+    FILE* f2_ = nullptr;  // v0.62.8 the second bank: waves from wave2_ on are read from it
+    int fd2_ = -1;
+    uint32_t samples2_offset_ = 0, wave2_ = 0xFFFFFFFFu;
     std::vector<Clip> clips_;          // per wave
     std::vector<Stream> streams_;
     Voice voices_[kMaxVoices];

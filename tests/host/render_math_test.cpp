@@ -3,6 +3,9 @@
 #include "camera.h"
 #include "fog_math.h"
 #include "mat4.h"
+#include "pixel_vis_math.h"
+#include "prop_fade.h"
+#include "../shared/vmap_format.h"
 #include "test.h"
 
 using namespace rmath;
@@ -166,6 +169,128 @@ TEST(fly_controls) {
     const float z0 = c.pos.z;
     rcam::fly_update(c, in, 0.1f, s);
     CHECK(c.pos.z < z0 - 30.f);
+}
+
+// 0.55.11: pixel visibility's proxy ([Bin] client.dll PixelVisibility_DrawProxy) and its read.
+TEST(prop_fade_set_fade_distance_screen_alpha) {
+    // [Bin] SetFade: ends in order, a negative start counts back from the end, 16-bit integers.
+    propfade::Range r = propfade::set_fade(1.f, -1.f, 0.f);  // the keys' defaults: no range
+    CHECK(r.start == 0 && r.end == 0);
+    r = propfade::set_fade(1.f, 1000.f, 500.f);
+    CHECK(r.start == 500 && r.end == 1000);
+    r = propfade::set_fade(1.f, -200.f, 1000.f);
+    CHECK(r.start == 800 && r.end == 1000);
+    r = propfade::set_fade(1.f, -1200.f, 1000.f);
+    CHECK(r.start == 0 && r.end == 1000);
+    r = propfade::set_fade(2.f, 1.9f, 2.7f);
+    CHECK(r.start == 1 && r.end == 2);
+    CHECK_NEAR(r.scale, 2.f, 0.f);
+    CHECK(propfade::set_fade(1.f, 0.f, 70000.f).end == 70000 % 65536);
+    // zFar: the fog farz, else 16384 x 1.73205; the FOV factor.
+    CHECK_NEAR(propfade::zfar(2000.f), 2000.f, 0.f);
+    CHECK_NEAR(propfade::zfar(0.f), 28377.9f, 0.1f);
+    CHECK_NEAR(propfade::fov_factor(90.f, 90.f), 1.f, 0.f);
+    CHECK_NEAR(propfade::fov_factor(45.f, 90.f), 0.5f, 1e-6f);
+    CHECK_NEAR(propfade::fov_factor(60.f, 0.0005f), 1.f, 0.f);
+    // Distance, in squared units. zFar 2000: the far fade runs from 0.9025 x 4e6 to 4e6.
+    const float G = 2000.f * 2000.f;
+    const propfade::Range none;
+    CHECK_NEAR(propfade::distance(1e6f, 1.f, none, G), 1.f, 0.f);
+    CHECK_NEAR(propfade::distance(1950.f * 1950.f, 1.f, none, G), (G - 1950.f * 1950.f) / (G - 0.9025f * G), 1e-4f);
+    CHECK_NEAR(propfade::distance(G, 1.f, none, G), 0.f, 0.f);
+    // A prop's own 500..1000: halfway in distance is 0.583, not 0.5 (linear in d squared).
+    const propfade::Range own = propfade::set_fade(1.f, 500.f, 1000.f);
+    CHECK_NEAR(propfade::distance(400.f * 400.f, 1.f, own, G), 1.f, 0.f);
+    CHECK_NEAR(propfade::distance(750.f * 750.f, 1.f, own, G), 437500.f / 750000.f, 1e-5f);
+    CHECK_NEAR(propfade::distance(1000.f * 1000.f, 1.f, own, G), 0.f, 0.f);
+    // Zoomed in (FOV factor 0.5): 1000 away counts as 500, not yet fading.
+    CHECK_NEAR(propfade::distance(1e6f, 0.25f, own, G), 1.f, 0.f);
+    // An end past zFar keeps zFar's end, but the start 0 is its own: (G - d) / G.
+    const propfade::Range wide = propfade::set_fade(1.f, 0.f, 3000.f);
+    CHECK_NEAR(propfade::distance(1e6f, 1.f, wide, G), 0.75f, 1e-6f);
+    // Screen size (c10m3_ranchhouse's 10..30 pixels): size = 2 x diameter / scale.
+    CHECK_NEAR(propfade::screen(1.f, 4.f, 1.f, 10.f, 30.f), 0.f, 0.f);
+    CHECK_NEAR(propfade::screen(1.f, 10.f, 1.f, 10.f, 30.f), 0.5f, 1e-6f);
+    CHECK_NEAR(propfade::screen(1.f, 20.f, 1.f, 10.f, 30.f), 1.f, 0.f);
+    CHECK_NEAR(propfade::screen(0.3f, 10.f, 1.f, 10.f, 30.f), 0.3f, 0.f);  // the smaller one
+    CHECK_NEAR(propfade::screen(1.f, 10.f, 2.f, 10.f, 30.f), 0.f, 0.f);    // scale 2 halves the size
+    CHECK_NEAR(propfade::screen(1.f, 1.f, 0.f, 10.f, 30.f), 1.f, 0.f);     // scale 0: off
+    CHECK_NEAR(propfade::screen(1.f, 1.f, 1.f, 0.f, 30.f), 1.f, 0.f);      // min 0: off
+    // c8m4_interior's 16 and 8: the max becomes 16, a cut at 16 pixels of size.
+    CHECK_NEAR(propfade::screen(1.f, 8.f, 1.f, 16.f, 8.f), 0.f, 0.f);
+    CHECK_NEAR(propfade::screen(1.f, 8.5f, 1.f, 16.f, 8.f), 1.f, 0.f);
+    // 0.55.13: a static prop's render alpha in its flags (older files: 0 there, opaque).
+    CHECK(vmapfmt::prop_render_alpha(0u) == 255u);
+    CHECK(vmapfmt::prop_render_alpha((255u - 128u) << vmapfmt::PROP_ALPHA_SHIFT | (7u << vmapfmt::PROP_HEALTH_SHIFT)) == 128u);
+    CHECK(propfade::alpha(128.f, 1.f) == 128);  // drawn blended even unfaded
+    // The render alpha times the fade, truncated.
+    CHECK(propfade::alpha(255.f, 1.f) == 255);
+    CHECK(propfade::alpha(255.f, 0.5f) == 127);
+    CHECK(propfade::alpha(255.f, 0.003f) == 0);
+    CHECK(propfade::alpha(255.f, 2.f) == 255);
+    // The bounding sphere: the box's centre, its half diagonal.
+    rcam::Camera c;
+    const Mat4 vp = clip_for(c);
+    const rcam::Basis b = rcam::basis(c);
+    const float up[3] = {b.up.x, b.up.y, b.up.z}, mn[3] = {190, -10, -10}, mx[3] = {210, 10, 10}, o[3] = {200, 0, 0};
+    CHECK_NEAR(propfade::sphere_pixels(vp, up, 544.f, mn, mx), pixelvis::pixel_diameter(vp, o, up, sqrtf(300.f), 544.f), 1e-4f);
+}
+
+TEST(pixel_vis_proxy_shape_and_share) {
+    rcam::Camera c;  // at the origin looking +X; right is -Y, up +Z
+    const Mat4 vp = clip_for(c);
+    const rcam::Basis b = rcam::basis(c);
+    const float eye[3] = {0, 0, 0}, right[3] = {b.right.x, b.right.y, b.right.z}, up[3] = {b.up.x, b.up.y, b.up.z};
+    // A sphere of radius 1 at 200 units: 544 / (200 tan(vfov / 2)) pixels across.
+    const float o[3] = {200, 0, 0};
+    const float tan_half = tanf(vfov_from_hfov(90.f * 3.14159265f / 180.f, 960.f / 544.f) * 0.5f);
+    CHECK_NEAR(pixelvis::pixel_diameter(vp, o, up, 1.f, 544.f), 544.f / (200.f * tan_half), 1e-3f);
+    // Size 10 is well over 5 pixels: pulled 10 toward the camera, corners 10 from the centre.
+    pixelvis::Proxy px;
+    CHECK_NEAR(pixelvis::proxy(vp, 544.f, eye, right, up, o, 10.f, 1.f, &px), 1.f, 1e-5f);
+    CHECK_NEAR(px.pt[0][0], 190.f, 1e-3f);
+    CHECK_NEAR(px.pt[1][1], 10.f * 0.707106781f, 1e-3f);   // up-left: left is +Y
+    CHECK_NEAR(px.pt[1][2], 10.f * 0.707106781f, 1e-3f);
+    CHECK_NEAR(px.pt[3][1], -10.f * 0.707106781f, 1e-3f);  // down-right
+    CHECK_NEAR(px.pt[3][2], -10.f * 0.707106781f, 1e-3f);
+    // Far and small: enlarged to 5 pixels across, but pulled in by the size asked for.
+    const float far[3] = {2000, 0, 0};
+    const float ppu = pixelvis::pixel_diameter(vp, far, up, 1.f, 544.f);
+    CHECK(0.5f * ppu < 5.f);
+    pixelvis::proxy(vp, 544.f, eye, right, up, far, 0.5f, 1.f, &px);
+    CHECK_NEAR(px.pt[0][0], 1999.5f, 1e-2f);
+    CHECK_NEAR(px.pt[2][2] - px.pt[0][2], 5.f / ppu * 0.707106781f, 1e-3f);
+    // Centred on the screen's right edge: half of it on screen.
+    const float edge[3] = {200, -200, 0};
+    CHECK_NEAR(pixelvis::proxy(vp, 544.f, eye, right, up, edge, 10.f, 1.f, &px), 0.5f, 1e-3f);
+    // Behind the camera: not drawn.
+    const float back[3] = {-100, 0, 0};
+    CHECK_NEAR(pixelvis::proxy(vp, 544.f, eye, right, up, back, 10.f, 1.f, &px), -1.f, 1e-6f);
+}
+
+TEST(pixel_vis_read_fades_and_waits) {
+    CHECK_NEAR(pixelvis::fade_rate(pixelvis::kFadeTime), 16.f, 1e-5f);
+    CHECK_NEAR(pixelvis::fade_rate(0.f), 8.f, 1e-6f);
+    const float dt = 1.f / 30.f, rate = 16.f;
+    pixelvis::QueryState q;
+    CHECK_NEAR(pixelvis::read(q, -1, -1, dt, rate), 0.f, 1e-6f);  // never issued: 0, no failure
+    CHECK(!(q.flags & pixelvis::kFailed));
+    pixelvis::issued(q, 1, false, 1.f);
+    CHECK_EQ(q.frame_issued, 1);
+    CHECK_NEAR(pixelvis::read(q, -1, -1, dt, rate), 0.f, 1e-6f);  // not back yet: the next issue waits
+    CHECK(q.flags & pixelvis::kFailed);
+    CHECK_NEAR(pixelvis::read(q, 100, 100, dt, rate), 0.f, 1e-6f);  // read once a frame
+    pixelvis::issued(q, 2, true, 0.f);  // skipped, counted as issued; the share kept
+    CHECK_EQ(q.frame_issued, 2);
+    CHECK_NEAR(q.clip, 1.f, 1e-6f);
+    CHECK_NEAR(pixelvis::read(q, 96, 100, dt, rate), 16.f / 30.f, 1e-5f);  // 0.96 counts as all; fades in
+    pixelvis::issued(q, 3, false, 0.5f);
+    CHECK_NEAR(pixelvis::read(q, 50, 100, dt, rate), 0.25f, 1e-5f);  // to 0.5 (within a step), x the half on screen
+    pixelvis::issued(q, 4, false, -1.f);  // behind the camera: no share, the issue frame kept
+    CHECK_EQ(q.frame_issued, 3);
+    CHECK_NEAR(pixelvis::read(q, 50, 100, dt, rate), 0.f, 1e-6f);
+    pixelvis::issued(q, 5, false, 1.f);
+    CHECK_NEAR(pixelvis::read(q, 0, 0, dt, rate), 0.f, 1e-6f);  // nothing possible: 0 at once
 }
 
 TEST_MAIN()

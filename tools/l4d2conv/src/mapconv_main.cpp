@@ -345,9 +345,21 @@ int main(int argc, char** argv) {
         bspmesh::Options lo;
         lo.bbox = bopt.bbox;
         lo.lightmaps = lightmaps;
+        // 0.55.13: faces are left out only when their material is never seen by a survivor
+        // ([Bin] L4D2's teams: 2 survivors, 3 infected; the proxies' PlayerTeam compares with it).
+        std::map<std::string, bool> hidden_cache;
+        if (gfs_ok)
+            lo.hidden = [&](const std::string& mat) {
+                const auto it = hidden_cache.find(mat);
+                if (it != hidden_cache.end()) return it->second;
+                const vmt::Loader loader{&gfs};
+                const bool h = loader.load(mat).hidden_from(2);
+                hidden_cache.emplace(mat, h);
+                return h;
+            };
         bspmesh::Stats ls;
         bspmesh::add_faces(bmap, lo, m, ls);
-        std::printf("faces           %zu (%zu lit, %zu fullbright; %zu luxels; %zu brush entity models), skipped %zu flags, %zu tools, %zu outside\n",
+        std::printf("faces           %zu (%zu lit, %zu fullbright; %zu luxels; %zu brush entity models), skipped %zu flags (nodraw, sky, hint, skip, trigger), %zu never seen by a survivor, %zu degenerate or outside --bbox\n",
                     ls.faces, ls.lit, ls.fullbright, ls.luxels, ls.brush_models, ls.skipped_flags, ls.skipped_tool, ls.outside);
         std::printf("displacements   %zu (%zu lit, %zu failed)\n", ls.disp_surfaces, ls.disp_lit, ls.disp_unmatched);
         std::printf("no cluster      %zu world faces, %zu brush entity faces, %zu displacement triangles (always drawn)\n",

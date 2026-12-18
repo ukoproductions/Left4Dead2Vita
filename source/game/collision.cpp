@@ -381,6 +381,13 @@ void World::trace_model(uint32_t m, const float start[3], const float end[3], co
     for (int a = 0; a < 3; ++a) tr->end[a] = start[a] + tr->fraction * (end[a] - start[a]);
 }
 
+uint32_t World::model_contents(uint32_t m) const {
+    uint32_t c = 0;
+    if (m < models_.size())
+        for (uint32_t b = models_[m].first; b < models_[m].first + models_[m].count; ++b) c |= brushes_[b].contents;
+    return c;
+}
+
 void World::model_bounds(uint32_t m, float mn[3], float mx[3]) const {
     if (m >= models_.size()) return;
     const Model& md = models_[m];

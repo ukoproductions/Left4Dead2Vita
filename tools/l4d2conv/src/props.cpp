@@ -152,6 +152,79 @@ int propdata_health(const gamefs::GameFS& fs, const std::string& model, bool* gl
     return health;
 }
 
+// [Data] the named block of a model's keyvalues text, e.g. "door_options".
+std::unique_ptr<kv::Document> model_block(const gamefs::GameFS& fs, const std::string& model, const char* name) {
+    std::vector<uint8_t> b;
+    if (!fs.read(model, b)) return nullptr;
+    const std::string text(b.begin(), b.end());
+    const size_t p = text.find(name), open = p == std::string::npos ? p : text.find('{', p);
+    if (open == std::string::npos) return nullptr;
+    size_t close = open;
+    for (int depth = 0; close < text.size(); ++close) {
+        if (text[close] == '{') ++depth;
+        else if (text[close] == '}' && --depth == 0) break;
+    }
+    if (close == text.size()) return nullptr;
+    try {
+        return std::make_unique<kv::Document>(kv::parse(std::string(name) + " " + text.substr(open, close - open + 1)));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+// v0.62.8 [Bin] CPropDoorRotatingBreakable: "damage1", "damage2", ... of door_options' block for
+// the door's skin, else of "defaults", until one is missing.
+std::vector<std::string> door_stages(const gamefs::GameFS& fs, const std::string& model, int skin) {
+    std::vector<std::string> out;
+    const std::unique_ptr<kv::Document> d = model_block(fs, model, "door_options");
+    const kv::Node* o = d ? d->root.find("door_options") : nullptr;
+    if (!o) return out;
+    const kv::Node* b = o->find("skin" + std::to_string(skin));
+    if (!b) b = o->find("defaults");
+    for (int i = 1; b; ++i) {
+        std::string m(b->get("damage" + std::to_string(i)));
+        if (m.empty()) break;
+        for (char& c : m) c = static_cast<char>(c == '\\' ? '/' : std::tolower(static_cast<unsigned char>(c)));
+        out.push_back("models/" + m + ".mdl");
+    }
+    return out;
+}
+
+// v0.62.8 [SDK] CBasePropDoor::CalcDoorSounds: the door's own override keys, else door_options'
+// block for its skin ("hardwareN" for the lock's), else "defaults". L4D2 adds "pound".
+std::string door_sounds(const gamefs::GameFS& fs, const std::string& model, int skin, const vmf::Entity& e) {
+    const std::unique_ptr<kv::Document> d = model_block(fs, model, "door_options");
+    const kv::Node* o = d ? d->root.find("door_options") : nullptr;
+    const kv::Node* sk = o ? o->find("skin" + std::to_string(skin)) : nullptr;
+    const std::string hwk(e.get("hardware"));
+    const kv::Node* hw = o ? o->find("hardware" + std::to_string(hwk.empty() ? 1 : std::atoi(hwk.c_str()))) : nullptr;
+    const kv::Node* df = o ? o->find("defaults") : nullptr;
+    std::string out;
+    for (const char* k : {"open", "close", "move", "pound", "locked", "unlocked"}) {
+        const std::string key(k);
+        std::string v(e.get("sound" + key + "override"));
+        const kv::Node* own = key == "locked" || key == "unlocked" ? hw : sk;
+        if (v.empty() && own) v = std::string(own->get(key));
+        if (v.empty() && df) v = std::string(df->get(key));
+        if (!v.empty() && v != "DoorSound.Null") out += "\"_snd_" + key + "\" \"" + v + "\"\n";
+    }
+    return out;
+}
+
+// The damage scales of a damaged door's own prop_data, packed for vmapfmt::PROP_STAGE_SHIFT.
+// [Bin] each key it does not give keeps the door's (Door.Standard: 1, 1.25, 1.5); blocklos if not given.
+int stage_data(const gamefs::GameFS& fs, const std::string& model) {
+    const std::unique_ptr<kv::Document> d = model_block(fs, model, "prop_data");
+    const kv::Node* pd = d ? d->root.find("prop_data") : nullptr;
+    auto scale = [&](const char* k, double def) {
+        const std::string v = pd ? std::string(pd->get(k)) : std::string();
+        const int q = static_cast<int>(std::lround((v.empty() ? def : std::atof(v.c_str())) * 8));
+        return q < 0 ? 0 : q > 31 ? 31 : q;
+    };
+    const bool los = !pd || std::string(pd->get("blocklos")) != "0";
+    return scale("dmg.bullets", 1.0) | scale("dmg.club", 1.25) << 5 | scale("dmg.explosive", 1.5) << 10 | (los ? 1 << 15 : 0);
+}
+
 }  // namespace
 
 void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt, mesh::Mesh& out, Stats& st,
@@ -333,6 +406,15 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             in.fade_min = fkey("fademindist", -1.f);
             in.fade_max = fkey("fademaxdist", 0.f);
             in.fade_scale = fkey("fadescale", 1.f);
+            // [Bin] engine CStaticProp::Init: a static prop's fade scale is 0 (no screen-size
+            // fade) when its model has STUDIOHDR_FLAGS_NO_FORCED_FADE (0x800).
+            if (e.classname == "prop_static" && (c.model.flags & 0x800u)) in.fade_scale = 0.f;
+            // [Bin] a static prop's render alpha is its alpha modulation (render mode 2, client
+            // 0x100b89e0): the lump's diffuse alpha, written as "renderamt" by bsp.cpp.
+            if (e.classname == "prop_static") {
+                const float ra = fkey("renderamt", 255.f);
+                in.render_alpha = ra < 0.f ? 0 : ra > 255.f ? 255 : static_cast<int>(ra);
+            }
             if (!ent_index.empty()) in.entity = std::atoi(std::string(ent_index).c_str());
             in.start_disabled = start_disabled;
             if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0 ||
@@ -355,88 +437,95 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             // v11: the pieces it breaks into ([Data] its .phy "break" blocks), each placed like
             // the prop itself ([SDK] PropBreakableCreateAll: the prop's angles, its origin plus
             // the piece's "offset"), hidden until the break.
-            if (breakable && load_phy(model, c)) {
-                const std::vector<breakmodels::Piece> list = breakmodels::pieces(c.phy);
+            // A hidden instance placed like the prop itself; its index, or -1.
+            auto place_hidden = [&](const std::string& path, const vmf::Vec3& offset) -> int {
+                Cached& gc = load_cached(path);
+                if (!gc.ok || gc.model.verts.empty() || gc.model.verts.size() > 65536) {
+                    if (st.failures.size() < 20) st.failures.push_back(path + ": " + (gc.ok ? "no triangles" : gc.error));
+                    return -1;
+                }
+                const std::string gkey = path + "#" + std::to_string(skin);
+                auto gi = I.index.find(gkey);
+                if (gi == I.index.end()) {
+                    InstModel im;
+                    im.key = gkey;
+                    for (const mdl::Vertex& v : gc.model.verts) {
+                        im.pos.push_back(v.pos);
+                        im.uv.push_back({v.u, v.v});
+                        im.normal.push_back(v.normal);
+                    }
+                    im.bounds = gc.bounds;
+                    for (const mdl::Mesh& me : gc.model.meshes) {
+                        InstModel::Part part;
+                        const int tex = gc.model.texture_for(skin, me.material);
+                        auto mt = gc.materials.find(tex);
+                        if (mt == gc.materials.end()) mt = gc.materials.emplace(tex, mdl::resolve_material(fs, gc.model, tex)).first;
+                        std::string mat = mt->second;
+                        if (mat.empty()) {
+                            ++st.unresolved_materials;
+                            mat = "models/unresolved/" + (tex >= 0 && static_cast<size_t>(tex) < gc.model.textures.size() ? gc.model.textures[static_cast<size_t>(tex)] : "?");
+                        }
+                        part.material = out.material_index(mat);
+                        for (size_t t = 0; t + 2 < me.tris.size(); t += 3) {
+                            const uint32_t a = me.tris[t], b = me.tris[t + 1], c2 = me.tris[t + 2];
+                            if (a == b || b == c2 || a == c2) continue;
+                            part.idx.insert(part.idx.end(), {a, b, c2});
+                        }
+                        im.parts.push_back(std::move(part));
+                    }
+                    gi = I.index.emplace(gkey, static_cast<uint32_t>(I.models.size())).first;
+                    I.models.push_back(std::move(im));
+                }
+                Instance g;
+                g.model = gi->second;
+                std::memcpy(g.rot, m, sizeof m);
+                g.origin = o + rotate(m, offset);
+                for (int k = 0; k < 8; ++k) {
+                    const vmf::Vec3 corner{(k & 1) ? gc.bounds.hi.x : gc.bounds.lo.x, (k & 2) ? gc.bounds.hi.y : gc.bounds.lo.y,
+                                           (k & 4) ? gc.bounds.hi.z : gc.bounds.lo.z};
+                    g.bounds.add(g.origin + rotate(m, corner));
+                }
+                g.clusters = clusters;
+                g.entity = I.list[parent_index].entity;
+                g.break_piece = true;
+                // Lit where it starts, like the prop (128 = 1.0 when unlit).
+                g.colors.assign(gc.model.verts.size(), {128, 128, 128, 255});
+                if (opt.lighting) {
+                    std::vector<std::vector<std::array<float, 3>>> lin;
+                    if (opt.lighting->vertex_light(e.classname, path, g.origin, m, (g.bounds.lo + g.bounds.hi) * 0.5, gc.model, lin)) {
+                        std::vector<uint8_t> set(gc.model.verts.size(), 0);
+                        for (size_t mi2 = 0; mi2 < gc.model.meshes.size() && mi2 < lin.size(); ++mi2) {
+                            const mdl::Mesh& me = gc.model.meshes[mi2];
+                            if (lin[mi2].size() != me.tris.size()) continue;
+                            for (size_t k = 0; k < me.tris.size(); ++k) {
+                                const uint32_t vi = me.tris[k];
+                                if (set[vi]) continue;
+                                const auto& q = lin[mi2][k];
+                                g.colors[vi] = {bspmesh::tonemap(q[0] * opt.exposure), bspmesh::tonemap(q[1] * opt.exposure),
+                                                bspmesh::tonemap(q[2] * opt.exposure), 255};
+                                set[vi] = 1;
+                            }
+                        }
+                    }
+                }
+                I.list.push_back(std::move(g));
+                return static_cast<int>(I.list.size()) - 1;
+            };
+            auto place_pieces = [&](const std::string& of, Cached& oc, uint32_t parent) {
+                if (!load_phy(of, oc)) return;
+                const std::vector<breakmodels::Piece> list = breakmodels::pieces(oc.phy);
                 if (!list.empty() && !surfaces_loaded) {
                     surfaces.load(fs);
                     surfaces_loaded = true;
                 }
-                const breakmodels::Surface parent_surface = surfaces.get(breakmodels::surfaceprop(c.phy));
+                const breakmodels::Surface parent_surface = surfaces.get(breakmodels::surfaceprop(oc.phy));
                 for (const breakmodels::Piece& pc : list) {
-                    if (pc.ragdoll || !pc.placement.empty()) { ++st.break_pieces_failed; continue; }
+                    const int placed = pc.ragdoll || !pc.placement.empty() ? -1 : place_hidden(pc.model, pc.offset);
+                    if (placed < 0) { ++st.break_pieces_failed; continue; }
                     Cached& gc = load_cached(pc.model);
-                    if (!gc.ok || gc.model.verts.empty() || gc.model.verts.size() > 65536) {
-                        ++st.break_pieces_failed;
-                        if (st.failures.size() < 20) st.failures.push_back(pc.model + ": " + (gc.ok ? "no triangles" : gc.error));
-                        continue;
-                    }
-                    const std::string gkey = pc.model + "#" + std::to_string(skin);
-                    auto gi = I.index.find(gkey);
-                    if (gi == I.index.end()) {
-                        InstModel im;
-                        im.key = gkey;
-                        for (const mdl::Vertex& v : gc.model.verts) {
-                            im.pos.push_back(v.pos);
-                            im.uv.push_back({v.u, v.v});
-                            im.normal.push_back(v.normal);
-                        }
-                        im.bounds = gc.bounds;
-                        for (const mdl::Mesh& me : gc.model.meshes) {
-                            InstModel::Part part;
-                            const int tex = gc.model.texture_for(skin, me.material);
-                            auto mt = gc.materials.find(tex);
-                            if (mt == gc.materials.end()) mt = gc.materials.emplace(tex, mdl::resolve_material(fs, gc.model, tex)).first;
-                            std::string mat = mt->second;
-                            if (mat.empty()) {
-                                ++st.unresolved_materials;
-                                mat = "models/unresolved/" + (tex >= 0 && static_cast<size_t>(tex) < gc.model.textures.size() ? gc.model.textures[static_cast<size_t>(tex)] : "?");
-                            }
-                            part.material = out.material_index(mat);
-                            for (size_t t = 0; t + 2 < me.tris.size(); t += 3) {
-                                const uint32_t a = me.tris[t], b = me.tris[t + 1], c2 = me.tris[t + 2];
-                                if (a == b || b == c2 || a == c2) continue;
-                                part.idx.insert(part.idx.end(), {a, b, c2});
-                            }
-                            im.parts.push_back(std::move(part));
-                        }
-                        gi = I.index.emplace(gkey, static_cast<uint32_t>(I.models.size())).first;
-                        I.models.push_back(std::move(im));
-                    }
-                    Instance g;
-                    g.model = gi->second;
-                    std::memcpy(g.rot, m, sizeof m);
-                    g.origin = o + rotate(m, pc.offset);
-                    for (int k = 0; k < 8; ++k) {
-                        const vmf::Vec3 corner{(k & 1) ? gc.bounds.hi.x : gc.bounds.lo.x, (k & 2) ? gc.bounds.hi.y : gc.bounds.lo.y,
-                                               (k & 4) ? gc.bounds.hi.z : gc.bounds.lo.z};
-                        g.bounds.add(g.origin + rotate(m, corner));
-                    }
-                    g.clusters = clusters;
-                    g.entity = I.list[parent_index].entity;
-                    g.break_piece = true;
-                    // Lit where it starts, like the prop (128 = 1.0 when unlit).
-                    g.colors.assign(gc.model.verts.size(), {128, 128, 128, 255});
-                    if (opt.lighting) {
-                        std::vector<std::vector<std::array<float, 3>>> lin;
-                        if (opt.lighting->vertex_light(e.classname, pc.model, g.origin, m, (g.bounds.lo + g.bounds.hi) * 0.5, gc.model, lin)) {
-                            std::vector<uint8_t> set(gc.model.verts.size(), 0);
-                            for (size_t mi2 = 0; mi2 < gc.model.meshes.size() && mi2 < lin.size(); ++mi2) {
-                                const mdl::Mesh& me = gc.model.meshes[mi2];
-                                if (lin[mi2].size() != me.tris.size()) continue;
-                                for (size_t k = 0; k < me.tris.size(); ++k) {
-                                    const uint32_t vi = me.tris[k];
-                                    if (set[vi]) continue;
-                                    const auto& q = lin[mi2][k];
-                                    g.colors[vi] = {bspmesh::tonemap(q[0] * opt.exposure), bspmesh::tonemap(q[1] * opt.exposure),
-                                                    bspmesh::tonemap(q[2] * opt.exposure), 255};
-                                    set[vi] = 1;
-                                }
-                            }
-                        }
-                    }
                     Break br;
-                    br.parent = parent_index;
-                    br.piece = static_cast<uint32_t>(I.list.size());
+                    br.parent = parent;
+                    br.piece = static_cast<uint32_t>(placed);
                     br.fade_time = pc.fade_time;
                     br.burst = pc.burst >= 0 ? pc.burst : 100.f;  // [SDK] CBreakableProp::Break: defBurstScale 100
                     br.motion_disabled = pc.motion_disabled;
@@ -451,8 +540,40 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     br.friction = ps.friction;
                     br.break_sound = parent_surface.break_sound;
                     I.breaks.push_back(std::move(br));
-                    I.list.push_back(std::move(g));
                     ++st.break_pieces;
+                }
+            };
+            if (breakable) place_pieces(model, c, parent_index);
+            if (!ent_index.empty() && e.classname.rfind("prop_door", 0) == 0) {
+                const std::string snd = door_sounds(fs, model, skin, e);
+                if (!snd.empty()) I.entity_keys[std::atoi(std::string(ent_index).c_str())] = snd;
+            }
+            // v0.62.8 [Bin] a door loses its health in steps: at each it becomes the next
+            // "damageN" model of its door_options ([Data] holes in it, seen and shot through),
+            // and the last one's pieces come off.
+            if (breakable && e.classname == "prop_door_rotating") {
+                int n = 0;
+                for (const std::string& path : door_stages(fs, model, skin)) {
+                    if (n == 15) break;
+                    const int at = place_hidden(path, vmf::Vec3{});
+                    if (at < 0) { ++st.break_pieces_failed; break; }
+                    I.list[static_cast<size_t>(at)].stage = ++n;
+                    I.list[static_cast<size_t>(at)].health = stage_data(fs, path);
+                    ++st.door_stages;
+                    Cached& sc = load_cached(path);
+                    place_pieces(path, sc, static_cast<uint32_t>(at));
+                    if (!opt.collision || !load_phy(path, sc) || sc.phy.solid_count > 1) continue;
+                    for (const phy::Hull& h : sc.phy.hulls) {
+                        std::vector<vmf::Vec3> wp;
+                        for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
+                        CollisionHull ch;
+                        ch.entity = I.list[parent_index].entity;
+                        ch.stage = n;
+                        ch.origin = o;
+                        if (!phy::hull_planes(wp, h.tris, ch.planes)) { ++st.coll_bad_hulls; continue; }
+                        for (const vmf::Vec3& p : wp) ch.bounds.add(p);
+                        placed_hulls.push_back(std::move(ch));
+                    }
                 }
             }
         } else if (start_disabled) {

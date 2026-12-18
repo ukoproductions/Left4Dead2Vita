@@ -1,5 +1,6 @@
 // v0.52: the script VM (game/vscript.h) without a map: printing, the math, Vector,
 // IncludeScript and a scope.
+#include "game/convars.h"
 #include "game/vscript.h"
 
 #include <cstdio>
@@ -27,6 +28,15 @@ static bool said(const char* s) {
 static bool read_file(const char* rel, std::string* out) {
     if (!strcmp(rel, "event.nut")) {
         *out = "Msg(\"event\\n\");\nDirectorOptions <- { CommonLimit = 15, MobMaxPending = 3, ZombieSpawnInFog = true }\nDirector.ResetMobTimer();\nDirectorOptions.MegaMobSize <- 50;\n";
+        return true;
+    }
+    if (!strcmp(rel, "fin.nut")) {
+        *out = "Count <- 0;\nDirectorOptions <- { A_CustomFinale1 = 3, A_CustomFinaleValue1 = \"stage\" }\n"
+               "function Bump() { Count++; Local++; }\nfunction OnBeginCustomFinaleStage(n, t) { printl(\"stage \" + n + \" \" + t); }\n";
+        return true;
+    }
+    if (!strcmp(rel, "stage.nut")) {
+        *out = "Local <- 10;\nDirectorOptions <- { MinimumStageTime = 15 }\n";
         return true;
     }
     if (!strcmp(rel, "lib.nut")) {
@@ -88,10 +98,34 @@ int main() {
         h.clear_table("LocalScript");
         check(!h.read_numbers("LocalScript", names, 5, v, has), "EndScript clears it");
     }
+    // v0.56.1 [Bin] the director scopes: LocalScript's parent is MapScript; a finale script runs
+    // into MapScript beside the map's; LocalScript is emptied, not removed.
+    h.reset_director_scopes();
+    check(h.run_file_into("fin", "MapScript") && h.run_file_into("stage", "LocalScript"), "finale into MapScript, stage into LocalScript");
+    check(h.run_code("DirectorScript.MapScript.LocalScript.Bump();"), "a MapScript function through LocalScript");
+    check(h.run_code("printl(\"scopes \" + MapScript.Count + \" \" + LocalScript.Local + \" \" + LocalScript.rawin(\"Count\"));"), "read back");
+    check(said("scopes 1 11 false"), "the count is MapScript's, the stage's own value LocalScript's");
+    check(h.call_in("LocalScript", "OnBeginCustomFinaleStage", 2, 1, 3, true) && said("stage 1 3"), "OnBeginCustomFinaleStage found from LocalScript");
+    check(!h.call_in("LocalScript", "OnBeginCustomFinaleStage", 2, 1, 3, false), "the own-scope call does not look in the parents");
+    check(h.read_string("MapScript", "A_CustomFinaleValue1") == "stage", "the finale's stage script name");
+    h.clear_table("LocalScript");
+    check(h.run_code("printl(\"after \" + LocalScript.rawin(\"Local\") + \" \" + (DirectorScript.MapScript.LocalScript == LocalScript) + \" \" + MapScript.Count);"), "after the reset");
+    check(said("after false true 1"), "LocalScript emptied, MapScript kept");
+    h.reset_director_scopes();
     h.director_call = dcall;
     check(h.run_code("Director.ResetMobTimer(); printl(\"dir \" + Director.IsTankInPlay() + \" \" + Director.GetCommonInfectedCount() + \" \" + Director.IsSinglePlayerGame());"),
           "Director calls");
     check(resets == 1 && said("dir true 17 true"), "Director calls reach the game and answer");
+    // v0.56.0: the game mode and the convar store.
+    cvar::reset();
+    cvar::set("z_non_head_damage_factor_multiplier", "0.5");
+    h.set_mode("realism", "realism", false);
+    check(h.run_code("Convars.SetValue(\"z_witch_always_kills\", 1);"
+                     "printl(\"mode \" + Director.GetGameMode() + \" \" + g_BaseMode + \" \" + HasPlayerControlledZombies() + \" \""
+                     " + Convars.GetFloat(\"z_non_head_damage_factor_multiplier\") + \" \" + Convars.GetFloat(\"survivor_max_incapacitated_count\"));"),
+          "mode and convars");
+    check(said("mode realism realism false 0.5 2") && cvar::get_bool("z_witch_always_kills", false), "scripts see the mode and share the convars");
+    cvar::reset();
     h.spawn_blocker = blk;
     check(h.run_code("function OnGameEvent_round_start(p) { printl(\"round \" + p.x); SpawnEntityFromTable(\"env_physics_blocker\", "
                      "{ BlockType = 1, initialstate = 1, mins = Vector(-5, -5, 0), maxs = Vector(5, 5, 64), origin = Vector(10, 0, 0) }); }\n"

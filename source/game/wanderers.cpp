@@ -43,8 +43,8 @@ int Population::left() const {
     return n;
 }
 
-int Population::candidates(const navm::NavMesh& nav, const float feet[3], float min_dist, float max_dist, float cleared_flow,
-                           int* out, int max) const {
+int Population::candidates(const navm::NavMesh& nav, const float (*feet)[3], int team, float min_dist, float max_dist,
+                           float cleared_flow, int* out, int max) const {
     struct C {
         float d2;
         int area;
@@ -57,10 +57,13 @@ int Population::candidates(const navm::NavMesh& nav, const float feet[3], float 
         const float f = nav.flow(ai);
         if (f < 0 || (cleared_flow >= 0 && f < cleared_flow)) continue;
         const vnavfmt::VnavArea& a = nav.area(ai);
-        // The nearest point of the area's rectangle, at its height there.
-        const float x = std::min(std::max(feet[0], a.x0), a.x1), y = std::min(std::max(feet[1], a.y0), a.y1);
-        const float dx = x - feet[0], dy = y - feet[1], dz = nav.height(ai, x, y) - feet[2];
-        const float d2 = dx * dx + dy * dy + dz * dz;
+        // The nearest point of the area's rectangle to each survivor, at its height there.
+        float d2 = 1e30f;
+        for (int s = 0; s < team; ++s) {
+            const float x = std::min(std::max(feet[s][0], a.x0), a.x1), y = std::min(std::max(feet[s][1], a.y0), a.y1);
+            const float dx = x - feet[s][0], dy = y - feet[s][1], dz = nav.height(ai, x, y) - feet[s][2];
+            d2 = std::min(d2, dx * dx + dy * dy + dz * dz);
+        }
         if (d2 < lo2 || d2 > hi2) continue;
         found.push_back({d2, ai});
     }

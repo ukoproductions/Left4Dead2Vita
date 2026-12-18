@@ -53,6 +53,11 @@ public:
     // A new map (or respawn): closes every open lesson and remembers which entities can raise
     // entity_visible. Lesson counts (success_limit, display_limit) are kept for the session.
     void start(const ent::System& ents);
+    // v0.56.0 [Bin] client.dll 0x10080a20: every lesson is enabled again, then those in group
+    // "survivor_glows" are turned off while sv_disable_glow_survivors is set and those in
+    // "item_glows" while sv_disable_glow_faritems is (realism sets both). An off lesson does
+    // not open; open ones close.
+    void set_disabled_groups(bool survivor_glows, bool item_glows);
     void event(const ent::GameEvent& ev, const ent::System& ents);
     void update(float dt, const View& v, const ent::System& ents);
 
@@ -82,6 +87,8 @@ private:
     };
     struct Lesson {
         std::string name;
+        std::string group;  // v0.56.0 [Data] the lesson's "group"
+        bool disabled = false;  // v0.56.0: its group is turned off (set_disabled_groups)
         int priority = 0, instance_type = 0, fixed_max = 1;
         int success_limit = 0, display_limit = 0;
         bool no_offscreen = false;

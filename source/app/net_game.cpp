@@ -1,0 +1,1230 @@
+// [Ours] See net_game.h.
+#include "net_game.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+#include "../game/campaign_stats.h"
+#include "../game/entities.h"
+#include "../game/items.h"
+#include "../game/player.h"
+#include "../platform/log.h"
+#include "infected_crowd.h"
+#include "pickups.h"
+#include "survivor_bots.h"
+
+namespace demo {
+
+namespace {
+
+// [Ours] rates: the survivors and infected 20 times a second (each snapshot replaces the last;
+// a lost one is not sent again); the client's movement 30 times a second.
+// v0.62.5 [SDK, from memory] 30 a second each way, as Source's cl_updaterate / cl_cmdrate
+// defaults; kept on a steady beat (the next one due a fixed step after the last, not after
+// the frame that sent it, which at 30-40 frames a second sent about one frame in two).
+constexpr double kSnapEvery = 1.0 / 30.0;
+constexpr double kCmdEvery = 1.0 / 30.0;
+// The next due time on a steady beat: a step on from the last, or now if that fell behind.
+double next_beat(double due, double step, double now) {
+    due += step;
+    return due < now - step ? now : due;
+}
+uint32_t stamp_ms(double now) { return static_cast<uint32_t>(static_cast<int64_t>(now * 1000.0)); }
+constexpr double kStatsEvery = 2.0;
+constexpr double kReadyWait = 60.0;  // [Ours] = net::kGameTimeout
+// [Ours] a client's reliable queue is kept at most three quarters full by the stream of
+// inputs, items and lines, so the map and the replies still find room.
+constexpr size_t kInputQueueRoom = 48;
+
+template <class M>
+bool send_host(net::Host* h, int slot, net::GameMsg t, const M& m, bool reliable) {
+    uint8_t buf[net::kMaxMessage];
+    net::Writer w(buf, sizeof buf);
+    if (!net::write(w, m)) return false;
+    return h->send_game(slot, static_cast<uint8_t>(t), buf, w.size(), reliable);
+}
+template <class M>
+void send_all(net::Host* h, net::GameMsg t, const M& m, bool reliable) {
+    for (int s = 1; s < net::kMaxPlayers; ++s)
+        if (h->connected(s)) send_host(h, s, t, m, reliable);
+}
+template <class M>
+bool send_client(net::Client* c, net::GameMsg t, const M& m, bool reliable) {
+    uint8_t buf[net::kMaxMessage];
+    net::Writer w(buf, sizeof buf);
+    if (!net::write(w, m)) return false;
+    return c->send_game(static_cast<uint8_t>(t), buf, w.size(), reliable);
+}
+template <class M>
+bool decode(const net::GameMessage& g, M* m) {
+    net::Reader r(g.body.data(), g.body.size());
+    return net::read(r, m);
+}
+
+void copy(char* dst, size_t n, const char* src) { snprintf(dst, n, "%s", src ? src : ""); }
+
+int16_t clamp16(int v, int lo, int hi) { return static_cast<int16_t>(v < lo ? lo : v > hi ? hi : v); }
+
+// A held item's kind and state onto the network, and back (a kind not in this Vita's own
+// catalog comes back empty).
+// v0.62.8 a weapon's name on the wire: its class, or a melee weapon's own script name ("fireaxe":
+// they are all weapon_melee, so the class alone gave every one the first kind listed).
+const char* wire_name(const items::Kind* k) { return k ? k->wire().c_str() : ""; }
+const items::Kind* kind_of_wire(const items::Catalog* cat, const char* name) {
+    if (!cat || !name || !name[0]) return nullptr;
+    const items::Kind* k = cat->find(name);
+    return k ? k : cat->find("weapon_melee", name);
+}
+void held_out(const items::Held& h, net::NetItem* o) {
+    copy(o->cls, sizeof o->cls, wire_name(h.kind));
+    o->clip = clamp16(h.state.clip, -1, 1000);
+    o->reserve = clamp16(h.state.reserve, -2, 2000);
+    if (h.state.dual) o->flags |= net::NetItem::kDual;
+    if (h.state.laser) o->flags |= net::NetItem::kLaser;
+    o->upgrade = static_cast<uint8_t>(h.state.upgrade < 0 ? 0 : h.state.upgrade > 2 ? 2 : h.state.upgrade);
+    o->upgrade_left = static_cast<uint16_t>(h.state.upgrade_left < 0 ? 0 : h.state.upgrade_left > 1000 ? 1000 : h.state.upgrade_left);
+}
+items::Held held_in(const net::NetItem& it, const items::Catalog* cat) {
+    items::Held h;
+    if (!cat || !it.cls[0]) return h;
+    h.kind = kind_of_wire(cat, it.cls);
+    if (!h.kind) {
+        // A melee weapon's class is weapon_melee with its own name ([Data] melee scripts).
+        return h;
+    }
+    h.state.clip = it.clip;
+    h.state.reserve = it.reserve;
+    h.state.dual = (it.flags & net::NetItem::kDual) != 0;
+    h.state.laser = (it.flags & net::NetItem::kLaser) != 0;
+    h.state.upgrade = it.upgrade;
+    h.state.upgrade_left = it.upgrade_left;
+    return h;
+}
+void vec_clamp(const float in[3], float out[3], float most) {
+    for (int k = 0; k < 3; ++k) out[k] = fmaxf(-most, fminf(most, in[k]));
+}
+
+}  // namespace
+
+void NetGame::begin_host(net::Host* h, const Hooks& hooks, const int character_of_slot[net::kMaxPlayers]) {
+    end();
+    role_ = Role::Host;
+    host_ = h;
+    hooks_ = hooks;
+    for (int s = 0; s < net::kMaxPlayers; ++s) slot_char_[s] = character_of_slot[s];
+    LOGI("net game: hosting");
+}
+
+void NetGame::begin_client(net::Client* c, const Hooks& hooks) {
+    end();
+    role_ = Role::Client;
+    client_ = c;
+    hooks_ = hooks;
+    LOGI("net game: joined");
+}
+
+void NetGame::end() {
+    if (role_ != Role::Off) LOGI("net game: over");
+    if (w_.crowd) {
+        w_.crowd->net_damage = nullptr;
+        w_.crowd->net_shove = nullptr;
+    }
+    role_ = Role::Off;
+    host_ = nullptr;
+    client_ = nullptr;
+    map_.clear();
+    sent_uids_.clear();
+    for (auto& p : pending_) p.clear();
+    for (bool& r : ready_) r = false;
+    for (bool& v : vote_) v = false;
+    for (int k = 0; k < 4; ++k) shots_[k] = seen_shots_[k] = 0;
+    skip_ = false;
+    hits_.count = 0;
+    shoves_.clear();
+    use_ = item_ = -1;
+    loaded_ = false;
+    self_held_ = false;
+    host_clock_.reset();  // v0.62.5
+    for (auto& c : slot_clock_) c.reset();
+}
+
+bool NetGame::chapter_stats(const char* character, int32_t out[net::kNetChapterStats]) const {
+    for (const net::NetStatRow& r : chapter_)
+        if (r.character[0] && strcmp(r.character, character) == 0) {
+            memcpy(out, r.chapter, sizeof r.chapter);
+            return true;
+        }
+    return false;
+}
+
+void NetGame::host_map(const char* map, bool next_chapter, uint32_t seed, double now) {
+    if (role_ != Role::Host) return;
+    map_ = map;
+    sent_uids_.clear();
+    for (auto& p : pending_) p.clear();
+    for (bool& v : vote_) v = false;
+    skip_ = false;
+    if (w_.ents) w_.ents->recorded().clear();
+    if (w_.pickups) w_.pickups->recorded().clear();
+    if (w_.bots) w_.bots->clear_net();  // v0.62.5 the last map's places
+    for (int s = 1; s < net::kMaxPlayers; ++s) ready_[s] = !host_->connected(s);
+    wait_until_ = now + kReadyWait;
+    net::MapMsg m;
+    copy(m.map, sizeof m.map, map);
+    m.next_chapter = next_chapter;
+    m.seed = seed;
+    send_all(host_, net::GameMsg::Map, m, true);
+    for (int s = 1; s < net::kMaxPlayers; ++s) host_->flush(s, now);
+    LOGI("net game: map %s sent (%s)", map, next_chapter ? "next chapter" : "new game");
+}
+
+void NetGame::client_ready(const char* map) {
+    if (role_ != Role::Client) return;
+    loaded_ = true;
+    net::ReadyMsg r;
+    copy(r.map, sizeof r.map, map);
+    send_client(client_, net::GameMsg::Ready, r, true);
+    LOGI("net game: %s loaded, ready", map);
+}
+
+bool NetGame::waiting(double now) const {
+    // v0.62.2 a client also waits for the host's first snapshot after loading: until then the
+    // host is still loading or waiting for the others, and the client's clock ran ahead.
+    if (role_ == Role::Client) return !loaded_ || !synced_;
+    if (role_ != Role::Host || now >= wait_until_) return false;
+    for (int s = 1; s < net::kMaxPlayers; ++s)
+        if (host_->connected(s) && !ready_[s]) return true;
+    return false;
+}
+
+void NetGame::client_use(int entity) {
+    if (role_ == Role::Client && entity >= 0) use_ = entity;
+}
+void NetGame::client_item(net::ItemUse item) {
+    if (role_ == Role::Client) item_ = static_cast<int>(item);
+}
+
+const items::Kind* NetGame::weapon_kind(const char* cls) const {
+    return kind_of_wire(w_.catalog, cls);
+}
+
+int NetGame::bot_of_slot(int slot) const {
+    if (!w_.bots || !w_.who) return -1;
+    const int c = character_of(slot);
+    if (c < 0 || c > 3) return -1;
+    for (int i = 0; i < w_.bots->count(); ++i)
+        if (strcasecmp(w_.bots->name(i), w_.who[c]) == 0) return i;
+    return -1;
+}
+
+void NetGame::update(double now, float dt) {
+    (void)dt;  // the clocks time their own frames (net/interp.h)
+    now_ = now;
+    if (role_ == Role::Host) {
+        // The bots the clients play follow them; the rest think for themselves.
+        if (w_.bots)
+            for (int i = 0; i < w_.bots->count(); ++i) w_.bots->set_control(i, SurvivorBots::Control::Brain);
+        for (int s = 1; s < net::kMaxPlayers; ++s) {
+            const int b = host_->connected(s) ? bot_of_slot(s) : -1;
+            if (b >= 0) w_.bots->set_control(b, SurvivorBots::Control::Remote);
+        }
+        host_receive(now);
+        // v0.62.5 each player's survivor shown where that player had it a moment ago, between
+        // two of its commands (net/interp.h), on that player's clock.
+        for (int s = 1; s < net::kMaxPlayers; ++s) {
+            const int b = host_->connected(s) ? bot_of_slot(s) : -1;
+            if (b >= 0 && slot_clock_[s].ready()) w_.bots->set_net_time(b, slot_clock_[s].advance(now));
+        }
+        host_send(now);
+        host_drain();
+        log_traffic(now);
+        for (int s = 1; s < net::kMaxPlayers; ++s)
+            if (host_->connected(s)) host_->flush(s, now);
+    } else if (role_ == Role::Client) {
+        if (client_->state() != net::Client::State::Connected) {
+            if (hooks_.ended) hooks_.ended("#L4D360UI_MsgBx_DisconnectedFromServer");
+            end();
+            return;
+        }
+        if (w_.bots)
+            for (int i = 0; i < w_.bots->count(); ++i) w_.bots->set_control(i, SurvivorBots::Control::Puppet);
+        if (w_.crowd && !w_.crowd->net_damage) {
+            // This Vita's hits and shoves on the infected go to the host.
+            w_.crowd->net_damage = [this](uint32_t uid, float amount, bool headshot, const float from[3], int group) {
+                if (role_ != Role::Client) return;
+                if (hits_.count == net::kNetMaxHits) {
+                    send_client(client_, net::GameMsg::Hits, hits_, true);
+                    hits_.count = 0;
+                }
+                net::HitMsg& h = hits_.h[hits_.count++];
+                h.uid = uid;
+                h.amount = fminf(amount, net::kMaxDamage);
+                h.headshot = headshot;
+                h.group = static_cast<uint8_t>(group < 0 ? 0 : group > 15 ? 15 : group);
+                for (int k = 0; k < 3; ++k) h.from[k] = fmaxf(-net::kMaxCoord, fminf(net::kMaxCoord, from[k]));
+            };
+            w_.crowd->net_shove = [this](const float eye[3], const float fwd[3]) {
+                if (role_ != Role::Client || shoves_.size() >= 4) return;
+                net::ShoveMsg m;
+                memcpy(m.eye, eye, sizeof m.eye);
+                const float l = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+                if (!(l > 0.5f)) return;
+                for (int k = 0; k < 3; ++k) m.fwd[k] = fwd[k] / l;
+                shoves_.push_back(m);
+            };
+        }
+        client_receive(now);
+        if (role_ != Role::Client) return;
+        // v0.62.5 the host's survivors and infected shown as the host had them a moment ago.
+        if (host_clock_.ready()) {
+            const double show = host_clock_.advance(now);
+            if (w_.bots)
+                for (int i = 0; i < w_.bots->count(); ++i) w_.bots->set_net_time(i, show);
+            if (w_.crowd) w_.crowd->set_puppet_time(show);
+        }
+        log_traffic(now);
+        if (now >= cmd_at_) {
+            cmd_at_ = next_beat(cmd_at_, kCmdEvery, now);
+            client_send();
+        }
+        client_->flush(now);
+    }
+}
+
+// ---- the host ---------------------------------------------------------------------------
+
+void NetGame::host_receive(double now) {
+    (void)now;
+    net::GameMessage g;
+    while (host_->poll_game(&g)) {
+        ++got_[g.type & 63];
+        const int s = g.slot;
+        if (s <= 0 || s >= net::kMaxPlayers) continue;
+        const int b = bot_of_slot(s);
+        switch (static_cast<net::GameMsg>(g.type)) {
+            case net::GameMsg::Ready: {
+                net::ReadyMsg m;
+                if (!decode(g, &m)) break;
+                // A ready for an earlier map (one sent before this map's) does not count.
+                if (strcasecmp(m.map, map_.c_str()) == 0) {
+                    ready_[s] = true;
+                    LOGI("net game: slot %d has %s loaded", s, m.map);
+                }
+                break;
+            }
+            case net::GameMsg::Cmd: {
+                net::CmdMsg m;
+                if (!decode(g, &m) || b < 0) break;
+                SurvivorBots::NetState n;
+                n.t = slot_clock_[s].unwrap(m.time_ms);  // v0.62.5 on the client's clock
+                slot_clock_[s].sample(n.t, now);
+                memcpy(n.pos, m.pos, sizeof n.pos);
+                memcpy(n.vel, m.vel, sizeof n.vel);
+                n.yaw = m.yaw;
+                n.pitch = m.pitch;
+                n.ducked = m.ducked;
+                n.on_ground = m.on_ground;
+                n.weapon = weapon_kind(m.weapon);
+                n.action = m.action;
+                n.laser = m.laser;
+                w_.bots->set_net_state(b, n);
+                {  // v0.62.0 its gunfire, heard here
+                    float at[3] = {m.pos[0], m.pos[1], m.pos[2] + 56.f};
+                    hear_shots(w_.bots->name(b), m.shots, at, n.weapon);
+                    const int ci = character_index(w_.bots->name(b));
+                    if (ci >= 0) shots_[ci] = m.shots;  // passed on to the others as theirs
+                }
+                break;
+            }
+            case net::GameMsg::Hits: {
+                net::HitsMsg m;
+                if (!decode(g, &m) || !w_.crowd || b < 0) break;
+                const player::Player& bp = w_.bots->body(b);
+                if (bp.life != player::Life::Alive) break;
+                // v0.62.0 the kills and hits are that survivor's (its bot's tally, as a bot's own).
+                const int was = w_.crowd->attacker();
+                w_.crowd->set_attacker(b);
+                for (int k = 0; k < m.count; ++k)
+                    w_.crowd->damage_uid(m.h[k].uid, m.h[k].amount, m.h[k].headshot, m.h[k].from, m.h[k].group);
+                w_.crowd->set_attacker(was);
+                break;
+            }
+            case net::GameMsg::Shove: {
+                net::ShoveMsg m;
+                if (!decode(g, &m) || !w_.crowd || b < 0) break;
+                // [Ours] from the survivor's own eye as the host has it (the client's is only
+                // trusted for the direction).
+                const player::Player& bp = w_.bots->body(b);
+                if (bp.life != player::Life::Alive) break;
+                float eye[3];
+                w_.bots->eye(b, eye);
+                // [Bin] z_gun_range 70 (the shove's reach), cone cos(30 degrees): as the player's.
+                w_.crowd->shove(eye, m.fwd, 70.f, 0.866f);
+                break;
+            }
+            case net::GameMsg::Use: {
+                net::UseMsg m;
+                if (!decode(g, &m) || !w_.ents || b < 0) break;
+                if (m.entity >= w_.ents->entity_count()) break;
+                const player::Player& bp = w_.bots->body(b);
+                if (bp.life != player::Life::Alive) break;
+                float e[3];
+                w_.ents->position(m.entity, e);
+                // [Ours] within reach of the survivor (the player's use range 96, and the
+                // largest door's half width): a client cannot press what it isn't at.
+                const float dx = e[0] - bp.mv.pos[0], dy = e[1] - bp.mv.pos[1], dz = e[2] - bp.mv.pos[2];
+                if (dx * dx + dy * dy + dz * dz > 256.f * 256.f) break;
+                if (w_.ents->use_entity(m.entity, bp.mv.pos)) LOGI("net game: slot %d uses entity %d", s, m.entity);
+                break;
+            }
+            case net::GameMsg::Item: {
+                net::ItemMsg m;
+                if (!decode(g, &m) || b < 0) break;
+                if (hooks_.item_used) hooks_.item_used(w_.bots->body(b), w_.bots->name(b), m.item);
+                break;
+            }
+            case net::GameMsg::ItemReq: {
+                net::ItemReqMsg m;
+                if (!decode(g, &m) || b < 0 || !w_.pickups || !w_.ents) break;
+                const player::Player& bp = w_.bots->body(b);
+                if (bp.life == player::Life::Dead) break;
+                net::NetItem& it = m.item;
+                const char* who = w_.bots->name(b);
+                // [Ours] near the survivor as the host has it: what it takes, drops or throws
+                // is within 256 units of it.
+                auto near = [&](const float p[3]) {
+                    const float dx = p[0] - bp.mv.pos[0], dy = p[1] - bp.mv.pos[1], dz = p[2] - bp.mv.pos[2];
+                    return dx * dx + dy * dy + dz * dz <= 256.f * 256.f;
+                };
+                const render::TexFilter tf = render::TexFilter::Bilinear;
+                switch (it.op) {
+                    case net::ItemOp::Take: {
+                        float at[3];
+                        if (!w_.pickups->position(it.index, *w_.ents, at) || !near(at)) break;
+                        items::Held got;
+                        bool ammo = false;
+                        int box = 0;
+                        // v0.62.8 a request that names the item's own gun wants ammo for it.
+                        const items::Held has = held_in(it, w_.catalog);
+                        const items::Kind* ik = w_.pickups->kind(it.index);
+                        const bool same = has.kind && has.kind == ik && ik->slot == items::kPrimary;
+                        if (!w_.pickups->take_for(it.index, has, same, *w_.ents, w_.data_dir, tf, &got, &ammo, &box)) break;
+                        net::TakeOkMsg ok;
+                        ok.item.op = net::ItemOp::Take;
+                        ok.item.index = it.index;
+                        held_out(got, &ok.item);
+                        if (ammo) ok.item.flags |= net::NetItem::kAmmo;
+                        ok.item.box = static_cast<uint8_t>(box);
+                        uint8_t buf[net::kMaxMessage];
+                        net::Writer w(buf, sizeof buf);
+                        if (net::write(w, ok)) {
+                            Queued qd;
+                            qd.type = static_cast<uint8_t>(net::GameMsg::TakeOk);
+                            qd.body.assign(buf, buf + w.size());
+                            pending_[s].push_back(qd);  // after the item changes it caused
+                        }
+                        if (hooks_.item_done) hooks_.item_done(who, ok.item);
+                        break;
+                    }
+                    case net::ItemOp::Drop: {
+                        const items::Held h = held_in(it, w_.catalog);
+                        if (!h.kind || !near(it.pos)) break;
+                        w_.pickups->drop(h, it.pos, it.vec[1], w_.data_dir, tf);
+                        if (hooks_.item_done) hooks_.item_done(who, it);
+                        break;
+                    }
+                    case net::ItemOp::Throw: {
+                        const items::Held h = held_in(it, w_.catalog);
+                        if (!h.kind || !near(it.pos)) break;
+                        float v[3];
+                        vec_clamp(it.vec, v, 2000.f);  // [Ours] well above any throw
+                        w_.pickups->throw_item(h, it.pos, v, (it.flags & net::NetItem::kLive) != 0, w_.data_dir, tf);
+                        if (hooks_.item_done) hooks_.item_done(who, it);
+                        break;
+                    }
+                    case net::ItemOp::Deploy:
+                        if (it.box < 1 || it.box > 2 || !near(it.pos)) break;
+                        w_.pickups->deploy_box(it.box, it.pos, it.vec[1], w_.data_dir, tf);
+                        if (hooks_.item_done) hooks_.item_done(who, it);
+                        break;
+                    case net::ItemOp::Destroy: {
+                        float at[3];
+                        if (!w_.pickups->kind(it.index) || !w_.pickups->position(it.index, *w_.ents, at)) break;
+                        // [Ours] a shot reaches further than a hand: 4096 units.
+                        const float dx = at[0] - bp.mv.pos[0], dy = at[1] - bp.mv.pos[1], dz = at[2] - bp.mv.pos[2];
+                        if (dx * dx + dy * dy + dz * dz > 4096.f * 4096.f) break;
+                        if (hooks_.shoot_item) hooks_.shoot_item(it.index);  // as the host's own shot
+                        break;
+                    }
+                    default: break;
+                }
+                break;
+            }
+            case net::GameMsg::EntDamage: {
+                net::EntDamageMsg m;
+                if (!decode(g, &m) || !w_.ents || b < 0 || m.entity >= w_.ents->entity_count()) break;
+                w_.ents->damage(m.entity, m.amount, ent::System::kDmgAny);  // its filter was asked there
+                break;
+            }
+            case net::GameMsg::EntOutput: {
+                net::EntOutputMsg m;
+                if (!decode(g, &m) || !w_.ents || b < 0 || m.entity >= w_.ents->entity_count()) break;
+                static const char* const kNames[] = {"OnUseStarted", "OnUseFinished", "OnUseCancelled", "OnTeamScored", "OnFireStart", "OnFireStop"};
+                w_.ents->fire_output(m.entity, kNames[static_cast<int>(m.output)]);
+                break;
+            }
+            case net::GameMsg::Help: {
+                net::HelpMsg m;
+                if (!decode(g, &m) || b < 0) break;
+                if (w_.bots->body(b).life != player::Life::Alive) break;
+                if (hooks_.help) hooks_.help(w_.bots->name(b), m.kind, m.target);
+                break;
+            }
+            case net::GameMsg::Vote: {
+                net::VoteMsg m;
+                if (!decode(g, &m)) break;
+                vote_[s] = m.skip;
+                LOGI("net game: slot %d votes to skip the outro", s);
+                break;
+            }
+            default: break;  // a host-to-client type from a client: ignored
+        }
+    }
+}
+
+template <class M>
+void NetGame::queue_all(net::GameMsg t, const M& m) {
+    uint8_t buf[net::kMaxMessage];
+    net::Writer w(buf, sizeof buf);
+    if (!net::write(w, m)) {
+        LOGI("net game: a message of type %d did not fit; not sent", static_cast<int>(t));
+        return;
+    }
+    Queued q;
+    q.type = static_cast<uint8_t>(t);
+    q.body.assign(buf, buf + w.size());
+    for (int s = 1; s < net::kMaxPlayers; ++s)
+        if (host_->connected(s)) pending_[s].push_back(q);
+}
+
+void NetGame::host_drain() {
+    for (int s = 1; s < net::kMaxPlayers; ++s) {
+        if (!host_->connected(s)) {
+            pending_[s].clear();
+            continue;
+        }
+        auto& q = pending_[s];
+        size_t at = 0;
+        while (at < q.size() && host_->reliable_queued(s) < kInputQueueRoom) {
+            if (!host_->send_game(s, q[at].type, q[at].body.data(), q[at].body.size(), true)) break;
+            ++at;
+        }
+        q.erase(q.begin(), q.begin() + static_cast<long>(at));
+        // [Ours] a client so far behind it can't catch up: it has lost the game's thread.
+        if (q.size() > 20000) {
+            LOGI("net game: slot %d is %u messages behind; dropped", s, static_cast<unsigned>(q.size()));
+            q.clear();
+        }
+    }
+}
+
+void NetGame::host_send(double now) {
+    // The map's entity inputs and run-time spawns, then the items' changes, in order, to
+    // every client (those that wait for room keep theirs).
+    if (w_.ents) {
+        auto& rec = w_.ents->recorded();
+        net::InputsMsg batch;
+        size_t bytes = 1;
+        auto flush_batch = [&]() {
+            if (batch.count) queue_all(net::GameMsg::Inputs, batch);
+            batch.count = 0;
+            bytes = 1;
+        };
+        std::vector<std::pair<std::string, std::string>> keys;
+        for (const ent::System::NetRecord& r : rec) {
+            if (r.entity > 0xFFFF) continue;
+            if (r.input == "_spawn") {
+                // v0.62.0 an entity the scripts made: its class and keys, for the client to make
+                // the same (at the same index).
+                flush_batch();
+                w_.ents->keys_of(r.entity, &keys);
+                net::EntSpawnMsg sp;
+                sp.entity = static_cast<uint16_t>(r.entity);
+                bool fits = true;
+                for (const auto& kv : keys) {
+                    if (kv.first == "classname") {
+                        copy(sp.cls, sizeof sp.cls, kv.second.c_str());
+                        continue;
+                    }
+                    if (sp.count == net::kNetMaxKeys || kv.first.size() > net::kKeyMax || kv.second.size() > net::kValueMax ||
+                        kv.first.empty() || kv.first.find('"') != std::string::npos || kv.second.find('"') != std::string::npos) {
+                        fits = false;
+                        continue;
+                    }
+                    copy(sp.key[sp.count], sizeof sp.key[0], kv.first.c_str());
+                    copy(sp.value[sp.count], sizeof sp.value[0], kv.second.c_str());
+                    ++sp.count;
+                }
+                if (!fits) LOGI("net game: entity %d (%s): some keys not sent (too many or too long)", r.entity, sp.cls);
+                if (sp.cls[0]) queue_all(net::GameMsg::EntSpawn, sp);
+                continue;
+            }
+            if (r.input.size() > net::kInputMax || r.param.size() > net::kParamMax) {
+                LOGI("net game: entity %d input %s not sent (too long)", r.entity, r.input.c_str());
+                continue;
+            }
+            net::NetInput in;
+            in.entity = static_cast<uint16_t>(r.entity);
+            copy(in.input, sizeof in.input, r.input.c_str());
+            copy(in.param, sizeof in.param, r.param.c_str());
+            const size_t n = net::input_size(in);
+            if (batch.count == net::kNetMaxInputs || bytes + n > net::kMaxMessage) flush_batch();
+            batch.in[batch.count++] = in;
+            bytes += n;
+        }
+        flush_batch();
+        rec.clear();
+    }
+    if (w_.pickups) {
+        auto& rec = w_.pickups->recorded();
+        net::ItemOpsMsg ops;
+        for (const Pickups::Op& o : rec) {
+            if (o.index < 0 || o.index > 0xFFFF) continue;
+            net::NetItem& it = ops.op[ops.count++];
+            it = net::NetItem();
+            it.index = static_cast<uint16_t>(o.index);
+            switch (o.type) {
+                case Pickups::OpType::Add: it.op = net::ItemOp::Add; break;
+                case Pickups::OpType::AddRuntime: it.op = net::ItemOp::AddRuntime; break;
+                case Pickups::OpType::Gone: it.op = net::ItemOp::Gone; break;
+                case Pickups::OpType::Count: it.op = net::ItemOp::Count; break;
+            }
+            it.entity = static_cast<int16_t>(o.entity < -1 || o.entity > 0x7FFF ? -1 : o.entity);
+            if (o.has_held) held_out(o.held, &it);
+            vec_clamp(o.pos, it.pos, net::kMaxCoord);
+            vec_clamp(o.vec, it.vec, 4096.f);
+            if (o.flying) it.flags |= net::NetItem::kFlying;
+            if (o.live) it.flags |= net::NetItem::kLive;
+            if (o.has_held) it.flags |= net::NetItem::kHasHeld;
+            it.box = static_cast<uint8_t>(o.box < 0 || o.box > 2 ? 0 : o.box);
+            it.count = static_cast<uint16_t>(o.count < 0 ? 0 : o.count > 1000 ? 1000 : o.count);
+            if (ops.count == net::kNetMaxItemOps) {
+                queue_all(net::GameMsg::ItemOps, ops);
+                ops.count = 0;
+            }
+        }
+        if (ops.count) queue_all(net::GameMsg::ItemOps, ops);
+        rec.clear();
+    }
+    if (now < snap_at_) return;
+    // v0.62.2 no snapshots while the host waits for its players: the first one tells each
+    // client that the game is on (net::Client waits for it).
+    if (waiting(now)) return;
+    snap_at_ = next_beat(snap_at_, kSnapEvery, now);
+    ++tick_;
+
+    // New infected's appearance, before the snapshot that first has them.
+    if (w_.crowd) {
+        static InfectedCrowd::NetAgent agents[net::kNetMaxInfected];
+        const int n = w_.crowd->export_net(agents, net::kNetMaxInfected);
+        net::SpawnMsg sp;
+        for (int i = 0; i < n; ++i) {
+            bool known = false;
+            for (uint32_t u : sent_uids_) known = known || u == agents[i].uid;
+            if (known) continue;
+            const char* model = "";
+            uint8_t cls = 0, variant = 0;
+            uint32_t body = 0;
+            w_.crowd->net_look(i, &model, &cls, &variant, &body);
+            net::NetSpawn& o = sp.s[sp.count++];
+            o.uid = agents[i].uid;
+            o.cls = cls;
+            copy(o.model, sizeof o.model, model);
+            o.variant = variant;
+            o.body = body;
+            sent_uids_.push_back(agents[i].uid);
+            if (sp.count == net::kNetMaxSpawns) {
+                queue_all(net::GameMsg::Spawn, sp);
+                sp.count = 0;
+            }
+        }
+        if (sp.count) queue_all(net::GameMsg::Spawn, sp);
+        // Forget those gone, so the list stays the crowd's size.
+        for (size_t k = 0; k < sent_uids_.size();) {
+            bool here = false;
+            for (int i = 0; i < n && !here; ++i) here = agents[i].uid == sent_uids_[k];
+            if (!here) sent_uids_.erase(sent_uids_.begin() + static_cast<long>(k));
+            else ++k;
+        }
+        net::InfectedMsg im;
+        im.tick = tick_;
+        im.time_ms = stamp_ms(now);
+        for (int i = 0; i < n; ++i) {
+            const InfectedCrowd::NetAgent& a = agents[i];
+            net::NetInfected& o = im.a[im.count++];
+            o.uid = a.uid;
+            for (int k = 0; k < 3; ++k) o.pos[k] = fmaxf(-net::kMaxCoord, fminf(net::kMaxCoord, a.pos[k]));
+            o.yaw = a.yaw;
+            o.lib = a.cur.lib;
+            o.seq = a.cur.seq;
+            o.cycle = a.cycle;
+            o.rate = fmaxf(0.f, fminf(3.98f, a.rate));
+            o.glib = a.gest.lib;
+            o.gseq = a.gest.seq;
+            o.gcycle = a.gcycle;
+            o.dead = a.dead;
+            o.burning = a.burning;
+        }
+        send_all(host_, net::GameMsg::Infected, im, false);
+    }
+
+    // The four survivors.
+    if (w_.self && w_.bots) {
+        net::SurvivorsMsg sm;
+        sm.tick = tick_;
+        sm.time_ms = stamp_ms(now);
+        auto fill = [&](const player::Player& p, const char* character, uint8_t owner, const items::Kind* weapon, bool held, net::BodyAction action, bool laser) {
+            net::NetSurvivor& o = sm.s[sm.count++];
+            copy(o.character, sizeof o.character, character);
+            o.owner = owner;
+            for (int k = 0; k < 3; ++k) {
+                o.pos[k] = fmaxf(-net::kMaxCoord, fminf(net::kMaxCoord, p.mv.pos[k]));
+                o.vel[k] = fmaxf(-4096.f, fminf(4096.f, p.mv.vel[k]));
+            }
+            o.yaw = p.yaw;
+            o.pitch = fmaxf(-89.f, fminf(89.f, p.pitch));
+            o.life = static_cast<uint8_t>(p.life);
+            o.ducked = p.mv.ducked;
+            o.on_ground = p.mv.on_ground;
+            o.pinned = held || !player::controlled(p);  // the host moves it (held, flung, getting up)
+            o.health = static_cast<uint16_t>(fmaxf(0.f, fminf(1000.f, ceilf(p.health))));
+            o.temp_health = static_cast<uint16_t>(fmaxf(0.f, fminf(1000.f, ceilf(p.temp_health))));
+            o.incap_health = static_cast<uint16_t>(fmaxf(0.f, fminf(1000.f, ceilf(p.incap_health))));
+            o.incap_count = static_cast<uint8_t>(p.incap_count < 0 ? 0 : p.incap_count > 10 ? 10 : p.incap_count);
+            if (weapon) copy(o.weapon, sizeof o.weapon, wire_name(weapon));
+            const int ci = character_index(character);
+            o.shots = static_cast<uint8_t>(ci >= 0 ? shots_[ci] : 0);
+            o.action = action;
+            o.laser = laser;
+        };
+        const items::Kind* mine = w_.self_inv ? w_.self_inv->current().kind : nullptr;
+        fill(*w_.self, w_.self_name, 0, mine, false, w_.self_action, w_.self_laser);
+        for (int i = 0; i < w_.bots->count() && sm.count < net::kMaxPlayers; ++i) {
+            uint8_t owner = 255;
+            for (int s = 1; s < net::kMaxPlayers; ++s)
+                if (host_->connected(s) && bot_of_slot(s) == i) owner = static_cast<uint8_t>(s);
+            fill(w_.bots->body(i), w_.bots->name(i), owner, w_.bots->weapon(i), w_.bots->held(i), w_.bots->action(i), w_.bots->has_laser(i));
+        }
+        send_all(host_, net::GameMsg::Survivors, sm, false);
+    }
+
+    // The campaign's statistics.
+    if (w_.stats && now >= stats_at_) {
+        stats_at_ = now + kStatsEvery;
+        net::StatsMsg st;
+        st.mission_time = fmaxf(0.f, w_.stats->mission_time);
+        st.restarts = static_cast<uint16_t>(w_.stats->restarts < 0 ? 0 : w_.stats->restarts);
+        for (const cstats::Survivor& sv : w_.stats->survivors) {
+            if (st.count == net::kMaxPlayers || sv.character.empty()) continue;
+            net::NetStatRow& r = st.row[st.count++];
+            copy(r.character, sizeof r.character, sv.character.c_str());
+            for (int k = 0; k < net::kNetStatCount && k < cstats::kStats; ++k) r.v[k] = sv.v[k] < 0 ? 0 : sv.v[k];
+            if (w_.chapter) w_.chapter(r.character, r.chapter);
+            for (int32_t& c : r.chapter) c = c < 0 ? 0 : c;
+        }
+        queue_all(net::GameMsg::Stats, st);
+    }
+}
+
+// ---- a client ---------------------------------------------------------------------------
+
+void NetGame::client_receive(double now) {
+    (void)now;
+    // v0.62.2 what came for this map while it was still loading, first, in order (before, it
+    // was dropped: an infected whose look was lost never showed, and the map's inputs were lost).
+    if (loaded_ && !held_.empty()) {
+        std::deque<net::GameMessage> held;
+        held.swap(held_);
+        while (!held.empty()) {
+            net::GameMessage h = std::move(held.front());
+            held.pop_front();
+            if (!client_handle(h)) {
+                for (auto& r : held) held_.push_back(std::move(r));
+                return;
+            }
+        }
+    }
+    net::GameMessage g;
+    while (client_->poll_game(&g)) {
+        ++got_[g.type & 63];
+        // v0.62.2 still loading: the host's reliable messages for the new map wait (a snapshot
+        // is out of date by then and goes); [Ours] at most 2048 of them.
+        if (!loaded_ && g.reliable && g.type != static_cast<uint8_t>(net::GameMsg::Map)) {
+            if (held_.size() < 2048) held_.push_back(std::move(g));
+            continue;
+        }
+        if (!client_handle(g)) return;
+    }
+}
+
+// One message from the host. False: stop for this frame (a new map, or the game ended).
+bool NetGame::client_handle(net::GameMessage& g) {
+    switch (static_cast<net::GameMsg>(g.type)) {
+        case net::GameMsg::Map: {
+            net::MapMsg m;
+            if (!decode(g, &m)) break;
+            loaded_ = false;
+            self_placed_ = false;
+            synced_ = false;
+            held_.clear();  // the last map's
+            if (w_.bots) w_.bots->clear_net();  // v0.62.5 the last map's places
+            if (w_.crowd) w_.crowd->clear_puppet_snaps();
+            LOGI("net game: the host loads %s", m.map);
+            for (int k = 0; k < 4; ++k) seen_shots_[k] = shots_[k] = 0;
+            skip_ = false;
+            if (!hooks_.load_map || !hooks_.load_map(m.map, m.next_chapter, m.seed)) {
+                LOGI("net game: %s is not on this Vita", m.map);
+                if (hooks_.ended) hooks_.ended("#L4D360UI_MsgBx_DisconnectedFromServer");
+                end();
+                return false;
+            }
+            // The rest waits for the next frame: the world it applies to is the new one.
+            return false;
+        }
+        case net::GameMsg::Inputs: {
+            net::InputsMsg m;
+            if (!decode(g, &m) || !w_.ents || !loaded_) break;
+            for (int k = 0; k < m.count; ++k)
+                if (!w_.ents->apply_net(m.in[k].entity, m.in[k].input, m.in[k].param) && (unapplied_++ % 100) == 0)
+                    LOGI("net game: input %s on entity %d not applied (%u so far; entities the host's scripts made "
+                         "are not on this Vita)", m.in[k].input, m.in[k].entity, unapplied_);
+            break;
+        }
+        case net::GameMsg::Spawn: {
+            net::SpawnMsg m;
+            if (!decode(g, &m) || !w_.crowd || !loaded_) break;
+            for (int k = 0; k < m.count; ++k)
+                if (!w_.crowd->puppet_spawn(m.s[k].uid, m.s[k].model, m.s[k].cls, m.s[k].variant, m.s[k].body))
+                    LOGI("net game: infected model %s not on this Vita", m.s[k].model);
+            break;
+        }
+        case net::GameMsg::Infected: {
+            net::InfectedMsg m;
+            if (!decode(g, &m) || !w_.crowd || !loaded_) break;
+            static InfectedCrowd::NetAgent agents[net::kNetMaxInfected];
+            for (int k = 0; k < m.count; ++k) {
+                const net::NetInfected& a = m.a[k];
+                InfectedCrowd::NetAgent& o = agents[k];
+                o.uid = a.uid;
+                memcpy(o.pos, a.pos, sizeof o.pos);
+                o.yaw = a.yaw;
+                o.cur.lib = a.lib;
+                o.cur.seq = a.seq;
+                o.cycle = a.cycle;
+                o.rate = a.rate;
+                o.gest.lib = a.glib;
+                o.gest.seq = a.gseq;
+                o.gcycle = a.gcycle;
+                o.dead = a.dead;
+                o.burning = a.burning;
+            }
+            // v0.62.5 kept, and shown when its time comes (update_puppets).
+            const double t = host_clock_.unwrap(m.time_ms);
+            host_clock_.sample(t, now_);
+            w_.crowd->puppet_push(t, agents, m.count);
+            break;
+        }
+        case net::GameMsg::Survivors: {
+            net::SurvivorsMsg m;
+            if (!decode(g, &m) || !w_.bots || !w_.self || !loaded_) break;
+            if (!synced_) LOGI("net game: the host's game is on; this Vita starts too");
+            const double snap_t = host_clock_.unwrap(m.time_ms);  // v0.62.5
+            host_clock_.sample(snap_t, now_);
+            synced_ = true;
+            for (int k = 0; k < m.count; ++k) {
+                const net::NetSurvivor& s = m.s[k];
+                const player::Life life = static_cast<player::Life>(s.life);
+                if (strcasecmp(s.character, w_.self_name) == 0) {
+                    // This Vita's own survivor: the host has its health and life; where it
+                    // is, only while it isn't the one moving it (down, dead, pinned).
+                    player::Player& p = *w_.self;
+                    const player::Life was = p.life;
+                    p.life = life;
+                    p.health = s.health;
+                    p.temp_health = s.temp_health;
+                    p.incap_health = s.incap_health;
+                    p.incap_count = s.incap_count;
+                    self_held_ = s.pinned && life == player::Life::Alive;
+                    // v0.62.1 where the host has it at the start of a map (both Vitas
+                    // placed it on their own), and whenever the two are more than 256
+                    // units apart: the host's place counts.
+                    const float dx = s.pos[0] - p.mv.pos[0], dy = s.pos[1] - p.mv.pos[1], dz = s.pos[2] - p.mv.pos[2];
+                    const bool apart = dx * dx + dy * dy + dz * dz > 256.f * 256.f;
+                    if (!self_placed_ || apart) {
+                        LOGI("net game: placed where the host has %s (%.0f %.0f %.0f)%s", s.character, s.pos[0], s.pos[1], s.pos[2],
+                             self_placed_ ? ", too far apart" : "");
+                        memcpy(p.mv.pos, s.pos, sizeof p.mv.pos);
+                        p.mv.vel[0] = p.mv.vel[1] = p.mv.vel[2] = 0;
+                        p.yaw = s.yaw;
+                        self_placed_ = true;
+                    }
+                    if (life != player::Life::Alive || s.pinned) {
+                        memcpy(p.mv.pos, s.pos, sizeof p.mv.pos);
+                        memcpy(p.mv.vel, s.vel, sizeof p.mv.vel);
+                    }
+                    if (was != life && hooks_.life_changed) hooks_.life_changed(static_cast<int>(was), static_cast<int>(life));
+                    continue;
+                }
+                for (int i = 0; i < w_.bots->count(); ++i) {
+                    if (strcasecmp(w_.bots->name(i), s.character) != 0) continue;
+                    SurvivorBots::NetState n;
+                    n.t = snap_t;
+                    memcpy(n.pos, s.pos, sizeof n.pos);
+                    memcpy(n.vel, s.vel, sizeof n.vel);
+                    n.yaw = s.yaw;
+                    n.pitch = s.pitch;
+                    n.ducked = s.ducked;
+                    n.on_ground = s.on_ground;
+                    n.weapon = weapon_kind(s.weapon);
+                    n.action = s.action;
+                    n.laser = s.laser;
+                    n.life = life;
+                    n.health = s.health;
+                    n.temp_health = s.temp_health;
+                    n.incap_health = s.incap_health;
+                    n.incap_count = s.incap_count;
+                    w_.bots->set_net_state(i, n);
+                    const float at[3] = {s.pos[0], s.pos[1], s.pos[2] + 56.f};
+                    hear_shots(s.character, s.shots, at, n.weapon);
+                }
+            }
+            break;
+        }
+        case net::GameMsg::ItemOps: {
+            net::ItemOpsMsg m;
+            if (!decode(g, &m) || !w_.pickups || !w_.ents || !w_.catalog || !loaded_) break;
+            for (int k = 0; k < m.count; ++k) {
+                const net::NetItem& it = m.op[k];
+                Pickups::Op o;
+                o.index = it.index;
+                o.entity = it.entity;
+                switch (it.op) {
+                    case net::ItemOp::Add: o.type = Pickups::OpType::Add; break;
+                    case net::ItemOp::AddRuntime: o.type = Pickups::OpType::AddRuntime; break;
+                    case net::ItemOp::Gone: o.type = Pickups::OpType::Gone; break;
+                    case net::ItemOp::Count: o.type = Pickups::OpType::Count; break;
+                    case net::ItemOp::GoOff:
+                        if (hooks_.go_off) hooks_.go_off(weapon_kind(it.cls), it.pos);
+                        continue;
+                    default: continue;
+                }
+                if (o.type == Pickups::OpType::AddRuntime && (it.entity < 0 || it.entity >= w_.ents->entity_count())) {
+                    LOGI("net game: item %d's entity %d is not on this Vita", it.index, it.entity);
+                    continue;
+                }
+                o.held = held_in(it, w_.catalog);
+                o.kind = o.held.kind;
+                o.has_held = (it.flags & net::NetItem::kHasHeld) != 0;
+                o.flying = (it.flags & net::NetItem::kFlying) != 0;
+                o.live = (it.flags & net::NetItem::kLive) != 0;
+                memcpy(o.pos, it.pos, sizeof o.pos);
+                memcpy(o.vec, it.vec, sizeof o.vec);
+                o.box = it.box;
+                o.count = it.count;
+                w_.pickups->apply(o, *w_.ents, *w_.catalog, w_.data_dir, render::TexFilter::Bilinear);
+            }
+            break;
+        }
+        case net::GameMsg::TakeOk: {
+            net::TakeOkMsg m;
+            if (!decode(g, &m) || !loaded_) break;
+            const items::Held h = held_in(m.item, w_.catalog);
+            if (hooks_.took) hooks_.took(m.item, h.kind);
+            break;
+        }
+        case net::GameMsg::EntSpawn: {
+            net::EntSpawnMsg m;
+            if (!decode(g, &m) || !w_.ents || !loaded_) break;
+            if (m.entity != w_.ents->entity_count()) {
+                LOGI("net game: the host's entity %d (%s) would be %d here (the lists differ); not made", m.entity, m.cls,
+                     w_.ents->entity_count());
+                break;
+            }
+            std::string kv;
+            for (int k = 0; k < m.count; ++k) {
+                kv += '"';
+                kv += m.key[k];
+                kv += "\" \"";
+                kv += m.value[k];
+                kv += "\"\n";
+            }
+            w_.ents->spawn(m.cls, kv.c_str());
+            break;
+        }
+        case net::GameMsg::Speak: {
+            net::SpeakMsg m;
+            if (!decode(g, &m) || !loaded_) break;
+            if (strcasecmp(m.character, w_.self_name) == 0) break;  // this Vita's own lines are its own
+            if (hooks_.speak) hooks_.speak(m.character, m.sound);
+            break;
+        }
+        case net::GameMsg::Feed: {
+            net::FeedMsg m;
+            if (!decode(g, &m) || !loaded_) break;
+            if (hooks_.feed) hooks_.feed(m.cls, m.by);
+            break;
+        }
+        case net::GameMsg::Skip: {
+            net::SkipMsg m;
+            if (!decode(g, &m)) break;
+            skip_ = m.skip;
+            break;
+        }
+        case net::GameMsg::Stats: {
+            net::StatsMsg m;
+            if (!decode(g, &m) || !w_.stats) break;
+            w_.stats->mission_time = m.mission_time;
+            w_.stats->restarts = m.restarts;
+            for (int k = 0; k < m.count; ++k) {
+                cstats::Survivor& sv = w_.stats->at(m.row[k].character);
+                for (int s = 0; s < net::kNetStatCount && s < cstats::kStats; ++s) sv.v[s] = m.row[k].v[s];
+                int at = -1;
+                for (int s = 0; s < net::kMaxPlayers && at < 0; ++s)
+                    if (!chapter_[s].character[0] || strcmp(chapter_[s].character, m.row[k].character) == 0) at = s;
+                if (at >= 0) chapter_[at] = m.row[k];
+            }
+            break;
+        }
+        default: break;  // a client-to-host type from the host: ignored
+    }
+
+    return true;
+}
+
+void NetGame::client_send() {
+    if (!loaded_ || !w_.self) return;
+    const player::Player& p = *w_.self;
+    net::CmdMsg c;
+    c.seq = ++cmd_seq_;
+    c.time_ms = stamp_ms(now_);  // v0.62.5
+    for (int k = 0; k < 3; ++k) {
+        c.pos[k] = fmaxf(-net::kMaxCoord, fminf(net::kMaxCoord, p.mv.pos[k]));
+        c.vel[k] = fmaxf(-4096.f, fminf(4096.f, p.mv.vel[k]));
+    }
+    c.yaw = p.yaw;
+    c.pitch = fmaxf(-89.f, fminf(89.f, p.pitch));
+    c.ducked = p.mv.ducked;
+    c.on_ground = p.mv.on_ground;
+    const items::Kind* k = w_.self_inv ? w_.self_inv->current().kind : nullptr;
+    if (k) copy(c.weapon, sizeof c.weapon, wire_name(k));
+    {
+        const int ci = character_index(w_.self_name);
+        c.shots = static_cast<uint8_t>(ci >= 0 ? shots_[ci] : 0);
+    }
+    c.action = w_.self_action;
+    c.laser = w_.self_laser;
+    send_client(client_, net::GameMsg::Cmd, c, false);
+    if (hits_.count) {
+        send_client(client_, net::GameMsg::Hits, hits_, true);
+        hits_.count = 0;
+    }
+    for (const net::ShoveMsg& s : shoves_) send_client(client_, net::GameMsg::Shove, s, true);
+    shoves_.clear();
+    if (use_ >= 0 && use_ <= 0xFFFF) {
+        net::UseMsg u;
+        u.entity = static_cast<uint16_t>(use_);
+        send_client(client_, net::GameMsg::Use, u, true);
+    }
+    use_ = -1;
+    if (item_ >= 0) {
+        net::ItemMsg it;
+        it.item = static_cast<net::ItemUse>(item_);
+        send_client(client_, net::GameMsg::Item, it, true);
+    }
+    item_ = -1;
+    // v0.62.0 its damage to the map's doors and breakables, and the outputs it fired.
+    if (w_.ents) {
+        for (const ent::System::NetDamage& d : w_.ents->follower_damage()) {
+            if (d.entity < 0 || d.entity > 0xFFFF || !(d.amount > 0)) continue;
+            net::EntDamageMsg m;
+            m.entity = static_cast<uint16_t>(d.entity);
+            m.amount = fminf(d.amount, net::kMaxDamage);
+            send_client(client_, net::GameMsg::EntDamage, m, true);
+        }
+        w_.ents->follower_damage().clear();
+        static const char* const kNames[] = {"OnUseStarted", "OnUseFinished", "OnUseCancelled", "OnTeamScored", "OnFireStart", "OnFireStop"};
+        for (const ent::System::NetOutput& o : w_.ents->follower_outputs()) {
+            if (o.entity < 0 || o.entity > 0xFFFF) continue;
+            for (int n = 0; n < static_cast<int>(net::EntOutputName::kCount); ++n)
+                if (strcasecmp(o.output.c_str(), kNames[n]) == 0) {
+                    net::EntOutputMsg m;
+                    m.entity = static_cast<uint16_t>(o.entity);
+                    m.output = static_cast<net::EntOutputName>(n);
+                    send_client(client_, net::GameMsg::EntOutput, m, true);
+                }
+        }
+        w_.ents->follower_outputs().clear();
+    }
+}
+
+// ---- v0.62.0 ------------------------------------------------------------------------------
+
+void NetGame::log_traffic(double now) {
+    if (now < log_at_) return;
+    const bool first = log_at_ == 0;
+    log_at_ = now + 5.0;
+    if (first) return;
+    char line[512];
+    int n = snprintf(line, sizeof line, "net game: %s, got", role_ == Role::Host ? "host" : "client");
+    for (int t = 16; t < 64 && n < static_cast<int>(sizeof line) - 16; ++t)
+        if (got_[t]) n += snprintf(line + n, sizeof line - n, " %d:%u", t, got_[t]);
+    LOGI("%s", line);
+    for (unsigned& g : got_) g = 0;
+    if (w_.bots) {  // v0.62.6 how the other players' survivors moved on screen
+        const SurvivorBots::NetMotion m = w_.bots->take_net_motion();
+        LOGI("net game: the others' survivors over %u frames: %u uneven steps, %u steps back (worst %.1f units), %u up-down flips "
+             "(worst %.1f), %u turn flips (worst %.1f deg), %u animation changes, %u cycles back, %u shot gestures",
+             m.frames, m.uneven, m.back_steps, static_cast<double>(m.worst_back), m.z_flips, static_cast<double>(m.worst_z), m.yaw_flips,
+             static_cast<double>(m.worst_yaw), m.act_changes, m.cycle_back, m.gestures);
+        if (m.changes) {  // v0.62.7 the last few activity changes
+            char line2[512];
+            int o = snprintf(line2, sizeof line2, "net game: last animation changes:");
+            for (int k = 0; k < m.changes && o < static_cast<int>(sizeof line2) - 96; ++k)
+                o += snprintf(line2 + o, sizeof line2 - o, " [%s %.2f %s>%s]", w_.bots->name(m.change[k].bot), static_cast<double>(m.change[k].t),
+                              m.change[k].from, m.change[k].to);
+            LOGI("%s", line2);
+        }
+    }
+    if (role_ == Role::Host) {
+        for (int s = 1; s < net::kMaxPlayers; ++s)
+            if (host_->connected(s))
+                LOGI("net game: slot %d rtt %.0f ms, %u reliable in flight, %u waiting, ready %d, bot %d", s,
+                     static_cast<double>(host_->rtt(s) * 1000.f), static_cast<unsigned>(host_->reliable_queued(s)),
+                     static_cast<unsigned>(pending_[s].size()), ready_[s] ? 1 : 0, bot_of_slot(s));  // (no %zu on the Vita)
+    } else {
+        LOGI("net game: rtt %.0f ms, %u reliable in flight, loaded %d, in step %d, placed %d, infected shown %d, %u inputs not applied, "
+             "%u held",
+             static_cast<double>(client_->rtt() * 1000.f), static_cast<unsigned>(client_->reliable_queued()), loaded_ ? 1 : 0,
+             synced_ ? 1 : 0, self_placed_ ? 1 : 0, w_.crowd ? w_.crowd->count() : -1, unapplied_, static_cast<unsigned>(held_.size()));
+    }
+}
+
+int NetGame::character_index(const char* name) const {
+    if (!w_.who || !name) return -1;
+    for (int k = 0; k < 4; ++k)
+        if (w_.who[k] && strcasecmp(w_.who[k], name) == 0) return k;
+    return -1;
+}
+
+player::Player* NetGame::body_named(const char* name) {
+    if (!name) return nullptr;
+    if (w_.self && strcasecmp(name, w_.self_name) == 0) return w_.self;
+    if (w_.bots)
+        for (int i = 0; i < w_.bots->count(); ++i)
+            if (strcasecmp(w_.bots->name(i), name) == 0) return &w_.bots->body(i);
+    return nullptr;
+}
+
+void NetGame::hear_shots(const char* character, uint8_t count, const float pos[3], const items::Kind* weapon) {
+    const int ci = character_index(character);
+    if (ci < 0 || (w_.self_name && strcasecmp(character, w_.self_name) == 0)) return;
+    // [Ours] at most 3 shots' sounds per snapshot (a fast gun between two snapshots).
+    int n = static_cast<uint8_t>(count - static_cast<uint8_t>(seen_shots_[ci]));
+    seen_shots_[ci] = count;
+    if (n > 32) n = 0;  // a counter seen for the first time, or a lost stretch
+    if (n > 3) n = 3;
+    for (int k = 0; k < n; ++k)
+        if (hooks_.gunfire) hooks_.gunfire(character, weapon, pos);
+    // v0.62.4 and the shooter's body fires too (its survivor here is one of the bots).
+    if (n > 0 && w_.bots)
+        for (int i = 0; i < w_.bots->count(); ++i)
+            if (strcasecmp(w_.bots->name(i), character) == 0) w_.bots->play_shot(i);
+}
+
+void NetGame::note_shot(const char* character) {
+    const int ci = character_index(character);
+    if (ci >= 0) shots_[ci] = static_cast<uint8_t>(shots_[ci] + 1);
+}
+
+void NetGame::client_item_req(const net::NetItem& req) {
+    if (role_ != Role::Client || !loaded_) return;
+    net::ItemReqMsg m;
+    m.item = req;
+    vec_clamp(req.pos, m.item.pos, net::kMaxCoord);
+    vec_clamp(req.vec, m.item.vec, 4096.f);
+    send_client(client_, net::GameMsg::ItemReq, m, true);
+}
+
+void NetGame::client_help(net::HelpKind kind, const char* target) {
+    if (role_ != Role::Client || !loaded_ || !target || !target[0]) return;
+    net::HelpMsg m;
+    m.kind = kind;
+    copy(m.target, sizeof m.target, target);
+    send_client(client_, net::GameMsg::Help, m, true);
+}
+
+void NetGame::speak(const char* character, const char* sound) {
+    if (role_ != Role::Host || !character || !sound || !sound[0] || strlen(sound) > net::kSoundMax) return;
+    net::SpeakMsg m;
+    copy(m.character, sizeof m.character, character);
+    copy(m.sound, sizeof m.sound, sound);
+    queue_all(net::GameMsg::Speak, m);
+}
+
+void NetGame::feed(int cls, const char* by) {
+    if (role_ != Role::Host || cls < 0 || cls > 15 || !by || !by[0]) return;
+    net::FeedMsg m;
+    m.cls = static_cast<uint8_t>(cls);
+    copy(m.by, sizeof m.by, by);
+    queue_all(net::GameMsg::Feed, m);
+}
+
+void NetGame::go_off(const items::Kind* kind, const float pos[3]) {
+    if (role_ != Role::Host || !kind) return;
+    net::ItemOpsMsg m;
+    m.count = 1;
+    m.op[0].op = net::ItemOp::GoOff;
+    copy(m.op[0].cls, sizeof m.op[0].cls, wire_name(kind));
+    vec_clamp(pos, m.op[0].pos, net::kMaxCoord);
+    queue_all(net::GameMsg::ItemOps, m);
+}
+
+int NetGame::players_in_game() const {
+    if (role_ != Role::Host) return 1;
+    int n = 1;
+    for (int s = 1; s < net::kMaxPlayers; ++s) n += host_->connected(s) ? 1 : 0;
+    return n;
+}
+
+void NetGame::vote_skip() {
+    if (role_ == Role::Host) {
+        vote_[0] = true;
+    } else if (role_ == Role::Client) {
+        net::VoteMsg m;
+        send_client(client_, net::GameMsg::Vote, m, true);
+    }
+}
+
+bool NetGame::skip_now() {
+    if (role_ == Role::Client) return skip_;
+    if (role_ != Role::Host) return false;
+    if (skip_) return true;
+    // [Bin] COuttroStats (server.dll 0x100c65f0): the players counted (connected, not bots)
+    // and those who skipped; it ends when the skips reach the players.
+    int players = 0, skips = 0;
+    for (int s = 0; s < net::kMaxPlayers; ++s) {
+        if (s > 0 && !host_->connected(s)) continue;
+        ++players;
+        skips += vote_[s] ? 1 : 0;
+    }
+    if (skips < players) return false;
+    LOGI("net game: %d players, %d skips: the outro ends", players, skips);
+    skip_ = true;
+    net::SkipMsg m;
+    queue_all(net::GameMsg::Skip, m);
+    return true;
+}
+
+}  // namespace demo

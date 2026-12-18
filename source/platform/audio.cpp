@@ -37,9 +37,13 @@ bool Audio::init(snd::Sounds* sounds) {
     int vol[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
     sceAudioOutSetVolume(port_, static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), vol);
     // The mixer above the game thread so output never starves; the loader at the default
-    // priority (it mostly waits on the card). Any user core. [Ours]
-    out_ = sceKernelCreateThread("audio_out", out_entry, 0x10000100 - 20, 0x4000, 0, 0, nullptr);
-    load_ = sceKernelCreateThread("audio_load", load_entry, 0x10000100, 0x8000, 0, 0, nullptr);
+    // priority (it mostly waits on the card). [Ours] v0.62.6 on cores 1 and 2 only: on any core
+    // they were found on core 0 at times (the 5-second thread report), where the mixer, above
+    // the game thread, took its time outright and the loader shared it. The game thread has
+    // core 0 to itself (jobs.cpp).
+    const int cores = SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
+    out_ = sceKernelCreateThread("audio_out", out_entry, 0x10000100 - 20, 0x4000, 0, cores, nullptr);
+    load_ = sceKernelCreateThread("audio_load", load_entry, 0x10000100, 0x8000, 0, cores, nullptr);
     if (out_ < 0 || load_ < 0) {
         shutdown();
         return false;

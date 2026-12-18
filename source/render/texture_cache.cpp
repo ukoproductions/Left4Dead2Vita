@@ -413,6 +413,7 @@ void TextureCache::load(const vmapfmt::VmapView& v, const char* data_dir, Textur
     st.requested = count_;
     tex_ = static_cast<unsigned*>(calloc(count_ ? count_ : 1, sizeof(unsigned)));
     for (uint32_t i = 0; i < count_; ++i) {
+        if (on_texture) on_texture();
         const char* name = v.str(v.textures[i].name);
         LOGI("texture %u/%u: %s", i + 1, count_, name);
         uint32_t bytes = 0;

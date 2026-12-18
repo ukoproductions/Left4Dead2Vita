@@ -12,6 +12,7 @@
 #include <cstring>
 #include <string>
 
+#include "convars.h"
 #include "entities.h"
 
 namespace vscript {
@@ -94,6 +95,21 @@ SQInteger nat_ent_fire(HSQUIRRELVM v) {
     if (!h->ents()) return 0;
     h->ents()->post(arg_str(v, 2), arg_str(v, 3), arg_str(v, 4), arg_float(v, 5));
     return 0;
+}
+
+// v0.56.1 __ent_fire_from(target, input, value, delay, caller index): "!self" is the caller.
+SQInteger nat_ent_fire_from(HSQUIRRELVM v) {
+    Host* h = host_of(v);
+    if (!h->ents()) return 0;
+    h->ents()->post(arg_str(v, 2), arg_str(v, 3), arg_str(v, 4), arg_float(v, 5), static_cast<int>(arg_int(v, 6)));
+    return 0;
+}
+
+// v0.56.1 __ent_spawn(cls, keyvalue text) -> index, or -1 (no entities: the converter's VM).
+SQInteger nat_ent_spawn(HSQUIRRELVM v) {
+    Host* h = host_of(v);
+    sq_pushinteger(v, h->ents() ? h->ents()->spawn(arg_str(v, 2), arg_str(v, 3)) : -1);
+    return 1;
 }
 
 // The handle natives take the entity's index.
@@ -243,6 +259,19 @@ SQInteger nat_director(HSQUIRRELVM v) {
     return 1;
 }
 
+// v0.56.0: __cvar_get(name) -> the value as a string, or null if nothing set it (cvar::get);
+// __cvar_set(name, value string).
+SQInteger nat_cvar_get(HSQUIRRELVM v) {
+    const char* r = cvar::get(arg_str(v, 2));
+    if (r) sq_pushstring(v, r, -1);
+    else sq_pushnull(v);
+    return 1;
+}
+SQInteger nat_cvar_set(HSQUIRRELVM v) {
+    cvar::set(arg_str(v, 2), arg_str(v, 3));
+    return 0;
+}
+
 void bind(HSQUIRRELVM v, const char* name, SQFUNCTION f) {
     sq_pushstring(v, name, -1);
     sq_newclosure(v, f, 0);
@@ -287,6 +316,12 @@ class CBaseEntity {
     function GetScriptScope() { return __scope(_i); }
     function ValidateScriptScope() { __scope(_i); return true; }
     function GetPreTemplateName() { return __ent_name(_i); }
+    // v0.56.1 [SDK] the entity's "angles" (pitch yaw roll) and its Kill input.
+    function GetAngles() {
+        local p = split(__ent_key(_i, "angles"), " ");
+        return p.len() == 3 ? Vector(p[0].tofloat(), p[1].tofloat(), p[2].tofloat()) : Vector();
+    }
+    function Kill() { __ent_fire_from("!self", "Kill", "", 0, _i); }
     function _tostring() { return "([" + _i + "] " + GetClassname() + ": " + GetName() + ")"; }
 }
 
@@ -337,6 +372,26 @@ function __scope(i) {
         ::__scopes[i] <- s;
     }
     return ::__scopes[i];
+}
+
+// v0.56.1 [Bin] a logic_script's group (server.dll's CLogicScript, keys Group00..Group15): its
+// scope gets EntityGroup, an array with one slot per key (the first entity of that name, or
+// null when the key is empty or names nothing), MyEntityGroup (name -> entity) and
+// MyEntityGroupArray (the same array); every member's own scope gets EntityGroup too.
+function __make_entity_group(i) {
+    local s = __scope(i), arr = [], byname = {};
+    for (local g = 0; g < 16; ++g) {
+        local name = __ent_key(i, format("Group%02d", g));
+        local h = name.len() ? __handle(__ent_find_name(0, name)) : null;
+        arr.append(h);
+        if (h != null) {
+            byname[name] <- h;
+            __scope(h._i).EntityGroup <- arr;
+        }
+    }
+    s.EntityGroup <- arr;
+    s.MyEntityGroup <- byname;
+    s.MyEntityGroupArray <- arr;
 }
 
 class CEntities {
@@ -402,8 +457,20 @@ class CEntities {
 }
 ::Entities <- CEntities();
 
-// [Bin] the game's script constants (server.dll registers them by name with these values;
-// a few the register held are the next in their list: 1, and INFECTED_FLAG_CANT_HEAR 16384).
+// [Bin] the game's script constants (server.dll registers them by name with these values,
+// 0x10276daa..0x10278a63; the ones set from a register: ecx 0, ebx 1, edi 5, esi as last set).
+// v0.56.1: ZOMBIE_JOCKEY is 5 (edi), not 1; the HUD_*, TIMER_*, SPAWN_FINALE / SPAWN_SURVIVORS
+// constants added (scriptedmode.nut's BaseScriptedDOTable needs SPAWN_SURVIVORS).
+::HUD_LEFT_TOP <- 0; ::HUD_LEFT_BOT <- 1; ::HUD_TICKER <- 6; ::HUD_MID_BOX <- 9; ::HUD_FAR_LEFT <- 7;
+::HUD_FAR_RIGHT <- 8; ::HUD_SCORE_TITLE <- 10; ::HUD_SCORE_1 <- 11; ::HUD_SCORE_2 <- 12; ::HUD_SCORE_3 <- 13;
+::HUD_SCORE_4 <- 14; ::HUD_SPECIAL_TIMER0 <- 0; ::HUD_SPECIAL_TIMER1 <- 1; ::HUD_SPECIAL_TIMER2 <- 2;
+::HUD_SPECIAL_TIMER3 <- 3; ::HUD_SPECIAL_COOLDOWN <- 4; ::HUD_SPECIAL_ROUNDTIME <- 5; ::HUD_SPECIAL_MAPNAME <- 6;
+::HUD_SPECIAL_MODENAME <- 7; ::HUD_FLAG_PRESTR <- 1; ::HUD_FLAG_POSTSTR <- 2; ::HUD_FLAG_BEEP <- 4;
+::HUD_FLAG_BLINK <- 8; ::HUD_FLAG_AS_TIME <- 16; ::HUD_FLAG_COUNTDOWN_WARN <- 32; ::HUD_FLAG_NOBG <- 64;
+::HUD_FLAG_ALLOWNEGTIMER <- 128; ::HUD_FLAG_ALIGN_LEFT <- 256; ::HUD_FLAG_ALIGN_CENTER <- 512;
+::HUD_FLAG_ALIGN_RIGHT <- 768; ::HUD_FLAG_TEAM_MASK <- 3072; ::HUD_FLAG_TEAM_SURVIVORS <- 1024;
+::HUD_FLAG_TEAM_INFECTED <- 2048; ::HUD_FLAG_NOTVISIBLE <- 16384; ::TIMER_DISABLE <- 0; ::TIMER_COUNTUP <- 1;
+::TIMER_COUNTDOWN <- 2; ::TIMER_STOP <- 3; ::TIMER_SET <- 4; ::SPAWN_FINALE <- 0; ::SPAWN_SURVIVORS <- 1;
 ::SPAWN_NO_PREFERENCE <- -1; ::SPAWN_ANYWHERE <- 0; ::SPAWN_BEHIND_SURVIVORS <- 1;
 ::SPAWN_NEAR_IT_VICTIM <- 2; ::SPAWN_SPECIALS_IN_FRONT_OF_SURVIVORS <- 3; ::SPAWN_SPECIALS_ANYWHERE <- 4;
 ::SPAWN_FAR_AWAY_FROM_SURVIVORS <- 5; ::SPAWN_ABOVE_SURVIVORS <- 6; ::SPAWN_IN_FRONT_OF_SURVIVORS <- 7;
@@ -422,7 +489,7 @@ class CEntities {
 ::DMG_BUCKSHOT <- 536870912; ::DMG_MELEE <- 2097152; ::DMG_STUMBLE <- 33554432; ::DMG_BLAST <- 64;
 ::DMG_BLAST_SURFACE <- 134217728; ::DMG_BURN <- 8; ::BOT_QUERY_NOTARGET <- 1; ::ZOMBIE_NORMAL <- 0;
 ::ZOMBIE_SMOKER <- 1; ::ZOMBIE_BOOMER <- 2; ::ZOMBIE_HUNTER <- 3; ::ZOMBIE_SPITTER <- 4;
-::ZOMBIE_JOCKEY <- 1; ::ZOMBIE_CHARGER <- 6; ::ZSPAWN_MOB <- 10; ::ZSPAWN_WITCHBRIDE <- 11;
+::ZOMBIE_JOCKEY <- 5; ::ZOMBIE_CHARGER <- 6; ::ZSPAWN_MOB <- 10; ::ZSPAWN_WITCHBRIDE <- 11;
 ::ZSPAWN_MUDMEN <- 12; ::SPAWNDIR_N <- 1; ::SPAWNDIR_NE <- 2; ::SPAWNDIR_E <- 4; ::SPAWNDIR_SE <- 8;
 ::SPAWNDIR_S <- 16; ::SPAWNDIR_SW <- 32; ::SPAWNDIR_W <- 64; ::SPAWNDIR_NW <- 128; ::BOT_CMD_MOVE <- 1;
 ::BOT_CMD_ATTACK <- 0; ::BOT_CMD_RETREAT <- 2; ::BOT_CMD_RESET <- 3; ::TRACE_MASK_ALL <- -1;
@@ -440,11 +507,32 @@ class CEntities {
 ::FINALE_GAUNTLET_BOSS_INCOMING <- 15; ::FINALE_GAUNTLET_BOSS <- 16; ::FINALE_GAUNTLET_ESCAPE <- 17;
 
 // [Bin]/[Data] the director's script scopes: DirectorScript (director_base), its MapScript
-// (the map's script; g_MapScript) and that one's LocalScript (BeginScript's).
-::DirectorScript <- {};
-::MapScript <- { DirectorOptions = {} };  // the game makes it even for maps with no map script
-::g_MapScript <- ::MapScript;
-::DirectorScript.MapScript <- ::MapScript;
+// (the map's script, and a finale's: <map>_finale), and that one's LocalScript (BeginScript's,
+// a scripted stage's) and ChallengeScript (a mode's). v0.56.1 [Bin] server.dll keeps them as
+// scopes whose parent is the one above (DirectorScript's is the root): a name not found in
+// LocalScript is looked for in MapScript, and so on. LocalScript is emptied, not removed, when
+// a script begins or ends (0x10266a90). [Ours] root slots of the same names point at them too.
+function __reset_director_scopes() {
+    ::DirectorScript <- {};
+    ::DirectorScript.setdelegate(getroottable());
+    local m = { DirectorOptions = {} };  // the game makes it even for maps with no map script
+    m.setdelegate(::DirectorScript);
+    ::DirectorScript.MapScript <- m;
+    ::MapScript <- m;
+    ::g_MapScript <- m;
+    local c = {};
+    c.setdelegate(m);
+    m.ChallengeScript <- c;
+    ::ChallengeScript <- c;
+    __reset_local_script();
+}
+function __reset_local_script() {
+    local l = {};
+    l.setdelegate(::MapScript);
+    ::MapScript.LocalScript <- l;
+    ::LocalScript <- l;
+}
+__reset_director_scopes();
 ::g_RoundState <- {};
 ::g_MapName <- "";
 ::g_BaseMode <- "coop";
@@ -472,28 +560,48 @@ function __dircall(name, asbool) {
     }
 }
 foreach (n in ["ResetMobTimer", "PlayMegaMobWarningSounds", "ForceNextStage", "GetCommonInfectedCount",
-               "GetPendingMobCount", "GetFurthestSurvivorFlow", "GetAveragedSurvivorSpeed"])
+               "GetPendingMobCount", "GetFurthestSurvivorFlow", "GetAveragedSurvivorSpeed",
+               "UserDefinedEvent1", "UserDefinedEvent2", "UserDefinedEvent3", "UserDefinedEvent4",
+               "L4D1SurvivorGiveItem", "ForceSurvivalStart"])
     ::Director[n] <- __dircall(n, false);
 foreach (n in ["IsTankInPlay", "IsAnySurvivorInCombat"])
     ::Director[n] <- __dircall(n, true);
 ::Director.GetMapName <- function() { return ::g_MapName; }
-::Director.GetGameModeBase <- function() { return "coop"; }
+// v0.56.0 [Bin] the current mode (mp_gamemode) and its base from the mode table (set_mode).
+::__game_mode <- "coop";
+::__base_mode <- "coop";
+::__pcz <- false;
+::Director.GetGameModeBase <- function() { return ::__base_mode; }
 ::Director.IsSessionStartMap <- function() { return false; }
 ::Director.HasAnySurvivorLeftSafeArea <- function() { return ::__left_safe_area; }
-::Director.GetGameMode <- function() { return "coop"; }
+::Director.GetGameMode <- function() { return ::__game_mode; }
 ::Director.IsPlayingOnConsole <- function() { return false; }
 ::__left_safe_area <- false;
-function HasPlayerControlledZombies() { return false; }
+function HasPlayerControlledZombies() { return ::__pcz; }
 function IsMissionFinalMap() { return ::__final_map; }
 ::__final_map <- false;
 ::NavMesh <- __unbound("NavMesh");
+// v0.56.1 [Ours] our nav never blocks the rescue vehicle's areas, so there is nothing to unblock.
+::NavMesh.UnblockRescueVehicleNav <- function() {}
 ::EntityGroup <- {};
 // v0.53.3 Convars: the values scripts read and set. [Bin] defaults the campaign scripts read.
+// v0.56.0: values come from the engine's store first (the game mode's convars, SetValue).
 ::__cvars <- { survivor_max_incapacitated_count = 2.0 };
 ::Convars <- {
-    function GetFloat(n) { return (n in ::__cvars) ? ::__cvars[n].tofloat() : null; }
-    function GetStr(n) { return (n in ::__cvars) ? ::__cvars[n].tostring() : null; }
-    function SetValue(n, val) { ::__cvars[n] <- val; }
+    function GetFloat(n) {
+        local s = ::__cvar_get(n);
+        if (s != null) return s.tofloat();
+        return (n in ::__cvars) ? ::__cvars[n].tofloat() : null;
+    }
+    function GetStr(n) {
+        local s = ::__cvar_get(n);
+        if (s != null) return s;
+        return (n in ::__cvars) ? ::__cvars[n].tostring() : null;
+    }
+    function SetValue(n, val) {
+        if (typeof val == "bool") val = val ? 1 : 0;
+        ::__cvar_set(n, val.tostring());
+    }
 };
 ::NetProps <- __unbound("NetProps");
 ::StringToFile <- function(...) { return null; }
@@ -502,6 +610,13 @@ function IsMissionFinalMap() { return ::__final_map; }
 // v0.53.4 game events: the game's __CollectEventCallbacks gathers a scope's OnGameEvent_<name>
 // functions into GameEventCallbacks; the game then calls them with the event's fields.
 ::GameEventCallbacks <- {};
+::ScriptEventCallbacks <- {};
+// v0.56.1 [Bin] server.dll's built-in script: both callback tables start afresh
+// (scriptedmode.nut's ScriptMode_Init calls it).
+function ClearGameEventCallbacks() {
+    ::GameEventCallbacks <- {};
+    ::ScriptEventCallbacks <- {};
+}
 function RegisterScriptGameEventListener(name) {}
 function __CollectEventCallbacks(scope, prefix, tname, reg) {
     if (!(tname in getroottable())) getroottable()[tname] <- {};
@@ -549,17 +664,30 @@ function SpawnEntityFromTable(cls, t) {
     // v0.53.6: the rest go to the converter, which writes them into the map entities.
     local kv = "";
     foreach (k, val in t) {
+        if (k == "connections" && typeof val == "table") {
+            // [SDK] connections = { Output = { cmd1 = "target<ESC>input<ESC>param<ESC>delay<ESC>times" } }
+            foreach (out, cmds in val)
+                foreach (c, line in cmds) kv += "\"" + out + "\" \"" + line + "\"\n";
+            continue;
+        }
         local s = (typeof val == "instance" && val instanceof ::Vector) ? val.ToKVString() : val.tostring();
         kv += "\"" + k + "\" \"" + s + "\"\n";
     }
     if (__spawn_kv(cls, kv)) return null;
+    // v0.56.1: weapon spawns are made at run time (c14m2's finale spawns its gas cans).
+    if (cls.len() > 7 && cls.slice(0, 7) == "weapon_") {
+        local i = __ent_spawn(cls, kv);
+        if (i >= 0) return __handle(i);
+    }
     // At run time: props and decals were written into the map by the converter.
     if (cls.find("prop_") == 0 || cls == "infodecal") return null;
     ::printl("SpawnEntityFromTable(" + cls + "): not made at run time yet");
     return null;
 }
 
-function DoEntFire(target, action, value, delay, activator, caller) { EntFire(target, action, value, delay); }
+function DoEntFire(target, action, value, delay, activator, caller) {
+    __ent_fire_from(target, action, value == null ? "" : value.tostring(), delay == null ? 0 : delay, caller == null ? -1 : caller._i);
+}
 function DoIncludeScript(name, scope) { return IncludeScript(name, scope); }
 )SQ";
 
@@ -599,6 +727,8 @@ bool Host::init(ent::System* ents) {
     bind(v, "RandomInt", nat_random_int);
     bind(v, "RandomFloat", nat_random_float);
     bind(v, "EntFire", nat_ent_fire);
+    bind(v, "__ent_fire_from", nat_ent_fire_from);
+    bind(v, "__ent_spawn", nat_ent_spawn);
     bind(v, "IncludeScript", nat_include);
     bind(v, "__ent_find_name", nat_ent_find_name);
     bind(v, "__ent_find_class", nat_ent_find_class);
@@ -609,6 +739,8 @@ bool Host::init(ent::System* ents) {
     bind(v, "__ent_origin", nat_ent_origin);
     bind(v, "__ent_key", nat_ent_key);
     bind(v, "__director", nat_director);
+    bind(v, "__cvar_get", nat_cvar_get);
+    bind(v, "__cvar_set", nat_cvar_set);
     bind(v, "__blocker", nat_blocker);
     bind(v, "__spawn_kv", nat_spawn_kv);
     bind(v, "__pl", nat_pl);
@@ -708,8 +840,26 @@ bool Host::call(const char* fn, int e) {
     return ok;
 }
 
+void Host::reset_director_scopes() { run_code("__reset_director_scopes();"); }
+
+std::string Host::read_root_string(const char* name) {
+    if (!vm_) return "";
+    HSQUIRRELVM v = static_cast<HSQUIRRELVM>(vm_);
+    const SQInteger top = sq_gettop(v);
+    std::string r;
+    sq_pushroottable(v);
+    sq_pushstring(v, name, -1);
+    const SQChar* s = nullptr;
+    if (SQ_SUCCEEDED(sq_rawget(v, -2)) && sq_gettype(v, -1) == OT_STRING && SQ_SUCCEEDED(sq_getstring(v, -1, &s)) && s) r = s;
+    sq_settop(v, top);
+    return r;
+}
+
 bool Host::run_file_into(const char* name, const char* table) {
     if (!vm_ || !read_file) return false;
+    // v0.56.1 [Bin] LocalScript is emptied first (a script beginning); the other scopes keep
+    // what they have and the file runs into them (MapScript: the map's script, then a finale's).
+    if (!strcmp(table, "LocalScript")) run_code("__reset_local_script();");
     std::string rel = name;
     if (rel.size() < 4 || rel.compare(rel.size() - 4, 4, ".nut") != 0) rel += ".nut";
     std::string src;
@@ -718,14 +868,11 @@ bool Host::run_file_into(const char* name, const char* table) {
     const SQInteger top = sq_gettop(v);
     sq_pushroottable(v);
     sq_pushstring(v, table, -1);
-    sq_newtable(v);
-    sq_pushroottable(v);
-    sq_setdelegate(v, -2);
-    sq_newslot(v, -3, SQFalse);  // root.<table> = {}
+    if (SQ_FAILED(sq_rawget(v, -2)) || sq_gettype(v, -1) != OT_TABLE) {
+        sq_settop(v, top);
+        return false;
+    }
     sq_settop(v, top);
-    if (!strcmp(table, "MapScript")) run_code("::g_MapScript <- ::MapScript; ::DirectorScript.MapScript <- ::MapScript;");
-    if (!strcmp(table, "LocalScript"))
-        run_code("if (\"MapScript\" in getroottable()) { ::LocalScript.setdelegate(::MapScript); ::MapScript.LocalScript <- ::LocalScript; }");
     if (SQ_FAILED(sq_compilebuffer(v, src.c_str(), static_cast<SQInteger>(src.size()), rel.c_str(), SQTrue))) {
         sq_settop(v, top);
         return false;
@@ -738,6 +885,13 @@ bool Host::run_file_into(const char* name, const char* table) {
     sq_settop(v, top);
     say("script: %s %s into %s", ok ? "ran" : "FAILED", rel.c_str(), table);
     return ok;
+}
+
+void Host::set_mode(const char* mode, const char* base, bool player_controlled_zombies) {
+    char b[256];
+    snprintf(b, sizeof b, "::__game_mode <- \"%s\"; ::__base_mode <- \"%s\"; ::g_BaseMode <- \"%s\"; ::__pcz <- %s;", mode, base, base,
+             player_controlled_zombies ? "true" : "false");
+    run_code(b);
 }
 
 void Host::set_map(const char* map, int difficulty) {
@@ -765,7 +919,7 @@ std::string Host::read_string(const char* table, const char* key) {
     return r;
 }
 
-bool Host::call_in(const char* table, const char* fn, int nargs, int a, int b) {
+bool Host::call_in(const char* table, const char* fn, int nargs, int a, int b, bool parents) {
     if (!vm_) return false;
     HSQUIRRELVM v = static_cast<HSQUIRRELVM>(vm_);
     const SQInteger top = sq_gettop(v);
@@ -776,7 +930,7 @@ bool Host::call_in(const char* table, const char* fn, int nargs, int a, int b) {
         return false;
     }
     sq_pushstring(v, fn, -1);
-    if (SQ_FAILED(sq_rawget(v, -2)) || sq_gettype(v, -1) != OT_CLOSURE) {
+    if (SQ_FAILED(parents ? sq_get(v, -2) : sq_rawget(v, -2)) || sq_gettype(v, -1) != OT_CLOSURE) {
         sq_settop(v, top);
         return false;
     }
@@ -795,6 +949,10 @@ void Host::fire_event(const char* name, const char* params) {
 
 void Host::clear_table(const char* table) {
     if (!vm_) return;
+    if (!strcmp(table, "LocalScript")) {  // v0.56.1 [Bin] emptied, not removed
+        run_code("__reset_local_script();");
+        return;
+    }
     HSQUIRRELVM v = static_cast<HSQUIRRELVM>(vm_);
     const SQInteger top = sq_gettop(v);
     sq_pushroottable(v);
@@ -847,6 +1005,11 @@ void Host::spawn_entity_scripts() {
         if (!ents_->alive(static_cast<int>(e))) continue;
         const std::string files = ents_->value(static_cast<int>(e), "vscripts");
         if (files.empty()) continue;
+        if (ents_->is_class(static_cast<int>(e), "logic_script")) {  // v0.56.1: its group first
+            char code[64];
+            snprintf(code, sizeof code, "__make_entity_group(%u);", e);
+            run_code(code);
+        }
         // [SDK] "vscripts": file names separated by spaces, run in order into the scope.
         size_t p = 0;
         while (p < files.size()) {

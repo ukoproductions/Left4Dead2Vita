@@ -16,6 +16,7 @@ const char* key_name(Key k) {
         "PausePanicWhenRelaxing", "HordeEscapeCommonLimit", "MinimumStageTime", "ProhibitBosses",
         "SpecialRespawnInterval", "MaxSpecials", "TankLimit", "WitchLimit", "BoomerLimit", "SmokerLimit", "HunterLimit",
         "SpitterLimit", "JockeyLimit", "ChargerLimit", "EscapeSpawnTanks", "CustomTankKiteDistance",
+        "SpecialInitialSpawnDelayMin", "SpecialInitialSpawnDelayMax", "DominatorLimit", "EnforceFinaleNavSpawnRules",
     };
     return k < kKeyCount ? kNames[k] : "?";
 }

@@ -1,0 +1,314 @@
+// v0.61.0 the in-game messages: what a client sends up (its survivor's movement and look, its
+// hits, shoves, uses and items) and what the host sends down (the survivors, the infected, the
+// map's entity inputs, map changes and the campaign's statistics). [Ours]
+//
+// docs/PLAN_multiplayer.md: no code or files cross the network. A map is sent by name and
+// loaded only from the receiver's own list; entity inputs name an entity by its index in the
+// receiver's own map and an input by its name, applied through the same input handling the
+// map's own outputs use. Every decoder is strict: exact lengths, values in range, finite
+// floats, printable strings, counts within fixed maximums. A message that fails is dropped.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "protocol.h"
+#include "wire.h"
+
+namespace net {
+
+enum class GameMsg : uint8_t {
+    // client -> host
+    Cmd = kGameFirst,  // unreliable, each frame: the survivor's movement and look
+    Hits,              // reliable: a frame's damage to infected
+    Shove,             // reliable: a shove
+    Use,               // reliable: +use on a map entity
+    Item,              // reliable: pills, adrenaline or a kit on itself
+    Ready,             // reliable: the map is loaded
+    ItemReq,           // v0.62.0 reliable: take, drop, throw, deploy or set off a world item
+    EntDamage,         // reliable: damage to a map entity (a door, a breakable)
+    EntOutput,         // reliable: a use target's output (a pour started, finished, cancelled)
+    Help,              // reliable: a teammate healed, revived or brought back
+    Vote,              // reliable: the vote to skip the outro
+    // host -> client
+    Survivors = 32,    // unreliable: the four survivors
+    Infected,          // unreliable: every infected (absent: gone)
+    Spawn,             // reliable: new infected's models
+    Inputs,            // reliable: the map's entity inputs, in order
+    Map,               // reliable: load this map
+    Stats,             // reliable: the campaign's statistics
+    ItemOps,           // v0.62.0 reliable: the world items' changes, in order
+    TakeOk,            // reliable: an item a client asked for is its own
+    EntSpawn,          // reliable: an entity the host's scripts made
+    Speak,             // reliable: a survivor's line
+    Feed,              // reliable: a kill feed line
+    Skip,              // reliable: everyone voted: the outro ends
+    kLast
+};
+
+constexpr size_t kClsMax = 31;        // a weapon's class name ("weapon_rifle_ak47")
+constexpr size_t kCharMax = 15;       // a survivor's character ("Gambler")
+constexpr size_t kInputMax = 47, kParamMax = 95;
+constexpr size_t kModelMax = 63;
+constexpr int kNetMaxInfected = 32;   // InfectedCrowd's agent slots
+constexpr int kNetStatCount = 31;     // cstats::kStats
+constexpr float kMaxCoord = 65536.f;  // the map's extent and then some
+constexpr float kMaxDamage = 10000.f;
+
+// v0.62.8 what a survivor's body is doing, for the others to see.
+enum class BodyAction : uint8_t { None, HealSelf, HealFriend, Revive, PourGas, PlaceCola, MountedGun, kCount };
+
+struct CmdMsg {
+    uint32_t seq = 0;
+    uint32_t time_ms = 0;  // v0.62.5 the sender's clock when it was made (wrapping), for interpolation
+    float pos[3] = {}, vel[3] = {};
+    float yaw = 0, pitch = 0;
+    bool ducked = false, on_ground = true;
+    char weapon[kClsMax + 1] = {};
+    uint8_t shots = 0;  // v0.62.0 shots fired, counted (wrapping), for the others' gunfire sounds
+    BodyAction action = BodyAction::None;  // v0.62.8
+    bool laser = false;  // v0.62.8 a laser sight on the gun held
+};
+struct HitMsg {
+    uint32_t uid = 0;
+    float amount = 0;
+    bool headshot = false;
+    uint8_t group = 0;
+    float from[3] = {};
+};
+constexpr int kNetMaxHits = 24;
+struct HitsMsg {  // a frame's hits, in one message
+    uint8_t count = 0;
+    HitMsg h[kNetMaxHits];
+};
+struct ShoveMsg {
+    float eye[3] = {}, fwd[3] = {};
+};
+struct UseMsg {
+    uint16_t entity = 0;
+};
+enum class ItemUse : uint8_t { Pills, Adrenaline, KitSelf, kCount };
+struct ItemMsg {
+    ItemUse item = ItemUse::Pills;
+};
+struct ReadyMsg {
+    char map[kMapMax + 1] = {};
+};
+
+struct NetSurvivor {
+    char character[kCharMax + 1] = {};
+    uint8_t owner = 255;  // the lobby slot playing it, 255 a bot
+    float pos[3] = {}, vel[3] = {};
+    float yaw = 0, pitch = 0;
+    uint8_t life = 0;  // player::Life
+    bool ducked = false, on_ground = true, pinned = false;
+    uint16_t health = 0, temp_health = 0, incap_health = 0;
+    uint8_t incap_count = 0;
+    uint16_t chapter_kills = 0;
+    char weapon[kClsMax + 1] = {};
+    uint8_t shots = 0;  // v0.62.0 as CmdMsg::shots
+    BodyAction action = BodyAction::None;  // v0.62.8
+    bool laser = false;  // v0.62.8 a laser sight on the gun held
+};
+struct SurvivorsMsg {
+    uint32_t tick = 0;
+    uint32_t time_ms = 0;  // v0.62.5 as CmdMsg::time_ms
+    uint8_t count = 0;
+    NetSurvivor s[kMaxPlayers];
+};
+
+struct NetInfected {
+    uint32_t uid = 0;
+    float pos[3] = {};
+    float yaw = 0;
+    int8_t lib = -1;
+    int16_t seq = -1;
+    float cycle = 0;  // 0..1
+    float rate = 1;   // 0..4
+    int8_t glib = -1;  // the gesture, -1 none
+    int16_t gseq = -1;
+    float gcycle = 0;
+    bool dead = false, burning = false;
+};
+struct InfectedMsg {
+    uint32_t tick = 0;
+    uint32_t time_ms = 0;  // v0.62.5 as CmdMsg::time_ms
+    uint8_t count = 0;
+    NetInfected a[kNetMaxInfected];
+};
+
+struct NetSpawn {
+    uint32_t uid = 0;
+    uint8_t cls = 0;  // special::Class
+    char model[kModelMax + 1] = {};
+    uint8_t variant = 0;
+    uint32_t body = 0;
+};
+constexpr int kNetMaxSpawns = 12;
+struct SpawnMsg {
+    uint8_t count = 0;
+    NetSpawn s[kNetMaxSpawns];
+};
+
+struct NetInput {
+    uint16_t entity = 0;
+    char input[kInputMax + 1] = {};
+    char param[kParamMax + 1] = {};
+};
+constexpr int kNetMaxInputs = 24;
+struct InputsMsg {
+    uint8_t count = 0;
+    NetInput in[kNetMaxInputs];
+};
+
+struct MapMsg {
+    char map[kMapMax + 1] = {};
+    bool next_chapter = false;  // a chapter change (the team keeps its things), not a new game
+    uint32_t seed = 0;          // v0.62.0 the round's item choices (Pickups::setup)
+};
+
+constexpr int kNetChapterStats = 6;  // app/end_screens.h kChapterStats
+struct NetStatRow {
+    char character[kCharMax + 1] = {};
+    int32_t v[kNetStatCount] = {};
+    int32_t chapter[kNetChapterStats] = {};  // v0.62.8 this chapter's, for the saferoom panel
+};
+struct StatsMsg {
+    float mission_time = 0;
+    uint16_t restarts = 0;
+    uint8_t count = 0;
+    NetStatRow row[kMaxPlayers];
+};
+
+// v0.62.0 a world item (app/pickups.h), as an operation on the host's list or a client's ask.
+enum class ItemOp : uint8_t {
+    Add,         // host: a new item at the end of the list (dropped, thrown, a deployed box)
+    AddRuntime,  // host: the item of a run-time weapon spawn (entity)
+    Gone,        // host: item `index` is gone
+    Count,       // host: item `index` has `count` left
+    GoOff,       // host: an explosive prop (cls) went off at pos (the client shows it)
+    Take,        // client: take item `index` (held: what its slot has, put down in its place)
+    Drop,        // client: put held down at pos, facing vec[1]
+    Throw,       // client: throw held from pos at velocity vec (flags kLive)
+    Deploy,      // client: an upgrade pack's box (box) at pos, facing vec[1]
+    Destroy,     // client: item `index` was shot (an explosive)
+    kCount
+};
+struct NetItem {
+    static constexpr uint8_t kFlying = 1, kLive = 2, kHasHeld = 4, kDual = 8, kAmmo = 16, kLaser = 32;  // kLaser v0.62.8
+    ItemOp op = ItemOp::Add;
+    uint16_t index = 0;
+    int16_t entity = -1;
+    char cls[kClsMax + 1] = {};
+    float pos[3] = {}, vec[3] = {};
+    uint8_t flags = 0;
+    int16_t clip = -1, reserve = -2;  // -1 not drawn yet; -2 unlimited
+    uint8_t upgrade = 0;
+    uint16_t upgrade_left = 0;
+    uint8_t box = 0;
+    uint16_t count = 1;
+};
+constexpr int kNetMaxItemOps = 8;
+struct ItemOpsMsg {
+    uint8_t count = 0;
+    NetItem op[kNetMaxItemOps];
+};
+struct ItemReqMsg {
+    NetItem item;
+};
+struct TakeOkMsg {
+    NetItem item;  // index: the item taken; cls, flags kAmmo, held state, box
+};
+struct EntDamageMsg {
+    uint16_t entity = 0;
+    float amount = 0;
+};
+// The outputs a client may ask the host to fire (the app's own use of fire_output).
+enum class EntOutputName : uint8_t { UseStarted, UseFinished, UseCancelled, TeamScored, FireStart, FireStop, kCount };
+struct EntOutputMsg {
+    uint16_t entity = 0;
+    EntOutputName output = EntOutputName::UseStarted;
+};
+enum class HelpKind : uint8_t { HealOther, Revive, Defib, kCount };
+struct HelpMsg {
+    HelpKind kind = HelpKind::HealOther;
+    char target[kCharMax + 1] = {};  // the teammate's character
+};
+struct VoteMsg {
+    bool skip = true;
+};
+struct SkipMsg {
+    bool skip = true;
+};
+constexpr int kNetMaxKeys = 48;
+constexpr size_t kKeyMax = 63, kValueMax = 255;
+struct EntSpawnMsg {
+    uint16_t entity = 0;  // the index it must get
+    char cls[kModelMax + 1] = {};
+    uint8_t count = 0;
+    char key[kNetMaxKeys][kKeyMax + 1] = {};
+    char value[kNetMaxKeys][kValueMax + 1] = {};
+};
+constexpr size_t kSoundMax = 95;
+struct SpeakMsg {
+    char character[kCharMax + 1] = {};
+    char sound[kSoundMax + 1] = {};  // a sound entry or wave in this Vita's own bank
+};
+struct FeedMsg {
+    uint8_t cls = 0;  // special::Class killed
+    char by[kCharMax + 1] = {};
+};
+
+// Each writes the body (false: it did not fit); each read fails unless the body is exactly one
+// well-formed message.
+bool write(Writer& w, const CmdMsg& m);
+bool write(Writer& w, const HitsMsg& m);
+bool write(Writer& w, const ShoveMsg& m);
+bool write(Writer& w, const UseMsg& m);
+bool write(Writer& w, const ItemMsg& m);
+bool write(Writer& w, const ReadyMsg& m);
+bool write(Writer& w, const SurvivorsMsg& m);
+bool write(Writer& w, const InfectedMsg& m);
+bool write(Writer& w, const SpawnMsg& m);
+bool write(Writer& w, const InputsMsg& m);
+bool write(Writer& w, const MapMsg& m);
+bool write(Writer& w, const StatsMsg& m);
+bool write(Writer& w, const ItemOpsMsg& m);
+bool write(Writer& w, const ItemReqMsg& m);
+bool write(Writer& w, const TakeOkMsg& m);
+bool write(Writer& w, const EntDamageMsg& m);
+bool write(Writer& w, const EntOutputMsg& m);
+bool write(Writer& w, const HelpMsg& m);
+bool write(Writer& w, const VoteMsg& m);
+bool write(Writer& w, const SkipMsg& m);
+bool write(Writer& w, const EntSpawnMsg& m);
+bool write(Writer& w, const SpeakMsg& m);
+bool write(Writer& w, const FeedMsg& m);
+bool read(Reader& r, CmdMsg* m);
+bool read(Reader& r, HitsMsg* m);
+bool read(Reader& r, ShoveMsg* m);
+bool read(Reader& r, UseMsg* m);
+bool read(Reader& r, ItemMsg* m);
+bool read(Reader& r, ReadyMsg* m);
+bool read(Reader& r, SurvivorsMsg* m);
+bool read(Reader& r, InfectedMsg* m);
+bool read(Reader& r, SpawnMsg* m);
+bool read(Reader& r, InputsMsg* m);
+bool read(Reader& r, MapMsg* m);
+bool read(Reader& r, StatsMsg* m);
+bool read(Reader& r, ItemOpsMsg* m);
+bool read(Reader& r, ItemReqMsg* m);
+bool read(Reader& r, TakeOkMsg* m);
+bool read(Reader& r, EntDamageMsg* m);
+bool read(Reader& r, EntOutputMsg* m);
+bool read(Reader& r, HelpMsg* m);
+bool read(Reader& r, VoteMsg* m);
+bool read(Reader& r, SkipMsg* m);
+bool read(Reader& r, EntSpawnMsg* m);
+bool read(Reader& r, SpeakMsg* m);
+bool read(Reader& r, FeedMsg* m);
+
+// How many NetInput fit in one message after the ones already counted (the host batches).
+size_t input_size(const NetInput& in);
+
+}  // namespace net

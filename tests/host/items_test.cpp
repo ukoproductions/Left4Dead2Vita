@@ -86,8 +86,17 @@ TEST(the_inventory_takes_swaps_and_refills) {
     CHECK(inv.take(cat.find("weapon_pistol"), &dropped));
     CHECK(inv.slot(items::kSecondary).state.dual);
     CHECK_EQ(inv.slot(items::kSecondary).state.clip, 30);
-    // A rifle into the empty primary slot; the pistol stays active.
+    // A rifle into the empty primary slot: heavier than the pistol, so it goes in hand.
     CHECK(inv.take(cat.find("weapon_rifle"), &dropped));
+    CHECK_EQ(inv.active(), items::kPrimary);
+    // v0.62.8 the same rifle: nothing with full ammo, else its reserve only.
+    CHECK(!inv.can_take(cat.find("weapon_rifle")));
+    CHECK(!inv.take(cat.find("weapon_rifle"), &dropped));
+    inv.slot(items::kPrimary).state.reserve = 100;
+    inv.slot(items::kPrimary).state.clip = 7;
+    CHECK(inv.take(cat.find("weapon_rifle"), &dropped));
+    CHECK(dropped.kind == nullptr);
+    CHECK_EQ(inv.slot(items::kPrimary).state.clip, 7);
     CHECK(dropped.kind == nullptr);
     CHECK_EQ(inv.slot(items::kPrimary).state.reserve, 360);
     // Another primary swaps: the rifle comes back as dropped.
@@ -112,6 +121,12 @@ TEST(the_inventory_takes_swaps_and_refills) {
     // Pills: taken once; a second is refused.
     CHECK(inv.take(cat.find("weapon_pain_pills"), &dropped));
     CHECK(!inv.take(cat.find("weapon_pain_pills"), &dropped));
+    CHECK_EQ(inv.active(), items::kPrimary);  // v0.62.8 an item never takes a gun's place in hand
+    CHECK(inv.take(cat.find("weapon_melee", "fireaxe"), &dropped));
+    CHECK_EQ(inv.active(), items::kPrimary);  // nor a melee weapon (weight 5)
+    CHECK(inv.select(items::kSecondary, &dropped));
+    CHECK(inv.take(cat.find("weapon_pistol_magnum"), &dropped));  // replaces what is in hand
+    CHECK_EQ(inv.active(), items::kSecondary);
 }
 
 // v0.44: a fire on flat open ground spreads to its [Bin] limits and burns out.

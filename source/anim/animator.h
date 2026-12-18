@@ -114,6 +114,15 @@ public:
 
     SeqRef current() const { return cur_.ref; }
     float cycle() const { return cur_.cycle; }
+    // v0.61.0 multiplayer: a sequence from the network is checked against this rig first; the
+    // cycles are set as the host had them.
+    bool valid_ref(SeqRef s) const {
+        return rig_ && s.lib >= 0 && s.lib < rig_->lib_count && rig_->lib[s.lib] && s.seq >= 0 &&
+               static_cast<uint32_t>(s.seq) < rig_->lib[s.lib]->header->sequences.count;
+    }
+    void set_cycle(float c) { cur_.cycle = c < 0 ? 0 : c > 1 ? 1 : c; }
+    float gesture_cycle() const { return gest_.cycle; }
+    void set_gesture_cycle(float c) { gest_.cycle = c < 0 ? 0 : c > 1 ? 1 : c; }
     float fade() const { return fade_len_ > 0 ? fade_t_ / fade_len_ : 1.f; }  // 0..1 (1 = done)
     float ground_speed() const;  // of the current sequence
 

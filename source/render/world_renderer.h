@@ -16,6 +16,7 @@
 
 #include "entities.h"
 #include "mat4.h"
+#include "prop_fade.h"
 #include "texture_cache.h"
 #include "vmap_reader.h"
 
@@ -37,6 +38,7 @@ struct DrawStats {
     int view_cluster = -1;           // the camera's cluster, -1 = none (everything visible)
     // Instanced props (task 16b-2 phase B)
     uint32_t props_total = 0, props_drawn = 0, props_pvs_culled = 0;
+    uint32_t props_fading = 0, props_faded_out = 0;  // 0.55.12: by the distance/screen fade
     uint32_t prop_draws = 0, prop_triangles = 0;  // also counted in draws / triangles
     uint32_t draws = 0, triangles = 0, texture_binds = 0, program_switches = 0;
 };
@@ -88,6 +90,19 @@ public:
         pstate_ = props;
         pstate_n_ = prop_count;
     }
+    // 0.55.12: the view inputs of the props' fade (render/prop_fade.h), set before each draw:
+    // the FOV factor (current / default FOV), the camera's up axis and the viewport height.
+    void set_prop_fade_view(float fov_factor, const float up[3], float viewport_h) {
+        pf_fov_sq_ = fov_factor * fov_factor;
+        for (int a = 0; a < 3; ++a) pf_up_[a] = up[a];
+        pf_viewport_h_ = viewport_h;
+    }
+    // 0.55.12: the level's prop screen fade range ([Bin] C_World passes the worldspawn's
+    // minpropscreenwidth, maxpropscreenwidth to modelinfo SetLevelScreenFadeRange; 0 when absent).
+    void set_level_screen_fade(float min_px, float max_px) {
+        level_fade_min_ = min_px;
+        level_fade_max_ = max_px >= min_px ? max_px : min_px;  // [Bin] engine 0x101b04b0
+    }
     // Whether the box [mn, mx] is in the PVS of the cluster holding `eye` (true when visibility
     // is off, missing, or the eye is outside the world). For culling characters as the world.
     bool box_in_pvs(const float eye[3], const float mn[3], const float mx[3]);
@@ -95,7 +110,27 @@ public:
     float far_z(float fallback) const { return tweaks_.far_clip && fog_.far_z > 0 ? fog_.far_z : fallback; }
     const vmapfmt::Fog& fog() const { return fog_; }
 
+    // 0.55.10: where draw()'s CPU time goes, by part, summed since the last take_parts. Kept
+    // apart for frames that start with the GPU busy (most) and with it idle (the perf report's
+    // GPU samples drain it first), to show whether draw submission waits for the GPU. The world
+    // section was measured as about 2.75 ms a frame plus 4 us a draw (docs/AUDIT_perf_baseline.md
+    // 1k); this says which parts the fixed cost is in. [Ours] diagnostic.
+    enum Part { kPartChunks, kPartPropCull, kPartPropSort, kPartSetup, kPartOpaque, kPartAlphaTest, kPartFlashlight, kPartTranslucent,
+                kPartGlows, kPartEnd, kPartCount };
+    static const char* part_name(int k);
+    struct PartTimes {
+        uint32_t frames = 0;
+        double ms[kPartCount] = {};      // summed over the frames
+        float max_ms[kPartCount] = {};   // the worst frame
+        uint32_t draws[kPartCount] = {}; // summed over the frames
+        uint32_t props_visited = 0;      // prop instances the cull loop looked at, summed
+    };
+    void set_gpu_idle_next(bool idle) { gpu_idle_next_ = idle; }  // the next draw() starts with the GPU drained
+    void take_parts(PartTimes* busy, PartTimes* idle);            // and starts new sums
+
 private:
+    PartTimes parts_[2];  // [0] GPU busy at the start of the frame, [1] idle
+    bool gpu_idle_next_ = false;
     struct ChunkInfo {
         float mn[3], mx[3];
         uint32_t first_vertex, first_draw, draw_count;
@@ -120,6 +155,7 @@ private:
         unsigned mask_tex;  // mask texture (shared registry), 0 = none (white is bound)
         float tint[4];    // $envmaptint; w: 1 = the mask is the mask texture's alpha (bump map)
         float params[4];  // mask weight (1: 1 - base alpha), $envmapcontrast, $envmapsaturation, $fresnelreflection
+        bool imposter = false;  // v0.62.8 venvfmt::MASK_IMPOSTER: drawn by the WindowImposter program
     };
 
     struct Program {
@@ -138,6 +174,8 @@ private:
            kVcolFade,  // break pieces fading out: alpha times uFade
            kVcolTint,  // v0.49: Infected-shader props coloured from their palette
            kLitEnv, kLitEnvAlpha,  // v0.49: lightmapped with a cube map reflection
+           kBaseFade, kLitFade,    // v0.62.8 brush models drawn faded by an areaportal window
+           kWindow,                // v0.62.8 [SDK] WindowImposter: the cube map along the eye ray
            kProgramCount };
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
@@ -194,12 +232,14 @@ private:
     // sets the value it already holds [vitaGL source: custom_shaders.c vgl_fill_uniform_data,
     // upload_uniforms], so a call that would set an equal value is skipped. Cleared each frame.
     struct UniformCache {
-        float color[4], env_tint[4], env_params[4], tint[4], fade;
+        float color[4], env_tint[4], env_params[4], tint[4], fade[2];
         bool has_color, has_env_tint, has_env_params, has_tint, has_fade;
     };
     UniformCache ucache_[2][kProgramCount] = {};
     void set_vec4(int pi, int loc, const float v[4], float (UniformCache::*val)[4], bool UniformCache::*has);
     uint32_t* visible_ = nullptr;  // visible chunk indices this frame (sorted if front_to_back)
+    float* calpha_ = nullptr;      // v0.62.8 per chunk, this frame's areaportal window blend (1 = not faded)
+    uint32_t fading_chunks_ = 0;
     float* visible_dist_ = nullptr;
     uint32_t visible_count_ = 0;
     unsigned vbo_ = 0, ibo_ = 0;
@@ -236,6 +276,7 @@ private:
         unsigned color_vbo;
         bool color_shared;  // v0.49: color_vbo belongs to an earlier instance with the same colours
         uint32_t first_cluster, cluster_count, flags;
+        propfade::Range fade;  // 0.55.12: its SetFade range
     };
     PropModelInfo* pmodels_ = nullptr;
     uint32_t pmodel_count_ = 0;
@@ -251,6 +292,9 @@ private:
     uint32_t pvis_count_ = 0;
     uint32_t* ptrans_ = nullptr; // visible instances with translucent draws, far to near
     float* ptrans_dist_ = nullptr;
+    float* palpha_ = nullptr;  // 0.55.12: per instance, this frame's alpha (render alpha x fade, 0..1)
+    float pf_fov_sq_ = 1.f, pf_up_[3] = {0.f, 0.f, 1.f}, pf_viewport_h_ = 544.f;
+    float level_fade_min_ = 0.f, level_fade_max_ = 0.f;
     uint32_t ptrans_count_ = 0;
 };
 

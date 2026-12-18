@@ -5,9 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <string>
+
+#include "../game/item_placement.h"
 
 namespace {
 
@@ -96,6 +99,7 @@ void Pickups::clear() {
     for (int i = 0; i < model_count_; ++i) models_[i].body.unload();
     model_count_ = 0;
     items_.clear();
+    recorded_.clear();
 }
 
 int Pickups::model_index(const std::string& stem, const char* data_dir, render::TexFilter filter) {
@@ -131,57 +135,154 @@ int Pickups::model_index(const std::string& stem, const char* data_dir, render::
     return m.ok ? model_count_ - 1 : -1;
 }
 
-void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::NavMesh* nav, const char* data_dir,
-                    render::TexFilter filter, uint32_t seed, void (*log)(const char*, ...)) {
+float Pickups::lowest(int model, const float ang[3]) const {
+    if (model < 0 || model >= model_count_ || !models_[model].ok) return 0.f;
+    const Model& m = models_[model];
+    const float zero[3] = {0, 0, 0};
+    float world[12];
+    angle_matrix(ang, zero, world);
+    const vchrfmt::VchrView& v = m.body.view;
+    float low = 1e30f;
+    for (uint32_t i = 0; i < v.header->vertices.count; ++i) {
+        const vchrfmt::VchrVertex& x = v.vertices[i];
+        float q[3] = {x.pos[0], x.pos[1], x.pos[2]};
+        if (!m.rest.empty()) {
+            q[0] = q[1] = q[2] = 0;
+            for (int k = 0; k < 3; ++k) {
+                if (!x.weight[k]) continue;
+                const float* r = &m.rest[x.bone[k] * 12u];
+                const float w = static_cast<float>(x.weight[k]) / 255.f;
+                for (int j = 0; j < 3; ++j) q[j] += w * (r[j * 4] * x.pos[0] + r[j * 4 + 1] * x.pos[1] + r[j * 4 + 2] * x.pos[2] + r[j * 4 + 3]);
+            }
+        }
+        low = fminf(low, world[8] * q[0] + world[9] * q[1] + world[10] * q[2]);
+    }
+    return low < 1e29f ? low : 0.f;
+}
+
+bool Pickups::settle(Item* it, const coll::World& world, const float from[3], float down) const {
+    const float to[3] = {from[0], from[1], from[2] - down}, zero[3] = {0, 0, 0};
+    coll::Trace t;
+    world.trace(from, to, zero, zero, vmapfmt::MASK_SOLID, &t);
+    if (t.start_solid || t.fraction >= 1.f) return false;
+    for (int k = 0; k < 3; ++k) it->pos[k] = t.end[k];
+    it->pos[2] = t.end[2] - lowest(it->model, it->ang);
+    it->placed = true;
+    return true;
+}
+
+void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::NavMesh* nav, const coll::World& world,
+                    const std::string& map_melee, const char* data_dir, render::TexFilter filter, uint32_t seed,
+                    void (*log)(const char*, ...)) {
     log_ = log;
     items_.clear();  // the models stay loaded across rounds of the same map
     uint32_t rng = seed ? seed : 0x9E3779B9u;
-    int counts[4] = {0, 0, 0, 0};  // weapons and items, carried props, ammo piles, unknown
+    int unknown = 0;
     char cls[64];
-    std::vector<Item> item_spawns;
-    std::vector<std::vector<const items::Kind*>> spawn_opts;  // per item spawn: what it may hold
-    bool finale = false;
-    for (uint32_t e = 0; e < ents.count() && !finale; ++e)
-        finale = strcmp(ents.classname(static_cast<int>(e), cls, sizeof cls), "trigger_finale") == 0;
+    // [Data] the mission's "meleeweapons": the kinds "any" means on this map.
+    std::vector<const items::Kind*> any_melee;
+    for (size_t a = 0; a < map_melee.size();) {
+        size_t b = map_melee.find(';', a);
+        if (b == std::string::npos) b = map_melee.size();
+        if (b > a)
+            if (const items::Kind* k = cat.find("weapon_melee", map_melee.substr(a, b - a))) any_melee.push_back(k);
+        a = b + 1;
+    }
+    if (any_melee.empty()) any_melee = cat.melee_all();
+    auto melee_kind = [&](const std::string& list) -> const items::Kind* {
+        // [Bin] "any", or one of a comma-separated list of those this map has.
+        std::vector<const items::Kind*> opts;
+        const std::string l = lower(list);
+        for (size_t a = 0; a < l.size();) {
+            size_t b = l.find(',', a);
+            if (b == std::string::npos) b = l.size();
+            const items::Kind* k = cat.find("weapon_melee", l.substr(a, b - a));
+            if (k && std::find(any_melee.begin(), any_melee.end(), k) != any_melee.end()) opts.push_back(k);
+            a = b + 1;
+        }
+        if (l.empty() || l == "any") opts = any_melee;
+        return opts.empty() ? nullptr : opts[next(&rng) % opts.size()];
+    };
+    // [Data] the map's item densities.
+    place::Params params;
+    for (uint32_t e = 0; e < ents.count(); ++e) {
+        if (strcasecmp(ents.classname(static_cast<int>(e), cls, sizeof cls), "info_map_parameters") != 0) continue;
+        for (const char* key : {"PainPillDensity", "MolotovDensity", "AmmoDensity", "PipeBombDensity", "PistolDensity", "GasCanDensity",
+                                "PropaneTankDensity", "OxygenTankDensity", "MeleeWeaponDensity", "AdrenalineDensity", "DefibrillatorDensity",
+                                "VomitJarDensity", "UpgradepackDensity", "ChainsawDensity", "ConfigurableWeaponDensity",
+                                "ConfigurableWeaponClusterRange", "MagnumDensity", "FinaleItemClusterCount"}) {
+            const std::string v = ents.value(static_cast<int>(e), key);
+            if (!v.empty()) params.set(key, static_cast<float>(atof(v.c_str())));
+        }
+    }
+
+    std::vector<Item> all;
+    std::vector<place::Spawn> spawns;  // one per item of `all`
+    std::vector<int> guns;             // the weapon_spawns, armed below
     for (uint32_t e = 0; e < ents.count(); ++e) {
         const int ei = static_cast<int>(e);
         ents.classname(ei, cls, sizeof cls);
-        const std::string c = lower(cls);
-        if (c.rfind("weapon_", 0) != 0 && c.rfind("prop_physics", 0) != 0) continue;
+        std::string c = lower(cls);
+        const bool prop = c.rfind("prop_physics", 0) == 0;
+        if (c.rfind("weapon_", 0) != 0 && !prop && c != "upgrade_spawn" && c != "upgrade_laser_sight") continue;
+        const int flags = atoi(ents.value(ei, "spawnflags").c_str());
         Item it;
         it.entity = ei;
+        it.flags = flags;
         const std::string cnt = ents.value(ei, "count");
         it.count = cnt.empty() ? 1 : atoi(cnt.c_str());
         if (it.count <= 0) it.count = 1;
-        if (c.rfind("prop_physics", 0) == 0) {
-            it.kind = cat.carryable_by_model(ents.value(ei, "model"));
-            if (!it.kind) continue;
-            it.carry_prop = true;
+        sscanf(ents.value(ei, "angles").c_str(), "%f %f %f", &it.ang[0], &it.ang[1], &it.ang[2]);
+        place::Spawn sp;
+        ents.position(ei, sp.pos);
+        sp.must_exist = (flags & 2) != 0;
+        // [Bin] weapon_item_spawn and upgrade_spawn: each becomes one spawn of a random kind its
+        // keys allow, on what lies up to 120 units below it.
+        bool rests = false;
+        std::string model;
+        if (c == "weapon_item_spawn" || c == "upgrade_spawn") {
+            std::vector<std::string> opts;
+            if (c == "upgrade_spawn") {
+                if (atoi(ents.value(ei, "laser_sight").c_str())) opts.push_back("upgrade_laser_sight");
+                if (atoi(ents.value(ei, "upgradepack_incendiary").c_str())) opts.push_back("weapon_upgradepack_incendiary_spawn");
+                if (atoi(ents.value(ei, "upgradepack_explosive").c_str())) opts.push_back("weapon_upgradepack_explosive_spawn");
+            } else {
+                for (int n = 1; n <= 18; ++n) {
+                    char key[16];
+                    snprintf(key, sizeof key, "item%d", n);
+                    if (atoi(ents.value(ei, key).c_str()) && *place::item_spawn_class(n)) opts.push_back(place::item_spawn_class(n));
+                }
+                if (!ents.value(ei, "melee_weapon").empty()) opts.push_back("weapon_melee_spawn");
+            }
+            if (opts.empty()) continue;
+            c = opts[next(&rng) % opts.size()];
             it.count = 1;
+            rests = true;
+            if (c == "weapon_melee_spawn") it.ang[2] -= 90.f;  // [Bin] lying flat
+            if (c.rfind("models/", 0) == 0) model = c;
+        }
+        sp.pool = place::pool_of(model.empty() ? c : model);
+        if (c == "upgrade_laser_sight") {
+            it.box = kLaserBox;
+            it.model = model_index("w_laser_sights", data_dir, filter);  // [Bin] CUpgradeLaserSight's model
+        } else if (prop || !model.empty()) {
+            it.kind = cat.carryable_by_model(prop ? ents.value(ei, "model") : model);
+            if (!it.kind) continue;
+            it.count = 1;
+            sp.prop = prop;
+            if (prop) {
+                it.carry_prop = true;
+                sp.pool = c == "prop_physics" ? place::pool_of(ents.value(ei, "model")) : place::kNoPool;
+            }
         } else if (c == "weapon_ammo_spawn") {
             it.ammo = true;
-            it.model = model_index(stem_of(ents.value(ei, "model")), data_dir, filter);
+            const std::string mdl = ents.value(ei, "model");
+            it.model = model_index(mdl.empty() ? "ammo_stack" : stem_of(mdl), data_dir, filter);  // [Bin] the class's own model
         } else if (c == "weapon_spawn") {
-            const auto opts = cat.selection(ents.value(ei, "weapon_selection"));
-            if (!opts.empty()) it.kind = opts[next(&rng) % opts.size()];
-        } else if (c == "weapon_item_spawn") {
-            std::vector<const items::Kind*> opts;
-            for (int id = 1; id < 40; ++id) {
-                char key[16];
-                snprintf(key, sizeof key, "item%d", id);
-                if (atoi(ents.value(ei, key).c_str()) != 1) continue;
-                if (const items::Kind* k = cat.find(items::weapon_by_id(id))) opts.push_back(k);
-            }
-            if (!opts.empty()) it.kind = opts[next(&rng) % opts.size()];
-            spawn_opts.push_back(opts);
+            guns.push_back(static_cast<int>(all.size()));
+            if (atoi(ents.value(ei, "spawn_without_director").c_str())) sp.must_exist = true;
         } else if (c == "weapon_melee_spawn") {
-            const std::string m = lower(ents.value(ei, "melee_weapon"));
-            if (m.empty() || m == "any") {
-                const auto opts = cat.melee_all();
-                if (!opts.empty()) it.kind = opts[next(&rng) % opts.size()];
-            } else {
-                it.kind = cat.find("weapon_melee", m);
-            }
+            it.kind = melee_kind(ents.value(ei, "melee_weapon"));
         } else if (c == "weapon_scavenge_item_spawn") {
             it.kind = cat.find("weapon_gascan");
         } else if (c.size() > 6 && c.compare(c.size() - 6, 6, "_spawn") == 0) {
@@ -191,96 +292,103 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
         } else {
             continue;
         }
-        if (!it.kind && !it.ammo) {
-            if (c == "weapon_item_spawn") spawn_opts.pop_back();
-            ++counts[3];
+        if (!it.kind && !it.ammo && !it.box && c != "weapon_spawn") {
+            ++unknown;
+            continue;
+        }
+        it.falls = rests || (!prop && (flags & 1));
+        if (rests) it.entity = ents.alive(ei) ? -1 : ei;  // the spawner is gone once it has made its spawn
+        it.rests = rests;
+        memcpy(it.pos, sp.pos, sizeof it.pos);
+        if (!ents.alive(ei)) sp.pool = place::kNoPool;  // a template's: not in the world to be thinned yet
+        all.push_back(it);
+        spawns.push_back(sp);
+    }
+
+    // [Bin] the weapon_spawns draw their guns cluster by cluster (ConfigurableWeaponClusterRange
+    // apart): one tier per cluster, no gun twice.
+    {
+        std::vector<const float*> at;
+        for (int g : guns) at.push_back(spawns[static_cast<size_t>(g)].pos);
+        for (const std::vector<int>& cl : place::clusters(at, params.weapon_cluster_range)) {
+            std::vector<const items::Kind*> used;
+            int tier = 0;
+            for (int m : cl) {
+                Item& it = all[static_cast<size_t>(guns[static_cast<size_t>(m)])];
+                std::vector<const items::Kind*> opts;
+                for (const items::Kind* k : cat.selection(ents.value(it.entity, "weapon_selection")))
+                    if ((!tier || k->tier == tier) && std::find(used.begin(), used.end(), k) == used.end()) opts.push_back(k);
+                if (opts.empty()) continue;  // nothing it may be: no gun
+                it.kind = opts[next(&rng) % opts.size()];
+                used.push_back(it.kind);
+                if (!tier) tier = it.kind->tier;
+            }
+        }
+    }
+    place::thin(spawns, nav, params, &rng);
+
+    int total = 0, settled = 0, no_floor = 0, carried = 0, piles = 0, hurt = 0;
+    for (size_t i = 0; i < all.size(); ++i) {
+        Item& it = all[i];
+        if (spawns[i].removed || (!it.kind && !it.ammo && !it.box)) {
+            // Not in this round; it keeps its place in the list, so that an index means the
+            // same item on every Vita playing together.
+            if (it.carry_prop) ents.kill_entity(it.entity);
+            it.gone = true;
+            it.full = 0;
+            items_.push_back(it);
+            ++total;
             continue;
         }
         if (it.kind && !it.carry_prop) it.model = model_index(it.kind->world, data_dir, filter);
-        sscanf(ents.value(ei, "angles").c_str(), "%f %f %f", &it.ang[0], &it.ang[1], &it.ang[2]);
-        if (c == "weapon_item_spawn") {  // thinned below
-            item_spawns.push_back(it);
-            continue;
+        // [Bin] spawnflags 1 ("enable physics") and what a weapon_item_spawn makes fall to what is
+        // under them when the map starts. [Ours] straight down onto it, at the map's angles,
+        // in place of the physics.
+        if (it.falls) {
+            if (settle(&it, world, it.pos, it.rests ? 120.f : 1024.f)) ++settled;
+            else if (it.rests) it.placed = true;  // where the map has it
+            else ++no_floor;
         }
-        ++counts[it.ammo ? 2 : it.carry_prop ? 1 : 0];
+        if (it.carry_prop) ++carried;
+        else if (it.ammo) ++piles;
+        else ++hurt;
+        it.full = it.count;
         items_.push_back(it);
     }
-    // [Bin] director_item_cluster_range 50: item spawns this close together are one cluster, and
-    // the director places one item per cluster (director_finale_item_cluster_count 3 on a finale
-    // map). [Ours] which spawns of a cluster get the items: random.
-    const int per_cluster = finale ? 3 : 1;
-    std::vector<int> cluster(item_spawns.size(), -1);
-    int clusters = 0;
-    for (size_t a = 0; a < item_spawns.size(); ++a) {
-        if (cluster[a] >= 0) continue;
-        cluster[a] = clusters;
-        std::vector<size_t> open{a};
-        while (!open.empty()) {
-            const size_t x = open.back();
-            open.pop_back();
-            float px[3];
-            ents.position(item_spawns[x].entity, px);
-            for (size_t b = 0; b < item_spawns.size(); ++b) {
-                if (cluster[b] >= 0) continue;
-                float pb[3];
-                ents.position(item_spawns[b].entity, pb);
-                const float d[3] = {px[0] - pb[0], px[1] - pb[1], px[2] - pb[2]};
-                if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 50.f * 50.f) continue;
-                cluster[b] = clusters;
-                open.push_back(b);
-            }
-        }
-        ++clusters;
-    }
-    // [Bin] director_*_density ("Items per 100 yards square", 6.48 for each kind of item; the
-    // pistol's 4): how many of each kind the director places, from the map's walkable area
-    // (100 yards = 3600 units; [Ours] the nav areas reachable from the start, start areas left
-    // out). [Ours] each goes to a random free cluster with a spawn that allows it; a kind without
-    // a density of its own uses 6.48.
-    float area = 0;
-    if (nav && nav->ok())
-        for (uint32_t a = 0; a < nav->area_count(); ++a) {
-            const int ai = static_cast<int>(a);
-            if (nav->flow(ai) < 0 || (nav->spawn_attr(ai) & (navm::kNavPlayerStart | navm::kNavCheckpoint))) continue;
-            const vnavfmt::VnavArea& na = nav->area(ai);
-            area += (na.x1 - na.x0) * (na.y1 - na.y0);
-        }
-    const float scale = area / (3600.f * 3600.f);
-    std::vector<const items::Kind*> kinds;
-    for (const auto& o : spawn_opts)
-        for (const items::Kind* k : o)
-            if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) kinds.push_back(k);
-    for (size_t a = kinds.size(); a > 1; --a) std::swap(kinds[a - 1], kinds[next(&rng) % a]);
-    std::vector<int> used(static_cast<size_t>(clusters), 0);
-    int placed = 0;
-    for (const items::Kind* k : kinds) {
-        const float density = k->cls == "weapon_pistol" ? 4.f : 6.48f;
-        const float want_f = density * scale;
-        int want = static_cast<int>(want_f);
-        if (static_cast<float>(next(&rng) % 1000u) / 1000.f < want_f - static_cast<float>(want)) ++want;
-        for (int n = 0; n < want; ++n) {
-            std::vector<size_t> ok;  // spawns allowing k in a cluster with room
-            for (size_t a = 0; a < item_spawns.size(); ++a)
-                if (used[static_cast<size_t>(cluster[a])] < per_cluster && !item_spawns[a].gone &&
-                    std::find(spawn_opts[a].begin(), spawn_opts[a].end(), k) != spawn_opts[a].end())
-                    ok.push_back(a);
-            if (ok.empty()) break;
-            const size_t pick = ok[next(&rng) % ok.size()];
-            Item it = item_spawns[pick];
-            it.kind = k;
-            it.model = model_index(k->world, data_dir, filter);
-            items_.push_back(it);
-            item_spawns[pick].gone = true;  // used
-            ++used[static_cast<size_t>(cluster[pick])];
-            ++counts[0];
-            ++placed;
-        }
-    }
     if (log)
-        log("pickups: %d weapons and items (%d placed at %u item spawns in %d clusters%s, %.2f x 100 yards square), %d carried props, %d ammo piles (%d spawns with "
-            "nothing known), %d models",
-            counts[0], placed, static_cast<unsigned>(item_spawns.size()), clusters, finale ? ", finale: 3 each" : "", scale, counts[1], counts[2],
-            counts[3], model_count_);
+        log("pickups: %d weapons and items, %d carried props, %d ammo piles of %u spawns (%d left out this round, %d with nothing known); %d rest on what is "
+            "under them, %d found nothing; %d models",
+            hurt, carried, piles, static_cast<unsigned>(all.size()), total, unknown, settled, no_floor, model_count_);
+}
+
+void Pickups::add_runtime(ent::System& ents, const items::Catalog& cat, int e, const char* data_dir, render::TexFilter filter) {
+    if (blocked()) return;  // v0.62.0 the host's record adds it
+    char cls[64];
+    const std::string c = lower(ents.classname(e, cls, sizeof cls));
+    Item it;
+    it.entity = e;
+    const std::string cnt = ents.value(e, "count");
+    it.count = cnt.empty() ? 1 : atoi(cnt.c_str());
+    if (it.count <= 0) it.count = 1;
+    if (c == "weapon_scavenge_item_spawn") it.kind = cat.find("weapon_gascan");
+    else if (c.size() > 6 && c.compare(c.size() - 6, 6, "_spawn") == 0) it.kind = cat.find(c.substr(0, c.size() - 6));
+    else it.kind = cat.find(c);
+    if (!it.kind) {
+        if (log_) log_("pickups: run-time %s: not a pickup we know", c.c_str());
+        return;
+    }
+    it.model = model_index(it.kind->world, data_dir, filter);
+    sscanf(ents.value(e, "angles").c_str(), "%f %f %f", &it.ang[0], &it.ang[1], &it.ang[2]);
+    it.flags = atoi(ents.value(e, "spawnflags").c_str());
+    it.full = it.count;
+    items_.push_back(it);
+    if (record_) {
+        Op o;
+        o.type = OpType::AddRuntime;
+        o.index = static_cast<int>(items_.size()) - 1;
+        o.entity = e;
+        recorded_.push_back(o);
+    }
 }
 
 bool Pickups::present(const Item& it, ent::System& ents) const {
@@ -290,7 +398,7 @@ bool Pickups::present(const Item& it, ent::System& ents) const {
 }
 
 void Pickups::where(const Item& it, ent::System& ents, float pos[3]) const {
-    if (it.entity >= 0) ents.position(it.entity, pos);
+    if (it.entity >= 0 && !it.placed) ents.position(it.entity, pos);
     else memcpy(pos, it.pos, sizeof it.pos);
 }
 
@@ -318,12 +426,35 @@ int Pickups::target(const coll::World& world, ent::System& ents, const float eye
     return best;
 }
 
+namespace {
+// The reserve after the rounds of a gun of the same kind go into it, up to `most`.
+int with_its_rounds(int had, int most, const items::Held& gun) {
+    const int clip = gun.state.clip > 0 ? gun.state.clip : 0;
+    const int rest = gun.state.reserve > 0 ? gun.state.reserve : 0;
+    const int sum = (had > 0 ? had : 0) + clip + rest;
+    return sum < most ? sum : most;
+}
+}  // namespace
+
 bool Pickups::take(int i, items::Inventory& inv, ent::System& ents, const char* data_dir, render::TexFilter filter) {
-    if (i < 0 || static_cast<size_t>(i) >= items_.size()) return false;
+    if (i < 0 || static_cast<size_t>(i) >= items_.size() || blocked()) return false;
     Item it = items_[static_cast<size_t>(i)];
     if (!present(it, ents) || it.flying || it.live || it.box) return false;
     if (it.ammo) return inv.refill();
+    // v0.62.8 [Bin] the gun the survivor already has: ammo for it, and the spawn keeps its count.
     items::Held dropped;
+    if (it.kind->slot == items::kPrimary && inv.slot(items::kPrimary).kind == it.kind) {
+        items::Held& h = inv.slot(items::kPrimary);
+        const int had = h.state.reserve;
+        if (!inv.take(it.kind, &dropped)) return false;
+        if (it.has_held) {
+            // One put down earlier holds only its own rounds ([SDK] Weapon_EquipAmmoOnly), and goes.
+            h.state.reserve = with_its_rounds(had, h.state.reserve, it.held);
+            items_[static_cast<size_t>(i)].gone = true;
+            note_gone(i);
+        }
+        return true;
+    }
     if (it.has_held) {
         // One put down earlier: its own clip and ammo come back with it.
         items::Held& h = inv.slot(it.kind->slot);
@@ -341,15 +472,149 @@ bool Pickups::take(int i, items::Inventory& inv, ent::System& ents, const char* 
     if (it.carry_prop) {
         ents.kill_entity(it.entity);
         items_[static_cast<size_t>(i)].gone = true;
-    } else if (--items_[static_cast<size_t>(i)].count <= 0) {
+    } else if (!(it.flags & 8) && --items_[static_cast<size_t>(i)].count <= 0) {  // v0.62.8 [Bin] spawnflags 8: no end of them
         items_[static_cast<size_t>(i)].gone = true;
+    }
+    if (items_[static_cast<size_t>(i)].gone) {
+        note_gone(i);
+    } else if (record_) {
+        Op o;
+        o.type = OpType::Count;
+        o.index = i;
+        o.count = items_[static_cast<size_t>(i)].count;
+        recorded_.push_back(o);
     }
     if (dropped.kind) drop(dropped, at, it.ang[1], data_dir, filter);
     return true;
 }
 
+bool Pickups::take_for(int i, const items::Held& give_back, bool same_gun, ent::System& ents, const char* data_dir, render::TexFilter filter,
+                       items::Held* got, bool* ammo, int* box) {
+    *got = items::Held();
+    *ammo = false;
+    *box = 0;
+    if (i < 0 || static_cast<size_t>(i) >= items_.size()) return false;
+    Item& it = items_[static_cast<size_t>(i)];
+    if (!present(it, ents) || it.flying || it.live) return false;
+    if (it.box == kLaserBox) {  // v0.62.8 for everyone: it stays
+        *box = it.box;
+        return true;
+    }
+    if (it.box) {  // an upgrade box: [Ours] one survivor, as the player's own
+        *box = it.box;
+        it.gone = true;
+        note_gone(i);
+        return true;
+    }
+    if (it.ammo) {
+        *ammo = true;
+        return true;
+    }
+    got->kind = it.kind;
+    if (same_gun && it.kind->slot == items::kPrimary) {  // v0.62.8 ammo only (as take() above)
+        if (it.has_held) {
+            got->state = give_back.state;
+            got->state.reserve = with_its_rounds(give_back.state.reserve, items::ammo_max(it.kind->ammo), it.held);
+            it.gone = true;
+            note_gone(i);
+        }
+        return true;
+    }
+    if (it.has_held) got->state = it.held.state;
+    if (it.entity >= 0 && !it.has_held && !it.carry_prop) ents.fire_output(it.entity, "OnItemPickedUp");
+    float at[3];
+    where(it, ents, at);
+    const float yaw = it.ang[1];
+    if (it.carry_prop) {
+        ents.kill_entity(it.entity);
+        it.gone = true;
+    } else if (!(it.flags & 8) && --it.count <= 0) {
+        it.gone = true;
+    }
+    if (it.gone) {
+        note_gone(i);
+    } else if (record_) {
+        Op o;
+        o.type = OpType::Count;
+        o.index = i;
+        o.count = it.count;
+        recorded_.push_back(o);
+    }
+    if (give_back.kind) drop(give_back, at, yaw, data_dir, filter);
+    return true;
+}
+
+bool Pickups::apply(const Op& op, ent::System& ents, const items::Catalog& cat, const char* data_dir, render::TexFilter filter) {
+    applying_ = true;
+    bool ok = true;
+    const size_t n = items_.size();
+    switch (op.type) {
+        case OpType::Add:
+        case OpType::AddRuntime:
+            if (static_cast<size_t>(op.index) != n) {
+                if (log_) log_("pickups: the host's item %d arrives as %d here (the lists differ)", op.index, static_cast<int>(n));
+                ok = false;
+            }
+            if (op.type == OpType::AddRuntime) {
+                add_runtime(ents, cat, op.entity, data_dir, filter);
+            } else if (op.box) {
+                deploy_box(op.box, op.pos, op.vec[1], data_dir, filter);
+            } else if (op.flying) {
+                throw_item(op.held, op.pos, op.vec, op.live, data_dir, filter);
+            } else {
+                drop(op.held, op.pos, op.vec[1], data_dir, filter);
+            }
+            ok = ok && items_.size() == n + 1;
+            break;
+        case OpType::Gone:
+        case OpType::Count:
+            if (op.index < 0 || static_cast<size_t>(op.index) >= n) {
+                ok = false;
+                break;
+            }
+            if (op.type == OpType::Gone) {
+                Item& it = items_[static_cast<size_t>(op.index)];
+                // A carried prop's entity goes with it (on the host its take killed it).
+                if (it.carry_prop && it.entity >= 0 && !it.gone) ents.kill_entity(it.entity);
+                it.gone = true;
+            } else {
+                items_[static_cast<size_t>(op.index)].count = op.count;
+                items_[static_cast<size_t>(op.index)].gone = op.count <= 0;  // v0.62.8 one given back
+            }
+            break;
+    }
+    applying_ = false;
+    return ok;
+}
+
+bool Pickups::give_back(const items::Held& h, const float at[3]) {
+    for (size_t i = 0; i < items_.size(); ++i) {
+        Item& it = items_[i];
+        if (!it.full || it.has_held || it.carry_prop || it.ammo || it.box || it.flying || !it.kind) continue;
+        const bool any = (it.flags & 4) != 0;
+        if (it.kind != h.kind && !any) continue;
+        const float d[3] = {it.pos[0] - at[0], it.pos[1] - at[1], it.pos[2] - at[2]};
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >= 200.f * 200.f) continue;
+        const bool thrown = h.kind->slot == items::kThrowable;
+        if ((!any || thrown) && (h.state.laser || h.state.upgrade)) continue;
+        if (thrown && it.count == it.full) continue;
+        ++it.count;
+        it.gone = false;
+        if (record_) {
+            Op o;
+            o.type = OpType::Count;
+            o.index = static_cast<int>(i);
+            o.count = it.count;
+            recorded_.push_back(o);
+        }
+        return true;
+    }
+    return false;
+}
+
 void Pickups::drop(const items::Held& h, const float pos[3], float yaw, const char* data_dir, render::TexFilter filter) {
-    if (!h.kind) return;
+    if (!h.kind || blocked()) return;
+    if (!applying_ && give_back(h, pos)) return;  // v0.62.8
     Item it;
     it.kind = h.kind;
     it.held = h;
@@ -358,6 +623,17 @@ void Pickups::drop(const items::Held& h, const float pos[3], float yaw, const ch
     it.ang[1] = yaw;
     it.model = model_index(h.kind->world, data_dir, filter);
     items_.push_back(it);
+    if (record_) {
+        Op o;
+        o.type = OpType::Add;
+        o.index = static_cast<int>(items_.size()) - 1;
+        o.kind = h.kind;
+        o.held = h;
+        o.has_held = true;
+        memcpy(o.pos, pos, sizeof o.pos);
+        o.vec[1] = yaw;
+        recorded_.push_back(o);
+    }
 }
 
 void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], ent::System& ents, const float eye[3],
@@ -446,28 +722,33 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
     last_drawn_ = drawn;
 }
 
-void Pickups::glow_update(float dt, const float eye[3], const coll::World& world, ent::System& ents) {
+void Pickups::glow_update(float dt, const float eye[3], const float fwd[3], const coll::World& world, ent::System& ents) {
     if (items_.empty()) return;
-    // [Ours] 8 sight lines a frame, round the list.
-    for (int k = 0; k < 8 && k < static_cast<int>(items_.size()); ++k) {
-        if (glow_next_ >= items_.size()) glow_next_ = 0;
-        Item& it = items_[glow_next_++];
-        if (it.gone || it.model < 0 || it.carry_prop || it.flying || !present(it, ents)) {
-            it.in_sight = false;
-            continue;
+    if (!far_glows_) {  // v0.56.0: only the use target glows
+        const int only = target(world, ents, eye, fwd);
+        for (size_t i = 0; i < items_.size(); ++i) items_[i].in_sight = static_cast<int>(i) == only;
+    } else {
+        // [Ours] 8 sight lines a frame, round the list.
+        for (int k = 0; k < 8 && k < static_cast<int>(items_.size()); ++k) {
+            if (glow_next_ >= items_.size()) glow_next_ = 0;
+            Item& it = items_[glow_next_++];
+            if (it.gone || it.model < 0 || it.carry_prop || it.flying || !present(it, ents)) {
+                it.in_sight = false;
+                continue;
+            }
+            float p[3];
+            where(it, ents, p);
+            const float dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
+            if (dx * dx + dy * dy + dz * dz > kGlowFar * kGlowFar) {
+                it.in_sight = false;
+                continue;
+            }
+            const float at[3] = {p[0], p[1], p[2] + 4.f};  // [Ours] a little above where it lies
+            coll::Trace t;
+            const float zero[3] = {0, 0, 0};
+            world.trace(eye, at, zero, zero, vmapfmt::MASK_SOLID, &t);  // [Ours] solid geometry blocks the sight line
+            it.in_sight = t.fraction >= 0.99f;
         }
-        float p[3];
-        where(it, ents, p);
-        const float dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
-        if (dx * dx + dy * dy + dz * dz > kGlowFar * kGlowFar) {
-            it.in_sight = false;
-            continue;
-        }
-        const float at[3] = {p[0], p[1], p[2] + 4.f};  // [Ours] a little above where it lies
-        coll::Trace t;
-        const float zero[3] = {0, 0, 0};
-        world.trace(eye, at, zero, zero, vmapfmt::MASK_SOLID, &t);  // [Ours] solid geometry blocks the sight line
-        it.in_sight = t.fraction >= 0.99f;
     }
     for (Item& it : items_) {
         // [Bin] cl_glow_los_fade_in_time / cl_glow_los_fade_out_time 0.5 s.
@@ -478,7 +759,7 @@ void Pickups::glow_update(float dt, const float eye[3], const coll::World& world
 
 int Pickups::throw_item(const items::Held& h, const float from[3], const float vel[3], bool live, const char* data_dir,
                         render::TexFilter filter) {
-    if (!h.kind) return -1;
+    if (!h.kind || blocked()) return -1;
     Item it;
     it.kind = h.kind;
     it.held = h;
@@ -494,8 +775,24 @@ int Pickups::throw_item(const items::Held& h, const float from[3], const float v
         it.beep_iv = 0.5f;      // [Bin] pipe_bomb_initial_beep_interval
         it.beep = 0;
     }
-    it.model = model_index(h.kind->world, data_dir, filter);
+    // v0.62.8 [Bin] a launcher fires its grenade, not itself.
+    const bool grenade = live && h.kind->cls == "weapon_grenade_launcher";
+    if (grenade) it.spin = 0;
+    it.model = model_index(grenade ? "w_he_grenade" : h.kind->world, data_dir, filter);
     items_.push_back(it);
+    if (record_) {
+        Op o;
+        o.type = OpType::Add;
+        o.index = static_cast<int>(items_.size()) - 1;
+        o.kind = h.kind;
+        o.held = h;
+        o.has_held = true;
+        o.flying = true;
+        o.live = live;
+        memcpy(o.pos, from, sizeof o.pos);
+        memcpy(o.vec, vel, sizeof o.vec);
+        recorded_.push_back(o);
+    }
     return static_cast<int>(items_.size()) - 1;
 }
 
@@ -521,11 +818,26 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
             }
         }
         if (!it.flying) continue;
-        it.vel[2] -= 800.f * dt;  // [SDK] sv_gravity
+        const bool grenade = it.live && it.kind->cls == "weapon_grenade_launcher";  // v0.62.8
+        it.vel[2] -= (grenade ? 800.f * 0.4f : 800.f) * dt;  // [SDK] sv_gravity; [Bin] the grenade's gravity 0.4
         it.ang[1] += it.spin * dt;
         const float to[3] = {it.pos[0] + it.vel[0] * dt, it.pos[1] + it.vel[1] * dt, it.pos[2] + it.vel[2] * dt};
         coll::Trace t;
         world.trace(it.pos, to, mins, maxs, vmapfmt::MASK_SOLID, &t);
+        if (grenade) {
+            // [Bin] it bursts on whatever it touches.
+            const float bf = body_hit ? body_hit(body_ctx, it.pos, to) : 2.f;
+            if (t.start_solid || t.fraction < 1.f || bf <= 1.f) {
+                const float f = t.start_solid ? 0.f : bf < t.fraction ? bf : t.fraction;
+                Event e{Event::Burst, it.kind, {}, it.held.state.upgrade};
+                for (int k = 0; k < 3; ++k) e.pos[k] = it.pos[k] + (to[k] - it.pos[k]) * f;
+                events->push_back(e);
+                it.gone = true;
+            } else {
+                memcpy(it.pos, to, sizeof it.pos);
+            }
+            continue;
+        }
         if (t.start_solid) {
             it.flying = false;
             continue;
@@ -593,16 +905,28 @@ void Pickups::destroy(int i, ent::System& ents, float pos[3]) {
     if (i < 0 || static_cast<size_t>(i) >= items_.size()) return;
     Item& it = items_[static_cast<size_t>(i)];
     where(it, ents, pos);
+    if (blocked()) return;  // v0.62.0 the host sets it off (its position is still given)
     if (it.carry_prop) ents.kill_entity(it.entity);
     it.gone = true;
+    note_gone(i);
 }
 
 void Pickups::deploy_box(int type, const float pos[3], float yaw, const char* data_dir, render::TexFilter filter) {
+    if (blocked()) return;
     Item it;
     it.box = type;
     memcpy(it.pos, pos, sizeof it.pos);
     it.ang[1] = yaw;
     it.model = model_index(type == 1 ? "incendiary_ammo" : "exploding_ammo", data_dir, filter);
     items_.push_back(it);
+    if (record_) {
+        Op o;
+        o.type = OpType::Add;
+        o.index = static_cast<int>(items_.size()) - 1;
+        o.box = type;
+        memcpy(o.pos, pos, sizeof o.pos);
+        o.vec[1] = yaw;
+        recorded_.push_back(o);
+    }
 }
 

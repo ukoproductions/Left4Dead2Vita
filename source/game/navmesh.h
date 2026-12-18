@@ -5,6 +5,7 @@
 
 #include "thread_slot.h"
 
+#include <functional>
 #include <stdint.h>
 #include <string.h>
 
@@ -35,6 +36,7 @@ enum SpawnAttr : uint32_t {
 struct Path {
     float pts[kMaxPathPoints][3];  // waypoints, the last one the goal
     uint8_t climb[kMaxPathPoints] = {};  // 1: reaching this waypoint needs a climb up
+    int16_t ladder[kMaxPathPoints] = {}; // v0.62.8: 1 + the ladder climbed (up or down) to reach it, 0 = none
     int count = 0;
     int goal_area = -1;
 };
@@ -76,8 +78,28 @@ public:
     // used up to `max_climb` (costing extra), and their waypoints are flagged. Returns false if
     // unreachable. A path through more than kMaxPathPoints areas ends at its last portal short of
     // the goal (the caller paths again from there).
+    // v0.62.8 `ladders`: the ladders given to set_ladders may be climbed too.
     bool find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out,
-                   float max_climb = 0.f) const;
+                   float max_climb = 0.f, bool ladders = false) const;
+    // v0.62.8 a ladder a survivor can climb: its volume and outward normal. set_ladders joins the
+    // area at its foot with the one it leads up to (a ladder with neither leads nowhere). Call it
+    // before compute_flow, which follows them.
+    struct Ladder {
+        float mn[3], mx[3], normal[3];
+        bool usable = true;
+    };
+    struct LadderLink {
+        int ladder = -1;             // index as given
+        int bottom = -1, top = -1;   // areas
+        float foot[3] = {}, head[3] = {};  // where it is got onto below, and stepped off above
+        float normal[2] = {1, 0};          // the way its face looks (level)
+        float top_z = 0;                   // of its volume
+        float middle[2] = {0, 0};
+    };
+    // `clear` (optional): can a survivor's hull rise from one point to the other? It settles which
+    // side of a ladder whose normal points up is the one to climb.
+    void set_ladders(const Ladder* l, int n, const std::function<bool(const float from[3], const float to[3])>& clear = nullptr);
+    const std::vector<LadderLink>& ladder_links() const { return links_; }
 
     // Flow: walking distance along the mesh from the map's start (the director's measure of
     // progress [Obs], here the area-centre graph distance from `start`, steps of any height
@@ -85,6 +107,12 @@ public:
     void compute_flow(int start);
     float flow(int a) const { return a >= 0 && static_cast<size_t>(a) < flow_.size() ? flow_[static_cast<size_t>(a)] : -1.f; }
     float max_flow() const { return max_flow_; }
+    // v0.62.8 [SDK] func_nav_blocker: the areas touching these boxes (6 floats each: mins, maxs)
+    // are closed to find_path and random_reachable; the others are open again.
+    void set_blockers(const std::vector<float>& boxes);
+    bool blocked(int a) const { return a >= 0 && static_cast<size_t>(a) < blocked_.size() && blocked_[static_cast<size_t>(a)]; }
+    // v0.59.1: area `a`'s neighbour `k` (0 .. area(a).conn_count - 1).
+    int neighbour(int a, uint32_t k) const { return static_cast<int>(view_.connections[view_.areas[a].conn_first + k].area); }
 
     // Stats of the last find_path (for the overlay / tests).
     uint32_t last_expanded() const { return scratch_[par::slot()].last_expanded; }
@@ -102,6 +130,7 @@ private:
     struct Scratch {
         std::vector<float> g, f;
         std::vector<int32_t> parent;
+        std::vector<int16_t> via;  // v0.62.8 the ladder link used to get there, + 1
         std::vector<uint32_t> stamp;
         std::vector<int32_t> heap;
         std::vector<int> chain;
@@ -110,6 +139,8 @@ private:
     };
     mutable Scratch scratch_[par::kSlots];
     std::vector<float> flow_;
+    std::vector<uint8_t> blocked_;
+    std::vector<LadderLink> links_;
     float max_flow_ = 0;
 };
 

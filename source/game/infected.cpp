@@ -572,6 +572,28 @@ const char* const kWitchRetreat[] = {"ACT_TERROR_WITCH_RETREAT", "ACT_TERROR_RUN
 const char* const kWitchPreRetreat[] = {"ACT_TERROR_WITCH_IDLE_PRE_RETREAT", nullptr};
 const char* const kWitchKillDisplay[] = {"ACT_TERROR_WITCH_KILL_DISPLAY", nullptr};
 
+// ---- v0.59.1 the specials' sounds ([Bin] server.dll; the lines are [Data] the game's
+// game_sounds_infected_special scripts) ----------------------------------------------------
+bool six(const Agent* a) { return a->cls != special::Class::None && !special::boss(a->cls); }
+void add_sfx(Agent* a, const char* name) {
+    if (a->sfx_n < 4) a->sfx[a->sfx_n++] = name;
+}
+// [Bin] the voice helper: lock < 0 only plays the line; lock > 0 holds the voice that long;
+// lock 0 holds it until the line ends, then 0.2 s.
+void say_line(Agent* a, const char* line, float lock) {
+    a->say = line;
+    if (lock > 0) {
+        a->voice_lock = lock;
+        a->lock_to_clip = false;
+    } else if (lock == 0) {
+        a->voice_lock = 0.2f;
+        a->lock_to_clip = true;
+        a->voice_busy = true;  // until the caller says the line is over
+    }
+}
+bool voice_free(const Agent* a) { return a->voice_lock <= 0 && !(a->lock_to_clip && a->voice_busy); }
+float urand(Agent* a, float lo, float hi) { return lo + (hi - lo) * frand(&a->rng); }
+
 void enter_phase(Agent* a, Phase ph, const char* const* clip) {
     a->state = State::Ability;
     a->phase = ph;
@@ -676,10 +698,12 @@ bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
         case special::Class::Smoker:
             if (d3 > sp.tongue_range || d3 < 64.f || !line_of_sight(a, ctx, t)) return false;
             enter_phase(a, Phase::Windup, kSmokerPrepare);
+            say_line(a, "SmokerZombie.Warn", 0);  // v0.59.1 [Bin] aiming at its victim
             return true;
         case special::Class::Boomer:
             if (d3 > sp.vomit_range || !line_of_sight(a, ctx, t)) return false;
             enter_phase(a, Phase::Windup, kBoomerVomit);
+            say_line(a, "BoomerZombie.Warn", 0);  // v0.59.1 [Bin] aiming its vomit
             return true;
         case special::Class::Spitter:
             if (d3 > sp.spit_range || d3 < 96.f || !line_of_sight(a, ctx, t)) return false;
@@ -725,6 +749,13 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                         break;
                     }
                     enter_phase(a, Phase::Fly, kHunterLunge);
+                    // v0.59.1 [Bin] HunterZombie.Pounce, or HunterZombie.Lunge within 1.5 s of it.
+                    if (a->pounce_said >= 0 && a->pounce_said < 1.5f) {
+                        say_line(a, "HunterZombie.Lunge", -1);
+                    } else {
+                        say_line(a, "HunterZombie.Pounce", -1);
+                        a->pounce_said = 0;
+                    }
                     float c[3];
                     victim_centre(ctx, c);
                     memcpy(a->aim, c, 12);
@@ -735,6 +766,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 if (!ctx.player_pinned && !ctx.player_down && touches(a, ctx, 40.f)) {
                     enter_phase(a, Phase::Pin, kHunterPounce);
                     a->pin = Pin::Pounce;
+                    add_sfx(a, "HunterZombie.Pounce.Hit");  // v0.59.1 [Bin]
                     a->tick = -sp.pounce_delay;  // [Bin] z_pounce_damage_delay before the first
                     memcpy(a->pos, ctx.player, 12);
                     a->on_ground = true;
@@ -742,6 +774,10 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 }
                 if (a->anim.finished()) play_first(a, kHunterFall);
                 const int r = fly_step(a, dt, *ctx.world, t);
+                if (r == 1) {  // v0.59.1 [Bin] landed with no one under it
+                    add_sfx(a, "HunterZombie.Pounce.Miss");
+                    add_sfx(a, "HunterZombie.LungeLand");
+                }
                 if (r != 0 || a->phase_t > 3.f) {
                     if (r == 2) {  // [Ours] off a wall: drop
                         a->fly[0] = a->fly[1] = 0;
@@ -799,6 +835,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     }
                     enter_phase(a, Phase::Fly, kSmokerSend);
                     memcpy(a->aim, ctx.player, 12);
+                    add_sfx(a, "SmokerZombie.TongueAttack");  // v0.59.1 [Bin] (TongueFly loops while it flies)
                 }
             } else if (a->phase == Phase::Fly) {
                 // [Bin] the tongue flies at tongue_fly_speed; it grabs if the survivor is still
@@ -814,6 +851,8 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     }
                     enter_phase(a, Phase::Pin, kSmokerReel);
                     a->pin = d < sp.choke_range ? Pin::Choke : Pin::Tongue;
+                    add_sfx(a, "SmokerZombie.TongueHit");  // v0.59.1 [Bin]
+                    if (a->pin == Pin::Tongue) add_sfx(a, "SmokerZombie.TongueRetract");  // [Bin] the pull starts
                     if (a->pin == Pin::Choke) play_first(a, kSmokerChoke);
                     a->tick = 0;
                     a->hurt_in_pin = 0;
@@ -863,6 +902,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         case special::Class::Boomer:
             turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
             // [Bin] boomer_vomit_delay, then z_vomit_duration of spray (the crowd tests who is in it).
+            if (a->phase_t >= sp.vomit_delay && a->phase_t - dt < sp.vomit_delay) say_line(a, "Vomit.Use", -1);  // v0.59.1 [Bin]
             if (a->phase_t >= sp.vomit_delay && a->phase_t < sp.vomit_delay + sp.vomit_duration) a->shots |= 2;
             if (a->phase_t >= sp.vomit_delay + sp.vomit_duration && (a->anim.finished() || a->phase_t > 4.f))
                 end_ability(a, sp.vomit_interval, t);
@@ -873,6 +913,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 a->phase = Phase::Recover;
                 memcpy(a->aim, ctx.player, 12);
                 a->shots |= 1;
+                say_line(a, "SpitterZombie.Spit", -1);  // v0.59.1 [Bin] the spit ability used
             }
             if (a->phase == Phase::Recover && (a->anim.finished() || a->phase_t > 2.f)) end_ability(a, sp.spit_interval, t);
             break;
@@ -881,6 +922,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate * 2.f, dt);
                 if (a->phase_t >= sp.charge_warmup) {  // [Bin] z_charge_warmup
                     enter_phase(a, Phase::Fly, kChargerCharge);
+                    say_line(a, "ChargerZombie.Charge", -1);  // v0.59.1 [Bin] charger_charge_start
                     const float yr = a->yaw_deg * kPi / 180.f;
                     a->fly[0] = cosf(yr);
                     a->fly[1] = sinf(yr);
@@ -895,7 +937,9 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 if (a->pin == Pin::None && !ctx.player_pinned && touches(a, ctx, 44.f)) {
                     a->pin = Pin::Carry;
                     a->shots |= 4;
+                    add_sfx(a, "ChargerZombie.HitPerson");  // v0.59.1 [Bin]
                 }
+                if (f >= 0.f && f < 0.3f) add_sfx(a, "ChargerZombie.ImpactHard");  // v0.59.1 [Bin] charger_wall_impact
                 if ((f >= 0.f && f < 0.3f) || a->phase_t >= sp.charge_duration) {
                     if (a->pin == Pin::Carry) {
                         enter_phase(a, Phase::Pin, kChargerSlam);
@@ -1433,7 +1477,7 @@ const char* hit_tag(int group, const float pos[3], float yaw_deg, const float fr
     }
 }
 
-bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group) {
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group, bool short_pain) {
     if (a->state == State::Dead) return false;
     if (a->cls != special::Class::None) {
         // v0.50: specials have health ([Bin] z_<class>_health); a head hit is not fatal by
@@ -1444,6 +1488,28 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
         if (a->pin != Pin::None) a->hurt_in_pin += amount;
     }
     a->health -= amount;
+    if (six(a)) {
+        using C = special::Class;
+        if (a->health <= 0.f) {
+            // v0.59.1 [Bin] the death: <Class>Zombie.Death; the Smoker's cloud
+            // (SmokerZombie.Explode) and the Boomer's burst (BoomerZombie.Detonate).
+            static const char* const kDeath[] = {nullptr, "SmokerZombie.Death", nullptr, "HunterZombie.Death",
+                                                 "SpitterZombie.Death", "JockeyZombie.Death", "ChargerZombie.Death"};
+            if (kDeath[static_cast<int>(a->cls)]) say_line(a, kDeath[static_cast<int>(a->cls)], -1);
+            if (a->cls == C::Smoker) add_sfx(a, "SmokerZombie.Explode");
+            if (a->cls == C::Boomer) add_sfx(a, "BoomerZombie.Detonate");
+            a->loop = nullptr;
+        } else if (a->pain_in <= 0) {
+            // v0.59.1 [Bin] at most every 0.7 s: PainShort for bullets and clubs, else Pain (the
+            // Charger has Pain only); the voice to the line's end.
+            a->pain_in = 0.7f;
+            static const char* const kPain[] = {nullptr, "SmokerZombie.Pain", "BoomerZombie.Pain", "HunterZombie.Pain",
+                                                "SpitterZombie.Pain", "JockeyZombie.Pain", "ChargerZombie.Pain"};
+            static const char* const kShort[] = {nullptr, "SmokerZombie.PainShort", "BoomerZombie.PainShort", "HunterZombie.PainShort",
+                                                 "SpitterZombie.PainShort", "JockeyZombie.PainShort", "ChargerZombie.Pain"};
+            say_line(a, (short_pain ? kShort : kPain)[static_cast<int>(a->cls)], 0);
+        }
+    }
     if (!headshot && a->health > 0.f) {
         // [Ours] a hurt calm agent turns on the shooter.
         if (calm(a->state)) enter(a, State::Chase, t);
@@ -1507,8 +1573,17 @@ void shove(Agent* a, const float from[3], const Tuning& t) {
     clear_path(a);
 }
 
-void Agent::on_event(const char* name, int32_t, const char*) {
+void Agent::on_event(const char* name, int32_t id, const char* options) {
     ++events;
+    // v0.59.1 [SDK] AE_CL_PLAYSOUND (5004 in older models): the sound script in its options;
+    // [Bin] the Charger's pound: AE_CHARGER_POUND_IMPACT ChargerZombie.Pummel (with the blow),
+    // AE_CHARGER_POUND_VOCALIZE ChargerZombie.VocalizePummel.
+    if (id == 5004 || (name && (strcmp(name, "AE_CL_PLAYSOUND") == 0 || strcmp(name, "AE_SV_PLAYSOUND") == 0))) {
+        if (options && options[0]) add_sfx(this, options);
+        return;
+    }
+    if (name && strcmp(name, "AE_CHARGER_POUND_IMPACT") == 0) add_sfx(this, "ChargerZombie.Pummel");
+    if (name && strcmp(name, "AE_CHARGER_POUND_VOCALIZE") == 0) say_line(this, "ChargerZombie.VocalizePummel", -1);
     if (strstr(name, "FOOTSTEP")) ++footsteps;
     else if ((strcmp(name, "AE_ATTACK_HIT") == 0 || strcmp(name, "AE_CHARGER_POUND_IMPACT") == 0) && pending_hits < 255) ++pending_hits;
 }
@@ -1528,6 +1603,9 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
     a->yaw_deg = wrap180(yaw_deg);
     a->vz = 0;
     a->on_ground = true;
+    a->say = nullptr;  // v0.59.1: no sounds left from the slot's last occupant
+    a->sfx_n = 0;
+    a->loop = nullptr;
     a->events = a->footsteps = 0;
     a->pending_hits = a->hits_on_player = 0;
     a->speed_scale = 0.9f + 0.2f * frand(&a->rng);  // [Bin] z_speed * RandomFloat(0.9, 1.1)
@@ -1545,6 +1623,27 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
     return a->anim.current().valid();
 }
 
+// v0.59.1 [Bin] a special's mood (the rule below, in tank_voice's comment): every 0.25 s;
+// true when it turns alert.
+bool update_mood(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    a->seen_ago = ctx.player && line_of_sight(a, ctx, t) ? 0.f : a->seen_ago + dt;
+    if ((a->mood_check -= dt) > 0) return false;
+    a->mood_check = 0.25f;
+    bool below = false;
+    if (ctx.player) {
+        const float d[3] = {ctx.player[0] - a->pos[0], ctx.player[1] - a->pos[1], ctx.player[2] - a->pos[2]};
+        const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        below = l > 0 && d[2] / l < -0.7071f;
+    }
+    if (a->mood == 0 && (below || a->seen_ago < 1.f)) {
+        a->mood = 1;
+        return true;
+    }
+    if (a->mood == 1 && !below && a->seen_ago > 5.f) a->mood = 0;
+    if (a->mood == 2 && a->seen_ago > 25.f) a->mood = 0;
+    return false;
+}
+
 // v0.51.2 [Bin] the Tank's voice (server.dll's special-infected voice update and mood):
 // - mood, every 0.25 s: normal -> alert when it saw a survivor within the last 1 s, or the
 //   nearest survivor lies more than 45 degrees below it (direction z < -0.7071); alert -> normal
@@ -1555,8 +1654,8 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
 //   next after 3-5 s. Silent while incapacitated (a Tank is never).
 // On fire: HulkZombie.PainFire every 3-5 s instead (v0.51.3). Not yet: what sets "engaged".
 void tank_voice(Agent* a, float dt, const Context& ctx, const Tuning& t) {
-    a->seen_ago = ctx.player && line_of_sight(a, ctx, t) ? 0.f : a->seen_ago + dt;
     if (a->burning) {
+        a->seen_ago = ctx.player && line_of_sight(a, ctx, t) ? 0.f : a->seen_ago + dt;
         // v0.51.3 [Bin] on fire, in place of the mood's lines: HulkZombie.PainFire every 3-5 s.
         if ((a->voice_in -= dt) <= 0) {
             a->say = "HulkZombie.PainFire";
@@ -1564,22 +1663,10 @@ void tank_voice(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         }
         return;
     }
-    if ((a->mood_check -= dt) <= 0) {
-        a->mood_check = 0.25f;
-        bool below = false;
-        if (ctx.player) {
-            const float d[3] = {ctx.player[0] - a->pos[0], ctx.player[1] - a->pos[1], ctx.player[2] - a->pos[2]};
-            const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-            below = l > 0 && d[2] / l < -0.7071f;
-        }
-        if (a->mood == 0 && (below || a->seen_ago < 1.f)) {
-            a->mood = 1;
-            a->say = "HulkZombie.Yell";
-            a->voice_in = 3.f + 2.f * frand(&a->rng);
-            return;
-        }
-        if (a->mood == 1 && !below && a->seen_ago > 5.f) a->mood = 0;
-        if (a->mood == 2 && a->seen_ago > 25.f) a->mood = 0;
+    if (update_mood(a, dt, ctx, t)) {
+        a->say = "HulkZombie.Yell";
+        a->voice_in = 3.f + 2.f * frand(&a->rng);
+        return;
     }
     if ((a->voice_in -= dt) > 0) return;
     if (a->mood == 0) {
@@ -1591,8 +1678,113 @@ void tank_voice(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     }
 }
 
+// v0.59.1 [Bin] a special's voice, from server.dll's per-frame voice update for the infected
+// team (alive, not a ghost), with the voice lock and the next-line timer:
+// - on turning alert: SmokerZombie / ChargerZombie / SpitterZombie.Recognize, BoomerZombie.Rage
+//   (the voice held 3-5 s).
+// - the next line, when both timers are over: the Smoker, while its tongue holds someone,
+//   SmokerZombie.Attack (to the line's end, the next in 1-2 s), else SmokerZombie.Breathe (held
+//   and next 4-6 s); the Boomer, calm, BoomerZombie.Groan (2-3 s), else BoomerZombie.Voice (to the
+//   end, next 1-2 s); the Spitter (not when engaged) and the Charger (not charging)
+//   <Class>Zombie.Voice, the next in 3-5 s, held that long when calm, else to the line's end;
+//   the Hunter and the Jockey nothing here (next in 4-6 s).
+// - the Hunter: pinning, HunterZombie.Pounce.shred (to the end); crouched to pounce,
+//   HunterZombie.Warn (held 3-4.5 s) when the survivor looks at it (cos > 0.8), else
+//   HunterZombie.Growl (2-3.5 s).
+// - the Jockey: JockeyZombie.Recognize whenever the voice is free (held 2-3.5 s); [Est] not
+//   while riding (JockeyZombie.Ride loops then).
+// - a claw swing: SmokerZombie.Attack, BoomerZombie.Attack, the Hunter PlayerZombie.Attack.
+void special_voice(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    using C = special::Class;
+    if (!(a->lock_to_clip && a->voice_busy)) a->voice_lock -= dt;
+    if (a->voice_lock <= 0) a->lock_to_clip = false;
+    if (a->pain_in > 0) a->pain_in -= dt;
+    if (a->pounce_said >= 0) a->pounce_said += dt;
+    a->voice_in -= dt;
+    if (!a->spoke_spawn) {
+        // [Bin] spawning (not as a ghost): <Class>Zombie.Alert; the Boomer's gurgle loop too.
+        a->spoke_spawn = true;
+        static const char* const kAlert[] = {nullptr, "SmokerZombie.Alert", "BoomerZombie.Alert", "HunterZombie.Alert",
+                                             "SpitterZombie.Alert", "JockeyZombie.Alert", "ChargerZombie.Alert"};
+        say_line(a, kAlert[static_cast<int>(a->cls)], 0);
+    }
+    a->loop = a->cls == C::Boomer ? "BoomerZombie.Gurgle" : a->cls == C::Jockey && a->pin == Pin::Ride ? "JockeyZombie.Ride"
+              : a->cls == C::Smoker && a->phase == Phase::Fly                                    ? "SmokerZombie.TongueFly"
+                                                                                                  : nullptr;
+    if (update_mood(a, dt, ctx, t) && voice_free(a)) {
+        const char* r = a->cls == C::Smoker ? "SmokerZombie.Recognize" : a->cls == C::Charger ? "ChargerZombie.Recognize"
+                      : a->cls == C::Spitter ? "SpitterZombie.Recognize" : a->cls == C::Boomer ? "BoomerZombie.Rage" : nullptr;
+        if (r) say_line(a, r, urand(a, 3.f, 5.f));
+    }
+    if (a->cls == C::Hunter && voice_free(a)) {
+        if (a->pin == Pin::Pounce) {
+            say_line(a, "HunterZombie.Pounce.shred", 0);
+        } else if (a->phase == Phase::Windup) {
+            bool looked_at = false;
+            if (ctx.player && ctx.player_look && line_of_sight(a, ctx, t)) {
+                const float e[3] = {ctx.player[0], ctx.player[1], ctx.player[2] + ctx.player_eye_height};
+                float d[3] = {a->pos[0] - e[0], a->pos[1] - e[1], a->pos[2] + 32.f - e[2]};
+                const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                looked_at = l > 0 && (d[0] * ctx.player_look[0] + d[1] * ctx.player_look[1] + d[2] * ctx.player_look[2]) / l > 0.8f;
+            }
+            if (looked_at) say_line(a, "HunterZombie.Warn", urand(a, 3.f, 4.5f));
+            else say_line(a, "HunterZombie.Growl", urand(a, 2.f, 3.5f));
+        }
+    }
+    if (a->cls == C::Jockey && a->pin != Pin::Ride && voice_free(a)) say_line(a, "JockeyZombie.Recognize", urand(a, 2.f, 3.5f));
+    if (a->voice_in <= 0 && voice_free(a)) {
+        const bool calm_mood = a->mood == 0;
+        switch (a->cls) {
+            case C::Smoker:
+                if (a->pin != Pin::None) {
+                    say_line(a, "SmokerZombie.Attack", 0);
+                    a->voice_in = urand(a, 1.f, 2.f);
+                } else {
+                    const float v = urand(a, 4.f, 6.f);
+                    say_line(a, "SmokerZombie.Breathe", v);
+                    a->voice_in = v;
+                }
+                break;
+            case C::Boomer:
+                if (calm_mood) {
+                    const float v = urand(a, 2.f, 3.f);
+                    say_line(a, "BoomerZombie.Groan", v);
+                    a->voice_in = v;
+                } else {
+                    say_line(a, "BoomerZombie.Voice", 0);
+                    a->voice_in = urand(a, 1.f, 2.f);
+                }
+                break;
+            case C::Spitter:
+            case C::Charger:
+                if ((a->cls == C::Spitter && a->mood == 2) || (a->cls == C::Charger && a->phase == Phase::Fly)) break;
+                {
+                    const float v = urand(a, 3.f, 5.f);
+                    say_line(a, a->cls == C::Spitter ? "SpitterZombie.Voice" : "ChargerZombie.Voice", calm_mood ? v : 0.f);
+                    a->voice_in = v;
+                }
+                break;
+            default:
+                a->voice_in = urand(a, 4.f, 6.f);
+                break;
+        }
+    }
+    if (a->state == State::Attack && punching(a) && voice_free(a)) {
+        const char* c = a->cls == C::Smoker ? "SmokerZombie.Attack" : a->cls == C::Boomer ? "BoomerZombie.Attack"
+                      : a->cls == C::Hunter ? "PlayerZombie.Attack" : nullptr;
+        if (c) say_line(a, c, 0);
+    }
+}
+
+void consume_sounds(Agent* a, bool busy) {
+    a->say = nullptr;
+    a->sfx_n = 0;
+    a->voice_busy = busy;
+}
+
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     if (!a->rig || !ctx.world) return;
+    if (six(a) && a->state != State::Dead) special_voice(a, dt, ctx, t);
     if (a->cls == special::Class::Tank) {
         a->say = nullptr;
         if (a->state != State::Dead) tank_voice(a, dt, ctx, t);
@@ -1953,6 +2145,18 @@ void make_special(Agent* a, special::Class c, const Tuning& t) {
     a->startled = a->retreating = false;
     a->swing_in = 0;
     a->rock_out = false;
+    // v0.59.1: the sounds start afresh (the spawn's Alert line first).
+    a->say = nullptr;
+    a->sfx_n = 0;
+    a->loop = nullptr;
+    a->voice_lock = a->pain_in = 0;
+    a->lock_to_clip = a->voice_busy = false;
+    a->pounce_said = -1.f;
+    a->spoke_spawn = false;
+    a->mood = 0;
+    a->mood_check = 0;
+    a->seen_ago = 1e9f;
+    a->voice_in = 0;
     if (c == special::Class::Witch) {
         // v0.51: she sits where she is placed until disturbed.
         a->phase = Phase::None;
@@ -1977,6 +2181,9 @@ void release(Agent* a, bool knocked, const Tuning& t) {
     const Pin was = a->pin;
     a->pin = Pin::None;
     a->victim = -2;
+    // v0.59.1 [Bin] pounce_end: HunterZombie.Pounce.Cancel ([Data] knocked off, the knock-off
+    // clip's own sound event says it).
+    if (a->cls == special::Class::Hunter && was == Pin::Pounce && !knocked) say_line(a, "HunterZombie.Pounce.Cancel", -1);
     if (a->cls == special::Class::Hunter && was == Pin::Pounce && knocked) {
         // [Bin] knocked off: staggered for z_max_hunter_pounce_stagger_duration ([Data] the
         // knock-off clip).

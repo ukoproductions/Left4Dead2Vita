@@ -11,6 +11,8 @@
 #include "mesh.h"
 #include "player.h"
 #include "flashlight_aim.h"
+#include "game_modes.h"
+#include "tuning.h"
 #include "test.h"
 #include "vmap_reader.h"
 #include "vmap_writer.h"
@@ -315,6 +317,167 @@ TEST(the_flashlight_pulls_back_from_a_near_wall) {
     flashlight::Aim first;
     first.update(in, f.world);
     CHECK_NEAR(first.pull_back(), 0.2f * (32.f - 18.5f), 0.02f);
+}
+
+// v0.56.0 [Bin] the Witch's hit that would put a survivor down kills on Expert; with
+// z_witch_always_kills (realism) any of her hits kills, except on Easy.
+TEST(witch_kills_on_expert_and_with_the_realism_convar) {
+    Floor f;
+    dmg::Info w = claw(30, 50, 0);
+    w.from_witch = true;
+    player::Player p = fresh(f);
+    p.difficulty = tune::Difficulty::Normal;
+    player::take_damage(p, w);
+    CHECK(p.life == player::Life::Alive);  // Normal: her hit only hurts
+    player::take_damage(p, claw(200, 50, 0));
+    CHECK(p.life == player::Life::Incapacitated);
+    p = fresh(f);
+    p.difficulty = tune::Difficulty::Impossible;
+    w.amount = 200;
+    player::take_damage(p, w);
+    CHECK(p.life == player::Life::Dead);  // Expert: no going down
+    p = fresh(f);
+    p.difficulty = tune::Difficulty::Normal;
+    p.witch_always_kills = true;
+    w.amount = 30;
+    CHECK(player::take_damage(p, w).died && p.life == player::Life::Dead);  // realism: any hit
+    p = fresh(f);
+    p.difficulty = tune::Difficulty::Easy;
+    p.witch_always_kills = true;
+    player::take_damage(p, w);
+    CHECK(p.life == player::Life::Alive);  // not on Easy
+}
+
+// v0.56.0 [Bin] z_throttle_hit_interval_<difficulty>: a survivor takes a common's hit at most
+// once per interval; survivor_burn_factor_<difficulty> scales fire on survivors.
+TEST(mob_hits_are_spaced_and_fire_follows_the_difficulty) {
+    Floor f;
+    player::Player p = fresh(f);
+    p.difficulty = tune::Difficulty::Normal;
+    CHECK(player::mob_hit_allowed(p));
+    CHECK(!player::mob_hit_allowed(p));
+    run(p, f, 0.2f);
+    CHECK(!player::mob_hit_allowed(p));
+    run(p, f, 0.15f);
+    CHECK(player::mob_hit_allowed(p));  // 0.33 s on Normal
+    CHECK_NEAR(tune::mob_hit_interval(tune::Difficulty::Impossible), 1.f, 1e-6f);
+    dmg::Info fire;
+    fire.amount = 10;
+    fire.type = dmg::kBurn;
+    fire.attacker = dmg::Attacker::World;
+    p = fresh(f);
+    p.difficulty = tune::Difficulty::Hard;
+    CHECK_NEAR(player::take_damage(p, fire).taken, 4.f, 1e-4f);  // 0.4 on Advanced
+    p = fresh(f);
+    p.difficulty = tune::Difficulty::Impossible;
+    CHECK_NEAR(player::take_damage(p, fire).taken, 10.f, 1e-4f);
+}
+
+// v0.56.0 realism's non-head factor: the next difficulty's, times 0.5.
+TEST(realism_non_head_factor_uses_the_next_difficulty) {
+    CHECK_NEAR(tune::non_head_damage_factor(tune::Difficulty::Normal), 1.f, 1e-6f);
+    CHECK_NEAR(tune::non_head_damage_factor(tune::Difficulty::Normal, true, 0.5f), 0.375f, 1e-6f);
+    CHECK_NEAR(tune::non_head_damage_factor(tune::Difficulty::Easy, true, 0.5f), 0.5f, 1e-6f);
+    CHECK_NEAR(tune::non_head_damage_factor(tune::Difficulty::Impossible, true, 0.5f), 0.25f, 1e-6f);
+}
+
+// v0.56.0 the mode table, in the shape of the game's scripts/gamemodes.txt.
+TEST(mode_table_answers_the_games_mode_questions) {
+    const char text[] = R"KV("GameModes"
+{
+	"coop"
+	{
+		"base"		"coop"
+		"maxplayers"	"4"
+		"x360presence:"
+		{
+			"network:offline"	"11"
+		}
+		"hasdifficulty"		"1"
+	}
+	"realism"
+	{
+		"base"		"realism"
+		"maxplayers"    "4"	// a comment
+		"hasdifficulty"		"1"
+		convar
+		{
+			sv_disable_glow_faritems 1
+			z_non_head_damage_factor_multiplier 0.5
+		}
+	}
+	"survival"
+	{
+		"base"		"survival"
+		"singlechapter"		"1"
+		convar { "director_convert_pills" 0 }
+	}
+	"mutationX"
+	{
+		"base"		"survival"
+		"maxplayers"	"1"
+		convar { 360_only 1  z_example 2 }
+	}
+	"versusX"
+	{
+		"base"		"versus"
+		"playercontrolledzombies"	"1"
+		"hidden"	"1"
+	}
+}
+)KV";
+    modes::Table t;
+    CHECK(t.load(text, sizeof text - 1));
+    CHECK(t.size() == 5);
+    CHECK(t.is_coop("coop") && t.is_coop("REALISM") && t.is_realism("realism") && !t.is_realism("coop"));
+    CHECK(!t.is_coop("nonsense") && !t.find("nonsense"));
+    const auto rc = t.convars("realism");
+    CHECK(rc.size() == 2 && rc[0].first == "sv_disable_glow_faritems" && rc[1].second == "0.5");
+    CHECK(t.find("realism")->has_difficulty && t.find("realism")->maxplayers == 4);
+    // The base mode's convars first, then the mode's own; "360_" keys left out.
+    const auto mc = t.convars("mutationX");
+    CHECK(mc.size() == 2 && mc[0].first == "director_convert_pills" && mc[1].first == "z_example");
+    CHECK(t.single_player("mutationX") && !t.single_player("coop"));
+    CHECK(t.single_chapter("survival") && t.single_chapter("mutationX") && !t.single_chapter("coop"));
+    CHECK(t.is_survival("mutationX") && t.is_versus("versusX") && t.player_controlled_zombies("versusX"));
+    CHECK(!t.single_chapter("versusX"));  // its base "versus" is not in this table
+    CHECK(t.find("versusX")->hidden && !t.find("mutationX")->hidden);  // v0.57.1
+    CHECK(t.all().size() == 5 && t.all()[3].name == "mutationX");
+}
+
+// v0.56.1 [Bin] the buckshot bonus: 5x at the muzzle, falling with the square, none past 100.
+TEST(shotgun_bonus_falls_off_to_100_units) {
+    CHECK_NEAR(tune::shotgun_bonus(0.f), 5.f, 1e-5f);
+    CHECK_NEAR(tune::shotgun_bonus(50.f), 2.f, 1e-5f);
+    CHECK_NEAR(tune::shotgun_bonus(100.f), 1.f, 1e-5f);
+    CHECK_NEAR(tune::shotgun_bonus(250.f), 1.f, 1e-5f);
+}
+
+// v0.62.8 [Bin] survivors get past each other: a bot never pushes a player, a bot steps sideways.
+TEST(teammates_step_aside_and_bots_never_push_a_player) {
+    Floor f;
+    player::Player p;
+    const float at[3] = {0, 0, 1};
+    player::spawn(p, at, 0, f.world);
+    const float other[3] = {20, 2, p.mv.pos[2]}, far[3] = {40, 0, p.mv.pos[2]};
+    const float h = move::hull_height(p.mv, p.mp);
+    player::Mate bot{other, h, true}, human{other, h, false}, away{far, h, false};
+    player::Input in;
+    in.forward = 1;
+    player::avoid_teammates(p, false, &bot, 1, f.world, &in);
+    CHECK(in.forward == 1.f && in.right == 0.f);  // a player walks through a bot
+    player::avoid_teammates(p, false, &away, 1, f.world, &in);
+    CHECK(in.right == 0.f);  // not touching
+    // Another player to the left of the way: shoved right, still going forward.
+    p.mv.vel[0] = 200;
+    player::avoid_teammates(p, false, &human, 1, f.world, &in);
+    CHECK(in.right > 0.1f && in.forward > 0.5f);
+    CHECK(in.forward * in.forward + in.right * in.right < 1.001f);
+    // A standing bot makes way sideways to where it looks.
+    p.mv.vel[0] = p.mv.vel[1] = 0;
+    player::Input still;
+    player::avoid_teammates(p, true, &human, 1, f.world, &still);
+    CHECK(still.right > 0.5f && fabsf(still.forward) < 1e-3f);
 }
 
 TEST_MAIN()

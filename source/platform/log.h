@@ -23,9 +23,13 @@ struct LogStats {
     float write_max_ms = 0;   // sceIoWrite (memory card)
     unsigned bytes = 0;
     unsigned dropped = 0;     // lines lost to a full queue
+    // v0.62.6 the calling thread's cost of a log call (formatting and queueing)
+    float call_max_ms = 0, call_avg_us = 0;
+    unsigned calls = 0;
 };
 LogStats log_stats();
 void log_reset_max();
+int log_thread();  // v0.62.6 the writer thread's id (negative: none)
 
 }  // namespace plat
 

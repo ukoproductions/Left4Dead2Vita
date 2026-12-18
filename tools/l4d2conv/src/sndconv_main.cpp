@@ -30,6 +30,8 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
     if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;
     std::vector<std::string> names, maps;
+    std::string first_bank;    // v0.62.8 the first bank, when not in OUTDIR (--second-only)
+    bool second_only = false;  // v0.62.8 just sound/sounds2.vsnd, for a bank made before it
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -37,8 +39,10 @@ int main(int argc, char** argv) {
         else if (a == "--game-dir") game_dir = next();
         else if (a == "--mod") mod = next();
         else if (a == "--map") maps.push_back(next());
+        else if (a == "--second-only") second_only = true;
+        else if (a == "--first") first_bank = next();
         else if (!a.empty() && a[0] == '-') {
-            std::fprintf(stderr, "usage: sndconv [--game-dir DIR] [--mod NAME] [-o OUTDIR] [--map NAME]... [sound...]\n");
+            std::fprintf(stderr, "usage: sndconv [--game-dir DIR] [--mod NAME] [-o OUTDIR] [--map NAME]... [--second-only [--first sounds.vsnd]] [sound...]\n");
             return 1;
         } else names.push_back(a);
     }
@@ -50,6 +54,78 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "game filesystem: %s\n", err.c_str());
         return 2;
     }
+    // v0.62.8 the second bank, sound/sounds2.vsnd: every sound of the game's own script files
+    // (the Special Infected, Witch and Tank, the music, players, doors, the world and the HUD),
+    // which the game names in its code. The game reads both; what is in the first wins.
+    auto write_second = [&]() -> bool {
+        static const char* const kFiles[] = {
+            "scripts/game_sounds_infected_common.txt", "scripts/game_sounds_infected_special.txt", "scripts/game_sounds_terror.txt",
+            "scripts/game_sounds_terror_dlc1.txt", "scripts/game_sounds_player.txt", "scripts/game_sounds_music.txt",
+            "scripts/game_sounds_music_dlc1.txt", "scripts/game_sounds_music_dlc2.txt", "scripts/game_sounds_music_dlc3.txt",
+            "scripts/game_sounds_music_waterfront.txt", "scripts/game_sounds_music_lighthouse.txt", "scripts/game_sounds_doors.txt",
+            "scripts/game_sounds.txt", "scripts/game_sounds_world.txt", "scripts/game_sounds_world_dlc1.txt",
+            "scripts/game_sounds_world_dlc3.txt", "scripts/game_sounds_world_patch.txt"};
+        std::vector<std::string> all;
+        std::set<std::string> seen;
+        // What the first bank has is left out; so is the music the game does not play yet (the
+        // campaigns' ambient tracks, about 1 GB) and the jukebox songs (a map's own are found
+        // through the map).
+        const std::filesystem::path fp = first_bank.empty() ? std::filesystem::path(out_dir) / "sound/sounds.vsnd" : std::filesystem::path(first_bank);
+        std::ifstream ff(fp, std::ios::binary);
+        vsnd::Header fh{};
+        if (ff.read(reinterpret_cast<char*>(&fh), sizeof fh) && std::memcmp(fh.magic, vsnd::kMagic, 4) == 0 && fh.version == vsnd::kVersion) {
+            std::vector<char> st(fh.strings.count);
+            std::vector<vsnd::Script> sc(fh.scripts.count);
+            ff.seekg(fh.strings.offset);
+            ff.read(st.data(), static_cast<std::streamsize>(st.size()));
+            ff.seekg(fh.scripts.offset);
+            ff.read(reinterpret_cast<char*>(sc.data()), static_cast<std::streamsize>(sc.size() * sizeof(vsnd::Script)));
+            for (const vsnd::Script& x : sc)
+                if (ff && x.name < st.size()) {
+                    std::string n(st.data() + x.name, strnlen(st.data() + x.name, st.size() - x.name));
+                    seen.insert(n.substr(0, n.find('@')));
+                }
+        } else {
+            std::printf("warning   %s not found: sounds2.vsnd repeats what it has\n", fp.string().c_str());
+        }
+        auto skip = [](const std::string& k) {
+            return k.rfind("event.dangeratmosphere", 0) == 0 || k.rfind("event.safeatmosphere", 0) == 0 || k.rfind("jukebox.", 0) == 0;
+        };
+        for (const char* fn : kFiles) {
+            std::vector<uint8_t> b;
+            if (!fs.read(fn, b)) continue;
+            try {
+                const kv::Document d = kv::parse(std::string(b.begin(), b.end()));
+                for (const kv::Node& n : d.root.children) {
+                    std::string k(n.key);
+                    for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (n.is_block && !k.empty() && !skip(k) && seen.insert(k).second) all.emplace_back(n.key);
+                }
+            } catch (const std::exception& e) {
+                std::printf("warning   %s: %s\n", fn, e.what());
+            }
+        }
+        sndc::Result r;
+        if (!sndc::convert(fs, all, &r, &err)) {
+            std::fprintf(stderr, "sndconv: %s\n", err.c_str());
+            return false;
+        }
+        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
+        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/sounds2.vsnd";
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary);
+        r.write(f);
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            std::fprintf(stderr, "error     could not finish writing sound/sounds2.vsnd. Is the drive full?\n");
+            return false;
+        }
+        std::printf("sounds 2  %d scripts, %d waves, %.1f MB of samples -> sound/sounds2.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
+        return true;
+    };
+    if (second_only) return write_second() ? 0 : 4;
     // v0.44: every weapon sound ([Data] scripts/game_sounds_weapons.txt: the guns' shots and the
     // reload events in their viewmodels, melee, throwables, fire, explosions, the chainsaw).
     {
@@ -368,5 +444,5 @@ int main(int argc, char** argv) {
         return 4;
     }
     std::printf("sounds    %d scripts, %d waves, %.1f MB of samples -> sound/sounds.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
-    return 0;
+    return write_second() ? 0 : 4;
 }

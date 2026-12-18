@@ -3,13 +3,16 @@
 // <data>/characters/ with its animation libraries once; instances share them.
 #pragma once
 
+#include "../net/interp.h"  // v0.62.5
 #include <stdint.h>
 
+#include <functional>
 #include <vector>
 
 #include "../game/collision.h"
 #include "../game/cutouts.h"
 #include "../game/infected.h"
+#include "../game/mob_areas.h"
 #include "../game/population.h"
 #include "../game/wanderers.h"
 #include "../game/ragdoll.h"
@@ -42,6 +45,35 @@ public:
     plat::Jobs& jobs() { return jobs_; }
     // v0.49: the stable id of infected i (indices shift when one is removed).
     uint32_t uid(int i) const { return uid_[i]; }
+    // v0.61.0 multiplayer. The host: each infected as the network sends it (state and
+    // appearance). A client: the crowd is a puppet of the host's; nothing thinks, every
+    // infected stands and plays as the host says, and damage and shoves go to the host
+    // (net_damage, net_shove) instead of being done here.
+    struct NetAgent {
+        uint32_t uid = 0;
+        float pos[3] = {}, yaw = 0;
+        anim::SeqRef cur, gest;
+        float cycle = 0, rate = 1, gcycle = 0;
+        bool dead = false, burning = false;
+    };
+    int export_net(NetAgent* out, int max) const;
+    // The appearance of infected `i`: its model's name, class, variant and body parts.
+    void net_look(int i, const char** model, uint8_t* cls, uint8_t* variant, uint32_t* body) const;
+    void set_puppet(bool on) { puppet_ = on; }
+    bool puppet() const { return puppet_; }
+    bool puppet_spawn(uint32_t uid, const char* model, uint8_t cls, uint8_t variant, uint32_t body);
+    void puppet_apply(const NetAgent* a, int n);  // those not in the list are gone
+    // v0.62.5 a host snapshot taken at `t` (the host's seconds), kept; update_puppets shows the
+    // host's infected as they were at the time given by set_puppet_time (each snapshot applied
+    // when its time comes, the infected between it and the next; net/interp.h).
+    void puppet_push(double t, const NetAgent* a, int n);
+    void set_puppet_time(double t) { puppet_show_ = t; }
+    void clear_puppet_snaps() { snaps_.clear(); }
+    void update_puppets(float dt, const coll::World& world, const rmath::Mat4* vp);
+    std::function<void(uint32_t uid, float amount, bool headshot, const float from[3], int group)> net_damage;
+    std::function<void(const float eye[3], const float fwd[3])> net_shove;
+    // The host: damage from a client's hit (false: no such infected or already dead).
+    bool damage_uid(uint32_t uid, float amount, bool headshot, const float from[3], int group);
     // v0.51.2: ready once the skinning program is up, with or without common models (a map
     // whose commons fail still runs its director, specials, shots and glass).
     bool active() const { return ready_; }
@@ -53,6 +85,12 @@ public:
     // models; returns how many found room.
     int spawn_group(const coll::World& world, const float feet[3], float yaw_deg, int n);
     void clear();
+    // v0.62.4 the survivor team the director's spawns, mobs, wanderers and discards measure from
+    // (every survivor standing or down, as the game's): their feet and eye heights. While a team
+    // is set, the `feet` (and eye height) given to spawn_special, maintain_wanderers, spawn_mob,
+    // recruit and cull_far are not used; n 0 clears it.
+    static constexpr int kMaxTeam = 8;
+    void set_team(const float (*feet)[3], const float* eye_height, int n);
     // [Ours] the basic spawner (the fallback when the director is off): a group of up to `n`
     // infected around a nav area reachable from the player, `min_dist`..`max_dist` away and out of
     // sight of the eye. Areas marked EMPTY, PLAYER_START or CHECKPOINT ([Data] nav spawn
@@ -73,12 +111,12 @@ public:
     // not yet chasing, nearest first within `range`, are sent at the player. `reserve` of them
     // are never taken ([Data] the scripts' NumReservedWanderers). Returns how many.
     int recruit(const float feet[3], int n, float range, int reserve = 0);
-    // Director mobs: up to `n` infected around one nav area `min_dist`..`max_dist` away (straight
-    // line), out of sight, whose flow is below the player's (`behind`) or above it; they all
-    // rush the player. [Ours] of the areas found, the farthest is used, so the mob has to run in. Falls back to the other side, then to any side. NO_MOBS, PLAYER_START and
-    // CHECKPOINT areas ([Data] nav spawn attributes) are skipped. Returns how many.
-    int spawn_mob(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n, bool behind,
-                  float min_dist, float max_dist);
+    // Director mobs: up to `n` infected that all rush the player, placed by the game's mob spawn
+    // areas (game/mob_areas.h, v0.59.1) under `rule`, out of sight of every eye in `eyes`
+    // (`eye_count` points, the player's first). Returns how many.
+    int spawn_mob(const coll::World& world, const navm::NavMesh& nav, const float feet[3], const float (*eyes)[3], int eye_count, int n,
+                  bool behind, float min_dist, float max_dist, mobarea::Rule rule);
+    void reset_mob_areas() { mob_areas_.reset(); }
     // Where infected died since the last call (feet), up to `max`; returns how many.
     int take_deaths(float (*pos)[3], int max);
     // Living infected chasing or attacking within `range` of `feet`.
@@ -136,6 +174,8 @@ public:
     // v0.51.3 [Bin] Witches spawned from now on wander (WitchWander) when the map's worldspawn
     // "timeofday" is 2-4 (morning to dusk) or witch_force_wander is set; otherwise they sit.
     void set_witches_wander(bool w) { witch_wander_ = w; }
+    bool witches_wander() const { return witch_wander_; }
+    const char* special_model(special::Class c) const { return special_name_[static_cast<int>(c)]; }  // v0.62.8
     // v0.51.3 [Bin] the mission is lost (no survivor standing): every living Tank on the ground
     // plays ACT_TERROR_HULK_VICTORY, or ACT_TERROR_HULK_VICTORY_B when another Tank already
     // plays the first. Returns how many. clear_victory() when the round starts again.
@@ -173,7 +213,11 @@ public:
     int trace(const float a[3], const float b[3], float* frac, int* group, const int* skip = nullptr, int nskip = 0,
               int* hitbox = nullptr) const;
     // Damages infected `i` (see infected::damage; `group` the hitbox group hit); true if it died.
-    bool damage(int i, float amount, bool headshot, const float from[3], int group = 0);
+    bool damage(int i, float amount, bool headshot, const float from[3], int group = 0, bool short_pain = true);
+    // v0.59.1: the agent's sounds were played (infected::consume_sounds).
+    void consume_sounds(int i, bool voice_busy) {
+        if (i >= 0 && i < agent_count_) infected::consume_sounds(&agents_[i], voice_busy);
+    }
     // v0.50.2: a bullet's wound (game/cutouts.h) after damage(): `hitbox` hit at `at` along `dir`;
     // `wound_ammo` [Bin] the ammo's damage type carries the wound flag, `sniper` a hunting or
     // sniper rifle; `died` whether the hit killed.
@@ -206,7 +250,9 @@ public:
     // v0.44: fire: commons whose feet are within `radius` of `pos` catch fire. Returns how many.
     int ignite(const float pos[3], float radius, float seconds);
     // v0.44: an explosion: commons within `radius` die (the near ones) or are shoved. Returns kills.
-    int explode(const float pos[3], float kill_radius, float shove_radius);
+    // v0.62.8 `amount` >= 0: that much damage, less with the distance ([SDK] RadiusDamage: none
+    // at kill_radius), times `tank_scale` for a Tank.
+    int explode(const float pos[3], float kill_radius, float shove_radius, float amount = -1.f, float tank_scale = 1.f);
     int take_ignited() { const int n = ignited_; ignited_ = 0; return n; }
     // Burning or biled commons' feet, for their effects (at most `max`).
     int burning(float (*out)[3], int max, uint32_t* ids = nullptr) const;
@@ -216,9 +262,18 @@ public:
     const infected::Agent& agent(int i) const { return agents_[i]; }
     int kills() const { return kills_; }
     // v0.50.1: kills this chapter by survivor (-1 the player, 0.. the bots), for the report.
+    // v0.60.0: also kills by class, melee kills, shots and hits (for accuracy) and the damage
+    // done to Tanks and Witches, for the stats screens (game/campaign_stats.h).
     struct Tally {
         int commons = 0, specials = 0, headshots = 0;
+        int killed[special::kClassCount] = {};
+        int melee = 0, shots = 0, hits = 0, hit_headshots = 0;
+        float tank_damage = 0, witch_damage = 0;
     };
+    // v0.60.0: a bullet (one pellet) fired by `who` (-1 the player, 0.. a bot).
+    void note_shot(int who) {
+        if (who >= -1 && who + 1 < kTallies) ++tally_[who + 1].shots;
+    }
     static constexpr int kTallies = 5;
     const Tally& tally(int who) const { return tally_[(who + 1) < 0 ? 0 : (who + 1) >= kTallies ? kTallies - 1 : who + 1]; }
     void reset_tallies() {
@@ -227,6 +282,7 @@ public:
     // Who the damage calls that follow come from: -1 the player, 0.. a bot, -2 nobody known
     // (fire, explosions). Reset to -2 by take_protects().
     void set_attacker(int who) { attacker_ = who; }
+    int attacker() const { return attacker_; }  // v0.62.0
     // [Obs] "%s1 protected %s2" (L4D_OnAwardProtector): an infected killed while attacking a
     // survivor other than its killer. Since the last call: killer and protected survivor (-1 the
     // player, 0.. a bot), up to `max`.
@@ -347,6 +403,9 @@ private:
     };
     Acid acid_[8];
     int acid_count_ = 0;
+    // v0.59.1: the mob spawn areas, and the clock they are chosen again by.
+    mobarea::Spawner mob_areas_;
+    float mob_clock_ = 0;
     uint32_t next_acid_ = 1;
     void survivor_feet(int slot, float out[3]) const;
     bool survivor_alive(int slot) const;
@@ -465,6 +524,31 @@ private:
     };
     Plan plan_[kMaxAgents];
     int attacker_ = -2;
+    bool melee_ = false;  // v0.60.0: the damage calls come from melee()
+    bool puppet_ = false;  // v0.61.0
+    struct PuppetSpawn {   // v0.61.0 appearances that came before their first state
+        uint32_t uid;
+        int model;
+        uint8_t cls, variant;
+        uint32_t body;
+    };
+    std::vector<PuppetSpawn> puppet_looks_;
+    float team_feet_[kMaxTeam][3] = {};
+    float team_eye_[kMaxTeam][3] = {};
+    int team_n_ = 0;
+    // The team, or the one survivor given; returns how many.
+    int team_or(const float feet[3], float eye_height, float (*f)[3], float (*e)[3]) const;
+    // v0.62.5 the host's recent snapshots (10 at 30 a second: a third of a second).
+    struct PuppetSnap {
+        double t = 0;
+        int n = 0;
+        NetAgent a[kMaxAgents];
+        bool applied = false;
+    };
+    netinterp::History<PuppetSnap, 10> snaps_;
+    double puppet_show_ = 0;
+    void puppet_place();  // every puppet where the host had it at puppet_show_
+    void pose_visible(const rmath::Mat4* vp, CrowdStats& s);
     Protect protects_[8];
     int protect_count_ = 0;
     anim::Animator before_[kMaxAgents];  // a dying one's animation before this frame

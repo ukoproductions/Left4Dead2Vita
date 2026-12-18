@@ -65,20 +65,30 @@ public:
     bool run_code(const char* code, int e = -1);
     // scripts/vscripts/<name>[.nut] into entity `e`'s scope (e < 0: root). False if missing or failing.
     bool run_file(const char* name, int e = -1);
-    // v0.53: scripts/vscripts/<name> into the root table's slot `table` (a fresh table each
-    // time, delegating to the root), as the game loads LocalScript / MapScript. False if missing.
+    // v0.53: scripts/vscripts/<name> into the director scope `table` (DirectorScript,
+    // MapScript, LocalScript, ChallengeScript). v0.56.1 [Bin]: LocalScript is emptied first;
+    // the others keep what they have. False if missing or failing.
     bool run_file_into(const char* name, const char* table);
-    void clear_table(const char* table);  // the slot is removed
+    void clear_table(const char* table);  // LocalScript: emptied; others: the slot is removed
+    // v0.56.1 [Bin] fresh DirectorScript / MapScript / LocalScript / ChallengeScript scopes.
+    void reset_director_scopes();
+    // v0.56.1: the root table's string slot `name` ("" if absent or not a string).
+    std::string read_root_string(const char* name);
     // Reads root.<table>.DirectorOptions.<names[i]> (numbers, bools); has[i] false if absent.
     // False if the table or its DirectorOptions does not exist.
     bool read_numbers(const char* table, const char* const* names, int n, float* out, bool* has);
     // v0.53.3: root.<table>.DirectorOptions.<key> as a string ("" if absent or not a string).
     std::string read_string(const char* table, const char* key);
     // root.<table>.<fn>(args...) with `this` the table; false if it has no such function.
-    bool call_in(const char* table, const char* fn, int nargs = 0, int a = 0, int b = 0);
+    // v0.56.1 `parents`: the function may come from the scope's parents too (LocalScript ->
+    // MapScript -> DirectorScript), as the game looks up OnBeginCustomFinaleStage.
+    bool call_in(const char* table, const char* fn, int nargs = 0, int a = 0, int b = 0, bool parents = false);
     // Calls function `fn` of entity `e`'s scope (or the root), with no arguments.
     bool call(const char* fn, int e = -1);
 
+    // v0.56.0: Director.GetGameMode() / GetGameModeBase() and HasPlayerControlledZombies()
+    // (mapspawn.nut sets g_BaseMode from GetGameModeBase()).
+    void set_mode(const char* mode, const char* base, bool player_controlled_zombies);
     // v0.53: g_MapName and GetDifficulty() (0 easy .. 3 expert).
     void set_map(const char* map, int difficulty);
     void set_time(float t) { time_ = t; }

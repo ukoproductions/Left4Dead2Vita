@@ -340,4 +340,64 @@ TEST(map_fires_run_within_budget) {
     CHECK(s.particle_count() == 0);
 }
 
+// 0.55.11: [Bin] the renderers' visibility inputs, converted from the game's own systems.
+TEST(visibility_inputs_convert_and_scale) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    pcfc::Result r;
+    CHECK(pcfc::convert(fs, {"steam_doorway", "burning_character_glow"}, &r, &err));
+    particles::System sys;
+    const char* e = nullptr;
+    CHECK(sys.load(r.vpcf.data(), r.vpcf.size(), &e));
+    const vpcf::View& v = sys.view();
+    using namespace vpcf;
+    // steam_doorway: distance 450..950 takes the alpha from 1 to 0; its pixel input is off (the
+    // file's input minimum 1 equals the default maximum).
+    const int sd = v.find("steam_doorway");
+    CHECK(sd >= 0);
+    if (sd < 0) return;
+    const Op* op = particles::draw_op(v, v.systems[sd]);
+    CHECK(op != nullptr);
+    if (!op) return;
+    const float* p = op->p + kVisFirst;
+    CHECK_NEAR(p[VIS_CP], 0.f, 1e-6f);
+    CHECK_NEAR(p[VIS_DIST_MIN], 450.f, 1e-3f);
+    CHECK_NEAR(p[VIS_DIST_MAX], 950.f, 1e-3f);
+    CHECK_NEAR(p[VIS_ALPHA_MIN], 1.f, 1e-6f);
+    CHECK_NEAR(p[VIS_ALPHA_MAX], 0.f, 1e-6f);
+    CHECK_NEAR(p[VIS_RADIUS_MIN], 1.f, 1e-6f);  // the binary's defaults where the file is silent
+    CHECK_NEAR(p[VIS_RADIUS_MAX], 1.f, 1e-6f);
+    CHECK_NEAR(p[VIS_PROXY_RADIUS], 1.f, 1e-6f);
+    CHECK(particles::vis_enabled(v, *op));
+    CHECK(!particles::vis_uses_pixels(*op));
+    particles::Instance in;
+    in.cp_count = 1;
+    in.cp[0].pos[0] = 100.f;
+    const float near_eye[3] = {-200, 0, 0}, mid_eye[3] = {-600, 0, 0}, far_eye[3] = {-900, 0, 0};
+    CHECK_NEAR(particles::vis_scales(*op, in, near_eye, 0.f).alpha, 1.f, 1e-5f);
+    CHECK_NEAR(particles::vis_scales(*op, in, mid_eye, 0.f).alpha, 0.5f, 1e-5f);
+    CHECK_NEAR(particles::vis_scales(*op, in, far_eye, 0.f).alpha, 0.f, 1e-5f);
+    CHECK_NEAR(particles::vis_scales(*op, in, mid_eye, 0.f).radius, 1.f, 1e-6f);
+    // burning_character_glow: the pixel input at control point 2 (input minimum 0.25, proxy
+    // radius 12: the remap is 1, so the visibility is the pixel visibility).
+    const int bg = v.find("burning_character_glow");
+    CHECK(bg >= 0);
+    if (bg < 0) return;
+    op = particles::draw_op(v, v.systems[bg]);
+    CHECK(op != nullptr);
+    if (!op) return;
+    CHECK(particles::vis_uses_pixels(*op));
+    CHECK_NEAR(op->p[kVisFirst + VIS_CP], 2.f, 1e-6f);
+    CHECK_NEAR(op->p[kVisFirst + VIS_PROXY_RADIUS], 12.f, 1e-5f);
+    in.cp_count = 3;
+    in.cp[2].pos[2] = 50.f;
+    CHECK_NEAR(particles::vis_point(*op, in)[2], 50.f, 1e-6f);
+    in.cp_count = 2;  // fewer supplied: the highest one
+    CHECK_NEAR(particles::vis_point(*op, in)[0], in.cp[1].pos[0], 1e-6f);
+    CHECK_NEAR(particles::vis_scales(*op, in, near_eye, 0.4f).alpha, 0.4f, 1e-5f);
+    CHECK_NEAR(particles::vis_scales(*op, in, near_eye, 0.f).alpha, 0.f, 1e-6f);
+}
+
 TEST_MAIN()

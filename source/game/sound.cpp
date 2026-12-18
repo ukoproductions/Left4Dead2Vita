@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+
 namespace snd {
 
 namespace {
@@ -33,8 +35,10 @@ float distance_gain(float soundlevel, float dist) {
 Sounds::~Sounds() {
     for (Clip& c : clips_) free(c.data);
     if (f_) fclose(f_);
+    if (f2_) fclose(f2_);
 #ifdef __vita__
     if (fd_ >= 0) sceIoClose(fd_);
+    if (fd2_ >= 0) sceIoClose(fd2_);
 #endif
 }
 
@@ -98,6 +102,70 @@ bool Sounds::open(const char* path, const char** err) {
     return true;
 }
 
+bool Sounds::add(const char* path, const char** err) {
+    static const char* dummy;
+    if (!err) err = &dummy;
+    if (!f_ || f2_) return (*err = "no first bank, or a second one already", false);
+    Sounds o;  // reads and checks the file like the first
+    if (!o.open(path, err)) return false;
+    const vsnd::View &a = v_, &b = o.v_;
+    // The merged tables: both string blocks, the scripts sorted by name together, then both
+    // wave lists (the second's after the first's).
+    struct Ref { const char* name; uint32_t i; bool second; };
+    std::vector<Ref> refs;
+    for (uint32_t i = 0; i < a.header->scripts.count; ++i) refs.push_back({a.str(a.scripts[i].name), i, false});
+    for (uint32_t i = 0; i < b.header->scripts.count; ++i) {
+        const char* n = b.str(b.scripts[i].name);
+        if (a.find(n) < 0) refs.push_back({n, i, true});
+    }
+    std::sort(refs.begin(), refs.end(), [](const Ref& x, const Ref& y) { return strcmp(x.name, y.name) < 0; });
+    std::vector<uint32_t> to_a(a.header->scripts.count, vsnd::kNone), to_b(b.header->scripts.count, vsnd::kNone);
+    for (uint32_t k = 0; k < refs.size(); ++k) (refs[k].second ? to_b : to_a)[refs[k].i] = k;
+    const uint32_t wa = a.header->waves.count, wb = b.header->waves.count;
+    const uint32_t sa = (a.strings_size + 3u) & ~3u, sb = (b.strings_size + 3u) & ~3u;
+    vsnd::Header h = *a.header;
+    h.strings = {static_cast<uint32_t>(sizeof h), sa + sb};
+    h.scripts = {h.strings.offset + h.strings.count, static_cast<uint32_t>(refs.size())};
+    h.waves = {h.scripts.offset + h.scripts.count * static_cast<uint32_t>(sizeof(vsnd::Script)), wa + wb};
+    std::vector<uint8_t> t(h.waves.offset + size_t(h.waves.count) * sizeof(vsnd::Wave), 0);
+    memcpy(t.data(), &h, sizeof h);
+    memcpy(t.data() + h.strings.offset, a.strings, a.strings_size);
+    memcpy(t.data() + h.strings.offset + sa, b.strings, b.strings_size);
+    for (uint32_t k = 0; k < refs.size(); ++k) {
+        const bool second = refs[k].second;
+        vsnd::Script s = (second ? b : a).scripts[refs[k].i];
+        if (second) s.name += sa, s.wave_first += wa;
+        if (s.auto_queue != vsnd::kNone) {
+            // A track of the second bank may queue one the first has.
+            if (!second) s.auto_queue = to_a[s.auto_queue];
+            else if (to_b[s.auto_queue] != vsnd::kNone) s.auto_queue = to_b[s.auto_queue];
+            else s.auto_queue = to_a[static_cast<size_t>(a.find(b.str(b.scripts[s.auto_queue].name)))];
+        }
+        memcpy(t.data() + h.scripts.offset + size_t(k) * sizeof s, &s, sizeof s);
+    }
+    if (wa) memcpy(t.data() + h.waves.offset, a.waves, size_t(wa) * sizeof(vsnd::Wave));
+    for (uint32_t i = 0; i < wb; ++i) {
+        vsnd::Wave w = b.waves[i];
+        w.name += sa;
+        memcpy(t.data() + h.waves.offset + size_t(wa + i) * sizeof w, &w, sizeof w);
+    }
+    samples2_offset_ = o.samples_offset_;
+    wave2_ = wa;
+    f2_ = o.f_;
+    fd2_ = o.fd_;
+    o.f_ = nullptr;
+    o.fd_ = -1;
+    table_.swap(t);
+    const uint8_t* p = table_.data();
+    v_.header = reinterpret_cast<const vsnd::Header*>(p);
+    v_.strings = reinterpret_cast<const char*>(p + h.strings.offset);
+    v_.strings_size = h.strings.count;
+    v_.scripts = reinterpret_cast<const vsnd::Script*>(p + h.scripts.offset);
+    v_.waves = reinterpret_cast<const vsnd::Wave*>(p + h.waves.offset);
+    clips_.assign(h.waves.count, Clip());
+    return true;
+}
+
 uint32_t Sounds::precache(const char* const* names, size_t count) {
     if (!f_) return 0;
     std::vector<uint8_t> want(clips_.size(), 0);
@@ -157,14 +225,17 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
 bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) {
     std::lock_guard<std::mutex> fl(fm_);
     const vsnd::Wave& w = v_.waves[wave];
-    const uint64_t off = samples_offset_ + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u;
+    const bool second = static_cast<uint32_t>(wave) >= wave2_;  // v0.62.8
+    const uint64_t off = (second ? samples2_offset_ : samples_offset_) + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u;
     const size_t bytes = size_t(frames) * w.channels * 2u;
 #ifdef __vita__
-    if (fd_ >= 0) return sceIoPread(fd_, out, bytes, static_cast<SceOff>(off)) == static_cast<int>(bytes);
+    const int fd = second ? fd2_ : fd_;
+    if (fd >= 0) return sceIoPread(fd, out, bytes, static_cast<SceOff>(off)) == static_cast<int>(bytes);
     if (off > 0x7fffffffu) return false;
 #endif
-    if (fseeko(f_, static_cast<off_t>(off), SEEK_SET) != 0) return false;
-    return fread(out, 1, bytes, f_) == bytes;
+    FILE* f = second ? f2_ : f_;
+    if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0) return false;
+    return fread(out, 1, bytes, f) == bytes;
 }
 
 void Sounds::gains(Voice& v) const {
@@ -332,6 +403,8 @@ void Sounds::set_listener(const float pos[3], const float right[3]) {
     for (Voice& v : voices_)
         if (v.id && v.placed) gains(v);
 }
+
+bool Sounds::known(const char* name) const { return v_.find(name) >= 0; }
 
 void Sounds::music(const char* name) {
     if (!f_) return;

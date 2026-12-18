@@ -6,7 +6,11 @@
 //   - the InstructorTitle, HUDHealth and L4D_Icons fonts of resource/clientscheme.res, rasterised from the game's own
 //     .vfont at the Vita's size, as fonts/<name>.vfnt plus its atlas textures/fonts/<name>.vtex.
 //
-//   hudconv [--game-dir DIR] [--mod left4dead2] [-o OUTDIR] [--screen-h 544]
+//   - v0.59.2: the main menu's background videos (media/l4d2_background01-05.bik, Bink) as
+//     media/l4d2_background0N.mp4 (H.264, the Vita's hardware decoder), through the user's own
+//     FFmpeg when one is found (on PATH, or --ffmpeg). Without it the menu shows its still picture.
+//
+//   hudconv [--game-dir DIR] [--mod left4dead2] [-o OUTDIR] [--screen-h 544] [--ffmpeg PATH]
 //
 // Font choice [Data]: clientscheme.res gives InstructorTitle "Trade Gothic Bold" for screens
 // that are not high definition and "Stubble bold" for high definition ones; the Vita's 544
@@ -23,6 +27,12 @@
 #include <set>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/wait.h>
+#endif
 
 #include "gamefs.h"
 #include "kv.h"
@@ -65,6 +75,43 @@ bool find_font(const gamefs::GameFS& fs, const std::vector<std::string>& files, 
     return false;
 }
 
+// v0.59.2: runs a program with its arguments and waits; its exit code, or -1 if it did not run.
+int run(const std::string& exe, const std::vector<std::string>& args) {
+#ifdef _WIN32
+    auto wide = [](const std::string& s) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    };
+    std::wstring line = L"\"" + wide(exe) + L"\"";
+    for (const std::string& a : args) line += L" \"" + wide(a) + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    // Searched for on PATH when `exe` has no folder (lpApplicationName null).
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+#else
+    auto quote = [](const std::string& s) {
+        std::string q = "'";
+        for (char c : s) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+        return q + "'";
+    };
+    std::string line = quote(exe);
+    for (const std::string& a : args) line += " " + quote(a);
+    line += " >/dev/null 2>&1";
+    const int r = std::system(line.c_str());
+    if (r == -1) return -1;
+    return WIFEXITED(r) ? (WEXITSTATUS(r) == 127 ? -1 : WEXITSTATUS(r)) : 1;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -75,6 +122,7 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("L4D2_GAME_DIR")) game_dir = e;
     if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;
     int screen_h = 544;
+    std::string ffmpeg = "ffmpeg";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -82,7 +130,8 @@ int main(int argc, char** argv) {
         else if (a == "--game-dir") game_dir = next();
         else if (a == "--mod") mod = next();
         else if (a == "--screen-h") screen_h = std::atoi(next().c_str());
-        else { std::fprintf(stderr, "usage: hudconv [--game-dir DIR] [--mod NAME] [-o OUTDIR] [--screen-h N]\n"); return 1; }
+        else if (a == "--ffmpeg") ffmpeg = next();
+        else { std::fprintf(stderr, "usage: hudconv [--game-dir DIR] [--mod NAME] [-o OUTDIR] [--screen-h N] [--ffmpeg PATH]\n"); return 1; }
     }
     gamefs::GameFS fs;
     std::string err;
@@ -97,6 +146,12 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> mt;
     if (!fs.read("scripts/mod_textures.txt", mt)) { std::fprintf(stderr, "missing scripts/mod_textures.txt\n"); return 3; }
     write_file(out / "scripts/mod_textures.txt", mt);
+    // v0.56.0: the game mode table (the update's scripts/gamemodes.txt), byte for byte.
+    {
+        std::vector<uint8_t> gm;
+        if (fs.read("scripts/gamemodes.txt", gm)) write_file(out / "scripts/gamemodes.txt", gm);
+        else std::fprintf(stderr, "warning: no scripts/gamemodes.txt: only Campaign and Single Player will start\n");
+    }
     // Task 19: the local player's health panel (resource/ui/hud/localplayerpanel.res [Data]):
     // its background, the bar images, the Gambler's portrait (the c1 survivor) and the dead
     // overlay.
@@ -191,7 +246,13 @@ int main(int argc, char** argv) {
             "effects/flashlight001",
             // v0.51.3: the loading screen's progress bar ([Bin] gameui.dll's vgui/loadingbar and
             // vgui/loadingbar_bg; their materials' $basetexture is the same name).
-            "vgui/loadingbar", "vgui/loadingbar_bg"};
+            "vgui/loadingbar", "vgui/loadingbar_bg",
+            // v0.59.2: the dialog frames' band ([Data] l4d360uischeme.res Frame.TopBorderImage /
+            // BottomBorderImage), the lobby's row icons, ready marks and the character flyout's
+            // Random portrait ([Data] gamelobby.res, survivorlistitem.res, dropdowncoopcharacters.res).
+            "vgui/menu_backgroud_top", "vgui/menu_backgroud_bottom", "vgui/icon_button_settings", "vgui/icon_button_character",
+            "vgui/icon_button_friends", "vgui/icon_button_permissions", "vgui/icon_ready_yes", "vgui/icon_ready_no",
+            "vgui/select_random"};
         // v0.51.3: [Data] a loading poster's material -> its $basetexture ("LoadingScreen_Campaign1"
         // -> vgui/loadingscreen_campaign1), converted with the menu's images.
         const vmt::Loader vl{&fs};
@@ -207,6 +268,38 @@ int main(int argc, char** argv) {
             images.push_back(bt);
             return bt;
         };
+        // v0.60.0: a material's $basetexture, converted with the menu's images (the end
+        // screens: [Data] TransitionStatsSurvivor.res ClockIcon (mod_textures clock_1 ->
+        // vgui/checkpointclock), the highlight panel's ScalableImagePanel and splatters
+        // (TransitionStatsSurvivorHighlight.res) and its category icons (mod_textures
+        // Stat_Most_* cells of vgui/tipgraphic); a mission's "OuttroImage" (stats_crawl.txt).
+        auto material_texture = [&](const std::string& material) -> std::string {
+            if (material.empty()) return {};
+            const vmt::Material mm = vl.load(lower(material));
+            const std::string bt = mm.found ? vmt::normalize_texture(mm.basetexture()) : std::string();
+            if (bt.empty()) {
+                std::fprintf(stderr, "menu: material %s not found\n", material.c_str());
+                ++failed;
+                return {};
+            }
+            images.push_back(bt);
+            return bt;
+        };
+        for (const char* m : {"vgui/checkpointclock", "vgui/tipgraphic", "vgui/hud/scalablepanel_bgblack50_outlinegrey", "vgui/hud/splatter1",
+                              "vgui/hud/splatter2", "vgui/hud/splatter3", "vgui/hud/splatter_corner_upper_right", "vgui/hud/splatter_vertical_right",
+                              "vgui/hud/splatter_horizontal_bottom"})
+            material_texture(m);
+        // v0.60.0 [Data] scripts/stats_crawl.txt: the finale's stats crawl (CStatsCrawl).
+        {
+            std::vector<uint8_t> b;
+            if (fs.read("scripts/stats_crawl.txt", b)) {
+                write_file(out / "scripts/stats_crawl.txt", b);
+                std::printf("menu      scripts/stats_crawl.txt (%zu bytes)\n", b.size());
+            } else {
+                std::fprintf(stderr, "menu: missing scripts/stats_crawl.txt\n");
+                ++failed;
+            }
+        }
         // [Data] missions/campaignN.txt (the coop chapters): written as one line per campaign
         // and chapter for the runtime: "campaign<TAB>title token<TAB>image" then
         // "chapter<TAB>map<TAB>name token<TAB>image".
@@ -226,7 +319,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        int campaigns = 0, chapters = 0;
+        int campaigns = 0, chapters = 0, mode_chapters = 0;
         for (int c = 1; c <= 64; ++c) {
             std::vector<uint8_t> b;
             if (!fs.read("missions/campaign" + std::to_string(c) + ".txt", b)) continue;
@@ -249,10 +342,42 @@ int main(int argc, char** argv) {
                 // v0.51.5: [Data] poster "character_order" ("coach;mechanic;gambler;producer"), the
                 // order of the loading screen's names ([Bin] gameui.dll SetPosterData).
                 const std::string order = pn ? std::string(pn->get("character_order")) : std::string();
+                // v0.60.0: [Data] the mission's "OuttroImage" (the stats crawl's title), as its
+                // texture, the ninth field.
+                const std::string outtro = material_texture(std::string(m->get("OuttroImage")));
                 list += "campaign\t" + std::string(m->get("DisplayTitle")) + "\t" + img + "\t" + set + "\t" + pi + "\t" + pw + "\t" +
-                        fs_flag + "\t" + order + "\n";
+                        fs_flag + "\t" + order + "\t" + outtro + "\t" + lower(std::string(m->get("meleeweapons"))) + "\n";
                 if (!img.empty()) images.push_back("vgui/" + lower(img));
                 ++campaigns;
+                // v0.57.1 [Data] the mission's other "modes" sections (versus, survival, scavenge,
+                // and a mutation's own list such as mutation10), after its coop chapters: one
+                // "modechapter<TAB>mode<TAB>map<TAB>name token<TAB>image[<TAB>variants]" line each.
+                auto variants = [&](const kv::Node* ch) {
+                    std::string var;
+                    for (const char* cls : {"Tank", "Witch", "Hunter", "Smoker", "Boomer", "Spitter", "Jockey", "Charger"}) {
+                        std::string v = lower(std::string(ch->get((std::string(cls) + "Variant").c_str())));
+                        if (v.empty()) continue;
+                        const size_t sl = v.find_last_of("/\\");
+                        if (sl != std::string::npos) v = v.substr(sl + 1);
+                        if (v.size() > 4 && v.compare(v.size() - 4, 4, ".mdl") == 0) v.resize(v.size() - 4);
+                        var += (var.empty() ? "" : ",") + std::string(cls) + "=" + v;
+                    }
+                    return var;
+                };
+                std::string other;
+                for (const kv::Node& md : modes->children) {
+                    if (!md.is_block || lower(std::string(md.key)) == "coop") continue;
+                    for (int n = 1; n <= 32; ++n) {
+                        const kv::Node* ch = md.find(std::to_string(n));
+                        if (!ch) break;
+                        const std::string ci(ch->get("Image"));
+                        const std::string var = variants(ch);
+                        other += "modechapter\t" + lower(std::string(md.key)) + "\t" + lower(std::string(ch->get("Map"))) + "\t" +
+                                 std::string(ch->get("DisplayName")) + "\t" + ci + (var.empty() ? "" : "\t" + var) + "\n";
+                        if (!ci.empty()) images.push_back("vgui/" + lower(ci));
+                        ++mode_chapters;
+                    }
+                }
                 for (int n = 1; n <= 32; ++n) {
                     const kv::Node* ch = coop->find(std::to_string(n));
                     if (!ch) break;
@@ -273,12 +398,13 @@ int main(int argc, char** argv) {
                     if (!ci.empty()) images.push_back("vgui/" + lower(ci));
                     ++chapters;
                 }
+                list += other;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "menu: missions/campaign%d.txt: %s\n", c, e.what());
             }
         }
         write_file(out / "resource/menu_missions.txt", std::vector<uint8_t>(list.begin(), list.end()));
-        std::printf("menu      %d campaigns, %d chapters -> resource/menu_missions.txt\n", campaigns, chapters);
+        std::printf("menu      %d campaigns, %d chapters, %d in other modes -> resource/menu_missions.txt\n", campaigns, chapters, mode_chapters);
         int made = 0;
         for (const std::string& im : images) {
             std::vector<uint8_t> vb, ob;
@@ -321,6 +447,45 @@ int main(int argc, char** argv) {
         }
     }
 
+    // v0.59.2: the main menu's background videos. [Bin] engine.dll names them
+    // "media/l4d2_background%02d.bik", 1 to 5 (one chosen per session). [Data] each is
+    // 1280 x 720, 24 frames a second, 15 s, no sound. Written at the Vita's screen size
+    // (960 x 544, what it shows) as H.264 Main profile for the Vita's decoder; [Est] quality
+    // 16 (measured: luma PSNR 49.7 dB on average, 48.3 dB at worst, against the source at the
+    // same size: no visible loss).
+    {
+        int made = 0, found = 0;
+        bool have_ffmpeg = true;
+        for (int i = 1; i <= 5 && have_ffmpeg; ++i) {
+            char name[64];
+            std::snprintf(name, sizeof name, "media/l4d2_background%02d", i);
+            std::vector<uint8_t> bik;
+            if (!fs.read(std::string(name) + ".bik", bik)) continue;
+            ++found;
+            const std::filesystem::path tmp = out / (std::string(name) + ".bik.tmp");
+            const std::filesystem::path mp4 = out / (std::string(name) + ".mp4");
+            write_file(tmp, bik);
+            const int r = run(ffmpeg, {"-hide_banner", "-loglevel", "error", "-y", "-i", tmp.string(), "-an", "-vf",
+                                       "scale=960:544:flags=lanczos", "-c:v", "libx264", "-profile:v", "main", "-level", "3.1",
+                                       "-pix_fmt", "yuv420p", "-crf", "16", "-preset", "slow", "-movflags", "+faststart",
+                                       "-f", "mp4", mp4.string()});
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            if (r == -1) {
+                have_ffmpeg = false;
+            } else if (r != 0) {
+                std::fprintf(stderr, "menu video %s: FFmpeg failed (%d)\n", name, r);
+                ++failed;
+            } else {
+                ++made;
+            }
+        }
+        if (!have_ffmpeg)
+            std::printf("menu      background videos skipped: FFmpeg not found (install it or pass --ffmpeg); the menu shows its still picture\n");
+        else
+            std::printf("menu      %d of %d background videos -> media/l4d2_background0N.mp4\n", made, found);
+    }
+
     // Font.
     std::vector<uint8_t> cs;
     if (!fs.read("resource/clientscheme.res", cs)) { std::fprintf(stderr, "missing resource/clientscheme.res\n"); return 3; }
@@ -360,7 +525,16 @@ int main(int argc, char** argv) {
                           // v0.51.3: the loading screen's "Loading" (loadingprogress.res LoadingText).
                           {"DefaultBold", "defaultbold", "Trade Gothic Bold", 18.f},
                           {"Default", "uidefault", "Trade Gothic Bold", 14.f},
-                          {"FrameTitle", "frametitle", "Trade Gothic Bold", 24.f}};
+                          {"FrameTitle", "frametitle", "Trade Gothic Bold", 24.f},
+                          // v0.59.2: the dialogs' major title.
+                          {"ScreenTitle", "screentitle", "Trade Gothic Bold", 28.f},
+                          // v0.60.0: the saferoom stats panel's rows and subtitle ([Data]
+                          // TransitionStatsSurvivorHighlight.res DefaultMedium, clientscheme.res's
+                          // 12, not the menu scheme's 16). The crawl's fonts (clientscheme
+                          // OuttroStatsCrawl 14, ...Underline 16, ...Titles 18, TransitionTitle 24)
+                          // are the same face and size as Default, DefaultMedium (menu),
+                          // DefaultLarge and FrameTitle above, so the runtime uses those files.
+                          {"DefaultMedium (client)", "client_defaultmedium", "Trade Gothic Bold", 12.f}};
     for (const Want& w : wants) {
         ttf::Font font;
         std::string which;

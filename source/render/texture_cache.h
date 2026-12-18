@@ -52,6 +52,7 @@ public:
     // Loads textures for v.textures[] from "<data_dir>/textures/<name>.vtex".
     // Missing/invalid files fall back to white (logged).
     void load(const vmapfmt::VmapView& v, const char* data_dir, TextureLoadStats* stats);
+    void (*on_texture)() = nullptr;  // v0.62.8: called before each texture of a load (the loading screen)
     void unload();
 
     // GL texture for texture index `i` (kNone or out of range -> white fallback).

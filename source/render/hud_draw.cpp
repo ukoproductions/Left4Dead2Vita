@@ -205,6 +205,32 @@ unsigned white_texture() {
 
 void hud_rect(float x, float y, float w, float h, uint32_t c) { hud_image(white_texture(), x, y, w, h, 0, 0, 1, 1, c); }
 
+void hud_rect_fade(float x, float y, float w, float h, uint32_t rgb, int a0, int a1, bool horizontal) {
+    const unsigned tex = white_texture();
+    if (!tex || g_n + 6 > kMaxVerts) return;
+    if (g_nb == 0 || g_b[g_nb - 1].tex != tex) {
+        if (g_nb == static_cast<int>(sizeof g_b / sizeof g_b[0])) return;
+        g_b[g_nb++] = {tex, g_n, 0};
+    }
+    const float xs[4] = {x, x + w, x + w, x}, ys[4] = {y, y, y + h, y + h};
+    // Corners 0..3 clockwise from top left: horizontal fades start on the left (0, 3).
+    const int al[4] = {a0, horizontal ? a1 : a0, a1, horizontal ? a0 : a1};
+    const int order[6] = {0, 1, 2, 0, 2, 3};
+    for (int k = 0; k < 6; ++k) {
+        const int i = order[k];
+        V& v = g_v[g_n++];
+        v.x = xs[i];
+        v.y = ys[i];
+        v.u = 0.5f;
+        v.v = 0.5f;
+        v.c[0] = static_cast<uint8_t>(rgb >> 24);
+        v.c[1] = static_cast<uint8_t>(rgb >> 16);
+        v.c[2] = static_cast<uint8_t>(rgb >> 8);
+        v.c[3] = static_cast<uint8_t>(al[i] < 0 ? 0 : al[i] > 255 ? 255 : al[i]);
+    }
+    g_b[g_nb - 1].count += 6;
+}
+
 void hud_line(float x0, float y0, float x1, float y1, float width, uint32_t c) {
     const float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
     if (len < 0.5f) return;

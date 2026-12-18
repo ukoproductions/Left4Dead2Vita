@@ -30,7 +30,8 @@ struct Options {
     // Entity classes to place.
     std::set<std::string> classes = {"prop_static", "prop_dynamic", "prop_dynamic_override", "prop_physics",
                                      "prop_physics_override", "prop_physics_multiplayer", "prop_door_rotating",
-                                     "prop_door_rotating_checkpoint", "trigger_finale"};
+                                     "prop_door_rotating_checkpoint", "trigger_finale", "prop_car_alarm", "prop_car_glass",
+                                     "prop_mounted_machine_gun", "prop_minigun", "prop_minigun_l4d1"};
     // Collect collision hulls from each placed prop's .phy (see add_props).
     bool collision = true;
     // Physics props are placed where the mapper left them, often hovering a little; in the game
@@ -80,10 +81,12 @@ struct Instance {
     std::vector<std::array<uint8_t, 4>> colors;  // per model vertex, RGBA8 at half brightness
     std::vector<uint16_t> clusters;  // sorted; empty = always drawn
     float fade_min = -1, fade_max = 0, fade_scale = 1;
+    int render_alpha = 255;  // 0.55.13: a static prop's alpha modulation (the lump's diffuse alpha)
     int entity = -1;               // task 24: entity index in the lump (-1 = static prop)
     bool start_disabled = false;   // task 24: StartDisabled 1 (kept so Enable can show it)
     int health = 0;                // task 19: prop_data health (entity props), 0 = unbreakable
     bool damage_glass = false;     // prop_data "damage_table" "glass"
+    int stage = 0;                 // v0.62.8 a door's damaged model (vmapfmt::PROP_STAGE_SHIFT); health = its damage scales
     bool break_piece = false;      // a piece of a breakable prop, hidden until it breaks (v11)
 };
 // A breakable instance's piece (both indices into Instances::list); see vmapfmt::PropBreak.
@@ -98,6 +101,9 @@ struct Instances {
     std::map<std::string, uint32_t> index;
     std::vector<Instance> list;
     std::vector<Break> breaks;
+    // v0.62.8 keys added to an entity of the lump ([Data] a door's sounds, from its model's
+    // door_options): `"key" "value"` lines by entity index.
+    std::map<int, std::string> entity_keys;
     size_t color_conflicts = 0;  // corners of one vertex with different baked colours
 };
 
@@ -109,12 +115,14 @@ struct CollisionHull {
     // Task 24b: the prop's entity index in the lump (-1 = static prop) and its origin. Entity
     // props' hulls move, rotate and vanish with their entity (vmapfmt::BM_PROP models).
     int entity = -1;
+    int stage = 0;  // v0.62.8 of a door's damaged model
     vmf::Vec3 origin;
 };
 
 struct Stats {
     size_t breakable = 0;  // entity props with health (task 19: prop_data / "health")
     size_t break_pieces = 0;      // pieces placed for breakable props (v11)
+    size_t door_stages = 0;       // v0.62.8 damaged door models placed
     size_t break_pieces_failed = 0;  // pieces whose model could not be loaded, or ragdolls
     size_t placed = 0;            // props placed (baked into the mesh or instanced)
     size_t instanced = 0;         // of which as instances

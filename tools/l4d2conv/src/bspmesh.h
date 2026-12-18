@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -49,13 +50,18 @@ struct Options {
     bool displacements = true;
     // false: no baked lighting (every surface kFakeLit).
     bool lightmaps = true;
+    // 0.55.13: whether a material is never seen by the player (a survivor): $no_draw, or
+    // proxies that make its $alpha 0 (vmt::Material::hidden_from). Faces the engine would draw
+    // are kept otherwise, tools/ materials included (toolsblack, toolswhite). Unset (no game
+    // files): [Ours] tools/* materials are left out by name.
+    std::function<bool(const std::string& material)> hidden;
 };
 
 struct Stats {
     size_t faces = 0;           // faces added (after clipping)
     size_t lit = 0, fullbright = 0;
     size_t skipped_flags = 0;   // nodraw, sky, hint, skip, trigger
-    size_t skipped_tool = 0;    // tools/* materials
+    size_t skipped_tool = 0;    // materials a survivor never sees (Options::hidden)
     size_t outside = 0;         // entirely outside the region
     size_t luxels = 0;          // lightmap samples kept
     size_t brush_models = 0;    // static brush entity models included

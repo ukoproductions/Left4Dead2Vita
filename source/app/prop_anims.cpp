@@ -172,6 +172,14 @@ void PropAnims::draw(const rmath::Mat4& vp, const float fog[3], const float fog_
     if (begun) renderer_.end();
 }
 
+void PropAnims::set_aim(int e, float yaw, float pitch) {
+    for (int i = 0; i < prop_count_; ++i)
+        if (props_[i].entity == e) {
+            props_[i].anim.set_param("MiniGun_Horizontal", yaw);
+            props_[i].anim.set_param("MiniGun_Vertical", pitch);
+        }
+}
+
 bool PropAnims::attachment(int e, const char* name, ent::System& ents, float pos[3], float axis[3][3]) {
     for (int i = 0; i < prop_count_; ++i) {
         Prop& p = props_[i];

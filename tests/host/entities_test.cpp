@@ -80,6 +80,50 @@ TEST(logic_auto_relay_delays_and_counter_case) {
     CHECK_EQ(s.stats().inputs_ignored, 0u);
 }
 
+// v0.61.0 / v0.62.0 multiplayer: a host records what it delivers (and the entities its
+// scripts make); a client following runs none of its own outputs, and the host's records
+// bring it to the same state. A follower's damage and outputs wait for the host.
+TEST(host_records_and_follower_applies) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"logic_auto\"\n\"spawnflags\" \"1\"\n" + out("OnMapSpawn", "relay_a", "Trigger", "", 0) + "}\n";
+    t += "{\n\"classname\" \"logic_relay\"\n\"targetname\" \"relay_a\"\n" + out("OnTrigger", "flag_one", "Kill", "", 0.5f) + "}\n";
+    t += "{\n\"classname\" \"info_target\"\n\"targetname\" \"flag_one\"\n}\n";
+    LumpOnly lh(t), lc(t);
+    ent::System host, client;
+    CHECK(host.init(lh.v, nullptr));
+    CHECK(client.init(lc.v, nullptr));
+    host.set_record(true);
+    client.set_follower(true);
+    const int one = host.find("flag_one");
+    CHECK(one >= 0 && client.find("flag_one") == one);
+    tick(host, 1.0f);
+    tick(client, 1.0f);
+    CHECK(!host.alive(one));
+    CHECK(client.alive(one));  // the client's own logic_auto did nothing
+    CHECK(!host.recorded().empty());
+    for (const ent::System::NetRecord& r : host.recorded()) CHECK(client.apply_net(r.entity, r.input.c_str(), r.param.c_str()));
+    host.recorded().clear();
+    CHECK(!client.alive(one));
+    // A run-time spawn is recorded with its index; the client makes the same at the same index.
+    const int e = host.spawn("info_target", "\"targetname\" \"made\"\n");
+    bool spawned = false;
+    for (const ent::System::NetRecord& r : host.recorded()) spawned |= r.entity == e && r.input == "_spawn";
+    CHECK(spawned);
+    std::vector<std::pair<std::string, std::string>> keys;
+    host.keys_of(e, &keys);
+    std::string kv;
+    for (const auto& k : keys)
+        if (k.first != "classname") kv += "\"" + k.first + "\" \"" + k.second + "\"\n";
+    CHECK_EQ(client.spawn("info_target", kv.c_str()), e);
+    CHECK_EQ(client.find("made"), e);
+    // A follower's outputs go to the host, not to its own entities.
+    client.fire_output(client.find("relay_a"), "OnUseStarted");
+    CHECK_EQ(static_cast<int>(client.follower_outputs().size()), 1);
+    // Unknown entities and inputs from the host are refused.
+    CHECK(!client.apply_net(100000, "Kill", ""));
+    CHECK(!client.apply_net(one, "", ""));
+}
+
 // Task 25: info_particle_system ([SDK] CParticleSystem): start_active starts with the map,
 // Start starts once, Stop and DestroyImmediately end it; cpointN names give control points.
 TEST(info_particle_system_starts_stops_and_names_control_points) {
@@ -295,6 +339,179 @@ TEST(add_output_fire_user_and_classname_targets) {
     s.post("info_landmark", "Kill", "", 0);
     tick(s, 0.1f);
     CHECK_EQ(s.stats().no_target, before);
+}
+
+// v0.62.8 [SDK] logicentities.cpp: c1m3's route is picked by a logic_compare.
+TEST(compare_branch_listener_and_remap) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"logic_compare\"\n\"targetname\" \"cmp\"\n\"InitialValue\" \"6\"\n\"CompareValue\" \"6\"\n" +
+         out("OnLessThan", "less", "Kill", "", 0) + out("OnGreaterThan", "more", "Kill", "", 0) + out("OnEqualTo", "same", "Kill", "", 0) + "}\n";
+    for (const char* n : {"less", "more", "same", "alltrue", "mixed", "wastrue", "remapped"})
+        t += std::string("{\n\"classname\" \"info_target\"\n\"targetname\" \"") + n + "\"\n}\n";
+    t += "{\n\"classname\" \"logic_branch\"\n\"targetname\" \"b1\"\n\"InitialValue\" \"0\"\n" + out("OnTrue", "wastrue", "Kill", "", 0) + "}\n";
+    t += "{\n\"classname\" \"logic_branch\"\n\"targetname\" \"b2\"\n\"InitialValue\" \"0\"\n}\n";
+    t += "{\n\"classname\" \"logic_branch_listener\"\n\"Branch01\" \"b1\"\n\"Branch02\" \"b2\"\n" + out("OnAllTrue", "alltrue", "Kill", "", 0) +
+         out("OnMixed", "mixed", "Kill", "", 0) + "}\n";
+    t += "{\n\"classname\" \"math_counter\"\n\"targetname\" \"count\"\n\"max\" \"0\"\n}\n";
+    t += "{\n\"classname\" \"math_remap\"\n\"targetname\" \"remap\"\n\"in1\" \"0\"\n\"in2\" \"50\"\n\"out1\" \"1\"\n\"out2\" \"0\"\n\"spawnflags\" \"1\"\n" +
+         out("OutValue", "cmp", "SetValueCompare", "", 0) + "}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    auto gone = [&](const char* n) { return s.find(n) < 0; };
+    s.post("cmp", "SetCompareValue", "9", 0);
+    tick(s, 0.1f);
+    CHECK(!gone("less"));  // it only compares when told to
+    s.post("cmp", "Compare", "", 0);
+    tick(s, 0.1f);
+    CHECK(gone("less") && !gone("more") && !gone("same"));
+    s.post("b1", "SetValue", "1", 0);
+    tick(s, 0.1f);
+    CHECK(gone("mixed") && !gone("alltrue") && !gone("wastrue"));  // no Test: no OnTrue
+    s.post("b2", "ToggleTest", "", 0);
+    tick(s, 0.1f);
+    CHECK(gone("alltrue"));
+    s.post("b1", "Test", "", 0);
+    tick(s, 0.1f);
+    CHECK(gone("wastrue"));
+    s.post("cmp", "SetCompareValue", "0.5", 0);
+    s.post("remap", "InValue", "60", 0);  // out of range: nothing
+    tick(s, 0.1f);
+    CHECK(!gone("same"));
+    s.post("remap", "InValue", "25", 0);  // half way: 0.5
+    tick(s, 0.1f);
+    CHECK(gone("same") && !gone("more"));
+}
+
+// v0.62.8 a car alarm: gunfire near it chirps, a hit sets it off once, for 15 seconds.
+TEST(car_alarm_chirps_then_sounds_once) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    for (const char* n : {"chirped", "started", "ended"}) t += std::string("{\n\"classname\" \"info_target\"\n\"targetname\" \"") + n + "\"\n}\n";
+    t += "{\n\"classname\" \"prop_car_alarm\"\n\"targetname\" \"car\"\n\"origin\" \"0 0 0\"\n" + out("OnCarAlarmChirpStart", "chirped", "Kill", "", 0) +
+         out("OnCarAlarmStart", "started", "Kill", "", 0) + out("OnCarAlarmEnd", "ended", "Kill", "", 0) + "}\n";
+    t += "{\n\"classname\" \"prop_car_glass\"\n\"targetname\" \"glass\"\n\"parentname\" \"car\"\n\"origin\" \"0 0 0\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    tick(s, 0.1f);
+    auto gone = [&](const char* n) { return s.find(n) < 0; };
+    const float far_off[3] = {400, 0, 0}, close_by[3] = {300, 0, 0};
+    s.note_gunfire(far_off);
+    tick(s, 0.5f);
+    CHECK(!gone("chirped"));
+    s.note_gunfire(close_by);
+    tick(s, 0.5f);
+    CHECK(gone("chirped") && !gone("started"));
+    s.damage(s.find("glass"), 5.f, ent::System::kDmgBullet);
+    tick(s, 0.1f);
+    CHECK(gone("started") && !gone("ended"));
+    int panics = 0;
+    for (const ent::DirectorCommand& c : s.director_commands()) panics += c.kind == ent::DirectorCommand::Panic;
+    CHECK_EQ(panics, 1);
+    tick(s, 14.f);
+    CHECK(!gone("ended"));
+    tick(s, 1.5f);
+    CHECK(gone("ended"));
+}
+
+// v0.62.8 a real door from a map converted with its damaged models (skipped without it).
+TEST(door_takes_its_damaged_models_then_breaks) {
+    const std::string path = std::string(L4D2VITA_ROOT) + "/build/conv_0628/maps/c5m2_park.vmap";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::printf("  SKIP: no build/conv_0628/maps/c5m2_park.vmap\n"); return; }
+    std::fseek(f, 0, SEEK_END);
+    const size_t n = static_cast<size_t>(std::ftell(f));
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint32_t> buf((n + 3) / 4);
+    CHECK(std::fread(buf.data(), 1, n, f) == n);
+    std::fclose(f);
+    vmapfmt::VmapView v;
+    const char* perr = nullptr;
+    CHECK(vmapfmt::parse_vmap(buf.data(), n, &v, &perr));
+    coll::World world;
+    world.init(v);
+    ent::System s;
+    CHECK(s.init(v, &world));
+    tick(s, 0.1f);
+    int door = -1, whole = -1, stages = 0;
+    for (uint32_t i = 0; i < v.header->prop_instances.count; ++i)
+        if (vmapfmt::prop_stage(v.prop_instances[i].flags) && (door < 0 || door == static_cast<int>(v.prop_instances[i].entity))) {
+            door = static_cast<int>(v.prop_instances[i].entity);
+            ++stages;
+        }
+    CHECK(door >= 0);
+    if (door < 0) return;
+    for (uint32_t m = 0; m < v.header->brush_models.count; ++m)
+        if (static_cast<int>(v.brush_models[m].entity) == door && !((v.brush_models[m].flags >> vmapfmt::BM_STAGE_SHIFT) & 0xF)) whole = static_cast<int>(m);
+    CHECK(whole >= 0);
+    float mn[3], mx[3];
+    world.model_bounds(static_cast<uint32_t>(whole), mn, mx);
+    const int thin = (mx[0] - mn[0]) < (mx[1] - mn[1]) ? 0 : 1;
+    auto holes = [&]() {  // of a grid of rays through the door, those that pass
+        int open = 0;
+        const float zero[3] = {0, 0, 0};
+        for (int i = 1; i < 16; ++i)
+            for (int k = 1; k < 32; ++k) {
+                float a[3], b[3];
+                a[1 - thin] = b[1 - thin] = mn[1 - thin] + (mx[1 - thin] - mn[1 - thin]) * i / 16.f;
+                a[2] = b[2] = mn[2] + (mx[2] - mn[2]) * k / 32.f;
+                a[thin] = mn[thin] - 4.f;
+                b[thin] = mx[thin] + 4.f;
+                coll::Trace tr;
+                world.trace(a, b, zero, zero, vmapfmt::MASK_SHOT, &tr);
+                open += tr.fraction == 1.f;
+            }
+        return open;
+    };
+    int shown = 0, seen_holes = holes();
+    std::printf("  door %d: %d damaged models, %d of 465 rays pass whole\n", door, stages, seen_holes);
+    CHECK_EQ(s.door_stage(door), 0);
+    CHECK_EQ(seen_holes, 0);
+    s.apply_net(door, "_damage", "0.5");
+    CHECK_EQ(s.door_stage(door), 0);
+    for (int blow = 1; blow < 40 && s.alive(door); ++blow) {
+        s.damage_door(whole, 60.f);  // a common's pounding
+        if (!s.alive(door)) { std::printf("  broken after %d blows\n", blow); CHECK_EQ(blow, 17); break; }
+        if (s.door_stage(door) != shown) {
+            shown = s.door_stage(door);
+            const int h = holes();
+            std::printf("  blow %d: damaged model %d, %d rays pass, %u pieces\n", blow, shown, h, s.pieces_shown());
+            CHECK(h >= seen_holes);
+            seen_holes = h;
+            int vis = 0;
+            for (uint32_t i = 0; i < v.header->prop_instances.count; ++i)
+                vis += static_cast<int>(v.prop_instances[i].entity) == door && s.prop_states()[i].visible &&
+                       (vmapfmt::prop_stage(v.prop_instances[i].flags) || !(v.prop_instances[i].flags & vmapfmt::PROP_BREAK_PIECE));
+            CHECK_EQ(vis, 1);
+        }
+    }
+    CHECK_EQ(shown, stages);
+    CHECK(seen_holes > 0);
+    CHECK(!s.alive(door));
+    CHECK_EQ(holes(), 465);
+}
+
+TEST(damage_filters_and_the_least_damage) {
+    std::string t = "{\n\"classname\" \"worldspawn\"\n}\n";
+    t += "{\n\"classname\" \"func_breakable\"\n\"targetname\" \"glass\"\n\"health\" \"5\"\n\"damagefilter\" \"nobody\"\n}\n";
+    t += "{\n\"classname\" \"func_breakable\"\n\"targetname\" \"rail\"\n\"health\" \"50\"\n\"minhealthdmg\" \"20\"\n}\n";
+    t += "{\n\"classname\" \"filter_activator_name\"\n\"targetname\" \"nobody\"\n\"filtername\" \"nobody\"\n\"Negated\" \"Allow entities that match criteria\"\n}\n";
+    t += "{\n\"classname\" \"filter_damage_type\"\n\"targetname\" \"bullet\"\n\"damagetype\" \"2\"\n}\n";
+    t += "{\n\"classname\" \"filter_melee_damage\"\n\"targetname\" \"melee\"\n}\n";
+    t += "{\n\"classname\" \"filter_multi\"\n\"targetname\" \"either\"\n\"filtertype\" \"1\"\n\"Filter01\" \"bullet\"\n\"Filter02\" \"melee\"\n}\n";
+    LumpOnly l(t);
+    ent::System s;
+    CHECK(s.init(l.v, nullptr));
+    tick(s, 0.1f);
+    const int glass = s.find("glass"), rail = s.find("rail");
+    CHECK(!s.damage(glass, 100.f, ent::System::kDmgBullet));
+    s.post("glass", "SetDamageFilter", "either", 0);
+    tick(s, 0.1f);
+    CHECK(!s.damage(glass, 100.f, ent::System::kDmgClub));  // a shove
+    CHECK(s.damage(glass, 100.f, ent::System::kDmgMelee));
+    for (int i = 0; i < 5; ++i) CHECK(!s.damage(rail, 19.f, ent::System::kDmgBullet));
+    CHECK(!s.damage(rail, 36.f, ent::System::kDmgBullet));
+    CHECK(s.damage(rail, 36.f, ent::System::kDmgBullet));
 }
 
 // ---- c1m1_hotel's elevator, on the converted map ----------------------------------------
@@ -563,7 +780,7 @@ TEST(c1m1_door_turns_on_use_with_its_hull_and_hint) {
     int door = -1, door_m = -1, doors = 0, with_hull = 0;
     for (uint32_t m = 0; m < v.header->brush_models.count; ++m) {
         const int e = static_cast<int>(v.brush_models[m].entity);
-        if (!s.is_class(e, "prop_door_rotating")) continue;
+        if (!s.is_class(e, "prop_door_rotating") || ((v.brush_models[m].flags >> vmapfmt::BM_STAGE_SHIFT) & 0xF)) continue;
         ++with_hull;
         if (door < 0 && !s.locked(e) && s.door_angle(e) == 0) { door = e; door_m = static_cast<int>(m); }
     }
@@ -815,9 +1032,9 @@ TEST(c1m1_window_glass_breaks_when_shot) {
         eye[th] -= 40.f;
         fwd[th] = 1.f;
         const float back[3] = {-fwd[0], -fwd[1], -fwd[2]};
-        CHECK(s.damage_breakables_near(eye, back, 75.f, 0.7071f, 10.f) == 0);  // facing away
+        CHECK(s.damage_breakables_near(eye, back, 75.f, 0.7071f, 10.f, ent::System::kDmgClub) == 0);  // facing away
         CHECK(s.alive(se));
-        const int n = s.damage_breakables_near(eye, fwd, 75.f, 0.7071f, 10.f);
+        const int n = s.damage_breakables_near(eye, fwd, 75.f, 0.7071f, 10.f, ent::System::kDmgClub);
         std::printf("  shoved pane %d (entity %d): %d broke\n", shove_pane, se, n);
         CHECK(n >= 1);
         CHECK(!s.alive(se));

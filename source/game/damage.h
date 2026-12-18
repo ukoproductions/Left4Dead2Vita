@@ -24,6 +24,7 @@ struct Info {
     float amount = 0;
     uint32_t type = kGeneric;
     Attacker attacker = Attacker::World;
+    bool from_witch = false; // v0.56.0: the Witch's slash (player::take_damage's witch rule)
     bool has_from = false;   // from[] is valid: the attacker's position (direction of the hit)
     float from[3] = {0, 0, 0};
 };

@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 
 #include "dmx.h"
 #include "kv.h"
@@ -32,6 +33,22 @@ struct OpDef {
     OpType type;
     std::vector<Param> params;  // laid out in order from slot 0
 };
+
+// [Bin] client.dll's unpack table for the sprite and trail renderers: the visibility attributes
+// and their defaults (the strings the table gives), in vpcf::VisParam order.
+std::vector<Param> with_vis(std::vector<Param> p) {
+    static const Param vis[VIS_COUNT] = {
+        {"Visibility input minimum", 1, {0}},           {"Visibility input maximum", 1, {1}},
+        {"Visibility Alpha Scale minimum", 1, {0}},     {"Visibility Alpha Scale maximum", 1, {1}},
+        {"Visibility Radius Scale minimum", 1, {1}},    {"Visibility Radius Scale maximum", 1, {1}},
+        {"Visibility Proxy Radius", 1, {1}},            {"Visibility input distance minimum", 1, {0}},
+        {"Visibility input distance maximum", 1, {0}},  {"Visibility input dot minimum", 1, {0}},
+        {"Visibility input dot maximum", 1, {0}},       {"Visibility Proxy Input Control Point Number", 1, {-1}},
+    };
+    if (p.size() != static_cast<size_t>(kVisFirst)) throw std::logic_error("pcf: renderer params before the visibility inputs");
+    for (const Param& v : vis) p.push_back(v);
+    return p;
+}
 
 // [SDK] the operators' attribute names and declared defaults. Colours are 0..255.
 const std::vector<OpDef>& op_defs() {
@@ -90,6 +107,21 @@ const std::vector<OpDef>& op_defs() {
          {{"distance minimum", 1, {0}}, {"distance maximum", 1, {128}}, {"output field", 1, {3}}, {"output minimum", 1, {0}},
           {"output maximum", 1, {1}}, {"control point", 1, {0}}, {"output is scalar of initial random range", 1, {0}},
           {"only active within specified distance", 1, {0}}}},
+        // v0.62.8 the laser sights' beam: points along the line between two control points.
+        {"Position Along Path Sequential", KIND_INIT, INIT_PATH,
+         {{"start control point number", 1, {0}}, {"end control point number", 1, {0}}, {"particles to map from start to end", 1, {100}}}},
+        {"Movement Maintain Position Along Path", KIND_OP, OP_PATH,
+         {{"start control point number", 1, {0}}, {"end control point number", 1, {0}}, {"particles to map from start to end", 1, {100}}}},
+        {"Noise Scalar", KIND_OP, OP_NOISE_SCALAR,
+         {{"output minimum", 1, {0}}, {"output maximum", 1, {1}}, {"output field", 1, {3}}, {"Noise Coordinate Scale", 1, {0.1f}}}},
+        {"Remap Distance to Control Point to Scalar", KIND_OP, OP_REMAP_DISTANCE,
+         {{"distance minimum", 1, {0}}, {"distance maximum", 1, {128}}, {"output field", 1, {3}}, {"output minimum", 1, {0}},
+          {"output maximum", 1, {1}}, {"control point", 1, {0}}, {"output is scalar of initial random range", 1, {0}},
+          {"only active within specified distance", 1, {0}}}},
+        {"Remap Distance Between Two Control Points to Scalar", KIND_OP, OP_REMAP_CP_DISTANCE,
+         {{"distance minimum", 1, {0}}, {"distance maximum", 1, {128}}, {"output field", 1, {3}}, {"output minimum", 1, {0}},
+          {"output maximum", 1, {1}}, {"starting control point", 1, {0}}, {"ending control point", 1, {1}},
+          {"output is scalar of initial random range", 1, {0}}}},
         {"Movement Basic", KIND_OP, OP_MOVE, {{"gravity", 3, {0, 0, 0}}, {"drag", 1, {0}}}},
         {"Lifespan Decay", KIND_OP, OP_DECAY, {}},
         {"Alpha Fade and Decay", KIND_OP, OP_ALPHA_FADE_DECAY,
@@ -119,11 +151,14 @@ const std::vector<OpDef>& op_defs() {
           {"oscillation frequency min", 3, {1, 1, 1}}, {"oscillation frequency max", 3, {1, 1, 1}}, {"proportional 0/1", 1, {1}},
           {"start time min", 1, {0}}, {"start time max", 1, {0}}, {"end time min", 1, {1}}, {"end time max", 1, {1}},
           {"start/end proportional", 1, {1}}, {"oscillation multiplier", 1, {2}}, {"oscillation start phase", 1, {0.5f}}}},
+        // Both renderers' visibility inputs follow their own four (vpcf::kVisFirst, VisParam).
         {"render_animated_sprites", KIND_RENDER, RENDER_SPRITES,
-         {{"animation rate", 1, {0.1f}}, {"use animation rate as FPS", 1, {0}}, {"orientation_type", 1, {0}},
-          {"animation_fit_lifetime", 1, {0}}}},
+         with_vis({{"animation rate", 1, {0.1f}}, {"use animation rate as FPS", 1, {0}}, {"orientation_type", 1, {0}},
+                   {"animation_fit_lifetime", 1, {0}}})},
         {"render_sprite_trail", KIND_RENDER, RENDER_TRAIL,
-         {{"animation rate", 1, {0.1f}}, {"length fade in time", 1, {0}}, {"min length", 1, {0}}, {"max length", 1, {2000}}}},
+         with_vis({{"animation rate", 1, {0.1f}}, {"length fade in time", 1, {0}}, {"min length", 1, {0}}, {"max length", 1, {2000}}})},
+        {"render_rope", KIND_RENDER, RENDER_ROPE,
+         {{"subdivision_count", 1, {3}}, {"texel_size", 1, {4}}, {"texture_scroll_rate", 1, {0}}}},
         {"render_screen_velocity_rotate", KIND_RENDER, RENDER_SCREEN_VEL_ROTATE, {{"rotate_rate(dps)", 1, {0}}, {"forward_angle", 1, {-90}}}},
     };
     return defs;
@@ -135,10 +170,9 @@ bool common_attr(const std::string& k) {
                                             "operator end fadeout", "operator fade oscillate", "operator strength random scale min",
                                             "operator strength random scale max", "operator time offset min",
                                             "operator time offset max", "operator time scale min", "operator time scale max",
-                                            "operator time strength random scale max", "Visibility Proxy Radius",
-                                            "Visibility input minimum", "Visibility input maximum", "Visibility Alpha Scale minimum",
-                                            "Visibility Alpha Scale maximum", "Visibility Radius Scale minimum",
-                                            "Visibility Radius Scale maximum", "Visibility Proxy Input Control Point Number",
+                                            "operator time strength random scale max",
+                                            // [Bin] not attributes of L4D2's client.dll (no such
+                                            // string in it): its renderers never read them.
                                             "Visibility Camera Depth Bias", "Visibility Use Bounding Box for Proxy",
                                             "Visibility Bounding Box Scale", "random seed", "maximum emission per frame",
                                             "tint_perc", "tint clamp min", "tint clamp max", "tint update movement threshold",
@@ -374,9 +408,12 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
                 const dmx::Element& oe = doc.elements[static_cast<size_t>(oi)];
                 const dmx::Value* fn = oe.get("functionName");
                 const std::string f = fn && !fn->str.empty() ? fn->str[0] : oe.name;
+                // v0.62.8: an initializer and an operator can share a name (the remaps): the one
+                // of the list's own kind.
+                const int want = list[0] == 'e' ? KIND_EMITTER : list[0] == 'i' ? KIND_INIT : list[0] == 'o' ? KIND_OP : KIND_RENDER;
                 const OpDef* def = nullptr;
                 for (const OpDef& od : op_defs())
-                    if (kv::iequals(f, od.function)) def = &od;  // the files differ in case
+                    if (static_cast<int>(od.kind) == want && kv::iequals(f, od.function)) def = &od;  // the files differ in case
                 if (!def) {
                     warn("operator \"" + f + "\" (" + name + ") not supported; skipped");
                     continue;

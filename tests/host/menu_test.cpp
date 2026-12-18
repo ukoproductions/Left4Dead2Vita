@@ -37,6 +37,12 @@ menu::Input press(const char* what) {
     return in;
 }
 
+// X on a mode: v0.59.0 its flyout opens (on Single Player), and X again takes that.
+void enter(menu::Menu& m) {
+    m.update(press("x"), 0.016f);
+    if (m.mode_flyout_open()) m.update(press("x"), 0.016f);
+}
+
 // Two campaigns: the first with nothing converted, the second with its second chapter only.
 std::vector<menu::Campaign> sample() {
     const char* text =
@@ -112,6 +118,27 @@ TEST(the_game_strings_name_every_menu_entry) {
         CHECK(known(m.name));
         CHECK(known(m.title));
         if (strcmp(m.hint, " ")) CHECK(known(m.hint));
+        if (m.settings_title) CHECK(known(m.settings_title));  // v0.57.1
+    }
+    // v0.59.0: the multiplayer screens' words (the LAN ones as the PC build has them).
+    for (const char* t : menu::kModeFlyoutLabels) CHECK(known(t));
+    for (const char* t : menu::kModeFlyoutTips) CHECK(known(t));
+    for (const char* t : {"#L4D360UI_GameSettings_Create_Lobby", "#L4D360UI_GameSettings_Tooltip_Create_Lobby",
+                          "#L4D360UI_Lobby_Change_GameAccess", "#L4D360UI_Lobby_Character", "#L4D360UI_Lobby_StartMatchmacking",
+                          "#L4D360UI_Lobby_RequestStartMatchmacking", "#L4D360UI_Lobby_LeaveLobby", "#L4D360UI_FoundGames_JoinGame",
+                          "#L4D360UI_FoundGames_NoGamesFound", "#L4D360UI_FoundGames_Searching", "#L4D360UI_WaitScreen_SystemLinkFailed"})
+        CHECK(known(t));
+    CHECK(!strcmp(s.get_pc("#L4D360UI_Access_LAN"), "LAN Game"));
+    CHECK(!strcmp(s.get("#L4D360UI_Access_LAN"), "System Link Game"));
+    CHECK(!strcmp(s.get_pc("#L4D360UI_FoundGames_SystemLink"), "LAN GAMES FOUND"));
+    CHECK(!strcmp(s.get_pc("#L4D360UI_WaitScreen_JoiningSystemLink"), "Joining a LAN Game..."));
+    CHECK(!strcmp(s.get_pc("#L4D360UI_Access_Public"), "Public Game"));  // no PC variant: the shared one
+    // v0.57.1: what Mutation's settings show for each mutation.
+    for (const char* mu : {"mutation1", "mutation10", "mutation20", "community2", "community6"}) {
+        for (const char* pre : {"#L4D360UI_Mode_", "#L4D360UI_GameSettings_", "#L4D360UI_MainMenu_PlayChallenge_Tip_"}) {
+            const std::string t = std::string(pre) + mu;
+            CHECK(known(t.c_str()));
+        }
     }
     for (const char* t : menu::kDifficulties) CHECK(known(t));
     for (const char* t : menu::kDifficultyTips) CHECK(known(t));
@@ -159,8 +186,10 @@ TEST(menu_inputs_ask_for_the_interface_sounds) {
     m.open(menu::Screen::Main);
     m.update(press("right"), 0.016f);
     CHECK(m.ui_sound() == menu::UISound::Focus);
+    m.update(press("right"), 0.016f);  // v0.56.0: Mutation (Campaign now starts games)
     m.update(press("x"), 0.016f);  // a mode that is not done: the notice
     CHECK(m.ui_sound() == menu::UISound::Invalid);
+    m.update(press("left"), 0.016f);
     m.update(press("left"), 0.016f);
     m.update(press("x"), 0.016f);
     CHECK(m.ui_sound() == menu::UISound::Accept && m.screen() == menu::Screen::Solo);
@@ -171,17 +200,47 @@ TEST(menu_inputs_ask_for_the_interface_sounds) {
     CHECK(std::string(menu::ui_sound_wave(menu::UISound::Focus)) == "UI/menu_focus.wav");
 }
 
+// v0.56.0: Campaign and Realism open the game settings and name their game mode; Realism only
+// when the mode table has it.
+TEST(campaign_and_realism_start_their_game_modes) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Main);
+    CHECK(std::string(m.game_mode()) == "coop");  // Single Player
+    m.update(press("right"), 0.016f);
+    CHECK(m.mode() == 0 && std::string(m.game_mode()) == "coop");
+    enter(m);
+    CHECK(m.screen() == menu::Screen::Solo);
+    CHECK(std::string(menu::kModes[0].settings_title) == "#L4D360UI_GameSettings_MP_coop");
+    m.update(press("o"), 0.016f);  // v0.56.1: back on the main menu, still on Campaign
+    CHECK(m.screen() == menu::Screen::Main && m.mode() == 0);
+    for (int i = 0; i < 2; ++i) m.update(press("right"), 0.016f);
+    CHECK(m.mode() == 2 && std::string(m.game_mode()) == "realism");
+    m.set_mode_available(2, false);  // no mode table
+    m.update(press("x"), 0.016f);
+    CHECK(m.screen() == menu::Screen::Main && m.notice() > 0);
+    m.set_mode_available(2, true);
+    enter(m);
+    CHECK(m.screen() == menu::Screen::Solo);
+    // Start: the map and the mode go together.
+    for (int i = 0; i < menu::kRowStart; ++i) m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::StartMap);
+    CHECK(std::string(m.game_mode()) == "realism");
+}
+
 TEST(main_menu_opens_single_player_and_the_rest_are_coming_soon) {
     menu::Menu m;
     m.campaigns = sample();
     m.open(menu::Screen::Main);
     CHECK(m.mode() == menu::kSinglePlayerMode && m.focus() == menu::kRowModes);
-    // Another mode: X shows the notice and stays.
+    // A mode that can't start (Mutation with no mutations): X shows the notice and stays.
     CHECK(m.update(press("right"), 0.016f) == menu::Action::None);
-    CHECK(m.mode() == 0);
+    m.update(press("right"), 0.016f);
+    CHECK(m.mode() == 1);
     m.update(press("x"), 0.016f);
     CHECK(m.screen() == menu::Screen::Main && m.notice() > 0);
     // Back to Single Player and in.
+    m.update(press("left"), 0.016f);
     m.update(press("left"), 0.016f);
     m.update(press("x"), 0.016f);
     CHECK(m.screen() == menu::Screen::Solo);
@@ -200,6 +259,204 @@ TEST(main_menu_opens_single_player_and_the_rest_are_coming_soon) {
     m.update(press("up"), 0.016f);  // wraps to Quit
     CHECK(m.focus() == menu::kRowQuit);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::Quit);
+}
+
+// v0.57.1: each mode's own maps (hudconv's "modechapter" lines from the missions' "modes").
+TEST(every_mode_plays_its_own_map_list) {
+    const char* text =
+        "campaign\t#A\tmaps/a\n"
+        "chapter\ta1\t#A1\tmaps/a1\n"
+        "chapter\ta2\t#A2\tmaps/a2\n"
+        "modechapter\tversus\ta1\t#VS_A1\tmaps/a1\n"
+        "modechapter\tsurvival\ta2\t#SV_A2\tmaps/a2s\tTank=hulk_l4d1\n"
+        "modechapter\tmutation10\ta1\t#M10_A1\tmaps/a1\n";
+    menu::Menu m;
+    m.campaigns = menu::parse_missions(text, strlen(text));
+    CHECK(m.campaigns.size() == 1);
+    menu::Campaign& c = m.campaigns[0];
+    CHECK(c.chapters.size() == 2 && c.coop_chapters.size() == 2 && c.mode_lists.size() == 3);
+    CHECK(c.has_list("survival") && !c.has_list("scavenge"));
+    CHECK(c.list("survival")->at(0).variants == "Tank=hulk_l4d1");
+    for (auto* l : {&c.chapters, &c.coop_chapters}) (*l)[1].available = true;
+    for (auto& ml : c.mode_lists) ml.second[0].available = true;
+    m.set_mode_base(5, "survival");
+    m.set_mode_base(3, "versus");
+    m.set_mode_base(4, "versus");  // Realism Versus (mutation12): versus's list
+    m.set_mode_base(2, "realism");
+    m.open(menu::Screen::Main);
+    for (int i = 0; i < 4; ++i) m.update(press("right"), 0.016f);  // Single Player -> Survival
+    CHECK(m.mode() == 3);
+    m.update(press("right"), 0.016f);
+    m.update(press("right"), 0.016f);
+    CHECK(m.mode() == 5 && std::string(m.game_mode()) == "survival");
+    enter(m);
+    CHECK(m.screen() == menu::Screen::Solo && m.list_name() == "survival");
+    CHECK(m.campaigns[0].chapters.size() == 1 && m.campaigns[0].chapters[0].name == "#SV_A2");
+    CHECK(std::string(m.start_map()) == "a2");
+    m.update(press("o"), 0.016f);
+    m.update(press("left"), 0.016f);  // Realism Versus: no list of its own, versus's
+    CHECK(std::string(m.game_mode()) == "mutation12");
+    enter(m);
+    CHECK(m.list_name() == "versus" && m.campaigns[0].chapters[0].name == "#VS_A1");
+    m.update(press("o"), 0.016f);
+    for (int i = 0; i < 2; ++i) m.update(press("left"), 0.016f);  // Realism: the coop list
+    CHECK(m.mode() == 2);
+    enter(m);
+    CHECK(m.list_name() == "coop" && m.campaigns[0].chapters.size() == 2 && m.campaigns[0].chapters[1].available);
+    CHECK(m.chapter() == 1);
+}
+
+// v0.57.1: Mutation's settings start with the mutation; its list may be its own (mutation10).
+TEST(mutation_is_chosen_on_its_settings_screen) {
+    const char* text =
+        "campaign\t#A\tmaps/a\n"
+        "chapter\ta1\t#A1\tmaps/a1\n"
+        "chapter\ta2\t#A2\tmaps/a2\n"
+        "modechapter\tmutation10\ta2\t#M10_A2\tmaps/a2\n";
+    menu::Menu m;
+    m.campaigns = menu::parse_missions(text, strlen(text));
+    for (auto* l : {&m.campaigns[0].chapters, &m.campaigns[0].coop_chapters}) (*l)[0].available = (*l)[1].available = true;
+    for (auto& ml : m.campaigns[0].mode_lists) ml.second[0].available = true;
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);
+    m.update(press("right"), 0.016f);
+    CHECK(m.mode() == menu::kChallengeMode);
+    m.update(press("x"), 0.016f);  // no mutations: refused
+    CHECK(m.screen() == menu::Screen::Main && m.notice() > 0);
+    m.mutations = {{"mutation1", "coop"}, {"mutation10", "coop"}};
+    enter(m);
+    CHECK(m.screen() == menu::Screen::Solo && m.focus() == menu::kRowMutation);
+    CHECK(std::string(m.game_mode()) == "mutation1" && m.list_name() == "coop");
+    m.update(press("right"), 0.016f);  // the next mutation, its own list
+    CHECK(std::string(m.game_mode()) == "mutation10" && m.list_name() == "mutation10");
+    CHECK(m.campaigns[0].chapters.size() == 1 && std::string(m.start_map()) == "a2");
+    m.update(press("x"), 0.016f);  // the dropdown
+    CHECK(m.flyout() == menu::kRowMutation && m.flyout_count(menu::kRowMutation) == 2);
+    m.update(press("up"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(std::string(m.game_mode()) == "mutation1" && m.campaigns[0].chapters.size() == 2);
+    // Down from Mutation reaches Mission, then on to Start; up from Mutation wraps to Start.
+    m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kRowMission);
+    m.update(press("up"), 0.016f);
+    m.update(press("up"), 0.016f);
+    CHECK(m.focus() == menu::kRowStart);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::StartMap);
+}
+
+// v0.59.0: a mode's flyout; Play Online's settings create a lobby with a Game Access choice.
+TEST(play_online_creates_a_lobby) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);  // Campaign
+    m.update(press("x"), 0.016f);
+    CHECK(m.mode_flyout_open() && m.mode_flyout_item() == menu::kFlySinglePlayer);
+    m.update(press("up"), 0.016f);  // Quick Match: no service yet
+    m.update(press("x"), 0.016f);
+    CHECK(m.mode_flyout_open() && m.notice() > 0 && m.ui_sound() == menu::UISound::Invalid);
+    m.update(press("o"), 0.016f);
+    CHECK(!m.mode_flyout_open() && m.screen() == menu::Screen::Main);
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.mode_flyout_item() == menu::kFlyCustomMatch);
+    m.update(press("x"), 0.016f);
+    CHECK(m.screen() == menu::Screen::Solo && m.creating());
+    // Down through the rows: Game Access in the character's place.
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kRowAccess && m.access() == menu::kAccessLan);
+    m.update(press("right"), 0.016f);
+    CHECK(m.access() == menu::kAccessPublic);
+    m.update(press("x"), 0.016f);  // its dropdown
+    CHECK(m.flyout() == menu::kRowAccess && m.flyout_count(menu::kRowAccess) == menu::kAccessCount);
+    m.update(press("up"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.access() == menu::kAccessLan);
+    m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kRowStart);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::CreateLobby);
+    CHECK(m.screen() == menu::Screen::Lobby && std::string(m.start_map()) == "b2");
+    // The lobby: while it isn't up, only leaving (Circle) works.
+    m.lobby.state = menu::LobbyView::State::Joining;
+    m.update(press("up"), 0.016f);
+    CHECK(m.focus() == menu::kLobbyStart);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.notice() > 0);
+    m.lobby.state = menu::LobbyView::State::In;
+    m.lobby.host = true;
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyStart);
+    for (int i = 0; i < 3; ++i) m.update(press("up"), 0.016f);
+    CHECK(m.focus() == menu::kLobbyCharacter);
+    CHECK(m.update(press("right"), 0.016f) == menu::Action::LobbyChanged && m.character() == 1);
+    m.update(press("x"), 0.016f);  // the character dropdown
+    m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyChanged && m.character() == 2);
+    // v0.62.8 another player's survivor can't be picked, and is stepped over.
+    m.lobby.you = 0;
+    m.lobby.players[0].present = m.lobby.players[1].present = true;
+    m.lobby.players[0].character = 2;
+    m.lobby.players[1].character = 3;
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.character() == 2);
+    m.update(press("o"), 0.016f);
+    CHECK(m.update(press("right"), 0.016f) == menu::Action::LobbyChanged && m.character() == 4);
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::LeaveLobby && m.screen() == menu::Screen::Main);
+    // Single Player from the flyout is the old settings screen.
+    enter(m);
+    CHECK(m.screen() == menu::Screen::Solo && !m.creating());
+}
+
+// v0.59.0: Play With Friends lists the games found (by their hosts' names); a joined player
+// votes to start.
+TEST(found_games_are_joined_by_name_or_address) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::Browse);
+    // v0.59.2: with no games the list holds only Create New Lobby.
+    CHECK(m.screen() == menu::Screen::Browse && m.browse_access() == menu::kAccessLan && m.browse_rows() == 1);
+    menu::FoundGame g;
+    g.host = "Zoey_PSN";
+    m.games.push_back(g);
+    g.host = "Full";
+    g.players = 4;
+    m.games.push_back(g);
+    m.update(press("down"), 0.016f);
+    CHECK(m.browse_game() == 1);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.notice() > 0);  // full
+    m.update(press("up"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::Join && m.screen() == menu::Screen::Lobby);
+    // A joined player's start row votes to start (their ready flag). v0.59.2: the 360 rows, the
+    // ones that need a service refusing.
+    m.lobby.state = menu::LobbyView::State::In;
+    m.lobby.host = false;
+    CHECK(m.focus() == menu::kLobbySettings);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.notice() > 0);
+    for (int i = 0; i < 4; ++i) m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kLobbyStart);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyChanged && m.ready());
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyChanged && !m.ready());
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::LeaveLobby);
+    // Public: Join by address after Create New Lobby.
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("x"), 0.016f);
+    m.games.clear();
+    CHECK(m.update(press("right"), 0.016f) == menu::Action::Browse && m.browse_access() == menu::kAccessPublic);
+    CHECK(m.browse_rows() == 2 && m.browse_game() == -1 && m.browse_create_row() == 0);
+    m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::JoinByAddress);
+    // Create New Lobby: the mode's settings to make a lobby on that network.
+    m.update(press("up"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LeaveLobby && m.screen() == menu::Screen::Solo);
+    CHECK(m.creating() && m.access() == menu::kAccessPublic);
 }
 
 TEST(game_settings_pick_and_start_a_converted_chapter) {

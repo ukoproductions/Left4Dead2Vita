@@ -33,6 +33,8 @@ enum Slot : int { kPrimary = 0, kSecondary = 1, kThrowable = 2, kKit = 3, kPills
 struct Kind {
     std::string cls;          // "weapon_rifle"; melee: "weapon_melee" with `melee` set
     std::string melee;        // "fireaxe" for a melee weapon, else ""
+    // v0.62.8 its name on the network: a melee weapon's own (every one's class is weapon_melee).
+    const std::string& wire() const { return melee.empty() ? cls : melee; }
     std::string print;        // "printname"
     int slot = kPrimary;
     std::string type;         // "WeaponType" (rifle, shotgun, pistol, melee, carried_prop, ...)
@@ -61,7 +63,13 @@ struct Kind {
     // v0.45: "PlayerAnimationExtension" (the third-person animation set: "m4", "mp5", "xm1014",
     // "pistol", ...) and "Tier" (0 none, 1 or 2 for the guns).
     std::string anim_ext;
+    // v0.62.8 [Data] a melee script's third-person activities ("activity_idle" ... "activity_jump"):
+    // what a survivor holding it plays. Empty for other weapons.
+    struct MeleeActs {
+        std::string idle, run, crouchidle, crouchrun, idleinjured, runinjured, jump;
+    } melee_acts;
     int tier = 0;
+    int weight = 0;           // v0.62.8 [Data] "weight": a heavier pickup goes in hand
     // v0.45: the survivors' third-person activity suffix for this item ("RIFLE", "SMG",
     // "PUMPSHOTGUN", "SHOTGUN", "SNIPER", "PISTOL"): the anim_ext mapped to the activity names
     // the survivors' animation libraries use ([Data] anim_*.mdl: ACT_RELOAD_M4 sits with the
@@ -106,9 +114,15 @@ public:
     int active() const { return active_; }
     Held& current() { return slots_[active_]; }
     // Takes `k`: into its slot. What was there before is returned in *dropped (kind null if
-    // nothing). A second pistol makes dual pistols; the same primary again refills its ammo.
+    // nothing). A second pistol makes dual pistols; the same primary again gives its reserve
+    // ammo (v0.62.8 [Bin] CWeaponSpawn's use: only when the reserve is not full, and not the clip).
     // Returns false if nothing changed (a full kit slot picking up the same kit, ...).
+    // v0.62.8 [Bin] the rules' FShouldSwitchWeapon: the new one goes in hand if it is a carried
+    // prop, nothing is in hand (it replaced what was), or its script "weight" is higher (a gun
+    // 20-25, pistols and melee 5, items 2).
     bool take(const Kind* k, Held* dropped);
+    // v0.62.8: would take() change anything? (Asked before a request to the host.)
+    bool can_take(const Kind* k) const;
     // Makes slot `s` active if it holds something; carrying a prop drops it first (*dropped).
     bool select(int s, Held* dropped);
     // The next / previous filled slot (not the carried one), as the weapon wheel steps.

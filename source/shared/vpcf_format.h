@@ -18,7 +18,7 @@ namespace vpcf {
 using vmapfmt::Section;
 constexpr uint32_t kNone = vmapfmt::kNone;
 constexpr char kMagic[4] = {'V', 'P', 'C', 'F'};
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 5;  // 5 (0.55.11): the renderers' visibility inputs
 constexpr int kMaxControlPoints = 16;  // [Ours] c1m1 uses up to 9; [SDK] allows 64
 constexpr int kMaxParams = 24;
 
@@ -76,7 +76,26 @@ enum OpType : uint16_t {
     OP_CULL_RANDOM, OP_LOCK_CP, OP_SPIN, OP_OSCILLATE, OP_FADE_IN, OP_OSCILLATE_VECTOR,
     // renderers (RENDER_SCREEN_VEL_ROTATE only sets the roll of the sprites drawn)
     RENDER_SPRITES, RENDER_TRAIL, RENDER_SCREEN_VEL_ROTATE,
+    // v0.62.8, after the others so files already converted keep their numbers
+    INIT_PATH, OP_PATH, OP_NOISE_SCALAR, OP_REMAP_DISTANCE, OP_REMAP_CP_DISTANCE, RENDER_ROPE,
     OP_TYPE_COUNT
+};
+
+// [Bin] client.dll (its DMX unpack table and 0x103c1200): render_animated_sprites and
+// render_sprite_trail fade and scale their particles by how visible a control point is. The
+// attributes sit in the renderer op's params from slot kVisFirst (after each renderer's own
+// four), in this order; their defaults are the binary's: input 0..1, alpha scale 0..1, radius
+// scale 1..1, proxy radius 1, distance and dot 0..0, control point -1 (no visibility).
+constexpr int kVisFirst = 4;
+enum VisParam {
+    VIS_INPUT_MIN, VIS_INPUT_MAX,      // "Visibility input minimum/maximum": the pixel input
+    VIS_ALPHA_MIN, VIS_ALPHA_MAX,      // "Visibility Alpha Scale minimum/maximum"
+    VIS_RADIUS_MIN, VIS_RADIUS_MAX,    // "Visibility Radius Scale minimum/maximum"
+    VIS_PROXY_RADIUS,                  // "Visibility Proxy Radius"
+    VIS_DIST_MIN, VIS_DIST_MAX,        // "Visibility input distance minimum/maximum"
+    VIS_DOT_MIN, VIS_DOT_MAX,          // "Visibility input dot minimum/maximum"
+    VIS_CP,                            // "Visibility Proxy Input Control Point Number"
+    VIS_COUNT
 };
 
 struct Op {
@@ -128,6 +147,8 @@ struct View {
     const char* strings = nullptr;
     uint32_t strings_size = 0;
     const char* str(uint32_t o) const { return o < strings_size ? strings + o : ""; }
+    // The renderers carry their visibility inputs (version 5 on; kVisFirst).
+    bool has_visibility() const { return header && header->version >= 5; }
     // System by name, or -1.
     int find(const char* name) const {
         for (uint32_t i = 0; header && i < header->systems.count; ++i)
@@ -164,7 +185,8 @@ inline bool parse(const void* data, size_t size, View* v, const char** err) {
     if (size < sizeof(Header)) return (*err = "vpcf: too small", false);
     const Header* h = reinterpret_cast<const Header*>(b);
     if (memcmp(h->magic, kMagic, 4) != 0) return (*err = "vpcf: bad magic", false);
-    if (h->version != kVersion) return (*err = "vpcf: unsupported version (reconvert with pcfconv)", false);
+    // Version 4 is the same file without the visibility inputs (View::has_visibility()). [Ours]
+    if (h->version != kVersion && h->version != 4) return (*err = "vpcf: unsupported version (reconvert with pcfconv)", false);
     if (h->file_size != size) return (*err = "vpcf: size mismatch", false);
     const char* sp = nullptr;
     if (!detail::sec(b, size, h->strings, &sp) || !detail::sec(b, size, h->systems, &v->systems) ||

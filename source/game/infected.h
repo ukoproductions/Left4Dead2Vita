@@ -331,6 +331,19 @@ struct Agent : anim::EventSink {
     float mood_check = 0, seen_ago = 1e9f, voice_in = 0;
     float kill_t = 0, kill_at[2] = {0, 0};
     float retreat_t = 0, unseen_t = 0;
+    // v0.59.1 [Bin] the specials' sounds (special_voice in infected.cpp). `say` is a voice line
+    // (it replaces the one playing); `sfx` other sounds at the body this step; `loop` a looping
+    // sound kept while set. The caller plays them, then clears say and sfx (consume_sounds).
+    // The voice is held `voice_lock` seconds (with lock_to_clip: until the line ends, then 0.2 s);
+    // the next idle line comes after `voice_in`; Pain at most every 0.7 s.
+    const char* sfx[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint8_t sfx_n = 0;
+    const char* loop = nullptr;
+    float voice_lock = 0;
+    bool lock_to_clip = false, voice_busy = false;
+    float pain_in = 0;
+    float pounce_said = -1.f;  // the Hunter: seconds since HunterZombie.Pounce (< 0: not yet)
+    bool spoke_spawn = false;
 
     void on_event(const char* name, int32_t id, const char* options) override;
     void model_matrix(float m[12]) const;
@@ -348,7 +361,11 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
 // `group`: the hitbox group hit ([SDK] 1 head, 2 chest, 3 stomach, 4/5 left/right arm, 6/7
 // left/right leg; 0 unknown): a death clip is chosen among those tagged for where the shot
 // landed and from which side ([Data] the clips' AE_HIT_* events).
-bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group = 0);
+// v0.59.1 `short_pain`: [Bin] bullet or club damage (a special says its PainShort line; fire,
+// blasts and slashes its Pain line).
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group = 0, bool short_pain = true);
+// v0.59.1: the caller played the agent's sounds; `busy` whether its voice line still plays.
+void consume_sounds(Agent* a, bool busy);
 // A shove from `from`: the stagger clip for the push direction relative to the agent's facing
 // (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead.
 void shove(Agent* a, const float from[3], const Tuning& t);

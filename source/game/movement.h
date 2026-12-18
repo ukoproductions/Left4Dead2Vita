@@ -12,6 +12,8 @@
 
 namespace move {
 
+struct Ladder;
+
 struct Params {
     float gravity = 800.f;          // units/s^2
     float max_speed = 220.f;        // run speed, units/s
@@ -35,10 +37,13 @@ struct Params {
     float duck_eye_height = 28.f;
     float time_to_duck = 0.4f;
     float time_to_unduck = 0.2f;
-    // Ladders. [SDK] CGameMovement::LadderMove: climb at up to 200 units/s; a jump pushes off
-    // along the ladder's normal at 270.
-    float climb_speed = 200.f;
+    // Ladders. v0.62.8 [Bin] a survivor climbs at 100 units/s (server.dll 0x102d25d0; 200 is a
+    // ghost's); a jump pushes off along the ladder's normal at 270 (0x1060dbd4).
+    float climb_speed = 100.f;
     float ladder_jump_speed = 270.f;
+    // v0.62.8 set by update(): the ladders near enough to touch this step (solid).
+    const Ladder* near[8] = {};
+    int near_count = 0;
 };
 
 // A ladder volume ([Data] func_simpleladder: a brush model whose outward "normal.x/y/z" the
@@ -46,6 +51,10 @@ struct Params {
 struct Ladder {
     uint32_t model = 0;
     float normal[3] = {1, 0, 0};
+    // v0.62.8 [Data] the survivors' own, and with a brush to climb (some are only clip pieces).
+    // [Bin] CFuncSimpleLadder::Spawn gives it a solid brush model, and its contents (GRATE |
+    // LADDER) stop a player: every ladder is solid to survivors, its top edge can be stood on.
+    bool climb = true;
 };
 
 struct State {
@@ -58,6 +67,7 @@ struct State {
     bool ducked = false;       // the ducked hull is in use
     float duck_amount = 0;     // 0 standing .. 1 ducked (the view's position)
     int ladder = -1;           // index of the ladder being climbed, -1 = none
+    float ladder_normal[3] = {1, 0, 0};  // v0.62.8 the side of it being climbed
 };
 
 // The hull height and eye height for the current crouch state.

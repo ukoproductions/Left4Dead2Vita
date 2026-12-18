@@ -136,6 +136,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             mat.texture = tex_index(e.texture);
             if (e.vmt.alphatest()) mat.flags |= MAT_ALPHATEST;
             if (e.vmt.translucent()) mat.flags |= MAT_TRANSLUCENT;
+            if (e.vmt.base_alpha_is_mask()) mat.flags |= MAT_ALPHA_MASK;
             if (e.vmt.shader == "worldvertextransition") mat.flags |= MAT_BLEND2;
             if (e.texture >= 0) {
                 const assets::TextureImage& t = in.lib->textures[static_cast<size_t>(e.texture)];
@@ -672,17 +673,18 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     // Entity props' hulls (task 24b): one collision-only model per entity, so they turn, move
     // and vanish with it (doors, parented props, killed props).
     if (opt.collision && in.prop_hulls) {
-        std::map<int, std::vector<const props::CollisionHull*>> by_entity;
+        std::map<std::pair<int, int>, std::vector<const props::CollisionHull*>> by_entity;  // and door stage
         for (const props::CollisionHull& h : *in.prop_hulls)
-            if (h.entity >= 0) by_entity[h.entity].push_back(&h);
-        for (const auto& [ent, hulls] : by_entity) {
+            if (h.entity >= 0) by_entity[{h.entity, h.stage}].push_back(&h);
+        for (const auto& [who, hulls] : by_entity) {
+            const int ent = who.first;
             BrushModel r{};
             r.entity = static_cast<uint32_t>(ent);
             r.bsp_model = kNone;
             r.origin[0] = static_cast<float>(hulls[0]->origin.x);
             r.origin[1] = static_cast<float>(hulls[0]->origin.y);
             r.origin[2] = static_cast<float>(hulls[0]->origin.z);
-            r.flags = BM_PROP | BM_MOVER;
+            r.flags = BM_PROP | BM_MOVER | (static_cast<uint32_t>(who.second) << BM_STAGE_SHIFT);
             r.first_chunk = static_cast<uint32_t>(chunks.size());
             r.first_brush = static_cast<uint32_t>(cbrushes.size());
             vmf::Bounds mb;
@@ -876,7 +878,9 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             o.fade_scale = pi.fade_scale;
             o.flags = model_flags[pi.model] | (pi.start_disabled ? PROP_START_DISABLED : 0u) |
                       (pi.damage_glass ? PROP_DAMAGE_GLASS : 0u) | (pi.break_piece ? PROP_BREAK_PIECE : 0u) |
-                      (static_cast<uint32_t>(pi.health < 0 ? 0 : pi.health > 65535 ? 65535 : pi.health) << PROP_HEALTH_SHIFT);
+                      (static_cast<uint32_t>(pi.stage) << PROP_STAGE_SHIFT) |
+                      (static_cast<uint32_t>(pi.health < 0 ? 0 : pi.health > 65535 ? 65535 : pi.health) << PROP_HEALTH_SHIFT) |
+                      (static_cast<uint32_t>(255 - pi.render_alpha) << PROP_ALPHA_SHIFT);
             o.entity = pi.entity >= 0 ? static_cast<uint32_t>(pi.entity) : kNone;
             st.prop_entities += pi.entity >= 0;
             for (uint32_t d = 0; d < pm.draw_count; ++d) st.prop_triangles += pdraws[pm.first_draw + d].index_count / 3;
@@ -935,10 +939,27 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     h.prop_models = o.put(pmodels);
     h.prop_instances = o.put(pinst);
     h.prop_colors = o.put(pcolors);
-    // The entity lump text, NUL-terminated, byte for byte.
+    // The entity lump text, NUL-terminated, byte for byte but for the keys added to doors.
     std::vector<char> ents;
     if (in.bsp) {
         ents.assign(in.bsp->entities.begin(), in.bsp->entities.end());
+        if (in.instances && !in.instances->entity_keys.empty()) {
+            // v0.62.8 keys of ours at the end of their entity's block (a "{ ... }" each, in order).
+            std::vector<char> with;
+            with.reserve(ents.size() + 256 * in.instances->entity_keys.size());
+            int block = -1;
+            bool quoted = false;
+            for (char c : ents) {
+                if (c == '"') quoted = !quoted;
+                if (!quoted && c == '{') ++block;
+                if (!quoted && c == '}') {
+                    const auto k = in.instances->entity_keys.find(block);
+                    if (k != in.instances->entity_keys.end()) with.insert(with.end(), k->second.begin(), k->second.end());
+                }
+                with.push_back(c);
+            }
+            ents.swap(with);
+        }
         ents.push_back(0);
     }
     st.entity_bytes = ents.size();
