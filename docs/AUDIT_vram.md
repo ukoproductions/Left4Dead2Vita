@@ -5,6 +5,9 @@ This audit measures memory, using the 0.49.0 log from the physical Vita (Vita 10
 - **[Host]**: measured from the converted files.
 - **[Est]**: estimated.
 
+**Since then:** 0.63.4 added a third place for textures, the contiguous memory the menu video used to keep. A
+texture goes to video memory, then main memory, then there.
+
 ## 1. Memory pools
 
 vitaGL has two GPU-usable pools, and the game has a third, separate heap:

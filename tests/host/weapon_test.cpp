@@ -235,11 +235,6 @@ TEST(mounted_guns_fire_heat_and_turn_like_the_game) {
     yaw = 90; pitch = -80;
     mgun::aim(a, &yaw, &pitch);
     CHECK(std::fabs(a.aim_yaw + 45.f) < 0.01f && std::fabs(a.aim_pitch + 30.f) < 0.01f);
-    const float eye[3] = {50, 0, 60}, at[3] = {-1, 0, 0}, away[3] = {1, 0, 0};
-    CHECK_EQ(mgun::find(&a, 1, eye, at), 0);
-    CHECK_EQ(mgun::find(&a, 1, eye, away), -1);
-    const float front[3] = {-50, 0, 60};
-    CHECK_EQ(mgun::find(&a, 1, front, away), -1);
 }
 
 TEST_MAIN()

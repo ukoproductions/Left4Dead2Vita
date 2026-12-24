@@ -4,6 +4,7 @@
 #include "fog_math.h"
 #include "mat4.h"
 #include "pixel_vis_math.h"
+#include "prop_cull.h"
 #include "prop_fade.h"
 #include "../shared/vmap_format.h"
 #include "test.h"
@@ -122,21 +123,124 @@ TEST(frustum_culls_boxes_correctly) {
     CHECK(!out(100, 95, -5, 110, 120, 5));       // straddles the left edge: kept
 }
 
+// v0.63.3: the quick look four at a time drops only boxes the full test drops, and most of them.
+TEST(prop_quick_cull_drops_only_what_the_full_test_drops) {
+    uint32_t r = 7;
+    auto u = [&]() {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        return static_cast<float>(r >> 8) / 16777216.f;
+    };
+    int full_out = 0, quick_out = 0, wrong = 0;
+    for (int view = 0; view < 200; ++view) {
+        rcam::Camera c;
+        c.pos = {u() * 20000.f - 10000.f, u() * 20000.f - 10000.f, u() * 2000.f - 1000.f};
+        c.yaw_deg = u() * 360.f;
+        c.pitch_deg = u() * 140.f - 70.f;
+        const Frustum f = frustum_from(clip_for(c));
+        for (int k = 0; k < 400; ++k) {
+            render::Box4 b;
+            float mn[4][3], mx[4][3];
+            for (int j = 0; j < 4; ++j) {
+                for (int a = 0; a < 3; ++a) {
+                    const float centre = (a == 0 ? c.pos.x : a == 1 ? c.pos.y : c.pos.z) + (u() - 0.5f) * 8000.f;
+                    const float half = u() < 0.1f ? 0.5f + u() * 4.f : 4.f + u() * 300.f;
+                    mn[j][a] = centre - half;
+                    mx[j][a] = centre + half;
+                }
+                b.mnx[j] = mn[j][0], b.mny[j] = mn[j][1], b.mnz[j] = mn[j][2];
+                b.mxx[j] = mx[j][0], b.mxy[j] = mx[j][1], b.mxz[j] = mx[j][2];
+            }
+            const uint32_t q = render::outside4(b, f);
+            const render::Frustum4 f4 = render::prepare4(f);
+            CHECK_EQ(render::outside32(&b, 1, f4), q);  // v0.64.1 the gathered form
+            for (int j = 0; j < 4; ++j) {
+                const bool full = aabb_outside(f, mn[j], mx[j]), quick = (q >> j) & 1u;
+                CHECK_EQ(render::box_outside(f4, mn[j], mx[j]), full);  // v0.64.1 the same answer
+                full_out += full;
+                quick_out += quick;
+                wrong += quick && !full;
+            }
+        }
+    }
+    std::printf("  320000 boxes: full test drops %d, quick look %d, wrongly %d\n", full_out, quick_out, wrong);
+    CHECK_EQ(wrong, 0);
+    CHECK(quick_out > full_out * 99 / 100);
+}
+
+// v0.64.1: eight blocks gathered at once give each block's bits at 4 x block, and a short last
+// word only its own blocks.
+TEST(prop_quick_cull_gathers_a_word_of_blocks) {
+    rcam::Camera c;
+    c.pos = {0.f, 0.f, 0.f};
+    c.yaw_deg = 30.f;
+    const Frustum f = frustum_from(clip_for(c));
+    const render::Frustum4 f4 = render::prepare4(f);
+    render::Box4 b[8];
+    uint32_t r = 11;
+    for (auto& bl : b)
+        for (int j = 0; j < 4; ++j) {
+            float lo[3], hi[3];
+            for (int a = 0; a < 3; ++a) {
+                r ^= r << 13, r ^= r >> 17, r ^= r << 5;
+                const float centre = static_cast<float>(r % 4000) - 2000.f;
+                lo[a] = centre - 50.f, hi[a] = centre + 50.f;
+            }
+            bl.mnx[j] = lo[0], bl.mny[j] = lo[1], bl.mnz[j] = lo[2], bl.mxx[j] = hi[0], bl.mxy[j] = hi[1], bl.mxz[j] = hi[2];
+        }
+    for (uint32_t blocks = 1; blocks <= 8; ++blocks) {
+        uint32_t want = 0;
+        for (uint32_t k = 0; k < blocks; ++k) want |= render::outside4(b[k], f) << (4 * k);
+        CHECK_EQ(render::outside32(b, blocks, f4), want);
+    }
+    uint32_t some = render::outside32(b, 8, f4);
+    CHECK(some != 0 && some != ~0u);  // the boxes fall both ways
+}
+
 // Task 13a: Source's linear fog, as the shaders get it.
-TEST(fog_amount_is_linear_and_capped) {
+// v0.65.0 [Bin] the game's fog: the square of the distance ramp, the ramp at most the max density.
+TEST(fog_amount_is_squared_and_capped) {
     float p[3];
     rmath::fog_params(true, 300, 3000, 1, p);
     CHECK_NEAR(rmath::fog_amount(p, 0), 0.0, 1e-6);
     CHECK_NEAR(rmath::fog_amount(p, 300), 0.0, 1e-6);
-    CHECK_NEAR(rmath::fog_amount(p, 1650), 0.5, 1e-6);
+    CHECK_NEAR(rmath::fog_amount(p, 1650), 0.25, 1e-6);
     CHECK_NEAR(rmath::fog_amount(p, 3000), 1.0, 1e-6);
     CHECK_NEAR(rmath::fog_amount(p, 9000), 1.0, 1e-6);
     rmath::fog_params(true, 128, 3000, 0.8f, p);  // fog_lobby: max density 0.8
-    CHECK_NEAR(rmath::fog_amount(p, 5000), 0.8, 1e-6);
+    CHECK_NEAR(rmath::fog_amount(p, 5000), 0.64, 1e-6);
     rmath::fog_params(false, 300, 3000, 1, p);  // off: zero everywhere
     CHECK_NEAR(rmath::fog_amount(p, 9000), 0.0, 1e-6);
     rmath::fog_params(true, 500, 500, 1, p);  // degenerate range: off
     CHECK_NEAR(rmath::fog_amount(p, 9000), 0.0, 1e-6);
+}
+
+// v0.65.0: the shaders' two rows give a point's horizontal offset from the eye out of its clip
+// position, for any camera and any draw's matrix (a model matrix included).
+TEST(fog_rows_give_the_horizontal_distance) {
+    uint32_t r = 5;
+    auto u = [&]() {
+        r ^= r << 13, r ^= r >> 17, r ^= r << 5;
+        return static_cast<float>(r >> 8) / 16777216.f;
+    };
+    float worst = 0;
+    for (int k = 0; k < 400; ++k) {
+        rcam::Camera c;
+        c.pos = {u() * 16000.f - 8000.f, u() * 16000.f - 8000.f, u() * 1000.f};
+        c.yaw_deg = u() * 360.f;
+        c.pitch_deg = u() * 160.f - 80.f;
+        const Mat4 vp = clip_for(c);
+        const float p[3] = {100.f, 0.001f, 1.f};
+        float f[12];
+        rmath::fog_uniforms(vp, p, f);
+        const rmath::Vec3 q{c.pos.x + u() * 6000.f - 3000.f, c.pos.y + u() * 6000.f - 3000.f, c.pos.z + u() * 1000.f - 500.f};
+        const rmath::Vec4 h = rmath::transform(vp, q);
+        const float dx = h.x * f[4] + h.y * f[5] + h.z * f[6] + h.w * f[7], dy = h.x * f[8] + h.y * f[9] + h.z * f[10] + h.w * f[11];
+        worst = std::fmax(worst, std::fabs(dx - (q.x - c.pos.x)) + std::fabs(dy - (q.y - c.pos.y)));
+    }
+    std::printf("  worst error over 400 cameras: %.3f units\n", worst);
+    CHECK(worst < 2.f);
 }
 
 TEST(fly_controls) {

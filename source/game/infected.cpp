@@ -34,6 +34,7 @@ const char* const kLandHard[] = {"ACT_TERROR_JUMP_LANDING_HARD", "ACT_TERROR_JUM
 // Task 19 [Data]: anim_common's death and shove clips (the game mostly ragdolls; we play these).
 const char* const kDieStand[] = {"ACT_TERROR_DIE_FROM_STAND", "ACT_DIESIMPLE", nullptr};
 const char* const kDieRunning[] = {"ACT_TERROR_DIE_WHILE_RUNNING", "ACT_TERROR_DIE_FROM_STAND", "ACT_DIESIMPLE", nullptr};
+const char* const kRunOnFire[] = {"ACT_TERROR_RUN_ON_FIRE", nullptr};  // v0.66.0 [Bin] InfectedBurn
 const char* const kShovedBack[] = {"ACT_TERROR_SHOVED_BACKWARD", nullptr};
 const char* const kShovedFwd[] = {"ACT_TERROR_SHOVED_FORWARD", "ACT_TERROR_SHOVED_BACKWARD", nullptr};
 const char* const kShovedLeft[] = {"ACT_TERROR_SHOVED_LEFTWARD", "ACT_TERROR_SHOVED_BACKWARD", nullptr};
@@ -89,6 +90,19 @@ float acquire_time(Agent* a, float d, const Tuning& t) {
     return base * (1.f - t.acquire_variance + 2.f * t.acquire_variance * frand(&a->rng));
 }
 
+// v0.65.0 [SDK] ILocomotion::StuckMonitor: a runner that has not got 100 units from where it was
+// in the time it takes at a tenth of its speed is stuck.
+void unstuck(Agent* a) {
+    memcpy(a->stuck_at, a->pos, 12);
+    a->stuck_for = 0;
+    a->stuck = false;
+}
+void stuck_monitor(Agent* a, float dt, float speed) {
+    const float d[3] = {a->pos[0] - a->stuck_at[0], a->pos[1] - a->stuck_at[1], a->pos[2] - a->stuck_at[2]};
+    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 100.f * 100.f) unstuck(a);
+    else if ((a->stuck_for += dt) > 100.f / (0.1f * speed + 0.1f)) a->stuck = true;
+}
+
 // The pose the agent is reacting from decides the get-up clip.
 void enter_react(Agent* a, float d, const Tuning& t) {
     const State from = a->state;
@@ -101,6 +115,7 @@ void enter_react(Agent* a, float d, const Tuning& t) {
     a->timer = acquire_time(a, d, t);
     a->alert_close = d <= t.acquire_near_range;
     a->state = State::React;
+    unstuck(a);
 }
 
 void enter(Agent* a, State s, const Tuning& t) {
@@ -151,7 +166,8 @@ void enter(Agent* a, State s, const Tuning& t) {
         case State::Shoved:
         case State::Dead:
         case State::Ability:
-            return;  // only through start_climb / shove / damage / the specials' code
+        case State::Smash:
+            return;  // only through start_climb / shove / damage / the specials' code / meet
         case State::kCount:
             return;
     }
@@ -167,6 +183,7 @@ void turn_toward(Agent* a, float target_deg, float rate, float dt) {
 // what it hits once. Returns the fraction of the wanted distance actually moved, or -1 if the
 // hull starts inside something.
 float move_flat(Agent* a, float dx, float dy, const coll::World& w, const Tuning& t) {
+    const uint32_t solid = solid_for(a);
     const float mins[3] = {-t.hull_radius, -t.hull_radius, t.step_height}, maxs[3] = {t.hull_radius, t.hull_radius, t.hull_height};
     const float want = sqrtf(dx * dx + dy * dy);
     if (want <= 0) return 1.f;
@@ -174,12 +191,19 @@ float move_flat(Agent* a, float dx, float dy, const coll::World& w, const Tuning
     for (int pass = 0; pass < 2; ++pass) {
         const float to[3] = {a->pos[0] + dx, a->pos[1] + dy, a->pos[2]};
         coll::Trace tr;
-        w.trace(a->pos, to, mins, maxs, kMaskNpcSolid, &tr);
+        w.trace(a->pos, to, mins, maxs, solid, &tr);
         if (tr.start_solid) return pass == 0 ? -1.f : moved / want;
         a->pos[0] = tr.end[0];
         a->pos[1] = tr.end[1];
-        moved += sqrtf(dx * dx + dy * dy) * tr.fraction;
+        const float step = sqrtf(dx * dx + dy * dy);
+        moved += step * tr.fraction;
         if (tr.fraction >= 1.f) break;
+        if (tr.model >= 0 && a->hit_model < 0 && step > 0) {  // v0.65.0 the first of the step
+            a->hit_model = tr.model;
+            memcpy(a->hit_normal, tr.normal, 12);
+            a->hit_dir[0] = dx / step;
+            a->hit_dir[1] = dy / step;
+        }
         // Slide: the rest of the move without the part into the plane.
         const float rx = dx * (1.f - tr.fraction), ry = dy * (1.f - tr.fraction);
         const float into = rx * tr.normal[0] + ry * tr.normal[1];
@@ -189,29 +213,156 @@ float move_flat(Agent* a, float dx, float dy, const coll::World& w, const Tuning
     return moved / want;
 }
 
+// ---- v0.65.0 what it ran into (obstacle.h, docs/SPEC_breakables.md) --------------------------
+// The blows go to the crowd: agents think side by side, and the map's entities change only after.
+void strike(Agent* a, int model, obst::Striker who, int n = 1) {
+    for (int i = 0; i < a->blow_count; ++i) {
+        Agent::Blow& b = a->blows[i];
+        if (b.model != model || b.who != who) continue;
+        b.count = static_cast<uint8_t>(b.count + n > 255 ? 255 : b.count + n);
+        return;
+    }
+    if (a->blow_count >= 4) return;
+    Agent::Blow& b = a->blows[a->blow_count++];
+    b.model = model;
+    b.who = who;
+    b.count = static_cast<uint8_t>(n);
+}
+
+void hull_box(const Agent* a, const Tuning& t, float mn[3], float mx[3]) {
+    for (int k = 0; k < 2; ++k) {
+        mn[k] = a->pos[k] - t.hull_radius;
+        mx[k] = a->pos[k] + t.hull_radius;
+    }
+    mn[2] = a->pos[2];
+    mx[2] = a->pos[2] + t.hull_height;
+}
+
+const char* const kBeatDoor[] = {"ACT_TERROR_ATTACK_DOOR_CONTINUOUSLY", "ACT_TERROR_ATTACK_CONTINUOUSLY", nullptr};
+const char* const kReachDoor[] = {"ACT_TERROR_REACH_THROUGH_DOOR", "ACT_TERROR_ATTACK_DOOR_CONTINUOUSLY", "ACT_TERROR_ATTACK_CONTINUOUSLY", nullptr};
+
+// [Bin] PunchVictim's start (0x10413330): a door is beaten on, a saferoom's reached through; what
+// has its middle above the feet is punched standing, else low.
+void begin_smash(Agent* a, const obst::Obstacle& o) {
+    float c[3];
+    o.centre(c);
+    a->smash_clip = o.is_door() ? (o.checkpoint ? kReachDoor : kBeatDoor) : a->pos[2] <= c[2] ? kAttack : kAttackLow;
+    if (!play_first(a, a->smash_clip)) return;
+    a->smash = a->hit_model;
+    a->smash_t = 0;
+    a->anim.set_rate(1.f);
+    a->anim.stop_gesture();
+    a->state = State::Smash;
+}
+
+// Which way it faces for that: square to a door, at the middle of anything else.
+float smash_facing(const Agent* a, const obst::Obstacle& o) {
+    float c[3];
+    o.centre(c);
+    if (!o.is_door()) return yaw_to(a->pos, c);
+    const bool x = o.maxs[0] - o.mins[0] < o.maxs[1] - o.mins[1];
+    const float d = x ? c[0] - a->pos[0] : c[1] - a->pos[1];
+    return x ? (d > 0 ? 0.f : 180.f) : d > 0 ? 90.f : -90.f;
+}
+
+enum class Met : uint8_t { Nothing, Through, Busy };
+
+// What it does about what the last move ran into, going `speed`. Through: that gives way; Busy: it
+// stays at it, no way round is looked for.
+// - [Bin] 0x103f94e0: a NextBot (a common, the Witch) runs straight through something thin; a
+//   special does as any player, above 120 units a second (0x102d5a20).
+// - [Bin] ChaseVictim::OnContact 0x10411bf0: a chasing common beats on a closed door, a locked
+//   func_door and a prop_wall_breakable met head-on; opens a func_door, once a second; an open
+//   door it is stuck on takes 2000. Anything else that breaks: at once when it is not to be walked
+//   on, else only once it is stuck.
+// - [Bin] the specials (0x1042fda0 and its likes): any door and anything that breaks, open or
+//   not, is looked at for a second and clawed (claw_step); the Witch slashes it (0x1041f0c0).
+Met meet(Agent* a, float speed, const Context& ctx, const Tuning&) {
+    if (a->hit_model < 0 || !ctx.obstacle) return Met::Nothing;
+    using C = special::Class;
+    const bool bot = a->cls == C::None || a->cls == C::Witch;
+    obst::Obstacle o;
+    if (!ctx.obstacle(a->hit_model, a->cls == C::Tank ? obst::By::Tank : obst::By::Infected, &o)) return Met::Nothing;
+    if (o.thin && (bot || speed > obst::kRunSpeed)) {
+        strike(a, a->hit_model, bot ? obst::Striker::Burst : obst::Striker::RunInto);
+        return Met::Through;
+    }
+    if (a->cls == C::None) {
+        if (a->state != State::Chase) return Met::Nothing;
+        const float into = -(a->hit_normal[0] * a->hit_dir[0] + a->hit_normal[1] * a->hit_dir[1]);
+        bool beat = false;
+        switch (o.kind) {
+            case obst::Kind::PropDoor:
+                beat = o.door == obst::Door::Closed;
+                if (o.door == obst::Door::Open && a->stuck) strike(a, a->hit_model, obst::Striker::StuckOn);
+                break;
+            case obst::Kind::FuncDoor:
+                beat = o.locked;
+                if (!beat && a->claw_in <= 0) {
+                    a->claw_in = 1.f;
+                    strike(a, a->hit_model, obst::Striker::Use);
+                }
+                break;
+            case obst::Kind::Wall: beat = into > 0.99f; break;
+            case obst::Kind::Smashable: beat = a->stuck ? into > 0.f : !o.walkable && into > 0.9f; break;
+            case obst::Kind::None: break;
+        }
+        if (beat) begin_smash(a, o);
+        return a->state == State::Smash ? Met::Busy : Met::Nothing;
+    }
+    if (a->hit_normal[2] >= 0.8f || (a->cls == C::Witch && (!a->startled || a->retreating))) return Met::Nothing;
+    float c[3];
+    o.centre(c);
+    a->smash = a->hit_model;
+    a->smash_t = 0;
+    a->smash_yaw = yaw_to(a->pos, c);
+    return Met::Busy;
+}
+
+// In the air (a lunge, a leap): whether what was met gives way. [Bin] CLunge 0x103650d0: a pounce
+// into a prop door, z_pounce_door_damage once.
+bool fly_through(Agent* a, float speed, const Context& ctx) {
+    if (a->hit_model < 0 || !ctx.obstacle) return false;
+    obst::Obstacle o;
+    if (!ctx.obstacle(a->hit_model, obst::By::Infected, &o)) return false;
+    if (o.thin && speed > obst::kRunSpeed) {
+        strike(a, a->hit_model, obst::Striker::RunInto);
+        return true;
+    }
+    if (a->cls == special::Class::Hunter && o.kind == obst::Kind::PropDoor && a->smash < 0) {
+        a->smash = a->hit_model;
+        strike(a, a->hit_model, obst::Striker::Pounce);
+    }
+    return false;
+}
+
 // Ground snap or fall (gravity) after a horizontal move.
 void settle(Agent* a, float dt, const coll::World& w, const Tuning& t) {
+    const uint32_t solid = solid_for(a);
     const float zero[3] = {0, 0, 0};
     const float up[3] = {a->pos[0], a->pos[1], a->pos[2] + t.step_height};
     if (a->on_ground) {
         const float down[3] = {a->pos[0], a->pos[1], a->pos[2] - t.step_height};
         coll::Trace g;
-        w.trace(up, down, zero, zero, kMaskNpcSolid, &g);
+        w.trace(up, down, zero, zero, solid, &g);
         if (!g.start_solid && g.fraction < 1.f) {
             a->pos[2] = g.end[2];
+            a->ground_model = g.model;
             return;
         }
         a->on_ground = false;  // walked off a ledge
+        a->ground_model = -1;
         a->vz = 0;
         a->fall_from = a->pos[2];
     }
     a->vz -= t.gravity * dt;
     const float down[3] = {a->pos[0], a->pos[1], a->pos[2] + a->vz * dt};
     coll::Trace g;
-    w.trace(up, down, zero, zero, kMaskNpcSolid, &g);
+    w.trace(up, down, zero, zero, solid, &g);
     if (!g.start_solid && g.fraction < 1.f) {
         a->pos[2] = g.end[2];
         a->on_ground = true;
+        a->ground_model = g.model;
         const float impact = -a->vz;
         a->vz = 0;
         // [Bin] landing clip when hitting the ground faster than land_speed.
@@ -294,13 +445,14 @@ bool detour(Agent* a, float yaw_deg, float dist, const coll::World& w, const Tun
 // [Ours] The hull overlaps the world (e.g. after dropping beside something): moves to the
 // nearest free spot within 32 units (rings of 16 directions), if any.
 bool unstick(Agent* a, const coll::World& w, const Tuning& t) {
+    const uint32_t solid = solid_for(a);
     const float r = t.hull_radius, mins[3] = {-r, -r, t.step_height}, maxs[3] = {r, r, t.hull_height};
     for (float d = 2.f; d <= 32.f; d += 2.f)
         for (int k = 0; k < 16; ++k) {
             const float ang = k * (2.f * kPi / 16.f);
             const float p[3] = {a->pos[0] + cosf(ang) * d, a->pos[1] + sinf(ang) * d, a->pos[2]};
             coll::Trace tr;
-            w.trace(p, p, mins, maxs, kMaskNpcSolid, &tr);
+            w.trace(p, p, mins, maxs, solid, &tr);
             if (!tr.start_solid) {
                 memcpy(a->pos, p, 12);
                 return true;
@@ -319,19 +471,26 @@ bool follow(Agent* a, float dt, float turn_rate, const Context& ctx, const Tunin
     const bool detouring = a->detour_for > 0;
     if (detouring) a->detour_for -= dt;
     const float heading = detouring ? a->detour_yaw : yaw_to(a->pos, wp);
-    turn_toward(a, heading, turn_rate, dt);
+    const bool clawing = a->cls != special::Class::None && a->smash >= 0;  // v0.65.0 looking at what is in its way
+    turn_toward(a, clawing ? a->smash_yaw : heading, turn_rate, dt);
     const float speed = move_speed(a, t);
     // Moves along the facing (the run and walk clips cannot strafe); slower while turning hard.
+    // v0.62.9 a chase goes where it is heading at full speed while the body turns after it ([SDK]
+    // NextBotGroundLocomotion moves along the approach, not the facing).
+    const bool chasing = a->state == State::Chase;
     const float err = fabsf(wrap180(heading - a->yaw_deg));
-    const float k = err > 90.f ? 0.f : cosf(err * kPi / 180.f);
+    const float k = chasing ? 1.f : err > 90.f ? 0.f : cosf(err * kPi / 180.f);
     float d = speed * dt * k;
     const float left = dist2d(a->pos, wp);
     if (!detouring && a->path_next + 1 == a->path.count && d > left) d = left;
-    const float yr = a->yaw_deg * kPi / 180.f;
+    const float yr = (chasing ? heading : a->yaw_deg) * kPi / 180.f;
     a->blocked = false;
     if (d > 0) {
         const float got = move_flat(a, cosf(yr) * d, sinf(yr) * d, *ctx.world, t);
-        if (got < 0) {
+        const Met met = meet(a, speed, ctx, t);
+        if (met != Met::Nothing) {
+            a->detour_for = a->sidestep_for = 0;
+        } else if (got < 0) {
             a->blocked = !unstick(a, *ctx.world, t);
         } else if (got < 0.25f) {
             // Head-on into something: step round it; blocked only if nothing gets anywhere.
@@ -351,7 +510,7 @@ bool follow(Agent* a, float dt, float turn_rate, const Context& ctx, const Tunin
 bool plan(Agent* a, const float goal[3], const Context& ctx, const Tuning& t, bool climbing = false) {
     clear_path(a);
     if (ctx.nav && ctx.nav->ok()) {
-        if (ctx.nav->find_path(a->pos, goal, t.step_height, t.hull_radius, &a->path, climbing ? t.max_climb : 0.f)) return true;
+        if (ctx.nav->find_path(a->pos, goal, t.step_height, t.hull_radius, &a->path, climbing ? t.max_climb : 0.f, false, navm::NavMesh::kInfected)) return true;
         if (!climbing || dist2d(a->pos, goal) > 600.f) return false;  // [Ours]
     }
     memcpy(a->path.pts[0], goal, 12);
@@ -364,27 +523,28 @@ bool plan(Agent* a, const float goal[3], const Context& ctx, const Tuning& t, bo
 // its face, is more than a step and at most max_climb above the feet, with room for the hull on
 // top and headroom to rise. `top` gets the standing spot on it.
 bool find_ledge(const Agent* a, float yaw_deg, const coll::World& w, const Tuning& t, float top[3]) {
+    const uint32_t solid = solid_for(a);
     const float r = t.hull_radius, yr = yaw_deg * kPi / 180.f, dx = cosf(yr), dy = sinf(yr);
     const float mins[3] = {-r, -r, t.step_height}, maxs[3] = {r, r, t.hull_height}, zero[3] = {0, 0, 0};
     const float ahead[3] = {a->pos[0] + dx * t.climb_look_ahead, a->pos[1] + dy * t.climb_look_ahead, a->pos[2]};
     coll::Trace face;
-    w.trace(a->pos, ahead, mins, maxs, kMaskNpcSolid, &face);
+    w.trace(a->pos, ahead, mins, maxs, solid, &face);
     if (face.start_solid || face.fraction >= 1.f) return false;  // nothing in the way
     const float d = t.climb_look_ahead * face.fraction + 2.f * r + 2.f;
     const float hi[3] = {a->pos[0] + dx * d, a->pos[1] + dy * d, a->pos[2] + t.max_climb + 2.f};
     const float lo[3] = {hi[0], hi[1], a->pos[2] + t.step_height};
     coll::Trace down;
-    w.trace(hi, lo, zero, zero, kMaskNpcSolid, &down);
+    w.trace(hi, lo, zero, zero, solid, &down);
     if (down.start_solid || down.fraction >= 1.f || down.normal[2] < 0.7f) return false;
     const float h = down.end[2] - a->pos[2];
     if (h <= t.step_height || h > t.max_climb) return false;
     const float room_min[3] = {-r, -r, 1.f};
     coll::Trace room;
-    w.trace(down.end, down.end, room_min, maxs, kMaskNpcSolid, &room);
+    w.trace(down.end, down.end, room_min, maxs, solid, &room);
     if (room.start_solid) return false;
     const float up[3] = {a->pos[0], a->pos[1], a->pos[2] + h + 2.f};
     coll::Trace rise;
-    w.trace(a->pos, up, mins, maxs, kMaskNpcSolid, &rise);
+    w.trace(a->pos, up, mins, maxs, solid, &rise);
     if (rise.start_solid || rise.fraction < 1.f) return false;
     memcpy(top, down.end, 12);
     return true;
@@ -453,6 +613,57 @@ bool climb_step(Agent* a, float dt) {
 
 float attention(const Agent* a, const Tuning& t) {
     return a->state == State::Lie ? t.attention_lying : a->state == State::Sit ? t.attention_sitting : 1.f;
+}
+
+// v0.62.9 [SDK] DirectChasePath: with nothing between them an infected runs straight at its
+// victim, at where they are going to be (ChasePath::PredictSubjectPosition), instead of along a
+// path. Whether the way is clear is checked each [Bin] nb_update_frequency 0.1 s; the aim moves
+// with the survivor every frame. Before this an infected ran to where the survivor was at its
+// last path (up to 0.5 s before) and waited there for the next, so it never closed in.
+bool walkable(const float from[3], const float to[3], const coll::World& w, const Tuning& t, uint32_t solid, float* fraction) {
+    // [SDK] ILocomotion::IsPotentiallyTraversable: a hull half as wide, from the step height up.
+    const float r = 0.5f * t.hull_radius;
+    const float mins[3] = {-r, -r, t.step_height}, maxs[3] = {r, r, t.hull_height * 0.5f};
+    coll::Trace tr;
+    w.trace(from, to, mins, maxs, solid, &tr);
+    *fraction = tr.start_solid ? 0.f : tr.fraction;
+    return !tr.start_solid && tr.fraction >= 1.f;
+}
+
+bool direct_chase(Agent* a, const Context& ctx, const Tuning& t) {
+    const float* p = ctx.player;
+    float dx = p[0] - a->pos[0], dy = p[1] - a->pos[1];
+    const float range = sqrtf(dx * dx + dy * dy);
+    a->lead[0] = a->lead[1] = 0;
+    float f = 1.f;
+    if (ctx.player_vel && range < 500.f) {  // [SDK] GetLeadRadius
+        const float speed = a->cls != special::Class::None ? t.sp.speed[static_cast<int>(a->cls)] : t.run_speed * a->speed_scale;
+        const float time = 0.5f + range / (speed + 0.0001f);
+        float lx = ctx.player_vel[0] * time, ly = ctx.player_vel[1] * time;
+        dx /= range + 0.0001f;
+        dy /= range + 0.0001f;
+        if (dx * lx + dy * ly < 0.f) {  // coming at it: only their sideways speed counts
+            const float side = -dy * lx + dx * ly;
+            lx = -dy * side;
+            ly = dx * side;
+        }
+        if (lx * lx + ly * ly > 36.f) {  // not through walls
+            const float to[3] = {p[0] + lx, p[1] + ly, p[2]};
+            walkable(p, to, *ctx.world, t, solid_for(a), &f);
+            lx *= f;
+            ly *= f;
+            // Nor over a drop: there must be ground within a climb below.
+            const float up[3] = {p[0] + lx, p[1] + ly, p[2] + t.step_height}, down[3] = {up[0], up[1], p[2] - t.max_climb};
+            const float zero[3] = {0, 0, 0};
+            coll::Trace g;
+            ctx.world->trace(up, down, zero, zero, kMaskNpcSolid, &g);
+            if (g.fraction >= 1.f) lx = ly = 0;
+        }
+        a->lead[0] = lx;
+        a->lead[1] = ly;
+    }
+    const float to[3] = {p[0] + a->lead[0], p[1] + a->lead[1], p[2]};
+    return walkable(a->pos, to, *ctx.world, t, solid_for(a), &f);
 }
 
 float player_speed(const Context& ctx) {
@@ -635,17 +846,21 @@ void launch(Agent* a, const float to[3], float speed, float max_loft, const Tuni
     a->fly[2] = vz;
     a->on_ground = false;
     a->yaw_deg = yaw_to(a->pos, to);
+    a->smash = -1;
 }
 
 // One step of flight: 0 in the air, 1 landed, 2 hit a wall.
-int fly_step(Agent* a, float dt, const coll::World& w, const Tuning& t) {
+int fly_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    const coll::World& w = *ctx.world;
+    const uint32_t solid = solid_for(a);
     const float f = move_flat(a, a->fly[0] * dt, a->fly[1] * dt, w, t);
-    const bool wall = f >= 0.f && f < 0.5f && (a->fly[0] != 0 || a->fly[1] != 0);
+    const bool through = fly_through(a, sqrtf(a->fly[0] * a->fly[0] + a->fly[1] * a->fly[1] + a->fly[2] * a->fly[2]), ctx);  // v0.65.0
+    const bool wall = !through && f >= 0.f && f < 0.5f && (a->fly[0] != 0 || a->fly[1] != 0);
     a->fly[2] -= t.sp.gravity * dt;
     const float r = t.hull_radius, mins[3] = {-r, -r, 0}, maxs[3] = {r, r, t.hull_height};
     const float to[3] = {a->pos[0], a->pos[1], a->pos[2] + a->fly[2] * dt};
     coll::Trace tr;
-    w.trace(a->pos, to, mins, maxs, kMaskNpcSolid, &tr);
+    w.trace(a->pos, to, mins, maxs, solid, &tr);
     if (!tr.start_solid) memcpy(a->pos, tr.end, 12);
     if (!tr.start_solid && tr.fraction < 1.f) {
         if (a->fly[2] < 0) {
@@ -667,6 +882,33 @@ bool touches(const Agent* a, const Context& ctx, float reach) {
     return dx * dx + dy * dy + dz * dz < reach * reach;
 }
 
+// v0.65.0 [Bin] a special at what blocks it: looked at for a second (Critical, 1.0 s), clawed once
+// aimed at (IsHeadAimingOnTarget: cosine 0.98). CClaw: a swing that hits is over in
+// claw_swing_interval 1 s. The Tank punches.
+void claw_step(Agent* a, float dt, const Context& ctx, const Tuning&) {
+    if (a->smash < 0) return;
+    if ((a->smash_t += dt) > 1.f) {
+        a->smash = -1;
+        return;
+    }
+    const bool tank = a->cls == special::Class::Tank;
+    obst::Obstacle o;
+    if (!ctx.obstacle || !ctx.obstacle(a->smash, tank ? obst::By::Tank : obst::By::Infected, &o)) {
+        a->smash = -1;
+        return;
+    }
+    if (fabsf(wrap180(a->smash_yaw - a->yaw_deg)) > 11.5f) return;
+    if (tank) {
+        if (a->swing_in <= 0) enter_phase(a, Phase::Punch, kTankPunch);
+        return;
+    }
+    if (a->claw_in > 0) return;
+    const anim::SeqRef g = anim::select_weighted(*a->rig, kSwipe, &a->rng);
+    if (g.valid()) a->anim.play_gesture(g);
+    strike(a, a->smash, obst::Striker::Claw);
+    a->claw_in = 1.f;
+}
+
 // From the chase: true when the special starts its ability now.
 bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
     const Tuning::Special& sp = t.sp;
@@ -676,6 +918,7 @@ bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
         // sight, every z_tank_throw_interval.
         if (a->swing_in <= 0 && hull_range(a, ctx, t) <= sp.tank_attack_range) {
             enter_phase(a, Phase::Punch, ctx.player_down ? kTankPunchLow : kTankPunch);
+            a->smash = -1;
             return true;
         }
         const float dx = ctx.player[0] - a->pos[0], dy = ctx.player[1] - a->pos[1], dz = ctx.player[2] - a->pos[2];
@@ -773,7 +1016,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     break;
                 }
                 if (a->anim.finished()) play_first(a, kHunterFall);
-                const int r = fly_step(a, dt, *ctx.world, t);
+                const int r = fly_step(a, dt, ctx, t);
                 if (r == 1) {  // v0.59.1 [Bin] landed with no one under it
                     add_sfx(a, "HunterZombie.Pounce.Miss");
                     add_sfx(a, "HunterZombie.LungeLand");
@@ -808,7 +1051,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     a->on_ground = true;
                     break;
                 }
-                const int r = fly_step(a, dt, *ctx.world, t);
+                const int r = fly_step(a, dt, ctx, t);
                 if (r == 2) a->fly[0] = a->fly[1] = 0;
                 if (r == 1 || a->phase_t > 3.f) end_ability(a, sp.leap_again, t);  // [Bin] z_jockey_leap_again_timer
             } else if (a->phase == Phase::Pin) {
@@ -927,13 +1170,23 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     a->fly[0] = cosf(yr);
                     a->fly[1] = sinf(yr);
                     a->fly[2] = 0;
+                    a->smash = -1;
                 }
             } else if (a->phase == Phase::Fly) {
                 // [Bin] from z_charge_start_speed to z_charge_max_speed ([Ours] over the first
                 // second), straight on for z_charge_duration or until it hits something.
                 float v = sp.charge_start_speed + (sp.charge_max_speed - sp.charge_start_speed) * (a->phase_t < 1.f ? a->phase_t : 1.f);
                 a->anim.set_rate(1.f);
-                const float f = move_flat(a, a->fly[0] * v * dt, a->fly[1] * v * dt, *ctx.world, t);
+                float f = move_flat(a, a->fly[0] * v * dt, a->fly[1] * v * dt, *ctx.world, t);
+                // v0.65.0 [Bin] CCharge 0x10362fe0: a prop door takes 1000 and a loose prop
+                // z_charge_prop_damage; something thin gives way. What still stands then stops it.
+                obst::Obstacle o;
+                if (a->hit_model >= 0 && a->smash != a->hit_model && ctx.obstacle && ctx.obstacle(a->hit_model, obst::By::Infected, &o) &&
+                    (o.kind == obst::Kind::Smashable || (o.kind == obst::Kind::PropDoor && !o.checkpoint))) {
+                    strike(a, a->hit_model, o.thin ? obst::Striker::RunInto : obst::Striker::Charge);
+                    a->smash = a->hit_model;
+                    f = 1.f;
+                }
                 if (a->pin == Pin::None && !ctx.player_pinned && touches(a, ctx, 44.f)) {
                     a->pin = Pin::Carry;
                     a->shots |= 4;
@@ -966,9 +1219,18 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         case special::Class::Tank: {
             // v0.51 the punch and the throw: facing the survivor, the clip's AE_ATTACK_HIT is the
             // moment the fist lands or the rock leaves the hand.
-            turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
+            turn_toward(a, a->phase == Phase::Punch && a->smash >= 0 ? a->smash_yaw : yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
             if (a->phase == Phase::Punch) {
                 for (; a->pending_hits > 0; --a->pending_hits) {
+                    obst::Obstacle o;  // v0.65.0 what it punches at in its way
+                    if (a->smash >= 0 && ctx.obstacle && ctx.obstacle(a->smash, obst::By::Tank, &o)) {
+                        float mn[3], mx[3];
+                        hull_box(a, t, mn, mx);
+                        if (obst::gap(o, mn, mx) <= sp.tank_swing_range) {
+                            strike(a, a->smash, obst::Striker::Tank);
+                            a->shots |= 8;
+                        }
+                    }
                     // [Bin] tank_swing_range from the hull, within tank_swing_arc of its facing.
                     const float face = wrap180(yaw_to(a->pos, ctx.player) - a->yaw_deg);
                     if (hull_range(a, ctx, t) <= sp.tank_swing_range && fabsf(face) <= sp.tank_swing_arc * 0.5f) {
@@ -977,6 +1239,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     }
                 }
                 if (a->anim.finished()) {
+                    a->smash = -1;
                     a->swing_in = (a->shots & 8) || a->tick > 0 ? sp.tank_swing_interval : sp.tank_swing_miss;
                     a->tick = 0;
                     const float keep = a->cooldown;
@@ -1283,7 +1546,7 @@ void witch_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 const int from = ctx.nav->find_area(a->pos);
                 uint32_t r = a->rng;
                 for (int k = 0; k < 8 && !ok; ++k) {
-                    const int to = ctx.nav->random_reachable(from, sp.witch_retreat_min * 2.f, &r);
+                    const int to = ctx.nav->random_reachable(from, sp.witch_retreat_min * 2.f, &r, navm::NavMesh::kInfected);
                     if (to < 0) continue;
                     const vnavfmt::VnavArea& ar = ctx.nav->area(to);
                     float g[3] = {(ar.x0 + ar.x1) * 0.5f, (ar.y0 + ar.y1) * 0.5f, 0};
@@ -1368,7 +1631,9 @@ void witch_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     }
     if (a->path.count > 0) follow(a, dt, t.yaw_rate, ctx, t);
     else turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
-    if (range <= 1.5f * sp.witch_attack_range && !a->anim.gesture_active() && line_of_sight(a, ctx, t)) {
+    // v0.65.0 [Bin] 0x1041f0c0: the same swing at what is in her way.
+    if (a->smash >= 0 && (a->smash_t += dt) > 1.f) a->smash = -1;
+    if ((a->smash >= 0 || (range <= 1.5f * sp.witch_attack_range && line_of_sight(a, ctx, t))) && !a->anim.gesture_active()) {
         const anim::SeqRef g = anim::select_weighted(*a->rig, kSwipe, &a->rng);
         if (g.valid()) a->anim.play_gesture(g);
     }
@@ -1376,8 +1641,10 @@ void witch_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     a->anim.advance(dt, a);
     // Her slashes: each AE_ATTACK_HIT within reach is a hit (the crowd applies z_witch_damage, or
     // z_witch_damage_per_kill_hit at a survivor on the ground).
-    for (; a->pending_hits > 0; --a->pending_hits)
+    for (; a->pending_hits > 0; --a->pending_hits) {
         if (hull_range(a, ctx, t) <= sp.witch_attack_range && a->hits_on_player < 255) ++a->hits_on_player;
+        if (a->smash >= 0) strike(a, a->smash, obst::Striker::Witch);
+    }
 }
 
 }  // namespace
@@ -1398,6 +1665,7 @@ const char* state_name(State s) {
         case State::Shoved: return "shoved";
         case State::Dead: return "dead";
         case State::Ability: return "ability";
+        case State::Smash: return "smash";
         case State::kCount: break;
     }
     return "?";
@@ -1477,12 +1745,46 @@ const char* hit_tag(int group, const float pos[3], float yaw_deg, const float fr
     }
 }
 
+bool catch_fire(Agent* a, const Tuning& t) {
+    if (a->burn_run > 0) {  // [Bin] 0x10414ed0
+        a->burn_turn_for = 0.3f + 0.3f * frand(&a->rng);
+        return false;
+    }
+    if (a->state == State::Dead || a->cls != special::Class::None) return false;
+    a->anim.stop_gesture();
+    if (!play_first(a, kRunOnFire)) return damage(a, a->health + 1.f, false, a->pos, t, 0, false);
+    a->health = 0;
+    a->head_shot = false;
+    a->death_tag = "";
+    a->death_clip = true;
+    a->state = State::Dead;
+    a->dead_for = 0;
+    a->pending_hits = a->hits_on_player = 0;
+    a->burn_run = 5.f + 3.f * frand(&a->rng);
+    a->burn_turn = -40.f + 80.f * frand(&a->rng);
+    a->burn_turn_for = 0;
+    clear_path(a);
+    return true;
+}
+
 bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group, bool short_pain) {
-    if (a->state == State::Dead) return false;
+    if (a->state == State::Dead) {
+        // [Bin] 0x10414ed0: one that runs on fire falls to a hit in the head and to nothing else.
+        if (a->burn_run <= 0 || (!headshot && group != 1)) return false;
+        a->burn_run = 0;
+        a->head_shot = true;
+        a->death_tag = hit_tag(1, a->pos, a->yaw_deg, from);
+        const anim::SeqRef s = anim::select_weighted_tagged(*a->rig, kDieRunning[0], a->death_tag, &a->rng);
+        a->death_clip = s.valid();
+        if (s.valid()) {
+            a->anim.play(s);
+            a->activity = kDieRunning[0];
+        }
+        return false;
+    }
     if (a->cls != special::Class::None) {
         // v0.50: specials have health ([Bin] z_<class>_health); a head hit is not fatal by
-        // itself ([Ours] x head_factor).
-        if (headshot) amount *= t.sp.head_factor;
+        // itself (what it adds is in bullet_factor).
         headshot = false;
         if (a->cls == special::Class::Witch) a->startled = true;  // [Obs] hurting her makes her attack
         if (a->pin != Pin::None) a->hurt_in_pin += amount;
@@ -1515,6 +1817,7 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
         if (calm(a->state)) enter(a, State::Chase, t);
         return false;
     }
+    a->head_shot = headshot || group == 1;
     const bool running = a->state == State::Chase && a->anim.ground_speed() > 50.f;
     a->anim.stop_gesture();
     // A clip tagged for the hit (then for its side, then any); none (the hunter): the ragdoll
@@ -1544,11 +1847,11 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
     return true;
 }
 
-void shove(Agent* a, const float from[3], const Tuning& t) {
+void shove(Agent* a, const float from[3], const Tuning& t, bool blast) {
     if (a->state == State::Dead || a->state == State::Climb) return;
     // v0.50 [Bin] z_charger_allow_shove 0: the Charger shrugs shoves off. A special holding a
     // survivor is knocked off them (release); one flying cannot be reached.
-    if (a->cls == special::Class::Charger || a->cls == special::Class::Tank) return;  // v0.51 [Obs] nor the Tank
+    if (!blast && (a->cls == special::Class::Charger || a->cls == special::Class::Tank)) return;  // v0.51 [Obs] nor the Tank
     if (a->cls == special::Class::Witch) a->startled = true;  // [Ours] a shove startles her
     if (a->state == State::Ability && a->phase == Phase::Fly && a->cls != special::Class::Smoker) return;
     if (a->state == State::Ability) {
@@ -1584,7 +1887,10 @@ void Agent::on_event(const char* name, int32_t id, const char* options) {
     }
     if (name && strcmp(name, "AE_CHARGER_POUND_IMPACT") == 0) add_sfx(this, "ChargerZombie.Pummel");
     if (name && strcmp(name, "AE_CHARGER_POUND_VOCALIZE") == 0) say_line(this, "ChargerZombie.VocalizePummel", -1);
-    if (strstr(name, "FOOTSTEP")) ++footsteps;
+    if (strstr(name, "FOOTSTEP")) {
+        ++footsteps;
+        steps |= strstr(name, "RIGHT") ? 2 : 1;  // v0.65.0
+    }
     else if ((strcmp(name, "AE_ATTACK_HIT") == 0 || strcmp(name, "AE_CHARGER_POUND_IMPACT") == 0) && pending_hits < 255) ++pending_hits;
 }
 
@@ -1607,6 +1913,7 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
     a->sfx_n = 0;
     a->loop = nullptr;
     a->events = a->footsteps = 0;
+    a->steps = 0;
     a->pending_hits = a->hits_on_player = 0;
     a->speed_scale = 0.9f + 0.2f * frand(&a->rng);  // [Bin] z_speed * RandomFloat(0.9, 1.1)
     a->perceive_in = t.perception_period * frand(&a->rng);  // staggered
@@ -1776,6 +2083,27 @@ void special_voice(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     }
 }
 
+// v0.66.0 [SDK] a base velocity (trigger_push) for `dt`: the special infected alone, as players. Along
+// the ground with its hull; upwards it leaves the ground and keeps the speed.
+void push(Agent* a, const float v[3], float dt, const coll::World& w, const Tuning& t) {
+    const int model = a->hit_model;  // not something it ran into
+    float normal[3], dir[2];
+    memcpy(normal, a->hit_normal, sizeof normal);
+    memcpy(dir, a->hit_dir, sizeof dir);
+    move_flat(a, v[0] * dt, v[1] * dt, w, t);
+    a->hit_model = model;
+    memcpy(a->hit_normal, normal, sizeof normal);
+    memcpy(a->hit_dir, dir, sizeof dir);
+    if (v[2] <= 0) return;
+    if (a->on_ground) {
+        a->on_ground = false;
+        a->ground_model = -1;
+        a->fall_from = a->pos[2];
+        a->vz = 0;
+    }
+    if (a->vz < v[2]) a->vz = v[2];
+}
+
 void consume_sounds(Agent* a, bool busy) {
     a->say = nullptr;
     a->sfx_n = 0;
@@ -1784,6 +2112,7 @@ void consume_sounds(Agent* a, bool busy) {
 
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     if (!a->rig || !ctx.world) return;
+    a->hit_model = -1;
     if (six(a) && a->state != State::Dead) special_voice(a, dt, ctx, t);
     if (a->cls == special::Class::Tank) {
         a->say = nullptr;
@@ -1817,6 +2146,18 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         // The clip plays out; a shove carries the body along the push at the clip's ground
         // speed [Ours: the direction from the push, the speed from the clip].
         const float gs = a->anim.ground_speed();
+        if (a->burn_run > 0) {  // v0.66.0 on fire: straight on at the clip's own pace [Est]
+            if (a->burn_turn_for > 0) {
+                a->burn_turn_for -= dt;
+                a->yaw_deg = wrap180(a->yaw_deg + a->burn_turn * dt);
+            }
+            const float yr = a->yaw_deg * kPi / 180.f;
+            if (gs > 0.f) move_flat(a, cosf(yr) * gs * dt, sinf(yr) * gs * dt, *ctx.world, t);
+            if ((a->burn_run -= dt) <= 0) {  // [Bin] 0x10414de2: it falls where it is
+                a->burn_run = 0;
+                a->death_clip = false;
+            }
+        }
         if (a->state == State::Shoved && gs > 0.f) move_flat(a, a->shove_dir[0] * gs * dt, a->shove_dir[1] * gs * dt, *ctx.world, t);
         settle(a, dt, *ctx.world, t);
         a->anim.advance(dt, nullptr);
@@ -1849,7 +2190,7 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 bool ok = false;
                 if (ctx.nav && ctx.nav->ok()) {
                     const int from = ctx.nav->find_area(a->pos);
-                    const int to = ctx.nav->random_reachable(from, t.wander_radius, &a->rng);
+                    const int to = ctx.nav->random_reachable(from, t.wander_radius, &a->rng, navm::NavMesh::kInfected);
                     if (to >= 0 && to != from) {
                         const vnavfmt::VnavArea& ar = ctx.nav->area(to);
                         goal[0] = ar.x0 + (ar.x1 - ar.x0) * (0.25f + 0.5f * frand(&a->rng));
@@ -1910,9 +2251,32 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 if (g.valid()) a->anim.play_gesture(g);
                 a->attack_in = t.attack_interval;
             }
-            if ((a->repath_in -= dt) <= 0 || a->path_next >= a->path.count) {
-                a->repath_in = t.repath_period;
-                if (plan(a, ctx.player, ctx, t, true)) a->no_path_for = 0;
+            // v0.62.9 straight at them when the way is clear, else along a path.
+            if ((a->direct_in -= dt) <= 0) {
+                a->direct_in = 0.1f;
+                const bool was = a->direct;
+                a->direct = direct_chase(a, ctx, t);
+                if (a->direct != was) a->progress_wp = -1;
+                if (was && !a->direct) a->repath_in = 0;  // off the old path: a new one at once
+            }
+            a->repath_in -= dt;
+            if (a->direct) {
+                a->path.pts[0][0] = ctx.player[0] + a->lead[0];
+                a->path.pts[0][1] = ctx.player[1] + a->lead[1];
+                a->path.pts[0][2] = ctx.player[2];
+                a->path.climb[0] = 0;
+                a->path.ladder[0] = 0;
+                a->path.count = 1;
+                a->path_next = 0;
+                a->no_path_for = 0;
+            } else {
+                // [SDK] ChasePath: at the path's end at once, else no sooner than 0.5 s after the last.
+                const bool ended = a->path.count > 0 && a->path_next + 1 >= a->path.count &&
+                                   dist2d(a->pos, a->path.pts[a->path.count - 1]) < 8.f && a->repath_in < t.repath_period - 0.1f;
+                if (a->repath_in <= 0 || ended || a->path_next >= a->path.count) {
+                    a->repath_in = t.repath_period;
+                    if (plan(a, ctx.player, ctx, t, true)) a->no_path_for = 0;
+                }
             }
             if (a->path.count == 0) {
                 a->no_path_for += dt;
@@ -1923,15 +2287,28 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
                 break;
             }
+            stuck_monitor(a, dt, t.run_speed * a->speed_scale);
+            if (a->claw_in > 0) a->claw_in -= dt;
             follow(a, dt, t.yaw_rate, ctx, t);
+            if (a->state != State::Chase) break;  // v0.65.0 it beats on what is in its way
+            if (a->cls != special::Class::None) {
+                claw_step(a, dt, ctx, t);
+                if (a->state != State::Chase) break;
+            }
             // [Ours] Progress watchdog: getting no closer to the waypoint (an obstacle the nav mesh
             // does not know about, or a waypoint under a prop) counts as stuck.
             bool no_progress = false;
             if (a->path_next < a->path.count) {
                 const float dw = dist2d(a->pos, a->path.pts[a->path_next]);
-                if (a->path_next != a->progress_wp || dw < a->progress_best - 16.f) {
+                // v0.62.9 the last waypoint runs away with the survivor: there, moving is progress
+                // (a chase that did not close in for 3 s was given up).
+                const bool last = a->path_next + 1 == a->path.count;
+                const float mx = a->pos[0] - a->progress_pos[0], my = a->pos[1] - a->progress_pos[1];
+                if (a->path_next != a->progress_wp || dw < a->progress_best - 16.f || (last && mx * mx + my * my > 48.f * 48.f)) {
                     a->progress_wp = a->path_next;
                     a->progress_best = dw;
+                    a->progress_pos[0] = a->pos[0];
+                    a->progress_pos[1] = a->pos[1];
                     a->progress_for = 0;
                 } else if ((a->progress_for += dt) > 1.f) {
                     no_progress = true;
@@ -1943,29 +2320,6 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                         enter(a, State::Lost, t);
                         break;
                     }
-                }
-            }
-            // v0.53.6 [Bin] a closed door in the way (z_door_pound_damage, z_door_retry_interval):
-            // the infected beats on it, a blow each attack_interval, until it breaks or opens.
-            if (a->blocked && ctx.is_door && a->path_next < a->path.count) {
-                const float* wp = a->path.pts[a->path_next];
-                const float yr = yaw_to(a->pos, wp) * kPi / 180.f;
-                const float to[3] = {a->pos[0] + cosf(yr) * (t.hull_radius + 16.f), a->pos[1] + sinf(yr) * (t.hull_radius + 16.f), a->pos[2]};
-                const float mins[3] = {-t.hull_radius, -t.hull_radius, t.step_height}, maxs[3] = {t.hull_radius, t.hull_radius, t.hull_height};
-                coll::Trace tr;
-                ctx.world->trace(a->pos, to, mins, maxs, kMaskNpcSolid, &tr);
-                if (tr.fraction < 1.f && tr.model >= 0 && ctx.is_door(tr.model)) {
-                    a->blocked = false;
-                    a->blocked_for = 0;
-                    a->yaw_deg = yaw_to(a->pos, wp);
-                    if (a->attack_in <= 0 && !a->anim.gesture_active()) {
-                        const anim::SeqRef g = anim::select_weighted(*a->rig, kSwipe, &a->rng);
-                        if (g.valid()) a->anim.play_gesture(g);
-                        a->attack_in = t.attack_interval;
-                        a->door_model = tr.model;
-                        if (a->door_hits < 255) ++a->door_hits;
-                    }
-                    break;
                 }
             }
             // Up onto what is in the way, when blocked or when the next waypoint is a climb above
@@ -2021,7 +2375,7 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             if (ctx.player && (a->repath_in -= dt) <= 0) {
                 a->repath_in = 1.f;
                 navm::Path p;
-                if (!ctx.nav || !ctx.nav->ok() || ctx.nav->find_path(a->pos, ctx.player, t.step_height, t.hull_radius, &p, t.max_climb) ||
+                if (!ctx.nav || !ctx.nav->ok() || ctx.nav->find_path(a->pos, ctx.player, t.step_height, t.hull_radius, &p, t.max_climb, false, navm::NavMesh::kInfected) ||
                     dist2d(a->pos, ctx.player) < 600.f) {  // near: try straight at them (and climb) again
                     enter(a, State::Chase, t);
                     break;
@@ -2029,6 +2383,25 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             }
             if ((a->timer -= dt) <= 0) enter(a, State::Idle, t);
             break;
+        case State::Smash: {
+            // v0.65.0 [Bin] PunchVictim::Update 0x10413530 on what is in its way: until it is gone,
+            // out of reach (z_attack_max_range) or, not a door, three seconds are over.
+            obst::Obstacle o;
+            float mn[3], mx[3];
+            hull_box(a, t, mn, mx);
+            a->smash_t += dt;
+            if (!ctx.player || !ctx.obstacle || !ctx.obstacle(a->smash, obst::By::Infected, &o) || obst::gap(o, mn, mx) > t.attack_max_range ||
+                (!o.is_door() && a->smash_t >= 3.f)) {
+                a->smash = -1;
+                unstuck(a);
+                a->progress_wp = -1;
+                a->blocked_for = 0;
+                enter(a, ctx.player ? State::Chase : State::Idle, t);
+                break;
+            }
+            turn_toward(a, smash_facing(a, o), t.yaw_rate, dt);
+            break;
+        }
         case State::Land:
         case State::Climb:
         case State::Shoved:
@@ -2041,6 +2414,20 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     a->anim.advance(dt, a);
     // [Bin] the attack animations' AE_ATTACK_HIT events are the claw hits (about one a second:
     // Melee_01 has 21 over 20.9 s); each reaches a survivor within z_attack_max_range.
+    if (a->pending_hits && a->state == State::Smash) {
+        // v0.65.0 [Bin] each blow needs the reach and a clear line from the eyes to its middle.
+        obst::Obstacle o;
+        float mn[3], mx[3], c[3];
+        hull_box(a, t, mn, mx);
+        if (ctx.obstacle && ctx.obstacle(a->smash, obst::By::Infected, &o) && obst::gap(o, mn, mx) <= t.attack_max_range) {
+            const float eye[3] = {a->pos[0], a->pos[1], a->pos[2] + t.eye_height}, zero[3] = {0, 0, 0};
+            o.centre(c);
+            coll::Trace tr;
+            ctx.world->trace(eye, c, zero, zero, kMaskSight, &tr);
+            if (tr.fraction >= 1.f || tr.model == a->smash) strike(a, a->smash, obst::Striker::Common, a->pending_hits);
+        }
+        a->pending_hits = 0;
+    }
     if (a->pending_hits) {
         if (ctx.player && hull_range(a, ctx, t) <= t.attack_max_range) {
             const int n = a->hits_on_player + a->pending_hits;
@@ -2075,6 +2462,9 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 break;
             case State::Sit: play_first(a, kSit); break;
             case State::Lie: play_first(a, kLie); break;
+            case State::Smash:
+                if (a->smash_clip) play_first(a, a->smash_clip);
+                break;
             case State::Climb:
             case State::Shoved:
             case State::Dead:
@@ -2136,6 +2526,28 @@ bool find_spot(const coll::World& w, const float from[3], float yaw_deg, float d
 }
 
 bool is_calm(State s) { return calm(s); }
+
+Mood mood(const Agent& a, const Tuning& t) {
+    if (a.cls == special::Class::Witch && a.state != State::Dead) {
+        if ((a.startled || a.state == State::Chase || a.state == State::Attack) && !a.retreating) return Mood::Enraged;
+        if (a.personal_left < 0 || t.sp.witch_wander_personal_time <= 0) return Mood::Calm;
+        const float left = a.personal_left / t.sp.witch_wander_personal_time;
+        return left < 0.25f ? Mood::Furious : left < 0.5f ? Mood::Angry : left < 0.75f ? Mood::Uneasy : Mood::Alert;
+    }
+    switch (a.state) {
+        case State::Idle:
+        case State::Wander:
+        case State::Shamble: return Mood::Calm;
+        case State::Sit:
+        case State::Lie: return Mood::Resting;
+        case State::React:
+        case State::Lost: return Mood::Alert;
+        case State::Attack:
+        case State::Smash: return Mood::Punching;
+        case State::Dead: return Mood::Calm;
+        default: return Mood::Enraged;
+    }
+}
 
 void make_special(Agent* a, special::Class c, const Tuning& t) {
     a->cls = c;

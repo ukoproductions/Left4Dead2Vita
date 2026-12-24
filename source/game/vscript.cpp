@@ -340,7 +340,7 @@ class CTerrorPlayer extends CBaseEntity {
     function IsDead() { return __pl(_uid, "dead") != 0; }
     function IsDying() { return false; }
     function IsIncapacitated() { return __pl(_uid, "incap") != 0; }
-    function IsHangingFromLedge() { return false; }
+    function IsHangingFromLedge() { return __pl(_uid, "ledge") != 0; }
     function GetHealth() { return __pl(_uid, "health").tointeger(); }
     function IsFakeClient() { return __pl(_uid, "bot") != 0; }
     function GetOrigin() { local o = __pl(_uid, "origin"); return Vector(o[0], o[1], o[2]); }

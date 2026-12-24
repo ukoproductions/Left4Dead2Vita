@@ -3,6 +3,7 @@
 // --map, also every effect_name of the map's info_particle_system entities.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -19,6 +20,37 @@
 #include "vtf.h"
 
 namespace {
+
+// v0.62.9 [SDK] AE_CL_CREATE_PARTICLE_EFFECT events of a model's sequences ("<effect> <how>
+// <attachment>"): c1m2's tanker blast, rocket and smoke come from its models this way. Reads
+// studiohdr_t's local sequences (212 bytes each) and their events (80 bytes each).
+void model_effects(const std::vector<uint8_t>& b, std::vector<std::string>* out) {
+    const size_t n = b.size();
+    auto i32 = [&](size_t o) {
+        int32_t v = 0;
+        if (o + 4 <= n) std::memcpy(&v, &b[o], 4);
+        return v;
+    };
+    auto text = [&](size_t o, size_t max) {
+        std::string s;
+        for (size_t k = 0; k < max && o + k < n && b[o + k]; ++k) s += static_cast<char>(b[o + k]);
+        return s;
+    };
+    if (n < 408 || std::memcmp(b.data(), "IDST", 4) != 0) return;
+    const int seqs = i32(188), first = i32(192);
+    for (int s = 0; s < seqs && first > 0; ++s) {
+        const size_t so = static_cast<size_t>(first) + static_cast<size_t>(s) * 212;
+        const int events = i32(so + 24), eo = i32(so + 28);
+        for (int e = 0; e < events && eo > 0; ++e) {
+            const size_t p = so + static_cast<size_t>(eo) + static_cast<size_t>(e) * 80;
+            const int name = i32(p + 76);
+            if (!name || text(p + static_cast<size_t>(name), 64) != "AE_CL_CREATE_PARTICLE_EFFECT") continue;
+            const std::string o = text(p + 12, 64);
+            const std::string fx = o.substr(0, o.find(' '));
+            if (!fx.empty()) out->push_back(fx);
+        }
+    }
+}
 
 bool write_file(const std::filesystem::path& p, const std::vector<uint8_t>& b) {
     std::filesystem::create_directories(p.parent_path());
@@ -71,6 +103,11 @@ int main(int argc, char** argv) {
     for (const char* n : {"boomer_vomit", "boomer_explode", "spitter_projectile", "spitter_projectile_explode", "spitter_areaofdenial",
                           "smoker_smokecloud", "hunter_leap_dust", "charger_wall_impact"})
         names.push_back(n);
+    // v0.66.0 [Bin] client.dll: the bile running down a covered survivor's view, the bile on
+    // another survivor's body, and the blood under one who is down or killed.
+    for (const char* n : {"boomer_vomit_screeneffect", "boomer_vomit_survivor", "blood_incapacitated", "blood_bleedout"}) names.push_back(n);
+    // v0.66.0 [Data] prop_fuel_barrel's "flyingparticles": the trail of each piece thrown up.
+    names.push_back("barrel_fly");
     // v0.51 [Data] particles/tank_fx: the rock's burst ([Bin] CTankRock names it).
     for (const char* n : {"tank_rock_throw_impact"}) names.push_back(n);
     // v0.62.8 [Bin] the laser sights (client.dll: the player's own, another survivor's) and the
@@ -127,6 +164,25 @@ int main(int argc, char** argv) {
             const bsp::Map bm = bsp::load_memory(bb, src, &patches);
             int found = 0;
             for (const vmf::Entity& e : bsp::parse_entities(bm.entities)) {
+                if (e.classname.rfind("prop_dynamic", 0) == 0) {  // v0.62.9
+                    std::string model;
+                    for (const vmf::KeyValue& kv : e.keys)
+                        if (kv.key == "model") model = kv.value;
+                    static std::map<std::string, bool> seen;
+                    std::vector<uint8_t> mb;
+                    if (model.empty() || seen[model] || !fs.read(model, mb)) continue;
+                    seen[model] = true;
+                    std::vector<std::string> add;
+                    model_effects(mb, &add);
+                    for (const std::string& a : add) {
+                        bool have = false;
+                        for (const std::string& n : names) have = have || n == a;
+                        if (have) continue;
+                        names.push_back(a);
+                        ++found;
+                    }
+                    continue;
+                }
                 if (e.classname != "info_particle_system") continue;
                 for (const vmf::KeyValue& kv : e.keys)
                     if (kv.key == "effect_name" && !kv.value.empty()) {

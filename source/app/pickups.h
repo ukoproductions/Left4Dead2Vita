@@ -14,6 +14,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "../game/entities.h"
 #include "../game/items.h"
 #include "../game/navmesh.h"
+#include "../game/use_search.h"
 #include "../render/character_renderer.h"
 #include "../render/mat4.h"
 
@@ -40,8 +42,16 @@ public:
     // v0.56.1: a weapon spawn the game's scripts made at run time (ent::System::spawn):
     // weapon_scavenge_item_spawn (a gas can), weapon_<x>_spawn or a weapon placed as itself.
     void add_runtime(ent::System& ents, const items::Catalog& cat, int e, const char* data_dir, render::TexFilter filter);
-    // What the survivor aims at within reach (index), or -1.
-    int target(const coll::World& world, ent::System& ents, const float eye[3], const float fwd[3]) const;
+    // v0.66.0 [Bin] CPropHealthCabinet (server.dll 0x102c1870), once a round after setup(): the
+    // "HealthCount" (1 to 4) shelves of cabinet `e` that hold something, picked at random from its
+    // four ("item1".."item4": their places `pos`, their angles `ang`, `ok` a bit for each it has).
+    // First aid kits (`kits`: in or by a saferoom, or in a finale) or pain pills. Nobody sees or
+    // reaches them until it is open.
+    void fill_cabinet(ent::System& ents, const items::Catalog& cat, int e, bool kits, const float pos[4][3], const float ang[4][3], unsigned ok,
+                      uint32_t seed, const char* data_dir, render::TexFilter filter);
+    // v0.66.0 what lies about and can be taken, for the search USE and the outlines share (use_search.h).
+    // Only what may come within `within` units of `about`.
+    void list_usable(const ent::System& ents, std::vector<use::Thing>* out, const float about[3], float within) const;
     const items::Kind* kind(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].kind : nullptr; }
     bool is_ammo(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() && items_[static_cast<size_t>(i)].ammo; }
     // Takes item i into the inventory (an ammo pile refills). What the survivor had in that slot
@@ -61,21 +71,20 @@ public:
     int last_in_range() const { return last_in_range_; }
     int last_drawn() const { return last_drawn_; }
     int count() const { return static_cast<int>(items_.size()); }
-    // v0.50: the item glow ([Bin] client.dll cl_glow_*): items in sight within
-    // cl_glow_range_end glow, fading in and out over cl_glow_los_fade_in/out_time. Call once
-    // a frame before draw(); a few sight lines are traced each call.
-    // v0.56.0: `fwd` is the view direction (the use target, below).
-    void glow_update(float dt, const float eye[3], const float fwd[3], const coll::World& world, ent::System& ents);
-    // v0.56.0 [Bin] sv_disable_glow_faritems ("Disable glows around items that are too far away
-    // to pickup"; realism sets it): client.dll's item glow pass (0x10273a48) gives every item
-    // the far colour except the local player's use target, which gets the near colour; with
-    // the convar the far ones don't glow (0x1026ff9f). So only the item the survivor could
-    // take right now (target()) glows.
-    void set_far_glows(bool on) { far_glows_ = on; }
+    // v0.66.0 The one item outlined for being looked at (-1 none), and in which colour. [Bin] Nothing else
+    // is, but for the gas cans of a weapon_scavenge_item_spawn, which glow by themselves (docs/SPEC_use.md).
+    void look_at(int i, const float rgb[3]) {
+        looked_ = i;
+        if (i >= 0) memcpy(looked_rgb_, rgb, sizeof looked_rgb_);
+    }
 
     // v0.44: thrown things. `live`: a lit molotov, a pipe bomb with its fuse burning or a broken
     // bile jar to be (not takeable while it flies); otherwise a carried prop or a weapon that
     // lands and can be taken again. Returns the item's index.
+    // v0.66.0 the survivor something thrown or shot belongs to: -1 the player, 0.. a teammate.
+    static constexpr int kNobody = -3;
+    void set_owner(int i, int by) { if (i >= 0 && static_cast<size_t>(i) < items_.size()) items_[static_cast<size_t>(i)].by = by; }
+    int owner(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].by : kNobody; }
     int throw_item(const items::Held& h, const float from[3], const float vel[3], bool live, const char* data_dir,
                    render::TexFilter filter);
     struct Event {
@@ -83,6 +92,7 @@ public:
         const items::Kind* kind;
         float pos[3];
         int upgrade = 0;  // v0.62.8 a launcher's grenade: the rounds it was fired with
+        int by = kNobody;  // v0.66.0 whose it is
     };
     // Moves what flies (gravity, bounces), burns pipe bomb fuses. Events: a live molotov or bile
     // jar hitting something (Burst), a pipe bomb's blast (Explode), its beeps, bounces.
@@ -96,17 +106,35 @@ public:
     // The first explosive prop lying along a..b (a gas can, propane or oxygen tank, fireworks
     // crate: [Obs] a bullet sets them off), its fraction along the line in *frac. -1 if none.
     int trace_explosive(ent::System& ents, const float a[3], const float b[3], float* frac) const;
+    // v0.65.0 [Data] propdata.txt: a gas can, a propane or oxygen tank, a box of fireworks has 20
+    // health; bullets, blasts and fire take from it, blows nothing. True when item i goes off now.
+    bool hurt_explosive(int i, float amount, int by = kNobody);  // v0.66.0 `by`: the survivor who did it
+    // The explosive props there are, by number (at most `max`), and the box around one.
+    int explosives(ent::System& ents, int* out, int max) const;
+    bool box(int i, ent::System& ents, float mins[3], float maxs[3]) const;
     // Removes item i (blown up); its entity too if it is a map prop. Its position in pos.
     void destroy(int i, ent::System& ents, float pos[3]);
     // v0.44: a deployed upgrade pack's box ([Bin] server.dll's models: incendiary_ammo,
     // exploding_ammo): `type` 1 incendiary, 2 explosive. Taken once ([Ours]: one survivor).
     void deploy_box(int type, const float pos[3], float yaw, const char* data_dir, render::TexFilter filter);
     // Where item i is (false if it is gone).
-    bool position(int i, ent::System& ents, float out[3]) const {
-        if (i < 0 || static_cast<size_t>(i) >= items_.size() || !present(items_[static_cast<size_t>(i)], ents)) return false;
+    // v0.66.0 `shut`: one in a cabinet nobody has opened yet too (the bots know of those).
+    bool position(int i, ent::System& ents, float out[3], bool shut = false) const {
+        if (i < 0 || static_cast<size_t>(i) >= items_.size()) return false;
+        const Item& it = items_[static_cast<size_t>(i)];
+        if (!present(it, ents) && !(shut && it.cabinet >= 0 && !it.gone)) return false;
         where(items_[static_cast<size_t>(i)], ents, out);
         return true;
     }
+    int entity(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].entity : -1; }
+    bool carried_prop(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() && items_[static_cast<size_t>(i)].carry_prop; }
+    // v0.66.0 where to look for item i: itself, or for one in a cabinet the place before its doors.
+    bool sight_point(int i, ent::System& ents, float out[3]) const {
+        if (!position(i, ents, out, true)) return false;
+        if (items_[static_cast<size_t>(i)].cabinet >= 0) memcpy(out, items_[static_cast<size_t>(i)].front, 3 * sizeof(float));
+        return true;
+    }
+    int cabinet(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].cabinet : -1; }
     int box_type(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].box : 0; }
     void box_used(int i) {
         if (i < 0 || static_cast<size_t>(i) >= items_.size() || blocked()) return;
@@ -161,6 +189,7 @@ private:
         // 12 floats per bone at the model origin; empty: the bind pose (no .vanm).
         std::vector<float> rest;
         float radius = 0;  // v0.54.3: about the origin, holding the whole mesh in its rest pose at any angle
+        float lo[3] = {-8, -8, 0}, hi[3] = {8, 8, 8};  // v0.66.0 the mesh's box in its rest pose
     };
     bool (*in_pvs_)(void*, const float*, const float*) = nullptr;
     void* pvs_ctx_ = nullptr;
@@ -170,6 +199,7 @@ private:
         bool ammo = false;         // an ammo pile (never runs out)
         int entity = -1;           // the spawn entity, or -1 for one put down
         bool carry_prop = false;   // the entity is a prop_physics drawn baked
+        bool scavenge = false;     // v0.66.0 a weapon_scavenge_item_spawn's can
         int model = -1;
         int count = 1;
         float pos[3] = {0, 0, 0}, ang[3] = {0, 0, 0};
@@ -186,24 +216,30 @@ private:
         float fuse = -1, beep = 0; // pipe bomb: seconds to the blast, to the next beep
         float beep_iv = 0;
         int box = 0;               // a deployed upgrade box's type
+        int cabinet = -1;          // v0.66.0 the health cabinet it is in
+        float front[3] = {0, 0, 0};  // and the place before its doors, for sight lines (the cabinet is solid)
+        float health = 20.f;       // v0.65.0 an explosive prop's
+        int by = kNobody;          // v0.66.0 who threw it, or set it off
         std::vector<float> skin;   // its rest pose in the world (items do not move), made on first draw
         float skin_at[3] = {0, 0, 0};  // where it was made (a carried entity's position may change)
-        float glow = 0;            // v0.50: the glow's fade, 0..1
-        bool in_sight = false;     // v0.50: at the last sight check
     };
-    bool far_glows_ = true;        // v0.56.0
-    size_t glow_next_ = 0;         // v0.50: the next item whose sight line is traced
+    int looked_ = -1;              // v0.66.0 look_at
+    float looked_rgb_[3] = {0, 0, 0};
+    // Its own glow, whatever anybody looks at.
+    bool own_glow(const Item& it, const ent::System& ents, float rgb[3]) const;
     int model_index(const std::string& stem, const char* data_dir, render::TexFilter filter);
     // v0.62.8: how far below its origin the model reaches at these angles (<= 0 as a rule).
     float lowest(int model, const float ang[3]) const;
+    // v0.65.0 the box around the model at these angles, about its origin.
+    bool extent(int model, const float ang[3], float mins[3], float maxs[3]) const;
     // v0.62.8: puts it on the first solid surface within `down` units under `from`.
     bool settle(Item* it, const coll::World& world, const float from[3], float down) const;
     // v0.62.8 [Bin] a weapon put down within 200 units of a spawn of its kind (spawnflags 4: of
     // any kind) goes back into that spawn, unless it carries an upgrade; a thrown thing only
     // where one is missing.
     bool give_back(const items::Held& h, const float at[3]);
-    bool present(const Item& it, ent::System& ents) const;
-    void where(const Item& it, ent::System& ents, float pos[3]) const;
+    bool present(const Item& it, const ent::System& ents) const;
+    void where(const Item& it, const ent::System& ents, float pos[3]) const;
 
     render::CharacterRenderer renderer_;
     bool ready_ = false;

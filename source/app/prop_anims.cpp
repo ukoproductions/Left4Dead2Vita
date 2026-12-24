@@ -34,6 +34,31 @@ void stem_of(const std::string& model, char* out, size_t n) {
     snprintf(out, n, "%s", r.c_str());
 }
 
+// v0.62.9 a prop's sequence events, as PropAnims::Event.
+struct PropSink : anim::EventSink {
+    std::vector<PropAnims::Event>* out;
+    int entity;
+    PropSink(std::vector<PropAnims::Event>* o, int e) : out(o), entity(e) {}
+    void on_event(const char* name, int32_t id, const char* options) override {
+        PropAnims::Event ev;
+        ev.entity = entity;
+        char fx[64] = "", how[64] = "", at[64] = "";
+        if (strcmp(name, "AE_CL_CREATE_PARTICLE_EFFECT") == 0) {
+            if (sscanf(options ? options : "", "%63s %63s %63s", fx, how, at) < 1) return;
+            ev.follow = strncasecmp(how, "follow_", 7) == 0;
+            ev.name = fx;
+            ev.attachment = at;
+        } else if (id == 5004 || strcmp(name, "AE_CL_PLAYSOUND") == 0 || strcmp(name, "AE_SV_PLAYSOUND") == 0) {
+            if (!options || !options[0]) return;
+            ev.sound = true;
+            ev.name = options;
+        } else {
+            return;
+        }
+        if (out->size() < 64) out->push_back(ev);
+    }
+};
+
 }  // namespace
 
 bool PropAnims::init() {
@@ -42,9 +67,11 @@ bool PropAnims::init() {
 }
 
 void PropAnims::clear() {
+    posed_ = -1;
     for (int i = 0; i < model_count_; ++i) models_[i].body.unload();
     for (int i = 0; i < lib_count_; ++i) libs_[i].unload();
     model_count_ = lib_count_ = prop_count_ = 0;
+    events_.clear();
 }
 
 int PropAnims::lib_index(const char* name, const char* data_dir) {
@@ -79,6 +106,20 @@ int PropAnims::model_index(const char* stem, const char* data_dir, render::TexFi
         return -1;
     }
     m.ok = true;
+    const vchrfmt::VchrHeader& h = *m.body.view.header;
+    m.reach.assign(h.bones.count, 0.f);
+    for (uint32_t b = 0; b < h.bones.count; ++b) {
+        const float* t = m.body.view.bones[b].pose_to_bone;  // model to bone: the distance is the same there
+        for (int c = 0; c < 8; ++c) {
+            const float p[3] = {c & 1 ? h.bounds_max[0] : h.bounds_min[0], c & 2 ? h.bounds_max[1] : h.bounds_min[1], c & 4 ? h.bounds_max[2] : h.bounds_min[2]};
+            float d2 = 0;
+            for (int r = 0; r < 3; ++r) {
+                const float v = t[r * 4] * p[0] + t[r * 4 + 1] * p[1] + t[r * 4 + 2] * p[2] + t[r * 4 + 3];
+                d2 += v * v;
+            }
+            m.reach[b] = fmaxf(m.reach[b], sqrtf(d2));
+        }
+    }
     return model_count_ - 1;
 }
 
@@ -106,12 +147,21 @@ void PropAnims::setup(ent::System& ents, const char* data_dir, render::TexFilter
         if (!p.def.valid()) p.def = anim::find_sequence(models_[mi].rig, "idle");
         if (!p.def.valid()) p.def = anim::SeqRef{0, 0};  // [SDK] sequence 0 when nothing else
         p.anim.play(p.def);
+        // [SDK] "lightingorigin": the point a prop whose own origin is in a wall is lit from
+        // (c1m2's gun shop slot was black without it).
+        const std::string lo = ents.value(e, "lightingorigin");
+        const int le = lo.empty() ? -1 : ents.find(lo.c_str());
+        if (le >= 0) {
+            p.lit_at = true;
+            ents.position(le, p.light);
+        }
         ents.set_anim_drawn(e, true);
     }
     if (log && prop_count_) log("animated props: %d (%d models)", prop_count_, model_count_);
 }
 
 void PropAnims::update(float dt, ent::System& ents) {
+    posed_ = -1;
     std::vector<ent::AnimCommand>& cmds = ents.anim_commands();
     for (const ent::AnimCommand& c : cmds) {
         for (int i = 0; i < prop_count_; ++i) {
@@ -137,7 +187,8 @@ void PropAnims::update(float dt, ent::System& ents) {
     for (int i = 0; i < prop_count_; ++i) {
         Prop& p = props_[i];
         if (!ents.alive(p.entity)) continue;
-        p.anim.advance(dt, nullptr);
+        PropSink sink(&events_, p.entity);
+        p.anim.advance(dt, ents.drawn(p.entity) ? &sink : nullptr);  // [SDK] client events: only of what is drawn
         if (p.playing_set && p.anim.finished()) {
             p.playing_set = false;
             ents.animation_done(p.entity);
@@ -147,8 +198,11 @@ void PropAnims::update(float dt, ent::System& ents) {
     }
 }
 
-void PropAnims::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], ent::System& ents, render::CharacterDrawStats* stats) {
+void PropAnims::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], ent::System& ents, render::CharacterDrawStats* stats,
+                     bool (*in_pvs)(void* ctx, const float mn[3], const float mx[3]), void* ctx) {
     if (!ready_ || prop_count_ == 0) return;
+    posed_ = -1;
+    const rmath::Frustum fr = rmath::frustum_from(vp);
     bool begun = false;
     for (int i = 0; i < prop_count_; ++i) {
         Prop& p = props_[i];
@@ -159,25 +213,49 @@ void PropAnims::draw(const rmath::Mat4& vp, const float fog[3], const float fog_
         if (strncasecmp(m.body.name, "ghostanim", 9) == 0) continue;
         float world[12];
         anim::mul34(ents.transform(p.entity).m, p.place, world);
-        p.anim.pose(&pose_);
-        anim::skin_matrices(m.body.view, pose_, world, skin_);
+        p.anim.pose(&pose_, &scratch_);
+        anim::skin_matrices(m.body.view, pose_, world, skin_, &scratch_);
+        // v0.66.0 no vertex is farther from its bones than `reach`: a box round them holds the mesh.
+        float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+        for (size_t b = 0; b < m.reach.size(); ++b)
+            for (int a = 0; a < 3; ++a) {
+                const float o = scratch_.world[b * 12 + static_cast<size_t>(a) * 4 + 3];
+                mn[a] = fminf(mn[a], o - m.reach[b]);
+                mx[a] = fmaxf(mx[a], o + m.reach[b]);
+            }
+        if (rmath::aabb_outside(fr, mn, mx) || (in_pvs && !in_pvs(ctx, mn, mx))) continue;
         if (!begun) {
             renderer_.begin(vp, fog, fog_color);
             begun = true;
         }
         const float at[3] = {world[3], world[7], world[11]};  // v0.50: lit at its origin
-        renderer_.light_at(at);
+        renderer_.light_at(p.lit_at ? p.light : at);
         renderer_.draw(m.body, skin_, 0, stats);
     }
     if (begun) renderer_.end();
 }
 
 void PropAnims::set_aim(int e, float yaw, float pitch) {
+    posed_ = -1;
     for (int i = 0; i < prop_count_; ++i)
         if (props_[i].entity == e) {
             props_[i].anim.set_param("MiniGun_Horizontal", yaw);
             props_[i].anim.set_param("MiniGun_Vertical", pitch);
         }
+}
+
+bool PropAnims::origin(int e, ent::System& ents, float pos[3], float axis[3][3]) const {
+    for (int i = 0; i < prop_count_; ++i) {
+        if (props_[i].entity != e) continue;
+        float w[12];
+        anim::mul34(ents.transform(e).m, props_[i].place, w);
+        for (int r = 0; r < 3; ++r) {
+            pos[r] = w[r * 4 + 3];
+            for (int c = 0; c < 3; ++c) axis[c][r] = w[r * 4 + c];
+        }
+        return true;
+    }
+    return false;
 }
 
 bool PropAnims::attachment(int e, const char* name, ent::System& ents, float pos[3], float axis[3][3]) {
@@ -191,8 +269,12 @@ bool PropAnims::attachment(int e, const char* name, ent::System& ents, float pos
             if (strcasecmp(v.str(a.name), name) != 0) continue;
             float world[12];
             anim::mul34(ents.transform(p.entity).m, p.place, world);
-            p.anim.pose(&pose_, &scratch_);
-            anim::skin_matrices(v, pose_, world, skin_, &scratch_);
+            if (posed_ != i || memcmp(posed_at_, world, sizeof world) != 0) {
+                p.anim.pose(&pose_, &scratch_);
+                anim::skin_matrices(v, pose_, world, skin_, &scratch_);
+                posed_ = i;
+                memcpy(posed_at_, world, sizeof world);
+            }
             float mtx[12];
             if (a.bone >= 0) anim::mul34(scratch_.world + a.bone * 12, a.local, mtx);
             else anim::mul34(world, a.local, mtx);

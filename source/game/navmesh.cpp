@@ -26,6 +26,19 @@ uint32_t xorshift(uint32_t* s) {
 }  // namespace
 
 void NavMesh::clear() {
+    start_room_.clear();
+    lift_links_.clear();  // (v0.66.0 the last map's stayed)
+    joint_.clear();
+    spawn_.clear();
+    mesh_.clear();
+    in_first_.clear();
+    in_.clear();
+    flow_.clear();
+    from_start_.clear();
+    route_.clear();
+    route_length_ = 0;
+    start_ = goal_ = -1;
+    max_flow_ = max_flow_outside_ = 0;
     view_ = vnavfmt::VnavView();
     grid_start_.clear();
     grid_items_.clear();
@@ -68,6 +81,23 @@ void NavMesh::init(const vnavfmt::VnavView& v) {
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x) grid_items_[fill[static_cast<size_t>(y) * gw_ + x]++] = i;
     }
+    reset_attributes();
+    // v0.66.0 [SDK] CNavArea::m_incomingConnect: the links with no way back, by where they lead.
+    in_first_.assign(n + 1, 0);
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            for (uint32_t i = 0; i < n; ++i) in_first_[i + 1] += in_first_[i];
+            in_.assign(in_first_[n], 0);
+            fill.assign(in_first_.begin(), in_first_.end() - 1);
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            for (uint32_t k = 0; k < v.areas[i].conn_count; ++k) {
+                const int b = neighbour(static_cast<int>(i), k);
+                if (linked(b, static_cast<int>(i))) continue;
+                if (pass == 0) ++in_first_[static_cast<size_t>(b) + 1];
+                else in_[fill[static_cast<size_t>(b)]++] = i;
+            }
+    }
     for (Scratch& sc : scratch_) {  // all slots now: no allocation on a worker
         sc.g.assign(n, 0);
         sc.f.assign(n, 0);
@@ -75,6 +105,99 @@ void NavMesh::init(const vnavfmt::VnavView& v) {
         sc.stamp.assign(n, 0);
         sc.heap.reserve(n);
         sc.chain.reserve(256);
+    }
+}
+
+void NavMesh::reset_attributes() {
+    const uint32_t n = area_count();
+    spawn_.resize(n);
+    mesh_.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        spawn_[i] = view_.areas[i].l4d2_flags;
+        mesh_[i] = view_.areas[i].attributes;
+    }
+}
+
+int NavMesh::apply_region(const float mins[3], const float maxs[3], uint32_t spawn, uint32_t mesh, bool remove,
+                          const std::function<bool(const float mins[3], const float maxs[3])>& touches) {
+    int n = 0;
+    for (uint32_t i = 0; i < area_count(); ++i) {
+        const vnavfmt::VnavArea& a = view_.areas[i];
+        if (a.x1 < mins[0] || a.x0 > maxs[0] || a.y1 < mins[1] || a.y0 > maxs[1]) continue;
+        const float lo[3] = {a.x0, a.y0, std::min(std::min(a.z_nw, a.z_ne), std::min(a.z_se, a.z_sw))};
+        const float hi[3] = {a.x1, a.y1, std::max(std::max(a.z_nw, a.z_ne), std::max(a.z_se, a.z_sw)) + 1.f};
+        if (hi[2] < mins[2] || lo[2] > maxs[2] || !touches(lo, hi)) continue;
+        spawn_[i] = remove ? spawn_[i] & ~spawn : spawn_[i] | spawn;
+        mesh_[i] = remove ? mesh_[i] & ~mesh : mesh_[i] | mesh;
+        ++n;
+    }
+    return n;
+}
+
+bool NavMesh::linked(int from, int to) const {
+    const vnavfmt::VnavArea& a = view_.areas[from];
+    for (uint32_t k = 0; k < a.conn_count; ++k)
+        if (static_cast<int>(view_.connections[a.conn_first + k].area) == to) return true;
+    return false;
+}
+
+float NavMesh::step_up(int from, int to) const {
+    const vnavfmt::VnavArea& a = view_.areas[from];
+    const vnavfmt::VnavArea& b = view_.areas[to];
+    const float x = clampf(0.5f * (a.x0 + a.x1), b.x0, b.x1), y = clampf(0.5f * (a.y0 + a.y1), b.y0, b.y1);
+    return height(to, x, y) - height(from, x, y);  // (height() keeps the point inside the area)
+}
+
+bool NavMesh::walkable(int from, int to) const {
+    float lo[2], hi[2];
+    for (int k = 0; k < 2; ++k) {
+        const vnavfmt::VnavArea& a = view_.areas[k ? to : from];
+        lo[k] = std::min(std::min(a.z_nw, a.z_ne), std::min(a.z_se, a.z_sw));
+        hi[k] = std::max(std::max(a.z_nw, a.z_ne), std::max(a.z_se, a.z_sw));
+    }
+    if (hi[1] - lo[0] <= kFlowClimb && hi[0] - lo[1] <= kFlowDrop) return true;
+    if (lo[1] - hi[0] > kFlowClimb || lo[0] - hi[1] > kFlowDrop) return false;
+    const float up = step_up(from, to);
+    return up <= kFlowClimb && -up <= kFlowDrop;
+}
+
+void NavMesh::search_around(int start, const float pos[3], float range, bool incoming, const std::function<bool(int)>& take) const {
+    if (!ok() || start < 0 || static_cast<uint32_t>(start) >= area_count()) return;
+    Scratch& S = scratch_[par::slot()];
+    if (++S.search == 0) {
+        std::fill(S.stamp.begin(), S.stamp.end(), 0u);
+        S.search = 1;
+    }
+    std::vector<int>& open = S.chain;
+    open.clear();
+    open.push_back(start);
+    S.stamp[static_cast<size_t>(start)] = S.search;
+    S.g[static_cast<size_t>(start)] = 0;
+    for (size_t q = 0; q < open.size(); ++q) {
+        const int a = open[q];
+        if (blocked(a) || !take(a)) continue;
+        float ca[3];
+        middle(a, ca);
+        auto add = [&](int b) {
+            if (b < 0 || S.stamp[static_cast<size_t>(b)] == S.search) return;
+            S.stamp[static_cast<size_t>(b)] = S.search;  // [SDK] marked at the first touch, taken or not
+            S.g[static_cast<size_t>(b)] = 0;
+            if (range > 0) {
+                const vnavfmt::VnavArea& r = view_.areas[b];
+                const float dx = clampf(pos[0], r.x0, r.x1) - pos[0], dy = clampf(pos[1], r.y0, r.y1) - pos[1];
+                if (dx * dx + dy * dy >= range * range) return;
+                float cb[3];
+                middle(b, cb);
+                const float d = S.g[static_cast<size_t>(a)] + sqrtf((cb[0] - ca[0]) * (cb[0] - ca[0]) + (cb[1] - ca[1]) * (cb[1] - ca[1]) + (cb[2] - ca[2]) * (cb[2] - ca[2]));
+                S.g[static_cast<size_t>(b)] = d;
+                if (d > 1.5f * range) return;
+            }
+            open.push_back(b);
+        };
+        for (uint32_t k = 0; k < view_.areas[a].conn_count; ++k) add(neighbour(a, k));
+        if (incoming)
+            for (uint32_t k = in_first_[static_cast<size_t>(a)]; k < in_first_[static_cast<size_t>(a) + 1]; ++k) add(static_cast<int>(in_[k]));
+        beyond(a, [&](int b, const LadderLink*) { add(b); });
     }
 }
 
@@ -121,6 +244,29 @@ int NavMesh::find_area(const float p[3], float max_dist) const {
     return best;
 }
 
+int NavMesh::nearest_area(const float p[3], float max_dist) const {
+    if (!ok()) return -1;
+    int best = -1;
+    float best_z = -1e30f, best_d = max_dist * max_dist;
+    int near = -1;
+    for (uint32_t i = 0; i < view_.area_count(); ++i) {
+        const vnavfmt::VnavArea& a = view_.areas[i];
+        const float dx = p[0] - clampf(p[0], a.x0, a.x1), dy = p[1] - clampf(p[1], a.y0, a.y1);
+        const float d2 = dx * dx + dy * dy;
+        if (d2 >= best_d && d2 > 0) continue;
+        const float z = height(static_cast<int>(i), p[0], p[1]);
+        if (d2 == 0 && p[2] >= z - 5.f && p[2] <= z + 120.f && z > best_z) {
+            best_z = z;
+            best = static_cast<int>(i);
+        }
+        if (d2 + (p[2] - z) * (p[2] - z) < best_d) {
+            best_d = d2 + (p[2] - z) * (p[2] - z);
+            near = static_cast<int>(i);
+        }
+    }
+    return best >= 0 ? best : near;
+}
+
 bool NavMesh::portal(int ai, int bi, uint32_t dir, float p0[3], float p1[3]) const {
     const vnavfmt::VnavArea& a = view_.areas[ai];
     const vnavfmt::VnavArea& b = view_.areas[bi];
@@ -148,7 +294,7 @@ bool NavMesh::portal(int ai, int bi, uint32_t dir, float p0[3], float p1[3]) con
     return true;
 }
 
-int NavMesh::random_reachable(int from, float radius, uint32_t* rng) const {
+int NavMesh::random_reachable(int from, float radius, uint32_t* rng, int team) const {
     if (!ok() || from < 0) return -1;
     int cur = from;
     float travelled = 0, c0[2], c1[2];
@@ -156,7 +302,7 @@ int NavMesh::random_reachable(int from, float radius, uint32_t* rng) const {
         const vnavfmt::VnavArea& a = view_.areas[cur];
         if (a.conn_count == 0) break;
         const vnavfmt::VnavConnection& c = view_.connections[a.conn_first + xorshift(rng) % a.conn_count];
-        if (blocked(static_cast<int>(c.area))) continue;
+        if (blocked(static_cast<int>(c.area), team)) continue;
         float p0[3], p1[3];
         portal(cur, static_cast<int>(c.area), c.dir, p0, p1);
         center(a, c0);
@@ -169,7 +315,7 @@ int NavMesh::random_reachable(int from, float radius, uint32_t* rng) const {
 }
 
 bool NavMesh::find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out,
-                        float max_climb, bool ladders) const {
+                        float max_climb, bool ladders, int team) const {
     out->count = 0;
     memset(out->climb, 0, sizeof out->climb);
     memset(out->ladder, 0, sizeof out->ladder);
@@ -226,7 +372,7 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
         for (uint32_t k = 0; k < a.conn_count; ++k) {
             const vnavfmt::VnavConnection& c = view_.connections[a.conn_first + k];
             const int nb = static_cast<int>(c.area);
-            if (blocked(nb) && nb != goal) continue;  // v0.62.8
+            if (blocked(nb, team) && nb != goal) continue;  // v0.62.8
             float p0[3], p1[3];
             portal(cur, nb, c.dir, p0, p1);
             const float mx = 0.5f * (p0[0] + p1[0]), my = 0.5f * (p0[1] + p1[1]);
@@ -250,10 +396,10 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
         if (use_links)
             for (size_t l = 0; l < links_.size(); ++l) {  // a few per map
                 const LadderLink& L = links_[l];
-                if (L.bottom != cur && L.top != cur) continue;
+                if (L.ladder < 0 || (L.bottom != cur && L.top != cur)) continue;
                 const bool up = L.bottom == cur;
                 const int nb = up ? L.top : L.bottom;
-                if (blocked(nb) && nb != goal) continue;
+                if (blocked(nb, team) && nb != goal) continue;
                 const float* on = up ? L.foot : L.head;
                 const float* off = up ? L.head : L.foot;
                 float cb[2];
@@ -340,8 +486,10 @@ void NavMesh::set_blockers(const std::vector<float>& boxes) {
     blocked_.assign(area_count(), 0);
     for (uint32_t i = 0; i < area_count(); ++i) {
         const vnavfmt::VnavArea& a = view_.areas[i];
-        for (size_t b = 0; b + 6 <= boxes.size() && !blocked_[i]; b += 6) {
+        for (size_t b = 0; b + 7 <= boxes.size(); b += 7) {
             const float* m = &boxes[b];
+            const uint8_t bits = team_bits(static_cast<int>(m[6]));
+            if ((blocked_[i] & bits) == bits) continue;
             if (a.x1 < m[0] || a.x0 > m[3] || a.y1 < m[1] || a.y0 > m[4]) continue;
             float lo = 1e30f, hi = -1e30f;
             for (int k = 0; k < 4; ++k) {
@@ -349,57 +497,341 @@ void NavMesh::set_blockers(const std::vector<float>& boxes) {
                 lo = std::min(lo, z);
                 hi = std::max(hi, z);
             }
-            if (hi >= m[2] && lo <= m[5]) blocked_[i] = 1;
+            if (hi >= m[2] && lo <= m[5]) blocked_[i] |= bits;
         }
     }
 }
 
-void NavMesh::compute_flow(int start) {
-    flow_.assign(area_count(), -1.f);
-    max_flow_ = 0;
-    if (!ok() || start < 0 || static_cast<uint32_t>(start) >= area_count()) return;
-    // Dijkstra over area centres.
-    std::vector<std::pair<float, int>> heap;
-    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
-    flow_[static_cast<size_t>(start)] = 0;
-    heap.push_back({0.f, start});
-    while (!heap.empty()) {
-        std::pop_heap(heap.begin(), heap.end(), cmp);
-        const std::pair<float, int> top = heap.back();
-        heap.pop_back();
-        if (top.first > flow_[static_cast<size_t>(top.second)]) continue;
-        const vnavfmt::VnavArea& a = view_.areas[top.second];
-        float c0[2];
-        center(a, c0);
-        const float z0 = height(top.second, c0[0], c0[1]);
-        for (uint32_t k = 0; k < a.conn_count; ++k) {
-            const int b = static_cast<int>(view_.connections[a.conn_first + k].area);
-            float c1[2];
-            center(view_.areas[b], c1);
-            const float dz = height(b, c1[0], c1[1]) - z0;
-            const float d = top.first + sqrtf((c1[0] - c0[0]) * (c1[0] - c0[0]) + (c1[1] - c0[1]) * (c1[1] - c0[1]) + dz * dz);
-            float& f = flow_[static_cast<size_t>(b)];
-            if (f >= 0 && f <= d) continue;
-            f = d;
-            if (d > max_flow_) max_flow_ = d;
-            heap.push_back({d, b});
-            std::push_heap(heap.begin(), heap.end(), cmp);
+std::vector<NavMesh::Saferoom> NavMesh::saferooms(const GoalHints* h) const {
+    std::vector<Saferoom> out;
+    if (!ok()) return out;
+    std::vector<uint8_t> in(area_count(), 0);
+    for (uint32_t i = 0; i < area_count(); ++i) {
+        const vnavfmt::VnavArea& a = view_.areas[i];
+        in[i] = (spawn_[i] & kNavCheckpoint) && a.x1 > a.x0 && a.y1 > a.y0 && !(h && h->c4m4 && a.nav_id == 0x8140eu);
+    }
+    for (uint32_t i = 0; i < area_count(); ++i) {
+        if (!in[i]) continue;
+        Saferoom r;
+        for (int k = 0; k < 3; ++k) r.mn[k] = 1e9f, r.mx[k] = -1e9f;
+        r.areas.assign(1, static_cast<int>(i));
+        in[i] = 0;
+        for (size_t q = 0; q < r.areas.size(); ++q) {
+            const int a = r.areas[q];
+            const vnavfmt::VnavArea& ar = view_.areas[a];
+            for (int c = 0; c < 4; ++c) {
+                const float x = c & 1 ? ar.x1 : ar.x0, y = c & 2 ? ar.y1 : ar.y0;
+                const float p[3] = {x, y, height(a, x, y)};
+                for (int k = 0; k < 3; ++k) {
+                    r.mn[k] = std::min(r.mn[k], p[k]);
+                    r.mx[k] = std::max(r.mx[k], p[k]);
+                }
+            }
+            auto add = [&](int b) {
+                if (!in[static_cast<size_t>(b)]) return;
+                in[static_cast<size_t>(b)] = 0;
+                r.areas.push_back(b);
+            };
+            for (uint32_t k = 0; k < ar.conn_count; ++k) add(neighbour(a, k));
+            for (uint32_t k = in_first_[static_cast<size_t>(a)]; k < in_first_[static_cast<size_t>(a) + 1]; ++k) add(static_cast<int>(in_[k]));
         }
-        for (const LadderLink& L : links_) {  // v0.62.8
-            if (L.bottom != top.second && L.top != top.second) continue;
-            const int b = L.bottom == top.second ? L.top : L.bottom;
-            float c1[2];
-            center(view_.areas[b], c1);
-            const float dz = height(b, c1[0], c1[1]) - z0;
-            const float d = top.first + sqrtf((c1[0] - c0[0]) * (c1[0] - c0[0]) + (c1[1] - c0[1]) * (c1[1] - c0[1]) + dz * dz);
-            float& f = flow_[static_cast<size_t>(b)];
-            if (f >= 0 && f <= d) continue;
-            f = d;
-            if (d > max_flow_) max_flow_ = d;
-            heap.push_back({d, b});
-            std::push_heap(heap.begin(), heap.end(), cmp);
+        if (h) {
+            float size2 = 0;
+            for (int k = 0; k < 3; ++k) size2 += (r.mx[k] - r.mn[k]) * (r.mx[k] - r.mn[k]);
+            for (size_t e = 0; e + 3 <= h->exits.size() && !r.exit; e += 3) {
+                float d2 = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const float d = h->exits[e + static_cast<size_t>(k)] - 0.5f * (r.mn[k] + r.mx[k]);
+                    d2 += d * d;
+                }
+                r.exit = d2 <= size2;
+            }
+        }
+        out.push_back(r);
+    }
+    return out;
+}
+
+int NavMesh::goal_area(const GoalHints& h) const {
+    if (!ok()) return -1;
+    constexpr float kNear = 200.f;
+    if (h.target) {
+        const int a = nearest_area(h.target, kNear);
+        if (a >= 0) return a;
+    }
+    for (const Saferoom& r : saferooms(&h)) {
+        if (!r.exit) continue;
+        int best = -1;
+        float size = 0;
+        for (int a : r.areas)
+            if (floor_area(a) > size) size = floor_area(a), best = a;
+        if (best >= 0) return best;
+    }
+    auto arena = [&](const std::vector<float>& at, bool every) {
+        for (size_t k = 0; k + 3 <= at.size(); k += 3) {
+            const int a = nearest_area(&at[k], kNear);
+            if (a >= 0 && (spawn_[static_cast<size_t>(a)] & kNavFinale)) return a;
+            if (!every) break;
+        }
+        return -1;
+    };
+    int a = arena(h.finales, false);  // [Bin] the first one alone
+    if (a < 0) a = arena(h.cabinets, true);
+    if (a >= 0) return a;
+    float mn[3] = {1e9f, 1e9f, 1e9f}, mx[3] = {-1e9f, -1e9f, -1e9f};
+    bool any = false;
+    for (uint32_t i = 0; i < area_count(); ++i) {
+        if (!(spawn_[i] & kNavFinale)) continue;
+        if (spawn_[i] & kNavRescueCloset) return static_cast<int>(i);
+        const vnavfmt::VnavArea& r = view_.areas[i];
+        any = true;
+        mn[0] = std::min(mn[0], r.x0), mx[0] = std::max(mx[0], r.x1);
+        mn[1] = std::min(mn[1], r.y0), mx[1] = std::max(mx[1], r.y1);
+        mn[2] = std::min(mn[2], std::min(std::min(r.z_nw, r.z_ne), std::min(r.z_se, r.z_sw)));
+        mx[2] = std::max(mx[2], std::max(std::max(r.z_nw, r.z_ne), std::max(r.z_se, r.z_sw)));
+    }
+    if (any) {
+        float best = 1e30f;
+        for (uint32_t i = 0; i < area_count(); ++i) {
+            if (!(spawn_[i] & kNavFinale)) continue;
+            float c[3], d2 = 0;
+            middle(static_cast<int>(i), c);
+            for (int k = 0; k < 3; ++k) d2 += (c[k] - 0.5f * (mn[k] + mx[k])) * (c[k] - 0.5f * (mn[k] + mx[k]));
+            if (d2 < best) best = d2, a = static_cast<int>(i);
+        }
+        return a;
+    }
+    return h.cordon ? nearest_area(h.cordon, kNear) : -1;
+}
+
+bool NavMesh::near_saferoom(const float mins[3], const float maxs[3], float margin) const {
+    for (const Saferoom& r : saferooms()) {
+        bool in = true;
+        for (int k = 0; k < 3; ++k) in = in && mins[k] - margin <= r.mx[k] && maxs[k] + margin >= r.mn[k];
+        if (in) return true;
+    }
+    return false;
+}
+
+void NavMesh::mark_start_room(int start) {
+    start_room_.assign(area_count(), 0);
+    if (!ok() || start < 0 || static_cast<uint32_t>(start) >= area_count()) return;
+    if (!(spawn_[static_cast<size_t>(start)] & kNavCheckpoint)) return;
+    std::vector<int> open(1, start);
+    start_room_[static_cast<size_t>(start)] = 1;
+    while (!open.empty()) {
+        const int a = open.back();
+        open.pop_back();
+        for (uint32_t k = 0; k < view_.areas[a].conn_count; ++k) {
+            const int b = neighbour(a, k);
+            if (start_room_[static_cast<size_t>(b)] || !(spawn_[static_cast<size_t>(b)] & kNavCheckpoint)) continue;
+            start_room_[static_cast<size_t>(b)] = 1;
+            open.push_back(b);
+        }
+        auto add = [&](int b) {
+            if (start_room_[static_cast<size_t>(b)] || !(spawn_[static_cast<size_t>(b)] & kNavCheckpoint)) return;
+            start_room_[static_cast<size_t>(b)] = 1;
+            open.push_back(b);
+        };
+        for (const auto& l : lift_links_)
+            if (l.first == a) add(l.second);
+        for (const LadderLink& L : links_)
+            if (L.bottom == a || L.top == a) add(L.bottom == a ? L.top : L.bottom);
+        // [Ours] some rooms are in pieces with no link between them (c5m5, c10m4): areas side by
+        // side (within 50 units, at most a doorway's wall) are the same room, and so is the
+        // floor above or below reached by its lift or ladder.
+        const vnavfmt::VnavArea& ra = view_.areas[a];
+        for (uint32_t b = 0; b < area_count(); ++b) {
+            if (start_room_[b] || !(spawn_[static_cast<size_t>(b)] & kNavCheckpoint)) continue;
+            const vnavfmt::VnavArea& rb = view_.areas[b];
+            const float gx = fmaxf(rb.x0 - ra.x1, ra.x0 - rb.x1), gy = fmaxf(rb.y0 - ra.y1, ra.y0 - rb.y1);
+            if (gx > 50.f || gy > 50.f) continue;
+            start_room_[b] = 1;
+            open.push_back(static_cast<int>(b));
         }
     }
+}
+
+void NavMesh::spread(int from, Spread how, std::vector<float>* dist) const {
+    std::vector<float>& d = *dist;
+    d.assign(area_count(), -1.f);
+    std::vector<std::pair<float, int>> heap;
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
+    d[static_cast<size_t>(from)] = 0;
+    heap.push_back({0.f, from});
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), cmp);
+        const float so_far = heap.back().first;
+        const int a = heap.back().second;
+        heap.pop_back();
+        if (so_far > d[static_cast<size_t>(a)]) continue;
+        const bool game = how != Spread::Onward;
+        // [Bin] areas for Tanks or mobs alone, and those survivors are kept out of, are not passed.
+        if (game && (mesh_[static_cast<size_t>(a)] & (kMeshTankOnly | kMeshMobOnly | kMeshPlayerClip))) continue;
+        float ca[3];
+        middle(a, ca);
+        auto reach = [&](int b) {
+            if (game && (mesh_[static_cast<size_t>(b)] & kMeshPlayerClip)) return;
+            float cb[3];
+            middle(b, cb);
+            const float to = so_far + sqrtf((cb[0] - ca[0]) * (cb[0] - ca[0]) + (cb[1] - ca[1]) * (cb[1] - ca[1]) + (cb[2] - ca[2]) * (cb[2] - ca[2]));
+            float& f = d[static_cast<size_t>(b)];
+            if (f >= 0 && f <= to) return;
+            f = to;
+            heap.push_back({to, b});
+            std::push_heap(heap.begin(), heap.end(), cmp);
+        };
+        for (uint32_t k = 0; k < view_.areas[a].conn_count; ++k) {
+            const int b = neighbour(a, k);
+            if (how == Spread::ToGoal && !(linked(b, a) && walkable(b, a))) continue;
+            reach(b);
+        }
+        if (game)
+            for (uint32_t k = in_first_[static_cast<size_t>(a)]; k < in_first_[static_cast<size_t>(a) + 1]; ++k) {
+                const int b = static_cast<int>(in_[k]);
+                if (how == Spread::ToGoal && !walkable(b, a)) continue;
+                reach(b);
+            }
+        beyond(a, [&](int b, const LadderLink*) { reach(b); });
+    }
+}
+
+void NavMesh::compute_flow(int start, int goal) {
+    flow_.assign(area_count(), kNoFlow);
+    from_start_.assign(area_count(), -1.f);
+    route_.clear();
+    route_length_ = max_flow_ = max_flow_outside_ = 0;
+    start_ = goal_ = -1;
+    mark_start_room(start);
+    if (!ok() || start < 0 || static_cast<uint32_t>(start) >= area_count()) return;
+    start_ = start;
+    spread(start, Spread::EitherWay, &from_start_);
+    std::vector<float> d;
+    if (goal >= 0 && static_cast<uint32_t>(goal) < area_count()) {
+        spread(goal, Spread::ToGoal, &d);
+        if (d[static_cast<size_t>(start)] >= 0) goal_ = goal;
+    }
+    if (goal_ < 0) spread(start, Spread::Onward, &d);
+    for (uint32_t i = 0; i < area_count(); ++i) {
+        if (d[i] < 0) continue;
+        flow_[i] = goal_ >= 0 ? d[static_cast<size_t>(start)] - d[i] : d[i];
+        max_flow_ = std::max(max_flow_, flow_[i]);
+        if (!(spawn_[i] & kNavCheckpoint)) max_flow_outside_ = std::max(max_flow_outside_, flow_[i]);
+    }
+}
+
+void NavMesh::compute_route(const uint8_t* light) {
+    route_.clear();
+    route_length_ = 0;
+    if (!ok() || start_ < 0 || goal_ < 0) return;
+    std::vector<float> cost(area_count(), -1.f);
+    std::vector<int> parent(area_count(), -1);
+    std::vector<std::pair<float, int>> heap;
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
+    cost[static_cast<size_t>(start_)] = 0;
+    heap.push_back({0.f, start_});
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), cmp);
+        const float so_far = heap.back().first;
+        const int a = heap.back().second;
+        heap.pop_back();
+        if (so_far > cost[static_cast<size_t>(a)]) continue;
+        if (a == goal_) break;
+        float ca[3];
+        middle(a, ca);
+        // [Bin] 0x103592e0. `ladder` > 0: over a ladder that long; `level`: a lift.
+        auto go = [&](int b, float ladder, bool level) {
+            if (mesh_[static_cast<size_t>(b)] & (kMeshTankOnly | kMeshMobOnly)) return;
+            float cb[3];
+            middle(b, cb);
+            float way = sqrtf((cb[0] - ca[0]) * (cb[0] - ca[0]) + (cb[1] - ca[1]) * (cb[1] - ca[1]) + (cb[2] - ca[2]) * (cb[2] - ca[2]));
+            if (ladder > 0) {
+                way = 100.f * ladder;
+            } else {
+                if (!level) {
+                    const float up = step_up(a, b);
+                    if (up > kFlowClimb || -up > kFlowDrop) return;
+                    if (up > 18.f) way *= 2.f;
+                    else if (up < -18.f) way *= 1.f + (-up - 18.f) / 82.f;
+                }
+                const float bright = light ? light[b] / 255.f : 1.f;
+                if (bright < 0.4f) way *= 1.f + (0.4f - bright) * 2.f * 2.5f;
+            }
+            float& c = cost[static_cast<size_t>(b)];
+            if (c >= 0 && c <= so_far + way) return;
+            c = so_far + way;
+            parent[static_cast<size_t>(b)] = a;
+            heap.push_back({c, b});
+            std::push_heap(heap.begin(), heap.end(), cmp);
+        };
+        for (uint32_t k = 0; k < view_.areas[a].conn_count; ++k) go(neighbour(a, k), 0.f, false);
+        beyond(a, [&](int b, const LadderLink* L) { go(b, L ? std::max(L->length, 1.f) : 0.f, !L); });
+    }
+    if (cost[static_cast<size_t>(goal_)] < 0) return;
+    for (int a = goal_; a >= 0; a = parent[static_cast<size_t>(a)]) route_.push_back(a);
+    std::reverse(route_.begin(), route_.end());
+    for (size_t k = 1; k < route_.size(); ++k) {
+        float p[3], q[3];
+        middle(route_[k - 1], p);
+        middle(route_[k], q);
+        route_length_ += sqrtf((q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]) + (q[2] - p[2]) * (q[2] - p[2]));
+    }
+}
+
+int NavMesh::onward(int a) const {
+    int best = -1;
+    float best_f = -1e7f;
+    auto look = [&](int b) {
+        if ((mesh_[static_cast<size_t>(b)] & (kMeshTankOnly | kMeshMobOnly | kMeshPlayerClip)) || flow(b) <= best_f) return;
+        best_f = flow(b);
+        best = b;
+    };
+    for (uint32_t k = 0; k < view_.areas[a].conn_count; ++k) {
+        const int b = neighbour(a, k);
+        const float up = step_up(a, b);
+        if (up <= kFlowClimb && -up <= kFlowDrop) look(b);
+    }
+    beyond(a, [&](int b, const LadderLink*) { look(b); });
+    return best;
+}
+
+void NavMesh::mark_joints() {
+    joint_.assign(area_count(), 0);
+    for (const LadderLink& L : links_) joint_[static_cast<size_t>(L.bottom)] = joint_[static_cast<size_t>(L.top)] = 1;
+    for (const auto& l : lift_links_) joint_[static_cast<size_t>(l.first)] = 1;
+}
+
+void NavMesh::set_lifts(const std::vector<Lift>& lifts) {
+    lift_links_.clear();
+    if (!ok()) return;
+    for (const Lift& l : lifts) {
+        if (l.floors.size() < 2) continue;
+        auto floor_of = [&](uint32_t i) {
+            const vnavfmt::VnavArea& a = view_.areas[i];
+            if (a.x0 > l.mx[0] || a.x1 < l.mn[0] || a.y0 > l.mx[1] || a.y1 < l.mn[1]) return -1;
+            float c[2];
+            center(a, c);
+            const float z = height(static_cast<int>(i), c[0], c[1]);
+            for (size_t f = 0; f < l.floors.size(); ++f)
+                if (fabsf(z - l.floors[f]) <= 30.f) return static_cast<int>(f);
+            return -1;
+        };
+        std::vector<int> largest(l.floors.size(), -1);
+        std::vector<float> size(l.floors.size(), 0.f);
+        std::vector<std::pair<int, int>> in;  // area, floor
+        for (uint32_t i = 0; i < area_count(); ++i) {
+            const int f = floor_of(i);
+            if (f < 0) continue;
+            in.push_back({static_cast<int>(i), f});
+            const vnavfmt::VnavArea& a = view_.areas[i];
+            const float s = (a.x1 - a.x0) * (a.y1 - a.y0);
+            if (s > size[static_cast<size_t>(f)]) size[static_cast<size_t>(f)] = s, largest[static_cast<size_t>(f)] = static_cast<int>(i);
+        }
+        for (const auto& p : in)
+            for (size_t f = 0; f < largest.size(); ++f)
+                if (static_cast<int>(f) != p.second && largest[f] >= 0) lift_links_.push_back({p.first, largest[f]});
+    }
+    mark_joints();
 }
 
 void NavMesh::set_ladders(const Ladder* l, int n, const std::function<bool(const float from[3], const float to[3])>& clear) {
@@ -407,6 +839,55 @@ void NavMesh::set_ladders(const Ladder* l, int n, const std::function<bool(const
     for (int i = 0; i < n && ok(); ++i) {
         const Ladder& L = l[i];
         if (!L.usable) continue;
+        // v0.62.9 the .nav file's own ladder in this volume, with the areas it joins.
+        {
+            const vnavfmt::VnavLadder* own = nullptr;
+            float bd = 1e30f;
+            for (uint32_t k = 0; k < view_.ladder_count; ++k) {
+                const vnavfmt::VnavLadder& n = view_.ladders[k];
+                const float x = (n.top[0] + n.bottom[0]) * 0.5f, y = (n.top[1] + n.bottom[1]) * 0.5f;
+                const float away = fabsf(x - clampf(x, L.mn[0], L.mx[0])) + fabsf(y - clampf(y, L.mn[1], L.mx[1]));
+                if (away > 16.f || n.bottom[2] > L.mx[2] || n.top[2] < L.mn[2]) continue;
+                const float d = away + fabsf(n.top[2] - L.mx[2]) + fabsf(n.bottom[2] - L.mn[2]);
+                if (d < bd) bd = d, own = &n;
+            }
+            if (own && own->bottom_area >= 0) {
+                static const float kDir[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
+                const float nx = kDir[own->dir][0], ny = kDir[own->dir][1];
+                const float side[4][2] = {{-nx, -ny}, {-ny, nx}, {ny, -nx}, {nx, ny}};
+                const float mid[2] = {(L.mn[0] + L.mx[0]) * 0.5f, (L.mn[1] + L.mx[1]) * 0.5f};
+                const float half = 0.5f * (fabsf(nx) * (L.mx[0] - L.mn[0]) + fabsf(ny) * (L.mx[1] - L.mn[1]));
+                auto on = [&](int area, float dx, float dy, float out, float in, float p[3]) {
+                    const vnavfmt::VnavArea& a = view_.areas[area];
+                    const float ix = fminf(in, (a.x1 - a.x0) * 0.5f), iy = fminf(in, (a.y1 - a.y0) * 0.5f);
+                    p[0] = clampf(mid[0] + dx * (half + out), a.x0 + ix, a.x1 - ix);
+                    p[1] = clampf(mid[1] + dy * (half + out), a.y0 + iy, a.y1 - iy);
+                    p[2] = height(area, p[0], p[1]);
+                };
+                bool any = false;
+                for (int s = 0; s < 4; ++s) {
+                    const int t = own->top_area[s];
+                    if (t < 0 || t == own->bottom_area) continue;
+                    LadderLink k;
+                    k.ladder = i;
+                    k.bottom = own->bottom_area;
+                    k.top = t;
+                    on(k.bottom, nx, ny, 18.f, 0.f, k.foot);
+                    on(k.top, side[s][0], side[s][1], 24.f, 16.f, k.head);
+                    if (k.head[2] - k.foot[2] < 40.f) continue;
+                    k.normal[0] = nx;
+                    k.normal[1] = ny;
+                    k.top_z = L.mx[2];
+                    k.middle[0] = mid[0];
+                    k.middle[1] = mid[1];
+                    for (int c = 0; c < 3; ++c) k.length += (own->top[c] - own->bottom[c]) * (own->top[c] - own->bottom[c]);
+                    k.length = sqrtf(k.length);
+                    links_.push_back(k);
+                    any = true;
+                }
+                if (any) continue;
+            }
+        }
         const float c[2] = {(L.mn[0] + L.mx[0]) * 0.5f, (L.mn[1] + L.mx[1]) * 0.5f};
         const float nl = sqrtf(L.normal[0] * L.normal[0] + L.normal[1] * L.normal[1]);
         // A normal pointing up: either side of its thin way ([Bin] CNavMesh::BuildLadders goes by
@@ -462,6 +943,7 @@ void NavMesh::set_ladders(const Ladder* l, int n, const std::function<bool(const
         k.top_z = L.mx[2];
         k.middle[0] = c[0];
         k.middle[1] = c[1];
+        k.length = k.head[2] - k.foot[2];
         // Of two sides, the one whose foot lies straight before it and whose top lies over it.
         auto off = [&](const float p[3], float dx, float dy, float out) {
             const float ex = c[0] + dx * (half + out) - p[0], ey = c[1] + dy * (half + out) - p[1];
@@ -477,6 +959,30 @@ void NavMesh::set_ladders(const Ladder* l, int n, const std::function<bool(const
         }
         if (best_k.bottom >= 0) links_.push_back(best_k);
     }
+    // v0.66.0 [Bin] the file's ladders with no func_simpleladder in their place: what stands there is
+    // a brush of the world, or of something that moves (c11m2's crane lowers one), and anyone may climb
+    // it. They count for the flow and the route.
+    for (uint32_t k = 0; k < view_.ladder_count && ok(); ++k) {
+        const vnavfmt::VnavLadder& f = view_.ladders[k];
+        const float x = (f.top[0] + f.bottom[0]) * 0.5f, y = (f.top[1] + f.bottom[1]) * 0.5f;
+        bool known = f.bottom_area < 0;
+        for (int i = 0; i < n && !known; ++i)
+            known = fabsf(x - clampf(x, l[i].mn[0], l[i].mx[0])) <= 16.f && fabsf(y - clampf(y, l[i].mn[1], l[i].mx[1])) <= 16.f &&
+                    f.bottom[2] <= l[i].mx[2] && f.top[2] >= l[i].mn[2];
+        if (known) continue;
+        for (int t : f.top_area) {
+            if (t < 0 || t == f.bottom_area) continue;
+            LadderLink j;
+            j.bottom = f.bottom_area;
+            j.top = t;
+            for (int c = 0; c < 3; ++c) j.foot[c] = f.bottom[c], j.head[c] = f.top[c], j.length += (f.top[c] - f.bottom[c]) * (f.top[c] - f.bottom[c]);
+            j.length = sqrtf(j.length);
+            j.top_z = f.top[2];
+            j.middle[0] = x, j.middle[1] = y;
+            links_.push_back(j);
+        }
+    }
+    mark_joints();
 }
 
 }  // namespace navm

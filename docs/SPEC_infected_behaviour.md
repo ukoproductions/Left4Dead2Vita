@@ -168,6 +168,10 @@ weighted random pick, done by the animation runtime (task 14c).
 
 ## 5. The hunter
 
+**Since 0.50.0 the Hunter is a special infected of its own,** with the pounce, and so are the Smoker, Boomer,
+Spitter, Jockey and Charger; the Tank and the Witch came with 0.51.0 (`game/special_class.h`,
+`app/infected_crowd.*`). What follows is the first version, kept for its facts about the animations.
+
 The hunter's own activities are generic (`ACT_IDLE`, `ACT_WALK`, `ACT_RUN`, `ACT_RUN_CROUCH`,
 `ACT_TERROR_ATTACK`); see the model data.
 - **[Obs]** A hunter stalks crouched and leaps at survivors.
@@ -186,18 +190,39 @@ The hunter's own activities are generic (`ACT_IDLE`, `ACT_WALK`, `ACT_RUN`, `ACT
   infected actions. Its own values, for the pounce when it comes: within 500 units
   (`hunter_pounce_ready_range`) it crouches and gets ready; `hunter_committed_attack_range` is
   75; `hunter_pounce_max_loft_angle` is 45.
-  - The pounce leap (`ACT_TERROR_HUNTER_LUNGE` and the in-air poses) is not implemented: it
-    needs ballistic flight and survivor pinning.
 - **[Ours]** Activity lookup is per state, as a list. The first name the model has is used, so
   one state machine drives both commons and the hunter.
 
-## 6. What is not here
+## 6. Hits and fire (0.66.0)
 
-These are out of scope by the user's decision, or deferred:
-- damage, health and deaths, and their animations (`DIE_*`, `SHOVED_*`, flinches);
-- the director: hordes, mobs, wanderer density and pacing. The data is in encrypted VScript and
-  game code.
-- doors (`ATTACK_DOOR`, `REACH_THROUGH_DOOR`);
-- ladders, climbing and gap jumps (the climbing animations exist; planned);
-- leaning against walls, which needs a wall test at spawn;
-- burning and bile.
+`source/game/infected.*`, `source/app/infected_crowd.*`, `source/game/uncommon.h`. [Bin] server.dll, addresses in brackets.
+
+- **A hit to the head always kills** a common infected (0x10414ff0). [Bin] Jimmy Gibbs is the exception, and a riot
+  policeman in some of its movements.
+- **Buckshot staggers.** A common that survives a shotgun hit from less than 250 units is shoved by it, as by a blow with
+  the weapon's butt (0x10414ff0).
+- **A burning round** sets the common alight for 30 s before its damage is counted (0x10405e80).
+- **A common that burns runs** (0x10414b80, 0x10414c70, 0x10414ed0):
+  - it counts as killed at once, but runs for 5 to 8 s more, straight on, and then falls where it is;
+  - burnt or hit again, it turns for 0.3 to 0.6 s, at a rate of its own of up to 40° a second either way;
+  - it screams every 1 to 3 s and hits nobody;
+  - only a hit to the head ends it earlier.
+- **The uncommon infected in hazmat suits do not catch fire** (0x103fe070). Body type 11 of the uncommon ones; the others'
+  traits (section 7) are not in yet.
+
+## 7. What came later, and what is still missing
+
+This spec covers how the infected notice, chase and strike. Described elsewhere:
+- **doors, windows and what stands in the way:** `docs/SPEC_breakables.md` (0.65.0);
+- **damage, deaths, wounds and ragdolls:** `docs/SPEC_player.md`; the changelog, 0.29.0, 0.30.0, 0.50.1 and
+  0.63.5;
+- **the director, hordes and wanderers:** the changelog, 0.40.0 to 0.43.2; `docs/SPEC_director.md`;
+- **climbing:** section 3; bile: the changelog, 0.46.0;
+- **their voices:** `docs/SPEC_sound.md`, section 10.
+
+**The uncommon infected** ([Bin] 0x10402520) differ from the others only by the hazmat ones' fireproof suits so far. Not in:
+the riot police's armour against bullets from the front, road workers who don't hear pipe bombs, what the mud men, the
+fallen survivor, the clown and Jimmy Gibbs do, and the hazmat ones' bile jar.
+
+Still missing: leaning against walls, fleeing, turning on the spot with an animation, and pushing survivors aside
+on the way to another one.

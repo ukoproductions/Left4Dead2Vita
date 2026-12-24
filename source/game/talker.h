@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "map_scene.h"
+
 namespace talker {
 
 struct Fact {
@@ -38,6 +40,9 @@ struct Line {
     bool has_then = false;
     std::string then_who, then_concept, then_contexts;
     float then_delay = 0;          // seconds after the line ends
+    float score = 0;               // v0.63.0 the matched criteria's weights
+    std::string apply;             // v0.63.0 the rule's contexts, set once the line is said
+    bool to_world = false;
 };
 
 class System {
@@ -53,6 +58,10 @@ public:
     // (which must include "concept"). The speaker's and the world's contexts are added (the
     // world's with the "world" prefix). False when no rule matches or the odds say no.
     bool speak(const std::string& speaker, Facts facts, Line* out);
+    // v0.63.0 the two halves of it: the answer alone (whoever would answer best is asked first),
+    // and what saying it sets.
+    bool find(const std::string& speaker, Facts facts, Line* out);
+    void said(const std::string& speaker, const Line& line);
 
     // Contexts: "key:value:duration,..." (duration in seconds, 0 or absent = for good).
     void apply_contexts(const std::string& speaker, const std::string& spec, bool world);
@@ -64,6 +73,8 @@ public:
     uint32_t rng = 0x12345679u;
     std::function<void(const char*)> log;
     bool verbose = false;  // log every query's winning rule
+    // v0.63.3: tests only: score every rule, as before the concept index.
+    void set_reference_scan(bool on) { reference_ = on; }
 
 private:
     struct Matcher {
@@ -121,25 +132,43 @@ private:
     std::vector<Group> groups_;
     std::unordered_map<std::string, int> group_index_;
     std::vector<Rule> rules_;
+    // v0.63.3: the rules by the concept they require (lower case), and those requiring none, each
+    // in rule order. A rule outside the query's concept fails its required concept criterion, so
+    // find() leaves it out without scoring it.
+    void index_rules();
+    std::unordered_map<std::string, std::vector<int>> by_concept_;
+    std::vector<int> any_concept_;
+    bool reference_ = false;
     std::unordered_map<std::string, float> enums_;      // "enum::name" lower-case
     std::unordered_map<std::string, std::unordered_map<std::string, Ctx>> ctx_;  // speaker ("" = world) -> key -> value
     float time_ = 0;
 };
 
-// The scene table sndconv writes (scenes/scenes.txt): per scene file, its length and the sound
-// scripts its speak events play ([SDK] the scene image's summary).
+// The scene table sndconv writes (scenes/lines.txt; before 0.63.0 scenes.txt): per scene file, its
+// length and the sound scripts its speak events play ([SDK] the scene image's summary).
 class Scenes {
 public:
     bool load(const char* text, size_t size);
+    struct Sound {  // v0.63.0 "<script>" or "<script>@<ms>@<actor>": when it comes and who speaks it
+        std::string name, actor;
+        float at = 0;
+        bool timed = false;
+    };
     struct Scene {
         float seconds = 0;
-        std::vector<std::string> sounds;
+        float speech = 0;  // v0.63.0 to the end of its last sound ([SDK] lastspeech_msecs; 0 an older table)
+        std::vector<Sound> sounds;
     };
     const Scene* find(const std::string& file) const;  // any case, either slash
     size_t count() const { return map_.size(); }
+    // v0.66.0 what a scene that a map plays itself holds: who has a part, its sounds and the points that
+    // set off the map's outputs ("=<actor>" and "!<output>@<ms>@<actor>" in the table), or that the game has
+    // no such scene (length -1). False: the table does not know it (made before 0.66.0).
+    bool map_scene(const std::string& file, mapscene::Info* out) const;
 
 private:
     std::unordered_map<std::string, Scene> map_;
+    std::unordered_map<std::string, mapscene::Info> of_maps_;
 };
 
 std::string normalize_scene(const std::string& file);  // lower case, forward slashes

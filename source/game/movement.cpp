@@ -12,6 +12,7 @@ inline void copy3(float d[3], const float s[3]) { d[0] = s[0]; d[1] = s[1]; d[2]
 void box_trace(const coll::World& w, const Params& p, const float a[3], const float b[3], coll::Trace* tr) {
     w.trace(a, b, p.hull_mins, p.hull_maxs, p.mask, tr);
     for (int i = 0; i < p.near_count; ++i) {  // v0.62.8 the ladders stop it too
+        if (p.near[i]->brush >= 0) continue;  // v0.66.0 the trace above met it
         coll::Trace t;
         w.trace_model(p.near[i]->model, a, b, p.hull_mins, p.hull_maxs, &t);
         // [Ours] one it already stands in lets it out (never stuck in a ladder).
@@ -28,6 +29,16 @@ void clip_velocity(const float in[3], const float n[3], float out[3], float over
     }
 }
 
+// v0.65.0 what the hull ran into (State::touched): the first model of the step whose face is a wall,
+// else the first of any.
+void note_touch(State& s, const coll::Trace& tr) {
+    if (tr.model < 0 || tr.fraction >= 1.f) return;
+    if (s.touched >= 0 && (s.touched_face[2] < 0.7f || tr.normal[2] >= 0.7f)) return;
+    s.touched = tr.model;
+    copy3(s.touched_face, tr.normal);
+    s.touched_speed = sqrtf(dot3(s.vel, s.vel));
+}
+
 // Moves s.pos by s.vel * dt, sliding along anything hit (up to 4 bumps). Returns the number
 // of planes touched.
 int slide_move(State& s, float dt, const coll::World& w, const Params& p) {
@@ -41,6 +52,10 @@ int slide_move(State& s, float dt, const coll::World& w, const Params& p) {
         const float end[3] = {s.pos[0] + s.vel[0] * time_left, s.pos[1] + s.vel[1] * time_left, s.pos[2] + s.vel[2] * time_left};
         coll::Trace tr;
         box_trace(w, p, s.pos, end, &tr);
+        for (int k = 0; k < 4 && p.gives_way && tr.model >= 0 && tr.fraction < 1.f &&
+                        p.gives_way(p.gives_way_to, tr.model, sqrtf(dot3(s.vel, s.vel)), -dot3(s.vel, tr.normal));
+             ++k)
+            box_trace(w, p, s.pos, end, &tr);
         if (tr.all_solid) {  // trapped: stop dead
             s.vel[0] = s.vel[1] = s.vel[2] = 0;
             return 4;
@@ -51,6 +66,7 @@ int slide_move(State& s, float dt, const coll::World& w, const Params& p) {
             nplanes = 0;
         }
         if (tr.fraction == 1.f) break;
+        note_touch(s, tr);
         time_left -= time_left * tr.fraction;
         if (nplanes >= 5) { s.vel[0] = s.vel[1] = s.vel[2] = 0; break; }
         copy3(planes[nplanes++], tr.normal);
@@ -82,18 +98,44 @@ int slide_move(State& s, float dt, const coll::World& w, const Params& p) {
     return nplanes;
 }
 
+// [SDK] coordsize.h: DIST_EPSILON, the collision epsilon (1/32 unit), and COORD_RESOLUTION.
+constexpr float kDistEpsilon = 0.03125f, kCoordResolution = 1.f / 32.f;
+
+bool standable(const coll::Trace& tr, const Params& p) { return tr.fraction < 1.f && tr.normal[2] >= p.walkable_normal_z; }
+
+// [SDK] CGameMovement::CategorizePosition (and SetGroundEntity): on the ground when the hull traced 2 units down meets
+// ground that can be stood on (normal z 0.7 or more); failing that, when one of the hull's four
+// quarter boxes does (TryTouchGroundInQuadrants, in its order: -x -y, +x +y, -x +y, +x -y).
+// Moving up faster than NON_JUMP_VELOCITY 140 (or up a ladder) is never on the ground.
+// v0.63.5 the quarter boxes; and the position is left where it is, as the SDK leaves it
+// (StayOnGround keeps a walking player down). Before, this pulled the player down to the ground
+// it found, 2 units at most: walking down a slope or stairs dropped further than that in a
+// frame, so the player left the ground, fell and landed again every few frames.
 void categorize(State& s, const coll::World& w, const Params& p) {
-    // Moving up fast (jumping) is never "on ground"; v0.62.8 [SDK] nor is climbing up a ladder.
     s.ground_model = -1;
     if (s.vel[2] > 140.f || (s.ladder >= 0 && s.vel[2] > 0)) { s.on_ground = false; return; }
     const float down[3] = {s.pos[0], s.pos[1], s.pos[2] - 2.f};
     coll::Trace tr;
     box_trace(w, p, s.pos, down, &tr);
-    if (tr.fraction < 1.f && tr.normal[2] >= p.walkable_normal_z) {
+    if (!standable(tr, p)) {
+        const float* mn = p.hull_mins;
+        const float* mx = p.hull_maxs;
+        const float q[4][6] = {{mn[0], mn[1], mn[2], fminf(0.f, mx[0]), fminf(0.f, mx[1]), mx[2]},
+                               {fmaxf(0.f, mn[0]), fmaxf(0.f, mn[1]), mn[2], mx[0], mx[1], mx[2]},
+                               {mn[0], fmaxf(0.f, mn[1]), mn[2], fminf(0.f, mx[0]), mx[1], mx[2]},
+                               {fmaxf(0.f, mn[0]), mn[1], mn[2], mx[0], fminf(0.f, mx[1]), mx[2]}};
+        Params qp = p;
+        for (int k = 0; k < 4; ++k) {
+            for (int a = 0; a < 3; ++a) qp.hull_mins[a] = q[k][a], qp.hull_maxs[a] = q[k][3 + a];
+            box_trace(w, qp, s.pos, down, &tr);
+            if (standable(tr, p)) break;
+        }
+    }
+    if (standable(tr, p)) {
         s.on_ground = true;
         copy3(s.ground_normal, tr.normal);
         s.ground_model = tr.model;
-        if (!tr.start_solid) copy3(s.pos, tr.end);  // stick to the ground
+        s.vel[2] = 0;  // [SDK] SetGroundEntity: on ground, no vertical speed
     } else {
         s.on_ground = false;
     }
@@ -119,32 +161,80 @@ void accelerate(State& s, const float wishdir[3], float wishspeed, float accel, 
     for (int i = 0; i < 3; ++i) s.vel[i] += a * wishdir[i];
 }
 
-// Ground move with stair stepping: compare a plain slide with "step up, slide, step down"
-// and keep whichever went further horizontally (as Source does).
-void ground_move(State& s, float dt, const coll::World& w, const Params& p) {
-    State plain = s;
-    slide_move(plain, dt, w, p);
-
-    State stepped = s;
+// [SDK] CGameMovement::StayOnGround: from up to 2 units above (as far as there is room) the hull
+// is traced down to the step height below the feet; ground that can be stood on, met on the way
+// (not at once, not missed, not from inside), puts the feet on it.
+void stay_on_ground(State& s, const coll::World& w, const Params& p) {
+    float start[3] = {s.pos[0], s.pos[1], s.pos[2] + 2.f};
+    const float end[3] = {s.pos[0], s.pos[1], s.pos[2] - p.step_height};
     coll::Trace tr;
-    const float up[3] = {s.pos[0], s.pos[1], s.pos[2] + p.step_height};
-    box_trace(w, p, s.pos, up, &tr);
-    if (!tr.all_solid) {
-        copy3(stepped.pos, tr.end);
-        slide_move(stepped, dt, w, p);
-        const float down[3] = {stepped.pos[0], stepped.pos[1], stepped.pos[2] - p.step_height - 0.5f};
-        box_trace(w, p, stepped.pos, down, &tr);
-        const bool landed = tr.fraction < 1.f && tr.normal[2] >= p.walkable_normal_z && !tr.all_solid;
-        copy3(stepped.pos, tr.end);
-        const float dp = (plain.pos[0] - s.pos[0]) * (plain.pos[0] - s.pos[0]) + (plain.pos[1] - s.pos[1]) * (plain.pos[1] - s.pos[1]);
-        const float ds = (stepped.pos[0] - s.pos[0]) * (stepped.pos[0] - s.pos[0]) + (stepped.pos[1] - s.pos[1]) * (stepped.pos[1] - s.pos[1]);
-        if (landed && ds > dp + 0.01f) {
-            stepped.vel[2] = plain.vel[2];
-            s = stepped;
-            return;
-        }
+    box_trace(w, p, s.pos, start, &tr);
+    copy3(start, tr.end);
+    box_trace(w, p, start, end, &tr);
+    if (tr.fraction > 0.f && tr.fraction < 1.f && !tr.start_solid && tr.normal[2] >= p.walkable_normal_z &&
+        fabsf(s.pos[2] - tr.end[2]) > 0.5f * kCoordResolution)
+        copy3(s.pos, tr.end);
+}
+
+// [SDK] CGameMovement::StepMove: the move as a slide from here ("down"), and as a slide from the
+// step height above, set back down ("up"). The down move when the up one ends off ground that
+// can be stood on, or when the down one went further across (squared, a tie keeps the up one,
+// which keeps the down move's vertical speed).
+void step_move(State& s, float dt, const coll::World& w, const Params& p) {
+    const float from[3] = {s.pos[0], s.pos[1], s.pos[2]};
+    State down = s;
+    slide_move(down, dt, w, p);
+    coll::Trace tr;
+    const float up_to[3] = {from[0], from[1], from[2] + p.step_height + kDistEpsilon};
+    box_trace(w, p, s.pos, up_to, &tr);
+    if (!tr.start_solid && !tr.all_solid) copy3(s.pos, tr.end);
+    slide_move(s, dt, w, p);
+    const float down_to[3] = {s.pos[0], s.pos[1], s.pos[2] - p.step_height - kDistEpsilon};
+    box_trace(w, p, s.pos, down_to, &tr);
+    if (tr.normal[2] < p.walkable_normal_z) {  // not on the ground any more (or nothing below)
+        s = down;
+        return;
     }
-    s = plain;
+    if (!tr.start_solid && !tr.all_solid) copy3(s.pos, tr.end);
+    const float dd = (down.pos[0] - from[0]) * (down.pos[0] - from[0]) + (down.pos[1] - from[1]) * (down.pos[1] - from[1]);
+    const float du = (s.pos[0] - from[0]) * (s.pos[0] - from[0]) + (s.pos[1] - from[1]) * (s.pos[1] - from[1]);
+    if (dd > du) {
+        copy3(s.pos, down.pos);
+        copy3(s.vel, down.vel);
+    } else {
+        s.vel[2] = down.vel[2];
+    }
+}
+
+// [SDK] CGameMovement::WalkMove, after friction and acceleration: below 1 unit/s it stops;
+// otherwise the straight move across (at this height) when nothing is in the way, else
+// StepMove; StayOnGround after either. v0.63.5: before, both a slide and a step were tried every
+// frame, the step kept only when it went further, and nothing kept the feet down going downhill.
+// v0.66.0 the base velocity goes on for the move and off again before the feet are kept down.
+void add_base(State& s, float k) {
+    for (int a = 0; a < 3; ++a) s.vel[a] += k * s.base[a];
+}
+
+void walk_move(State& s, float dt, const coll::World& w, const Params& p) {
+    add_base(s, 1.f);
+    if (sqrtf(dot3(s.vel, s.vel)) < 1.f) {
+        s.vel[0] = s.vel[1] = s.vel[2] = 0;
+        add_base(s, -1.f);
+        return;
+    }
+    const float dest[3] = {s.pos[0] + s.vel[0] * dt, s.pos[1] + s.vel[1] * dt, s.pos[2]};
+    coll::Trace tr;
+    box_trace(w, p, s.pos, dest, &tr);
+    if (tr.fraction == 1.f) {
+        copy3(s.pos, tr.end);
+        add_base(s, -1.f);
+        stay_on_ground(s, w, p);
+        return;
+    }
+    note_touch(s, tr);
+    step_move(s, dt, w, p);
+    add_base(s, -1.f);
+    stay_on_ground(s, w, p);
 }
 
 // Crouch: the ducked hull and view, timed as the SDK's (see Params).
@@ -211,12 +301,14 @@ bool ladder_face(const Ladder& L, const float n[3]) {
 
 // The ladder met within `reach` along `dir`, and the face of it.
 bool find_ladder(const State& s, const Ladder& L, const float dir[3], float reach, const coll::World& w, const Params& p, float n[3]) {
+    float at[3], f;
+    if (!ladder_within(s.pos, L, dir, reach, w, p, p.hull_maxs, at, n, &f)) return false;
+    if (L.brush < 0) return true;
+    // v0.66.0 nothing before it.
     const float to[3] = {s.pos[0] + dir[0] * reach, s.pos[1] + dir[1] * reach, s.pos[2] + dir[2] * reach};
-    coll::Trace tr;
-    w.trace_model(L.model, s.pos, to, p.hull_mins, p.hull_maxs, &tr);
-    if (tr.start_solid || tr.fraction >= 1.f || fabsf(tr.normal[2]) > 0.95f || !ladder_face(L, tr.normal)) return false;
-    copy3(n, tr.normal);
-    return true;
+    coll::Trace first;
+    w.trace(s.pos, to, p.hull_mins, p.hull_maxs, p.mask, &first);
+    return first.brush == L.brush || first.fraction >= f;
 }
 
 // Ladders. [SDK] CGameMovement::LadderMove as L4D2 has it ([Bin] server.dll 0x100fba20): a
@@ -275,15 +367,16 @@ bool ladder_move(State& s, const Input& in, float dt, const coll::World& w, cons
     if (pl > 1e-4f)
         for (float& c : perp) c /= pl;
     const float climb[3] = {n[1] * perp[2] - n[2] * perp[1], n[2] * perp[0] - n[0] * perp[2], n[0] * perp[1] - n[1] * perp[0]};
-    // [Bin] ladder_autocenter: on a ladder narrower than three hull widths, unless looking along
-    // the wall (or climbing sideways, over twice as much as forward), the survivor goes straight
-    // up or down its middle.
+    // [Bin] ladder_autocenter: unless looking along the wall (or climbing sideways, over twice as much
+    // as forward), the survivor goes straight up or down its middle. v0.66.0 On a wide one too (0x100fc0e9:
+    // only the infected need it narrower than three hull widths). A brush of the world has no middle to go
+    // to; another entity's is the middle of all of it.
     const Ladder& L = in.ladders[found];
-    float mn[3], mx[3];
-    w.model_bounds(L.model, mn, mx);
+    const int whole = L.brush < 0 ? static_cast<int>(L.model) : w.brush_model(static_cast<uint32_t>(L.brush));
+    float mn[3] = {s.pos[0], s.pos[1], 0}, mx[3] = {s.pos[0], s.pos[1], 0};
+    if (whole >= 0) w.model_bounds(static_cast<uint32_t>(whole), mn, mx);
     const float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
     const float facing = nl > 1e-4f ? -(cosf(yr) * n[0] + sinf(yr) * n[1]) / nl : 0.f;
-    const float width = L.normal[0] == 0.f ? mx[0] - mn[0] : mx[1] - mn[1];
     const bool along = fabsf(facing) < 0.5f && fabsf(fwd[2]) < 1.f;
     const bool sideways = fm == 0 ? sm != 0 : fabsf(sm / fm) > 2.f;
     float v[3];
@@ -291,7 +384,7 @@ bool ladder_move(State& s, const Input& in, float dt, const coll::World& w, cons
         for (float& c : s.vel) c = 0;  // it holds on
         return true;
     }
-    if (!along && !sideways && p.hull_maxs[1] * 3.f > width) {
+    if (!along && !sideways) {
         for (int k = 0; k < 3; ++k) v[k] = fwd[k] * fm;
         // [Bin] ladder_horizon -0.3: up unless looking further down than that; backing, reversed.
         const float look = (fm > 0 ? 1.f : -1.f) * dot3(climb, fwd);
@@ -315,6 +408,25 @@ bool ladder_move(State& s, const Input& in, float dt, const coll::World& w, cons
 }
 
 }  // namespace
+
+void ladder_bounds(const coll::World& w, const Ladder& L, float mn[3], float mx[3]) {
+    if (L.brush >= 0) w.brush_bounds(static_cast<uint32_t>(L.brush), mn, mx);
+    else w.model_bounds(L.model, mn, mx);
+}
+
+bool ladder_within(const float from[3], const Ladder& L, const float dir[3], float reach, const coll::World& w, const Params& p, const float hmax[3],
+                   float at[3], float face[3], float* fraction) {
+    const float to[3] = {from[0] + dir[0] * reach, from[1] + dir[1] * reach, from[2] + dir[2] * reach};
+    coll::Trace tr;
+    if (L.brush >= 0) w.trace_one(static_cast<uint32_t>(L.brush), from, to, p.hull_mins, hmax, &tr);
+    else w.trace_model(L.model, from, to, p.hull_mins, hmax, &tr);
+    if (tr.start_solid || tr.fraction >= 1.f || fabsf(tr.normal[2]) > 0.95f) return false;
+    if (L.brush >= 0 ? w.side_for_infected(static_cast<uint32_t>(L.brush), tr.normal) : !ladder_face(L, tr.normal)) return false;
+    copy3(at, tr.end);
+    copy3(face, tr.normal);
+    *fraction = tr.fraction;
+    return true;
+}
 
 float hull_height(const State& s, const Params& p) { return s.ducked ? p.duck_hull_height : p.hull_maxs[2]; }
 
@@ -342,13 +454,29 @@ void spawn(State& s, const float feet[3], const coll::World& w, const Params& p)
     categorize(s, w, p);
 }
 
+void push(State& s, const float v[3]) {
+    for (int a = 0; a < 3; ++a) s.base[a] = v[a] + (s.based ? s.base[a] : 0.f);
+    s.based = true;
+    if (s.base[2] > 0 && s.on_ground) {
+        s.on_ground = false;
+        s.pos[2] += 1.f;
+    }
+}
+
 void update(State& s, const Input& in, float dt, const coll::World& w, const Params& given) {
     if (dt <= 0) return;
     if (dt > 0.05f) dt = 0.05f;  // keep steps small after a hitch
+    s.touched = -1;
+    if (!s.based && dot3(s.base, s.base) > 0) {  // v0.66.0 [SDK] CheckMovingGround
+        add_base(s, 1.f + dt * 0.5f);
+        s.base[0] = s.base[1] = s.base[2] = 0;
+    }
+    s.based = false;
     Params params = given;
     params.near_count = 0;
     const float reach = 48.f + (fabsf(s.vel[0]) + fabsf(s.vel[1]) + fabsf(s.vel[2]) + 450.f) * dt;
     for (int i = 0; i < in.ladder_count && params.near_count < 8; ++i) {
+        if (in.ladders[i].brush >= 0) continue;
         float mn[3], mx[3];
         w.model_bounds(in.ladders[i].model, mn, mx);
         if (s.pos[0] + reach < mn[0] || s.pos[0] - reach > mx[0] || s.pos[1] + reach < mn[1] || s.pos[1] - reach > mx[1] ||
@@ -397,9 +525,10 @@ void update(State& s, const Input& in, float dt, const coll::World& w, const Par
             s.on_ground = false;
         } else {
             s.vel[2] = 0;
+            s.base[2] = 0;
             friction(s, dt, p);
             accelerate(s, wish, wishspeed, p.accelerate, dt);
-            ground_move(s, dt, w, p);
+            walk_move(s, dt, w, p);
             categorize(s, w, p);
             return;
         }
@@ -407,7 +536,11 @@ void update(State& s, const Input& in, float dt, const coll::World& w, const Par
     // Air: limited control, gravity (half before and half after the move, as Source does).
     accelerate(s, wish, wishspeed < p.air_wish_cap ? wishspeed : p.air_wish_cap, p.air_accelerate, dt);
     s.vel[2] -= p.gravity * dt * 0.5f;
+    s.vel[2] += s.base[2] * dt;  // v0.66.0 [SDK] StartGravity: a push upwards works like gravity
+    s.base[2] = 0;
+    add_base(s, 1.f);
     slide_move(s, dt, w, p);
+    add_base(s, -1.f);
     s.vel[2] -= p.gravity * dt * 0.5f;
     categorize(s, w, p);
     if (s.on_ground && s.vel[2] < 0) s.vel[2] = 0;

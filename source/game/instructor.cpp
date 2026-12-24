@@ -17,6 +17,9 @@ using kvt::Node;
 using kvt::KvLexer;
 using kvt::parse_block;
 
+// [SDK] c_baselesson.cpp's constants; [Bin] gameinstructor_start_sound_cooldown 4.
+constexpr double kMinOnScreen = 1.5, kMinBeforeLock = 0.1, kDistanceRate = 0.25, kSoundCooldown = 4.0;
+
 bool ieq(const std::string& a, const char* b) { return strcasecmp(a.c_str(), b) == 0; }
 
 std::string lower(std::string s) {
@@ -62,7 +65,55 @@ bool numeric(const std::string& s) {
     if (s.empty()) return false;
     char* end = nullptr;
     strtod(s.c_str(), &end);
-    return end && *end == 0;
+    return end != s.c_str() && (*end == 0 || ((*end == 'f' || *end == 'F') && end[1] == 0));
+}
+
+// [SDK] the KeyValues conditionals: this is the PC's file read as the PC does, so the lines
+// marked [$X360] and the like go and those marked [$WIN32] stay.
+std::string for_win32(const char* p, size_t n) {
+    std::string out;
+    out.reserve(n);
+    const char* end = p + n;
+    while (p < end) {
+        const char* nl = static_cast<const char*>(memchr(p, '\n', static_cast<size_t>(end - p)));
+        const char* e = nl ? nl + 1 : end;
+        const std::string line(p, static_cast<size_t>(e - p));
+        const size_t b = line.find("[$"), nb = line.find("[!$"), c = line.find("//");
+        bool keep = true;
+        if (b != std::string::npos && (c == std::string::npos || b < c)) keep = line.compare(b, 7, "[$WIN32") == 0;
+        else if (nb != std::string::npos && (c == std::string::npos || nb < c)) keep = line.compare(nb, 8, "[!$WIN32") != 0;
+        if (keep) out += line;
+        p = e;
+    }
+    return out;
+}
+
+struct VarName {
+    const char* name;
+    Instructor::VarId id;
+};
+const VarName kNames[] = {
+    {"local_player", Instructor::kLocal}, {"entity1", Instructor::kEntity1}, {"entity2", Instructor::kEntity2},
+    {"icon_target", Instructor::kIconTarget}, {"priority", Instructor::kPriority}, {"instance_type", Instructor::kInstanceType},
+    {"fixed_instances_max", Instructor::kFixedMax}, {"display_limit", Instructor::kDisplayLimit},
+    {"success_limit", Instructor::kSuccessLimit}, {"flags", Instructor::kFlags}, {"integer1", Instructor::kInteger1},
+    {"integer2", Instructor::kInteger2}, {"visible", Instructor::kVisible}, {"show_when_occluded", Instructor::kShowOccluded},
+    {"no_offscreen", Instructor::kNoOffscreen}, {"force_caption", Instructor::kForceCaption},
+    {"suppress_rest", Instructor::kSuppressRest}, {"no_icon_target", Instructor::kNoIconTarget},
+    {"allow_nodraw_target", Instructor::kAllowNodraw}, {"bump_with_timeout_when_learned", Instructor::kBumpLearned},
+    {"can_timeout_while_inactive", Instructor::kTimeoutInactive}, {"can_open_when_dead", Instructor::kOpenWhenDead},
+    {"range", Instructor::kRange}, {"timeout", Instructor::kTimeout}, {"update_interval", Instructor::kUpdateInterval},
+    {"lock_duration", Instructor::kLockDuration}, {"icon_offset", Instructor::kIconOffset}, {"distance", Instructor::kDistance},
+    {"float1", Instructor::kFloat1}, {"float2", Instructor::kFloat2}, {"caption", Instructor::kCaption},
+    {"caption_color", Instructor::kCaptionColor}, {"caption_param", Instructor::kCaptionParam}, {"group", Instructor::kGroup},
+    {"binding", Instructor::kBinding}, {"gamepad_binding", Instructor::kGamepadBinding}, {"start_sound", Instructor::kStartSound},
+    {"string1", Instructor::kString1}, {"string2", Instructor::kString2}, {"onscreen_icon", Instructor::kOnIcon},
+    {"offscreen_icon", Instructor::kOffIcon}, {"void", Instructor::kVoid}};
+
+Instructor::VarId var_id(const std::string& n) {
+    for (const VarName& v : kNames)
+        if (ieq(n, v.name)) return v.id;
+    return Instructor::kNoVar;
 }
 
 }  // namespace
@@ -77,20 +128,77 @@ void Instructor::say(const char* fmt, ...) const {
     log(buf);
 }
 
+bool Instructor::parse_op(const std::string& key, const std::string& value, Op* op) {
+    static const struct {
+        const char* name;
+        Act act;
+    } kActs[] = {{"set", aSet}, {"is", aIs}, {"less than", aLess}, {"add", aAdd}, {"subtract", aSubtract}, {"multiply", aMultiply},
+                 {"has bit", aHasBit}, {"close", aClose}, {"success", aSuccess}, {"lock", aLock}, {"present complete", aPresentComplete},
+                 {"present start", aPresentStart}, {"present end", aPresentEnd}, {"get distance", aDistance},
+                 {"get angular distance", aAngular}, {"get player display name", aDisplayName}, {"classname is", aClassIs},
+                 {"modelname is", aModelIs}, {"team is", aTeamIs}, {"health less than", aHealthLess}, {"weapon is", aWeaponIs},
+                 {"weapon has", aWeaponHas}, {"get active weapon", aActiveWeapon}, {"clip percentage less than", aClipLess},
+                 {"weapon ammo low", aAmmoLow}, {"weapon ammo full", aAmmoFull}, {"weapon ammo empty", aAmmoEmpty},
+                 {"has weapon in slot", aSlot}, {"use target is", aUseTargetIs}, {"get use target", aGetUseTarget},
+                 {"get potential use target", aGetPotentialUse}};
+    const size_t sp = key.find(' ');
+    op->var = var_id(key.substr(0, sp));
+    std::string act = sp == std::string::npos ? std::string() : lower(key.substr(sp + 1));
+    if (!act.empty() && act[0] == '!') {
+        op->negate = true;
+        act.erase(0, 1);
+    }
+    for (const auto& a : kActs)
+        if (act == a.name) op->act = a.act;
+    const size_t vs = value.find(' ');
+    const std::string type = lower(value.substr(0, vs));
+    std::string v = vs == std::string::npos ? std::string() : value.substr(vs + 1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+    op->s = v;
+    op->from = var_id(v);
+    if (type == "float" || type == "int" || type == "integer" || type == "bool" || type == "short" || type == "long") {
+        op->type = tNumber;
+        op->literal = numeric(v) || v == "true" || v == "false";
+        op->n = v == "true" ? 1 : atof(v.c_str());
+    } else if (type == "string") {
+        op->type = tString;
+    } else if (type == "player") {
+        op->type = tPlayer;
+    } else if (type == "entity") {
+        op->type = tEntity;
+        if (ieq(v, "null")) op->literal = true, op->n = kNull;
+        else if (ieq(v, "world")) op->literal = true, op->n = kWorldspawn;
+    } else if (type == "convar") {
+        op->type = tConvar;
+    } else if (type != "void") {
+        return false;
+    }
+    return op->var != kNoVar && op->act != aNone;
+}
+
 bool Instructor::load(const char* lessons, size_t lessons_size, const uint8_t* captions, size_t captions_size) {
     lessons_.clear();
     captions_.clear();
-    visible_classes_.clear();
+    uses_.clear();
+    open_.clear();
+    panel_.clear();
     std::vector<Node> root;
     {
-        KvLexer lx(lessons, lessons + lessons_size);
+        const std::string text = for_win32(lessons, lessons_size);
+        KvLexer lx(text.data(), text.data() + text.size());
         parse_block(lx, root, 0);
     }
     const Node* top = nullptr;
     for (const Node& n : root)
         if (n.block && ieq(n.key, "instructor_lessons")) top = &n;
     if (!top) return false;
-    auto parse_rules = [](const Node& n, std::vector<Rule>& out) {
+    std::vector<std::string>& tokens = tokens_;  // captions outside the "instructor" names
+    tokens.clear();
+    auto token = [&](const std::string& s) {
+        if (!s.empty() && s[0] == '#' && lower(s).find("instructor") == std::string::npos) tokens.push_back(lower(s.substr(1)));
+    };
+    int unknown = 0;
+    auto parse_rules = [&](const Node& n, std::vector<Rule>& out) {
         for (const Node& r : n.kids) {
             if (!r.block) continue;
             Rule rule;
@@ -98,397 +206,656 @@ bool Instructor::load(const char* lessons, size_t lessons_size, const uint8_t* c
             for (const Node& o : r.kids) {
                 if (o.block) continue;
                 Op op;
-                const size_t sp = o.key.find(' ');
-                op.var = o.key.substr(0, sp);
-                op.op = sp == std::string::npos ? std::string() : o.key.substr(sp + 1);
-                if (!op.op.empty() && op.op[0] == '!') {
-                    op.negate = true;
-                    op.op.erase(0, 1);
+                if (!parse_op(o.key, o.value, &op)) {
+                    ++unknown;
+                    say("instructor: \"%s\" \"%s\" is not understood", o.key.c_str(), o.value.c_str());
                 }
-                const size_t vs = o.value.find(' ');
-                op.type = o.value.substr(0, vs);
-                op.value = vs == std::string::npos ? std::string() : o.value.substr(vs + 1);
+                token(op.s);
                 rule.ops.push_back(op);
             }
             out.push_back(std::move(rule));
         }
     };
     for (const Node& n : top->kids) {
-        if (!n.block || ieq(n.key, "version number")) continue;
+        if (!n.block) continue;
         Lesson L;
         L.name = n.key;
+        double* d = L.init.n;
+        for (int h = 0; h < kHandleVars; ++h) d[h] = kNull;
+        d[kInstanceType] = 0;
+        d[kFixedMax] = 1;
+        d[kVisible] = d[kShowOccluded] = 1;
+        d[kUpdateInterval] = 0.5;
+        auto str = [&](VarId v) -> std::string& { return L.init.s[v - kNumVars]; };
+        str(kStartSound) = "Instructor.LessonStart";
+        str(kCaptionColor) = "255,255,255";
         for (const Node& k : n.kids) {
             if (k.block) {
                 if (ieq(k.key, "open")) parse_rules(k, L.open);
                 else if (ieq(k.key, "close")) parse_rules(k, L.close);
                 else if (ieq(k.key, "success")) parse_rules(k, L.success);
                 else if (ieq(k.key, "update")) parse_rules(k, L.update);
+                else if (ieq(k.key, "onopen")) parse_rules(k, L.onopen);
                 continue;
             }
-            Var v;
-            v.s = k.value;
-            v.is_str = !numeric(k.value);
-            v.n = v.is_str ? 0 : atof(k.value.c_str());
-            L.init.emplace_back(lower(k.key), v);
-            if (ieq(k.key, "group")) L.group = k.value;
-            else if (ieq(k.key, "priority")) L.priority = atoi(k.value.c_str());
-            else if (ieq(k.key, "instance_type")) L.instance_type = atoi(k.value.c_str());
-            else if (ieq(k.key, "fixed_instances_max")) L.fixed_max = atoi(k.value.c_str());
-            else if (ieq(k.key, "success_limit")) L.success_limit = atoi(k.value.c_str());
-            else if (ieq(k.key, "display_limit")) L.display_limit = atoi(k.value.c_str());
-            else if (ieq(k.key, "no_offscreen")) L.no_offscreen = atoi(k.value.c_str()) != 0;
-        }
-        // Classnames that entity_visible lessons look for (so only those entities are watched).
-        for (const Rule& r : L.open) {
-            if (!ieq(r.name, "entity_visible")) continue;
-            for (const Op& op : r.ops)
-                if (op.op == "is" && op.type == "string" && !op.value.empty()) {
-                    const std::string c = lower(op.value);
-                    bool have = false;
-                    for (const std::string& x : visible_classes_) have = have || x == c;
-                    if (!have) visible_classes_.push_back(c);
-                }
+            const VarId id = var_id(k.key);
+            if (ieq(k.key, "team")) L.team = atoi(k.value.c_str());
+            else if (ieq(k.key, "prereq")) L.prereq_names.push_back(k.value);
+            else if (id < kNumVars) d[id] = atof(k.value.c_str());
+            else if (id < kVarCount) str(id) = k.value;
+            token(k.value);
         }
         lessons_.push_back(std::move(L));
     }
-    // Captions: lang { Tokens { "key" "text" } }. Only the instructor's are kept.
-    if (captions && captions_size) {
-        const std::string text = utf16le_to_utf8(captions, captions_size);
-        std::vector<Node> croot;
-        KvLexer lx(text.data(), text.data() + text.size());
-        parse_block(lx, croot, 0);
-        for (const Node& lang : croot)
-            for (const Node& t : lang.kids)
-                if (t.block && ieq(t.key, "Tokens"))
-                    for (const Node& c : t.kids)
-                        if (!c.block && lower(c.key).find("instructor") != std::string::npos) captions_.emplace_back(lower(c.key), c.value);
+    for (size_t i = 0; i < lessons_.size(); ++i) {
+        Lesson& L = lessons_[i];
+        for (const std::string& p : L.prereq_names)
+            for (size_t k = 0; k < lessons_.size(); ++k)
+                if (ieq(lessons_[k].name, p.c_str())) L.prereq.push_back(static_cast<int>(k));
+        const std::vector<Rule>* sets[3] = {&L.open, &L.close, &L.success};
+        for (int s = 0; s < 3; ++s)
+            for (size_t r = 0; r < sets[s]->size(); ++r)
+                uses_[(*sets[s])[r].name].push_back({static_cast<int>(i), static_cast<uint8_t>(s), static_cast<int>(r)});
     }
-    say("instructor: %u lessons, %u captions, %u entity_visible classes", static_cast<unsigned>(lessons_.size()), static_cast<unsigned>(captions_.size()), static_cast<unsigned>(visible_classes_.size()));
+    add_captions(captions, captions_size);
+    // [SDK] the "version number" lesson only guards the saved counts; a new game has it learned.
+    for (Lesson& L : lessons_)
+        if (ieq(L.name, "version number")) L.successes = static_cast<int>(L.init.n[kSuccessLimit]);
+    say("instructor: %u lessons, %u captions, %u events, %d lines not understood", static_cast<unsigned>(lessons_.size()),
+        static_cast<unsigned>(captions_.size()), static_cast<unsigned>(uses_.size()), unknown);
     return !lessons_.empty();
+}
+
+// Captions: lang { Tokens { "key" "text" } }. Only the instructor's are kept.
+int Instructor::add_captions(const uint8_t* captions, size_t size) {
+    if (!captions || !size) return 0;
+    const std::string text = utf16le_to_utf8(captions, size);
+    std::vector<Node> root;
+    KvLexer lx(text.data(), text.data() + text.size());
+    parse_block(lx, root, 0);
+    int n = 0;
+    for (const Node& lang : root)
+        for (const Node& t : lang.kids)
+            if (t.block && ieq(t.key, "Tokens"))
+                for (const Node& c : t.kids) {
+                    if (c.block) continue;
+                    const std::string k = lower(c.key);
+                    bool want = k.find("instructor") != std::string::npos;
+                    for (size_t i = 0; i < tokens_.size() && !want; ++i) want = tokens_[i] == k;
+                    if (want) captions_[k] = c.value, ++n;
+                }
+    return n;
 }
 
 const char* Instructor::caption(const char* token) const {
     if (!token) return nullptr;
     if (*token == '#') ++token;
-    const std::string k = lower(token);
-    for (const auto& c : captions_)
-        if (c.first == k) return c.second.c_str();
-    return nullptr;
+    const auto it = captions_.find(lower(token));
+    return it == captions_.end() ? nullptr : it->second.c_str();
 }
 
-void Instructor::start(const ent::System& ents) {
-    open_.clear();
-    hints_.clear();
-    watch_.clear();
-    seen_.clear();
+std::string Instructor::save() const {
+    std::string out = "\"Game Instructor Counts\"\n{\n";
+    char b[96];
+    for (const Lesson& L : lessons_) {
+        if (!L.displays && !L.successes) continue;
+        out += "\t\"" + L.name + "\"\n\t{\n";
+        if (L.displays) snprintf(b, sizeof b, "\t\t\"display\"\t\t\"%d\"\n", L.displays), out += b;
+        if (L.successes) snprintf(b, sizeof b, "\t\t\"success\"\t\t\"%d\"\n", L.successes), out += b;
+        out += "\t}\n";
+    }
+    return out + "}\n";
+}
+
+void Instructor::restore(const char* text, size_t size) {
+    std::vector<Node> root;
+    KvLexer lx(text, text + size);
+    parse_block(lx, root, 0);
+    if (root.empty()) return;
+    Lesson* version = nullptr;
+    for (Lesson& L : lessons_) {
+        L.displays = L.successes = 0;
+        if (ieq(L.name, "version number")) version = &L;
+    }
+    for (const Node& n : root[0].kids)
+        for (Lesson& L : lessons_) {
+            if (!n.block || !ieq(L.name, n.key.c_str())) continue;
+            for (const Node& k : n.kids) {
+                if (ieq(k.key, "display")) L.displays = atoi(k.value.c_str());
+                else if (ieq(k.key, "success")) L.successes = atoi(k.value.c_str());
+            }
+        }
+    if (version && !is_learned(*version)) {  // counts of an older lesson file
+        for (Lesson& L : lessons_) L.displays = L.successes = 0;
+        version->successes = static_cast<int>(version->init.n[kSuccessLimit]);
+        changed_ = true;
+    }
+}
+
+bool Instructor::is_learned(const Lesson& L) const {
+    const int d = static_cast<int>(L.init.n[kDisplayLimit]), s = static_cast<int>(L.init.n[kSuccessLimit]);
+    return (d && L.displays >= d) || (s && L.successes >= s);
+}
+
+bool Instructor::learned(const char* lesson) const {
+    for (const Lesson& L : lessons_)
+        if (ieq(L.name, lesson)) return is_learned(L);
+    return false;
+}
+
+bool Instructor::prereqs_met(const Lesson& L) const {
+    for (int p : L.prereq)
+        if (!is_learned(lessons_[static_cast<size_t>(p)])) return false;
+    return true;
+}
+
+void Instructor::start() {
+    while (!open_.empty()) close(open_.size() - 1);
     draw_ = true;
-    next_update_ = time_;
-    char buf[96];
-    for (uint32_t e = 0; e < ents.count(); ++e) {
-        const std::string c = lower(ents.classname(static_cast<int>(e), buf, sizeof buf));
-        for (const std::string& x : visible_classes_)
-            if (x == c) {
-                watch_.push_back(static_cast<int>(e));
-                break;
+    priority_ = 0;
+}
+
+void Instructor::set_disabled_groups(bool survivor_glows, bool item_glows) {
+    for (Lesson& L : lessons_) {
+        const std::string& g = L.init.s[kGroup - kNumVars];
+        L.disabled = (survivor_glows && ieq(g, "survivor_glows")) || (item_glows && ieq(g, "item_glows"));
+    }
+    for (size_t i = open_.size(); i-- > 0;)
+        if (lessons_[static_cast<size_t>(open_[i].lesson)].disabled) close(i);
+}
+
+// ---- rules ------------------------------------------------------------------------------------
+
+// An entity or player value: a variable, else the event's field, else "null" / "world". False
+// when there is none ([SDK] "Player param returned NULL": the line fails either way round).
+bool Instructor::value_handle(const Op& op, const Vars& v, const Event* ev, int* out) const {
+    if (op.from < kHandleVars) {
+        *out = static_cast<int>(v.n[op.from]);
+        return *out != kNull;
+    }
+    if (op.literal) {
+        *out = static_cast<int>(op.n);
+        return true;
+    }
+    const Event::Field* f = ev ? ev->find(op.s) : nullptr;
+    if (!f || f->str) return false;
+    *out = static_cast<int>(f->n);
+    return *out != kNull;
+}
+
+bool Instructor::step(const Op& op, Vars& v, Instance* in, const Event* ev, World& w) {
+    auto result = [&](bool b) { return op.negate ? !b : b; };
+    switch (op.act) {
+        case aNone: return false;
+        case aClose: if (in) in->is_open = false; return true;
+        case aSuccess: if (in) succeed(*in); return true;
+        case aLock: if (in) in->lock_at = now_; return true;
+        case aPresentComplete: {
+            loc::Target* t = in ? panel_.get(in->locator) : nullptr;
+            return result(t && !loc::Panel::presenting(*t, now_));
+        }
+        case aPresentStart:
+        case aPresentEnd:
+            if (loc::Target* t = in ? panel_.get(in->locator) : nullptr) {
+                if (op.act == aPresentStart) loc::Panel::present_start(t, now_);
+                else loc::Panel::present_end(t, now_);
             }
+            return true;
+        default: break;
     }
-    seen_.assign(watch_.size(), 0);
-}
-
-Instructor::Var* Instructor::find_var(Vars& vs, const char* name) {
-    for (auto& v : vs)
-        if (strcasecmp(v.first.c_str(), name) == 0) return &v.second;
-    return nullptr;
-}
-
-const Instructor::Var* Instructor::find_var(const Vars& vs, const char* name) {
-    for (const auto& v : vs)
-        if (strcasecmp(v.first.c_str(), name) == 0) return &v.second;
-    return nullptr;
-}
-
-// An operand "<type> <value>": an event field, else a variable, else a literal.
-Instructor::Var Instructor::resolve(const Op& op, const Vars& vs, const ent::GameEvent* ev, const ent::System&) const {
-    Var r;
-    r.is_str = op.type == "string";
-    const std::string& v = op.value;
-    if (ev) {
-        if (v == "userid") { r.n = ev->userid == 1 ? ent::kPlayerEntity : -1; return r; }
-        if (v == "subject") { r.n = ev->subject; return r; }
-        if (v == "targetid") { r.n = ev->targetid; return r; }
-        if (v == "classname") { r.s = ev->classname; r.is_str = true; return r; }
-        if (v == "entityname") { r.s = ev->entityname; r.is_str = true; return r; }
+    if (op.var >= kVarCount) return false;
+    // The value.
+    double n = op.n;
+    int h = kNull;
+    const std::string* s = &op.s;
+    std::string tmp;
+    if (op.type == tNumber) {
+        const Event::Field* f;
+        if (op.from < kNumVars) n = v.n[op.from];
+        else if (ev && (f = ev->find(op.s))) n = f->str ? atof(f->s.c_str()) : f->n;
+        else if (!op.literal) return false;
+    } else if (op.type == tString) {
+        const Event::Field* f;
+        if (op.from >= kNumVars && op.from < kVarCount) s = &v.s[op.from - kNumVars];
+        else if (ev && (f = ev->find(op.s))) {
+            if (f->str) s = &f->s;
+            else {
+                char b[32];
+                snprintf(b, sizeof b, "%d", static_cast<int>(f->n));
+                tmp = b;
+                s = &tmp;
+            }
+        }
+    } else if (op.type == tConvar) {
+        tmp = w.convar(op.s);
+        s = &tmp;
+        n = atof(tmp.c_str());
+    } else if (!value_handle(op, v, ev, &h)) {
+        return false;
     }
-    if (v == "local_player") { r.n = ent::kPlayerEntity; return r; }
-    if (const Var* x = find_var(vs, v.c_str())) {
-        if (op.type != "string" || x->is_str) {
-            r = *x;
-            r.is_str = op.type == "string";
-            return r;
+    // A string variable.
+    if (op.var >= kNumVars) {
+        std::string& x = v.s[op.var - kNumVars];
+        if (op.type != tString && op.type != tConvar) return false;
+        if (op.act == aSet) {
+            x = *s;
+            return true;
+        }
+        return op.act == aIs && result(x == *s);
+    }
+    // A number.
+    if (op.var >= kHandleVars) {
+        double& x = v.n[op.var];
+        if (op.type != tNumber && op.type != tConvar) return false;
+        switch (op.act) {
+            case aSet: x = n; return true;
+            case aAdd: x += n; return true;
+            case aSubtract: x -= n; return true;
+            case aMultiply: x *= n; return true;
+            case aIs: return result(x == n);
+            case aLess: return result(x < n);
+            case aHasBit: return result((static_cast<unsigned>(static_cast<long long>(x)) & (1u << static_cast<unsigned>(n))) != 0);  // [SDK] 1 << value
+            default: return false;
         }
     }
-    if (r.is_str) r.s = v;
-    else r.n = atof(v.c_str());
-    return r;
+    // A player or an entity.
+    const bool by_handle = op.type == tEntity || op.type == tPlayer;
+    if (op.act == aSet) {
+        if (!by_handle) return false;
+        v.n[op.var] = h;
+        return true;
+    }
+    const int me = static_cast<int>(v.n[op.var]);
+    if (op.act == aIs) return by_handle && result(me == h);
+    if (me == kNull) return false;
+    switch (op.act) {
+        case aDistance:
+        case aAngular: {
+            if (!by_handle || h == kNull) return false;
+            float a[3], b[3], d[3], f[3];
+            w.eye(me, a);
+            w.center(h, b);
+            for (int k = 0; k < 3; ++k) d[k] = b[k] - a[k];
+            const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (op.act == aDistance) {
+                v.n[kDistance] = static_cast<double>(len);
+                return true;
+            }
+            w.forward(me, f);
+            const float dot = len > 1e-4f ? (d[0] * f[0] + d[1] * f[1] + d[2] * f[2]) / len : 1.f;
+            v.n[kDistance] = static_cast<double>(-90.f * (dot - 1.f));  // [SDK] "0 is dead on, 180 behind"
+            return true;
+        }
+        case aDisplayName: {
+            const int k = static_cast<int>(n);
+            if (!w.is_player(me) || k < 1 || k > 2) return false;
+            v.s[(k == 1 ? kString1 : kString2) - kNumVars] = w.player_name(me);
+            return true;
+        }
+        case aClassIs: return result(strcasecmp(w.classname(me).c_str(), s->c_str()) == 0);
+        case aModelIs: return result(strcasecmp(w.model(me).c_str(), s->c_str()) == 0);
+        case aTeamIs: return result(w.team(me) == static_cast<int>(n));
+        case aHealthLess: return result(w.health(me) < static_cast<float>(n));
+        case aWeaponIs: return result(w.active_weapon(me) == *s);
+        case aWeaponHas: return result(w.has_weapon(me, *s));
+        case aActiveWeapon:
+            if (n == 1) v.n[kEntity1] = w.weapon_handle(me);
+            else if (n == 2) v.n[kEntity2] = w.weapon_handle(me);
+            else return false;
+            return true;
+        case aClipLess: return result(w.clip_percent(me) < static_cast<float>(n));
+        // [Bin] client.dll: "AmmoPercentage() < 30", AmmoFull, AmmoEmpty; no gun there fails.
+        case aAmmoLow:
+        case aAmmoFull:
+        case aAmmoEmpty: {
+            const float p = w.ammo_percent(me, static_cast<int>(n));
+            if (p < 0) return op.negate && op.act != aAmmoLow;
+            return result(op.act == aAmmoLow ? p < 30.f : op.act == aAmmoFull ? p >= 100.f : p <= 0.f);
+        }
+        case aSlot: return result(w.slot_filled(me, static_cast<int>(n)));
+        case aUseTargetIs: return by_handle && result(w.use_target(me) == h);
+        case aGetUseTarget:
+        case aGetPotentialUse: {
+            const int t = op.act == aGetUseTarget ? w.use_target(me) : w.potential_use_target(me);
+            if (n == 1) v.n[kEntity1] = t;
+            else if (n == 2) v.n[kEntity2] = t;
+            else return false;
+            return true;
+        }
+        default: return false;
+    }
 }
 
-bool Instructor::run(const Rule& rule, Vars& vs, const ent::GameEvent* ev, const ent::System& ents) const {
-    for (const Op& op : rule.ops) {
-        const Var a = resolve(op, vs, ev, ents);
-        const bool player_var = op.var == "local_player";
-        Var cur;
-        if (player_var) cur.n = ent::kPlayerEntity;
-        else if (const Var* x = find_var(vs, op.var.c_str())) cur = *x;
-        const int ent_id = static_cast<int>(cur.n);
-        bool ok = true;
-        if (op.op == "set") {
-            if (player_var) continue;
-            Var* x = find_var(vs, op.var.c_str());
-            if (!x) {
-                vs.emplace_back(op.var, Var());
-                x = &vs.back().second;
-            }
-            *x = a;
-            continue;
-        } else if (op.op == "add" || op.op == "subtract" || op.op == "multiply") {
-            Var* x = find_var(vs, op.var.c_str());
-            if (!x) {
-                vs.emplace_back(op.var, Var());
-                x = &vs.back().second;
-            }
-            x->is_str = false;
-            x->n = op.op == "add" ? x->n + a.n : op.op == "subtract" ? x->n - a.n : x->n * a.n;
-            continue;
-        } else if (op.op == "is") {
-            ok = a.is_str ? strcasecmp(cur.s.c_str(), a.s.c_str()) == 0 : fabs(cur.n - a.n) < 1e-4;
-        } else if (op.op == "less than") {
-            ok = cur.n < a.n;
-        } else if (op.op == "greater than") {
-            ok = cur.n > a.n;
-        } else if (op.op == "has bit") {
-            ok = (static_cast<int>(cur.n) & static_cast<int>(a.n)) != 0;
-        } else if (op.op == "use target is") {
-            ok = player_var && a.n >= 0 && view_.use_target == static_cast<int>(a.n);
-        } else if (op.op == "health less than") {
-            ok = ent_id == ent::kPlayerEntity && view_.health < a.n;  // infected health: later
-        } else if (op.op == "team is") {
-            ok = ent_id == ent::kPlayerEntity && static_cast<int>(a.n) == 2;  // [SDK] survivors are team 2
-        } else if (op.op == "classname is") {
-            char buf[96];
-            ok = ent_id == ent::kPlayerEntity ? strcasecmp(a.s.c_str(), "player") == 0
-                 : ent_id >= 0 && static_cast<uint32_t>(ent_id) < ents.count() && strcasecmp(ents.classname(ent_id, buf, sizeof buf), a.s.c_str()) == 0;
-        } else if (op.op == "weapon is" || op.op == "weapon has") {
-            ok = false;  // no weapons yet [Ours]
-        } else {
-            bool known = false;
-            const std::string what = op.var + " " + op.op;
-            for (const std::string& u : unknown_ops_) known = known || u == what;
-            if (!known) {
-                unknown_ops_.push_back(what);
-                say("instructor: operator not implemented: \"%s\"", what.c_str());
-            }
-            return false;
+bool Instructor::run(const Rule& r, Vars& v, Instance* in, const Event* ev, World& w) {
+    v.n[kLocal] = kLocalPlayer;
+    for (int h = kEntity1; h < kHandleVars; ++h)  // a handle whose entity is gone reads null
+        if (v.n[h] != kNull && !w.exists(static_cast<int>(v.n[h]))) v.n[h] = kNull;
+    for (const Op& op : r.ops)
+        if (!step(op, v, in, ev, w)) return false;
+    return true;
+}
+
+// ---- events -----------------------------------------------------------------------------------
+
+void Instructor::event(const Event& ev, World& w) {
+    if (ev.name == "gameinstructor_draw") {
+        draw_ = true;
+        return;
+    }
+    if (ev.name == "gameinstructor_nodraw") {
+        draw_ = false;
+        for (Instance& in : open_) stop(in);
+        return;
+    }
+    if (ev.name == "round_start" || ev.name == "round_end") {
+        while (!open_.empty()) close(open_.size() - 1);
+    } else if (ev.name == "player_death") {
+        const Event::Field* f = ev.find("userid");
+        if (f && static_cast<int>(f->n) == kLocalPlayer)
+            for (size_t i = open_.size(); i-- > 0;)
+                if (!lessons_[static_cast<size_t>(open_[i].lesson)].init.n[kOpenWhenDead]) close(i);
+    }
+    const auto it = uses_.find(ev.name);
+    if (it == uses_.end()) return;
+    const int team = w.team(kLocalPlayer);
+    int skip = -1;  // a single-open lesson this event has opened
+    for (const Use& u : it->second) {
+        const Lesson& L = lessons_[static_cast<size_t>(u.lesson)];
+        if (u.kind != 0 || L.disabled || u.lesson == skip || (L.team && L.team != team)) continue;
+        const bool single = L.init.n[kInstanceType] == 1;
+        if (single) {
+            bool have = false;
+            for (const Instance& in : open_) have = have || in.lesson == u.lesson;
+            if (have) continue;
         }
-        if (ok == op.negate) return false;
+        scratch_ = L.init;
+        if (!run(L.open[static_cast<size_t>(u.rule)], scratch_, nullptr, &ev, w)) continue;
+        if (open(u.lesson, scratch_, w) && single) skip = u.lesson;
+    }
+    for (size_t i = open_.size(); i-- > 0;)
+        for (int kind = 1; kind <= 2; ++kind)
+            for (const Use& u : it->second) {
+                Instance& in = open_[i];
+                if (u.kind != kind || u.lesson != in.lesson || (kind == 1 && !in.is_open)) continue;
+                const Lesson& L = lessons_[static_cast<size_t>(u.lesson)];
+                if (!run((kind == 1 ? L.close : L.success)[static_cast<size_t>(u.rule)], in.v, &in, &ev, w)) continue;
+                if (kind == 1) in.is_open = false;
+                else succeed(in);
+            }
+}
+
+bool Instructor::open(int lesson, const Vars& v, World& w) {
+    const Lesson& L = lessons_[static_cast<size_t>(lesson)];
+    if (!L.init.n[kOpenWhenDead] && !w.alive(kLocalPlayer)) return false;
+    if (!prereqs_met(L)) return false;
+    Instance in;
+    in.lesson = lesson;
+    in.v = v;
+    in.init_at = now_;
+    if (L.init.n[kInstanceType] == 2) {
+        int n = 0;
+        const int max = static_cast<int>(L.init.n[kFixedMax]);
+        for (size_t i = open_.size(); i-- > 0;) {
+            Instance& o = open_[i];
+            if (o.lesson != lesson || ++n < max) continue;
+            in.was_displayed = o.was_displayed;
+            in.locator = o.locator;
+            in.on_screen_at = o.on_screen_at;
+            o.was_displayed = false;
+            o.locator = -1;
+            close(i);
+            break;
+        }
+    }
+    if (verbose) say("instructor: opened \"%s\" (target %d)", L.name.c_str(), static_cast<int>(v.n[kIconTarget]));
+    open_.push_back(std::move(in));
+    Instance& o = open_.back();
+    for (const Rule& r : L.onopen) run(r, o.v, &o, nullptr, w);
+    measure(o, w);
+    return true;
+}
+
+void Instructor::succeed(Instance& in) {
+    if (in.success_counted) return;
+    in.success_counted = true;
+    Lesson& L = lessons_[static_cast<size_t>(in.lesson)];
+    if (L.successes < static_cast<int>(L.init.n[kSuccessLimit])) {
+        ++L.successes;
+        changed_ = true;
+    }
+}
+
+void Instructor::stop(Instance& in) {
+    if (in.locator != -1) panel_.remove(in.locator, now_);
+    in.locator = -1;
+    in.instructing = false;
+    in.start_at = in.on_screen_at = 0;
+}
+
+void Instructor::close(size_t i) {
+    Instance& in = open_[i];
+    stop(in);
+    Lesson& L = lessons_[static_cast<size_t>(in.lesson)];
+    if (in.was_displayed && L.displays < static_cast<int>(L.init.n[kDisplayLimit])) {
+        ++L.displays;
+        changed_ = true;
+    }
+    if (verbose) say("instructor: closed \"%s\"", L.name.c_str());
+    open_.erase(open_.begin() + static_cast<long>(i));
+}
+
+// ---- each frame -------------------------------------------------------------------------------
+
+bool Instructor::timed_out(const Instance& in) const {
+    const double timeout = in.v.n[kTimeout];
+    if (timeout == 0) return false;
+    double t = in.start_at;
+    if (is_learned(lessons_[static_cast<size_t>(in.lesson)])) {
+        if (!in.v.n[kBumpLearned]) return true;
+        t = in.init_at;
+    }
+    if (t == 0) {
+        if (!in.v.n[kTimeoutInactive]) return false;
+        t = in.init_at;
+    }
+    return t + timeout < now_;
+}
+
+bool Instructor::should_display(const Instance& in) const {
+    if (in.v.n[kRange] > 0 && static_cast<double>(in.distance) > in.v.n[kRange]) return false;
+    if (!in.v.n[kShowOccluded] && in.locator != -1)
+        for (const loc::Target& t : const_cast<Instructor*>(this)->panel_.targets())
+            if (t.id == in.locator && t.occluded) return false;
+    return true;
+}
+
+bool Instructor::visible(const Instance& in) const {
+    const loc::Target* t = const_cast<Instructor*>(this)->panel_.get(in.locator);
+    return t ? t->visible : in.locator == -1 && in.v.n[kNoIconTarget] != 0;
+}
+
+bool Instructor::locked(const Instance& in) const {
+    const double d = in.v.n[kLockDuration];
+    if (d == 0 || !in.instructing || !visible(in)) return false;
+    return now_ > in.start_at + kMinBeforeLock && now_ < (in.lock_at != 0 ? in.lock_at : in.start_at) + d;
+}
+
+// The target still there and drawn; closes the lesson when not.
+bool Instructor::target_ok(Instance& in, World& w) {
+    double& t = in.v.n[kIconTarget];
+    if (t != kNull && !w.exists(static_cast<int>(t))) t = kNull;
+    if (t == kNull) {
+        if (!in.v.n[kNoIconTarget]) in.is_open = false;
+        return false;
+    }
+    if (!in.v.n[kAllowNodraw] && !w.drawn(static_cast<int>(t))) {
+        in.is_open = false;
+        return false;
     }
     return true;
 }
 
-void Instructor::set_disabled_groups(bool survivor_glows, bool item_glows) {
-    for (Lesson& L : lessons_)
-        L.disabled = (survivor_glows && ieq(L.group, "survivor_glows")) || (item_glows && ieq(L.group, "item_glows"));
-    for (size_t i = open_.size(); i-- > 0;)
-        if (lessons_[static_cast<size_t>(open_[i].lesson)].disabled) open_.erase(open_.begin() + static_cast<long>(i));
+void Instructor::measure(Instance& in, World& w) {
+    if (in.distance_at >= now_) return;
+    const int t = static_cast<int>(in.v.n[kIconTarget]);
+    in.distance = 0;
+    if (t != kNull && t != kLocalPlayer && t != kWorldspawn) {
+        float a[3], b[3];
+        w.eye(kLocalPlayer, a);
+        w.center(t, b);
+        in.distance = sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+    }
+    in.distance_at = now_ + kDistanceRate;
 }
 
-void Instructor::open(int l, const ent::GameEvent* ev, const ent::System& ents) {
-    Lesson& L = lessons_[static_cast<size_t>(l)];
-    if (L.disabled) return;  // v0.56.0
-    if (L.success_limit > 0 && L.successes >= L.success_limit) return;
-    if (L.display_limit > 0 && L.displays >= L.display_limit) return;
-    for (const Rule& r : L.open) {
-        if (!ev || strcasecmp(r.name.c_str(), ev->name.c_str()) != 0) continue;
-        Vars vs = L.init;
-        if (!find_var(vs, "visible")) vs.emplace_back("visible", Var{1, {}, false});
-        if (!find_var(vs, "icon_target")) vs.emplace_back("icon_target", Var{-1, {}, false});
-        if (!run(r, vs, ev, ents)) continue;
-        const int target = static_cast<int>(find_var(vs, "icon_target")->n);
-        int same = 0;
-        size_t oldest = open_.size();
-        for (size_t i = 0; i < open_.size(); ++i) {
-            if (open_[i].lesson != l) continue;
-            if (static_cast<int>(find_var(open_[i].vars, "icon_target")->n) == target) return;  // already open for it
-            ++same;
-            if (oldest == open_.size()) oldest = i;
-        }
-        // [SDK] instance types: 0 multiple, 1 single open (a new one is not opened), 2 a fixed
-        // number (the oldest is replaced), 3 single active (several open, one shown).
-        if (L.instance_type == 1 && same > 0) return;
-        if (L.instance_type == 2 && same >= (L.fixed_max > 0 ? L.fixed_max : 1) && oldest < open_.size()) open_.erase(open_.begin() + static_cast<long>(oldest));
-        Instance in;
-        in.lesson = l;
-        in.vars = std::move(vs);
-        in.opened_at = time_;
-        open_.push_back(std::move(in));
-        if (verbose) say("instructor: opened \"%s\" (target %d)", L.name.c_str(), target);
-        return;
+void Instructor::play(const std::string& name) {
+    if (name.empty()) return;
+    if (last_sound_ != name) {
+        last_sound_ = name;
+        sound_at_ = 0;
+    }
+    if (now_ < sound_at_) return;
+    if (sound) sound(name.c_str());
+    sound_at_ = now_ + kSoundCooldown;
+}
+
+// The lesson's hint as its variables have it now.
+void Instructor::show(Instance& in, World& w) {
+    loc::Target* t = panel_.get(in.locator);
+    if (!t) return;
+    const int target = static_cast<int>(in.v.n[kIconTarget]);
+    auto str = [&](VarId v) -> const std::string& { return in.v.s[v - kNumVars]; };
+    w.eye(target == kWorldspawn ? kLocalPlayer : target, t->at);
+    t->at[2] += static_cast<float>(in.v.n[kIconOffset]);
+    t->what = target;
+    t->touched = true;
+    // The caption, with its %s1 ([SDK] "use_name": the target's player name).
+    const std::string& cap = str(kCaption);
+    const char* text = !cap.empty() && cap[0] == '#' ? caption(cap.c_str()) : nullptr;
+    std::string c = text ? text : cap;
+    std::string p = str(kCaptionParam);
+    if (ieq(p, "use_name")) p = w.is_player(target) ? w.player_name(target) : std::string();
+    if (!p.empty()) {
+        if (p[0] == '#')
+            if (const char* l = caption(p.c_str())) p = l;
+        for (size_t at = c.find("%s1"); at != std::string::npos; at = c.find("%s1", at + p.size())) c.replace(at, 3, p);
+    }
+    t->caption.swap(c);
+    int r = 255, g = 255, b = 255;
+    sscanf(str(kCaptionColor).c_str(), "%d,%d,%d", &r, &g, &b);
+    t->color = (static_cast<uint32_t>(r & 255) << 24) | (static_cast<uint32_t>(g & 255) << 16) | (static_cast<uint32_t>(b & 255) << 8) | 0xFFu;
+    // [SDK] with a controller the gamepad's binding goes first.
+    const std::string& bind = str(kGamepadBinding).empty() ? str(kBinding) : str(kGamepadBinding);
+    if (t->binding != bind) {
+        t->binding = bind;
+        t->bind_tick = 0;
+        t->pulse_at = now_;
+    }
+    if (t->on_icon != str(kOnIcon)) {
+        t->on_icon = str(kOnIcon);
+        t->pulse_at = now_;
+    }
+    if (t->off_icon != str(kOffIcon)) {
+        t->off_icon = str(kOffIcon);
+        t->pulse_at = now_;
+    }
+    loc::Panel::set_visible(t, in.v.n[kVisible] != 0, now_);
+    if (target == kLocalPlayer || target == kWorldspawn) t->flags |= loc::kStatic;
+    auto flag = [&](uint32_t f, bool on) { t->flags = on ? t->flags | f : t->flags & ~f; };
+    flag(loc::kNoOffscreen, in.v.n[kNoOffscreen] != 0);
+    flag(loc::kForceCaption, in.v.n[kForceCaption] != 0 || locked(in));
+    if (t->drawing && !in.played) {
+        in.played = true;
+        play(str(kStartSound));
     }
 }
 
-void Instructor::event(const ent::GameEvent& ev, const ent::System& ents) {
-    if (lessons_.empty()) return;
-    if (ev.name == "gameinstructor_draw") draw_ = true;
-    if (ev.name == "gameinstructor_nodraw") draw_ = false;
-    for (size_t i = open_.size(); i-- > 0;) {
-        Lesson& L = lessons_[static_cast<size_t>(open_[i].lesson)];
-        bool closed = false;
-        for (const Rule& r : L.success) {
-            if (strcasecmp(r.name.c_str(), ev.name.c_str()) != 0) continue;
-            Vars vs = open_[i].vars;
-            if (run(r, vs, &ev, ents)) {
-                ++L.successes;
-                closed = true;
-                break;
+bool Instructor::update_active(Instance& in, World& w) {
+    const Lesson& L = lessons_[static_cast<size_t>(in.lesson)];
+    if (!in.instructing && !is_learned(L)) {
+        in.start_at = now_;
+        in.instructing = true;
+        if (target_ok(in, w)) {
+            if (!panel_.get(in.locator)) in.locator = panel_.add(now_);
+            if (loc::Target* t = panel_.get(in.locator)) {
+                t->flags |= static_cast<uint32_t>(in.v.n[kFlags]);
+                show(in, w);
+                panel_.place(t, panel_.frame, now_, !loc::Panel::presenting(*t, now_));
+                t->occluded = !(t->flags & loc::kStatic) && w.occluded(panel_.frame.eye, t->at, t->what);
+            } else {
+                in.is_open = false;  // "Too many targets in use!"
             }
         }
-        for (const Rule& r : L.close) {
-            if (closed) break;
-            if (strcasecmp(r.name.c_str(), ev.name.c_str()) != 0) continue;
-            Vars vs = open_[i].vars;
-            closed = run(r, vs, &ev, ents);
-        }
-        if (closed) {
-            if (verbose) say("instructor: closed \"%s\" on %s", L.name.c_str(), ev.name.c_str());
-            open_.erase(open_.begin() + static_cast<long>(i));
-        }
+        if (!in.is_open || !should_display(in)) stop(in);
     }
-    for (size_t l = 0; l < lessons_.size(); ++l)
-        for (const Rule& r : lessons_[l].open)
-            if (strcasecmp(r.name.c_str(), ev.name.c_str()) == 0) {
-                open(static_cast<int>(l), &ev, ents);
-                break;
-            }
+    if (!in.instructing) {
+        update_inactive(in, w);
+        return false;
+    }
+    if (now_ >= in.update_at) {
+        for (const Rule& r : L.update) run(r, in.v, &in, nullptr, w);
+        in.update_at = now_ + in.v.n[kUpdateInterval];
+    }
+    if (!target_ok(in, w)) return true;
+    loc::Target* t = panel_.get(in.locator);
+    if (!t) {
+        in.is_open = false;
+        return true;
+    }
+    show(in, w);
+    if (in.on_screen_at == 0) {
+        if (t->on_screen && (!loc::Panel::presenting(*t, now_) || (t->flags & loc::kStatic))) in.on_screen_at = now_;
+    } else if (!t->on_screen) {
+        in.on_screen_at = 0;
+    } else if (now_ - in.on_screen_at >= kMinOnScreen) {
+        in.was_displayed = true;
+    }
+    measure(in, w);
+    return true;
 }
 
-void Instructor::update(float dt, const View& v, const ent::System& ents) {
-    hints_.clear();
-    if (lessons_.empty()) return;
-    time_ += dt;
-    view_ = v;
-    const bool tick = time_ >= next_update_;
-    if (tick) {
-        next_update_ = time_ + 0.25f;  // [Ours] how often entity_visible is checked
-        // entity_visible: raised when a watched entity comes into view (in front, near, not
-        // hidden by the world). The game's own test is not known [Ours]. The nearest is raised
-        // last, so lessons with a fixed number of instances keep it.
-        std::vector<std::pair<float, int>> fresh;
-        for (size_t k = 0; k < watch_.size(); ++k) {
-            const int e = watch_[k];
-            bool in_view = false;
-            float len = 0;
-            if (v.present && ents.alive(e)) {
-                float p[3], d[3];
-                ents.position(e, p);
-                for (int a = 0; a < 3; ++a) d[a] = p[a] - v.eye[a];
-                len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                in_view = len < 1000.f && (len < 1.f || (d[0] * v.fwd[0] + d[1] * v.fwd[1] + d[2] * v.fwd[2]) / len > 0.5f) &&
-                          ents.in_sight(v.eye, e);
-            }
-            if (in_view && !seen_[k]) fresh.emplace_back(len, e);
-            seen_[k] = in_view;
-        }
-        for (size_t i = 1; i < fresh.size(); ++i)  // far to near (few)
-            for (size_t j = i; j > 0 && fresh[j - 1].first < fresh[j].first; --j) std::swap(fresh[j - 1], fresh[j]);
-        for (const auto& f : fresh) {
-            ent::GameEvent ge;
-            ge.name = "entity_visible";
-            ge.userid = 1;
-            ge.subject = f.second;
-            char buf[96];
-            ge.classname = ents.classname(f.second, buf, sizeof buf);
-            ge.entityname = ents.targetname(f.second, buf, sizeof buf);
-            event(ge, ents);
+void Instructor::update_inactive(Instance& in, World& w) {
+    if (in.distance_at >= now_) return;
+    target_ok(in, w);
+    measure(in, w);
+}
+
+void Instructor::update(float dt, World& w, bool show_now) {
+    now_ += static_cast<double>(dt);
+    for (loc::Target& t : panel_.targets()) {
+        t.touched = false;
+        // [SDK] LOCATOR_OCCLUSION_TEST_RATE
+        if (!t.released && now_ >= t.sight_at && !(t.flags & loc::kStatic)) {
+            t.sight_at = now_ + 0.25;
+            t.occluded = w.occluded(panel_.frame.eye, t.at, t.what);
         }
     }
-    for (size_t i = open_.size(); i-- > 0;) {
-        Instance& in = open_[i];
-        Lesson& L = lessons_[static_cast<size_t>(in.lesson)];
-        const int target = static_cast<int>(find_var(in.vars, "icon_target")->n);
-        const Var* to = find_var(in.vars, "timeout");
-        const bool timed_out = to && to->n > 0 && time_ - in.opened_at > to->n;
-        if (timed_out || (target >= 0 && !ents.alive(target))) {  // [SDK] a lost target closes it
-            open_.erase(open_.begin() + static_cast<long>(i));
-            continue;
-        }
-        // [Ours] lessons may give "update_interval" (0.25 in some); the default is not in the
-        // files, so 0.5 s is used for lessons without it.
-        const Var* ui = find_var(in.vars, "update_interval");
-        const float interval = ui && ui->n > 0 ? static_cast<float>(ui->n) : 0.5f;
-        Var* nu = find_var(in.vars, "_next_update");
-        if (!nu) {
-            in.vars.emplace_back("_next_update", Var{time_, {}, false});
-            nu = &in.vars.back().second;
-        }
-        if (time_ >= nu->n) {
-            nu->n = time_ + interval;
-            for (const Rule& r : L.update) {
-                Vars vs = in.vars;
-                if (run(r, vs, nullptr, ents)) in.vars = std::move(vs);
+    if (draw_ && show_now) {
+        for (const Instance& in : open_) lessons_[static_cast<size_t>(in.lesson)].active = false;
+        int top = 0;
+        for (size_t i = open_.size(); i-- > 0;) {
+            Instance& in = open_[i];
+            if (!in.is_open || timed_out(in)) {
+                close(i);
+                continue;
+            }
+            Lesson& L = lessons_[static_cast<size_t>(in.lesson)];
+            const bool lock = locked(in);
+            const int prio = static_cast<int>(in.v.n[kPriority]);
+            if ((should_display(in) || lock) && (prio >= priority_ || prio == 0 || lock) && !(L.init.n[kInstanceType] == 3 && L.active)) {
+                const bool known = is_learned(L);
+                if ((update_active(in, w) || known) && (visible(in) || known)) {
+                    L.active = true;
+                    if (prio > top) top = prio;
+                }
+            } else {
+                if (in.instructing) stop(in);
+                update_inactive(in, w);
             }
         }
+        priority_ = top;
     }
-    // What is shown: visible instances in range, the highest priority (zero-priority lessons
-    // always show and do not hide others). [Data] lesson file notes
-    int top = 0;
-    std::vector<Hint> cand;
-    std::vector<int> cand_lesson;
-    for (Instance& in : open_) {
-        const Lesson& L = lessons_[static_cast<size_t>(in.lesson)];
-        const Var* vis = find_var(in.vars, "visible");
-        if (vis && vis->n == 0) continue;
-        Hint h;
-        h.target = static_cast<int>(find_var(in.vars, "icon_target")->n);
-        if (h.target == ent::kPlayerEntity) {
-            for (int a = 0; a < 3; ++a) h.pos[a] = v.eye[a];
-        } else if (h.target >= 0) {
-            ents.position(h.target, h.pos);
-        } else {
-            continue;
-        }
-        if (const Var* rg = find_var(in.vars, "range"); rg && rg->n > 0 && h.target != ent::kPlayerEntity) {
-            float d2 = 0;
-            for (int a = 0; a < 3; ++a) d2 += (h.pos[a] - v.eye[a]) * (h.pos[a] - v.eye[a]);
-            if (d2 > rg->n * rg->n) continue;
-        }
-        if (const Var* io = find_var(in.vars, "icon_offset")) h.pos[2] += static_cast<float>(io->n);
-        const Var* c = find_var(in.vars, "caption");
-        const char* text = c ? caption(c->s.c_str()) : nullptr;
-        h.caption = text ? text : (c ? c->s : std::string());
-        if (const Var* b = find_var(in.vars, "binding")) h.binding = b->s;
-        if (const Var* ic = find_var(in.vars, "onscreen_icon")) h.icon = ic->s;
-        if (const Var* ic = find_var(in.vars, "offscreen_icon")) h.offscreen_icon = ic->s;
-        if (const Var* cc = find_var(in.vars, "caption_color")) {
-            int r = 255, g = 255, b = 255;
-            if (sscanf(cc->s.c_str(), "%d,%d,%d", &r, &g, &b) == 3)
-                h.color = (static_cast<uint32_t>(r & 255) << 24) | (static_cast<uint32_t>(g & 255) << 16) | (static_cast<uint32_t>(b & 255) << 8) | 0xFFu;
-        }
-        h.priority = L.priority;
-        h.offscreen = !L.no_offscreen;
-        if (L.instance_type == 3) {
-            bool dup = false;
-            for (int cl : cand_lesson) dup = dup || cl == in.lesson;
-            if (dup) continue;
-        }
-        if (h.priority > top) top = h.priority;
-        cand.push_back(h);
-        cand_lesson.push_back(in.lesson);
-        if (!in.counted) {
-            in.counted = true;
-            ++lessons_[static_cast<size_t>(in.lesson)].displays;
-        }
-    }
-    for (const Hint& h : cand)
-        if (h.priority == 0 || h.priority >= top) hints_.push_back(h);
+    panel_.end_update(now_);
 }
 
 }  // namespace instr

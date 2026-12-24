@@ -75,6 +75,12 @@ private:
         std::map<std::string, std::pair<size_t, size_t>> files;  // normalized path -> (offset, size)
     };
     std::vector<Pak> paks_;  // searched before mounts_, newest first
+    // What the loose folders looked into so far hold: each is listed once (asking the drive for
+    // every file by name took minutes over a whole campaign). The game's files do not change
+    // while a converter runs.
+    struct Loose;
+    static std::shared_ptr<Loose> make_loose();
+    std::shared_ptr<Loose> loose_ = make_loose();
 };
 
 }  // namespace gamefs

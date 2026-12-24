@@ -7,18 +7,28 @@
 #include <stdint.h>
 
 #include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "../game/collision.h"
 #include "../game/cutouts.h"
 #include "../game/infected.h"
-#include "../game/mob_areas.h"
+#include "../game/area_state.h"
 #include "../game/population.h"
-#include "../game/wanderers.h"
 #include "../game/ragdoll.h"
 #include "../render/character_renderer.h"
 #include "../platform/jobs.h"
 #include "../render/mat4.h"
+
+namespace fire {
+class Inferno;
+}
+namespace ent {
+class System;
+struct Body;
+struct Effects;
+}
 
 namespace demo {
 
@@ -55,6 +65,9 @@ public:
         anim::SeqRef cur, gest;
         float cycle = 0, rate = 1, gcycle = 0;
         bool dead = false, burning = false;
+        // v0.66.0 for its voice and the music there; `fallen`: its ragdoll lies here already.
+        infected::Mood mood = infected::Mood::Calm;
+        bool sees = false, fallen = false, head_shot = false;
     };
     int export_net(NetAgent* out, int max) const;
     // The appearance of infected `i`: its model's name, class, variant and body parts.
@@ -70,10 +83,17 @@ public:
     void set_puppet_time(double t) { puppet_show_ = t; }
     void clear_puppet_snaps() { snaps_.clear(); }
     void update_puppets(float dt, const coll::World& world, const rmath::Mat4* vp);
-    std::function<void(uint32_t uid, float amount, bool headshot, const float from[3], int group)> net_damage;
+    std::function<void(uint32_t uid, float amount, bool headshot, const float from[3], int group, uint8_t round)> net_damage;
     std::function<void(const float eye[3], const float fwd[3])> net_shove;
+    // v0.63.0 (the hints, the survivors' talk): an infected hurt by survivor `by` (-1 this Vita's,
+    // -2 nobody's), or shoved by whoever set_attacker names.
+    void (*on_hurt)(uint32_t uid, special::Class cls, int by, float amount, int group, bool died) = nullptr;
+    void (*on_shove)(uint32_t uid, special::Class cls, int by) = nullptr;
+    bool in_acid(int who) const { return who + 1 >= 0 && who + 1 < kSurvivors && surv_acid_t_[who + 1] > 0; }
     // The host: damage from a client's hit (false: no such infected or already dead).
     bool damage_uid(uint32_t uid, float amount, bool headshot, const float from[3], int group);
+    // v0.66.0 a joined player's round burst on `uid`, shot from `from`: those within 60 of it stagger ([Ours]).
+    void burst_at(uint32_t uid, const float from[3]);
     // v0.51.2: ready once the skinning program is up, with or without common models (a map
     // whose commons fail still runs its director, specials, shots and glass).
     bool active() const { return ready_; }
@@ -85,50 +105,56 @@ public:
     // models; returns how many found room.
     int spawn_group(const coll::World& world, const float feet[3], float yaw_deg, int n);
     void clear();
-    // v0.62.4 the survivor team the director's spawns, mobs, wanderers and discards measure from
-    // (every survivor standing or down, as the game's): their feet and eye heights. While a team
-    // is set, the `feet` (and eye height) given to spawn_special, maintain_wanderers, spawn_mob,
-    // recruit and cull_far are not used; n 0 clears it.
-    static constexpr int kMaxTeam = 8;
-    void set_team(const float (*feet)[3], const float* eye_height, int n);
+    // v0.66.0 the director's infected, at the places its rules chose (app/spawning.h).
+    // [Bin] (server.dll 0x103595c0) a common at `at`, in nav area `area`: a box of 15 to each side and
+    // 70 high must be free there, else it comes in from 18 higher. `mob`: it rushes in at once.
+    // False: no room, or no more infected can be shown.
+    bool place_common(const coll::World& world, const navm::NavMesh& nav, const float at[3], int area, bool mob);
+    // A special infected, a Tank or a Witch, facing `yaw_deg`. False: the class has no model.
+    bool place_special(special::Class c, const float at[3], float yaw_deg);
+    // [Bin] (0x10358b70) room for a hull `half` to each side and `height` high; infected do not count.
+    static bool fits(const coll::World& world, const float at[3], float half, float height);
+    // [Bin] what takes infected away again out of everyone's sight. A common (0x10400280): one that
+    // stands around once it has lived 2 s, or at once while the director allows no wanderers; one that
+    // hunts after 30 s, or when it has been stuck for 3 s (0x104129c0). Its area must be out of every
+    // survivor's sight, and it farther than `range` from the nearest one or out of their way for a
+    // while; its area gets it back. A special infected that fell behind (0x1031d720): farther than
+    // `range` from the nearest survivor, or unseen for 5 s and as far behind along the map, dies after
+    // half a second.
+    struct Removal {
+        float range = 2500.f;    // ZombieDiscardRange
+        bool wanderers = true;   // the director allows them
+    };
+    // Returns how many went; `*back`: how many of them the running mob makes up for.
+    int discard(float dt, const navm::NavMesh& nav, areas::State* st, const areas::Team& team, const areas::Host& host, const Removal& r,
+                int* back);
+    // [Bin] NumReservedWanderers: that many wanderers stay until the survivors have passed them.
+    void set_reserve(int n) { reserve_ = n; }
     // [Ours] the basic spawner (the fallback when the director is off): a group of up to `n`
     // infected around a nav area reachable from the player, `min_dist`..`max_dist` away and out of
     // sight of the eye. Areas marked EMPTY, PLAYER_START or CHECKPOINT ([Data] nav spawn
     // attributes) are skipped. Returns how many were placed.
     int spawn_away(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n,
                    float min_dist, float max_dist);
-    // v0.43.2: the wandering population (game/wanderers.h). Placed over the map's nav areas when
-    // the chapter starts (or starts over); `nav` needs its flow.
-    void populate_wanderers(const navm::NavMesh& nav, uint32_t seed);
-    void reset_population() { wanderers_.clear(); }
-    const wander::Population& wanderers() const { return wanderers_; }
-    // Spawns the population of the nearest areas `min_dist`..`max_dist` away that are out of sight
-    // of the eye and not cleared (flow below `cleared_flow`), up to `n` infected; each stands
-    // somewhere in its area. Returns how many.
-    int maintain_wanderers(const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height, int n,
-                           float min_dist, float max_dist, float cleared_flow);
-    // [Bin] a mob first grabs living wanderers ("wanderers grabbed for an IT mob"): up to `n`
-    // not yet chasing, nearest first within `range`, are sent at the player. `reserve` of them
-    // are never taken ([Data] the scripts' NumReservedWanderers). Returns how many.
-    int recruit(const float feet[3], int n, float range, int reserve = 0);
-    // Director mobs: up to `n` infected that all rush the player, placed by the game's mob spawn
-    // areas (game/mob_areas.h, v0.59.1) under `rule`, out of sight of every eye in `eyes`
-    // (`eye_count` points, the player's first). Returns how many.
-    int spawn_mob(const coll::World& world, const navm::NavMesh& nav, const float feet[3], const float (*eyes)[3], int eye_count, int n,
-                  bool behind, float min_dist, float max_dist, mobarea::Rule rule);
-    void reset_mob_areas() { mob_areas_.reset(); }
-    // Where infected died since the last call (feet), up to `max`; returns how many.
-    int take_deaths(float (*pos)[3], int max);
+    // Infected that died since the last call, up to `max`; `speed`: how fast each was moving.
+    struct Death {
+        float pos[3];
+        special::Class cls;
+        float speed;
+    };
+    int take_deaths(Death* out, int max);
     // Living infected chasing or attacking within `range` of `feet`.
     bool threat_near(const float feet[3], float range) const;
-    // [Bin] z_discard_range ("Discard Zombies farther away than this"): removes infected,
-    // chasing or not, and corpses farther than `dist` from `feet` that are not drawn (outside
-    // the view or the PVS). A wanderer that never noticed the survivor goes back to its area's
-    // population. Returns how many.
-    int cull_far(const float feet[3], float dist);
     int living() const;
-    // v0.50.1: feet of every living infected, commons and specials (3 floats each, up to `max`).
-    int living_feet(float* out, int max) const;
+    int living_of(special::Class c) const;  // v0.66.0
+    int area_of(int i) const { return stay_[i].area; }  // v0.66.0 the nav area agent i stood in last; -1 not known
+    // v0.66.0 every living infected for the entity system (up to `max`), and what it did to them: those on
+    // something that moves ride it, others are pushed along, crushed, burnt or taken away. `all`: the
+    // list the entity system had.
+    int bodies(ent::Body* out, int max) const;
+    void world_moved(float dt, const coll::World& world, const ent::System& ents, const ent::Body* all, int count, const ent::Effects& fx);
+    // The map's inputs to one of them ("!activator"): "Kill" it is gone, "SetHealth", "Ignite".
+    void map_input(int entity, const char* input, const char* param);
     // Behaviour and animation for every agent, then skinning matrices for those in view of
     // `vp` (all when null), posed across the CPU cores. `nav` may be null.
     void update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3], float player_eye_height,
@@ -151,10 +177,10 @@ public:
     // v0.51.1: the player's flashlight is on ([Bin] the Witch takes it as hostile).
     void set_player_flashlight(bool on) { flashlight_ = on; }
     void set_player_fired_ago(float s) { fired_ago_ = s; }  // v0.51.2: seconds since the player fired
-    // v0.53.6: doors the infected break. `is_door` as infected::Context; `door_hit` gets each
-    // infected's blows on a door model (tank: a Tank's).
-    bool (*is_door)(int model) = nullptr;
-    void (*door_hit)(int model, int blows, bool tank) = nullptr;
+    // v0.65.0 what the infected run into (game/obstacle.h): `obstacle` as infected::Context (asked
+    // from the job workers), `blow` gets each agent's blows at it after they have all thought.
+    bool (*obstacle)(int model, obst::By by, obst::Obstacle* out) = nullptr;
+    void (*blow)(int model, obst::Striker who, int count, const float from[3]) = nullptr;
     // v0.51.1 [Data] the chapter's special models (missions "TankVariant" ...: "Tank=hulk_l4d1,...");
     // a class not named gets its own model back. Call between maps (with no specials up).
     void set_special_variants(const char* list);
@@ -164,10 +190,6 @@ public:
         static const float k[4] = {24.f, 24.f, 33.f, 100.f};
         return k[difficulty < 0 ? 0 : difficulty > 3 ? 3 : difficulty];
     }
-    // v0.51: places a Tank or Witch on the nav area nearest `flow` along the map ([Bin] the
-    // director's boss spawn: an area near that flow out of every survivor's sight), random yaw.
-    // False when the class has no model or no hidden area is there.
-    bool spawn_boss(special::Class c, const coll::World& world, const navm::NavMesh& nav, float flow);
     // v0.51.3 [Bin] info_zombie_spawn's SpawnZombie for a Witch population: one Witch at `feet`
     // facing `yaw_deg`. Her uid, or 0 when she has no model or there is no room.
     uint32_t spawn_witch_at(const float feet[3], float yaw_deg);
@@ -198,6 +220,7 @@ public:
         float eye_height = 64.f;
         bool down = false;   // incapacitated
         bool dead = false;
+        float vel[3] = {0, 0, 0};  // v0.62.9 units/s, worked out by update()
     };
     static constexpr int kMaxOthers = 3;
     // `player_dead`: the player is not a target (a dead player's body is left alone).
@@ -214,6 +237,13 @@ public:
               int* hitbox = nullptr) const;
     // Damages infected `i` (see infected::damage; `group` the hitbox group hit); true if it died.
     bool damage(int i, float amount, bool headshot, const float from[3], int group = 0, bool short_pain = true);
+    // v0.65.0 the agent's footstep events since the last call (1 left, 2 right).
+    uint8_t take_steps(int i) {
+        if (i < 0 || i >= agent_count_) return 0;
+        const uint8_t s = agents_[i].steps;
+        agents_[i].steps = 0;
+        return s;
+    }
     // v0.59.1: the agent's sounds were played (infected::consume_sounds).
     void consume_sounds(int i, bool voice_busy) {
         if (i >= 0 && i < agent_count_) infected::consume_sounds(&agents_[i], voice_busy);
@@ -249,16 +279,53 @@ public:
     int bile(const float pos[3], float radius, float seconds, float range);
     // v0.44: fire: commons whose feet are within `radius` of `pos` catch fire. Returns how many.
     int ignite(const float pos[3], float radius, float seconds);
-    // v0.44: an explosion: commons within `radius` die (the near ones) or are shoved. Returns kills.
-    // v0.62.8 `amount` >= 0: that much damage, less with the distance ([SDK] RadiusDamage: none
-    // at kill_radius), times `tank_scale` for a Tank.
-    int explode(const float pos[3], float kill_radius, float shove_radius, float amount = -1.f, float tank_scale = 1.f);
+    int ignite_in(const fire::Inferno& f, float seconds);  // v0.65.0 those a fire touches
+    // An explosion (game/blast.h has its rules). v0.65.0 [Bin] Infected::OnTakeDamage 0x10405e80: a common
+    // that takes more than a quarter of `amount` dies. Returns kills.
+    struct Blast {
+        float at[3] = {0, 0, 0};
+        float radius = 400.f, amount = 25.f;
+        bool by_survivor = true;       // whose bomb it is: the map's makes nobody stumble
+        bool launcher = false;         // [Bin] a grenade launcher's: any of it kills a common, a Tank takes three times it
+        bool spare_commons = false;    // the commons and the Witch take none of it ([Bin] env_explosion's "ignoredClass")
+        bool spare_specials = false;   // the special infected
+    };
+    int explode(const Blast& b, const coll::World& world);
+    // Those within `radius` of `pos` are knocked back (an explosive round's hit).
+    void knock_back(const float pos[3], float radius);
+    // v0.66.0 the map's own infected (info_zombie_spawn, commentary_zombie_spawner): one with the body `model`
+    // ("tank", "hunter", "common_male_ceda"), or one of population set `set`, at `at` facing `yaw_deg`. It does
+    // not wander: it rushes in at once ([Bin] 0x1029bd80 sets m_mobRush). Its uid, 0 if it has no model here.
+    uint32_t spawn_named(const char* model, const float at[3], float yaw_deg);
+    uint32_t spawn_from(const char* set, const float at[3], float yaw_deg);
+    special::Class class_of_uid(uint32_t uid) const;
+    bool alive_uid(uint32_t uid) const;
+    // Population sets and bodies the map's entities ask for, besides those of its places: for set_map.
+    void set_map_wants(std::vector<std::string> sets, std::vector<std::string> models) {
+        want_sets_ = std::move(sets);
+        want_models_ = std::move(models);
+    }
+    // v0.66.0 a rock like a Tank's, thrown by the map (env_rock_launcher): at `to`, or along `dir` without one
+    // ([Bin] 0x1036a300). `damage` 0: a Tank's.
+    void throw_rock(const float from[3], const float* to, const float dir[3], float damage);
+    // v0.66.0 spit pools that touch the box go away; how many.
+    int clear_spit(const float mins[3], const float maxs[3]);
+    // v0.66.0 survivor `who` (-1 the player, k bot k) stumbles away from `from`.
+    void stagger_survivor(int who, const float from[3]) { if (who >= -1 && who < kMaxOthers) stagger(who + 1, from, 175.f, 1.f); }
     int take_ignited() { const int n = ignited_; ignited_ = 0; return n; }
+    // v0.66.0 a common that runs on fire (it is dead already).
+    bool runs_on_fire(int i) const {
+        const infected::Agent& a = agents_[i];
+        return a.state == infected::State::Dead && !rag_on_[i] && (a.burn_run > 0 || (puppet_ && a.burning && a.death_clip));
+    }
     // Burning or biled commons' feet, for their effects (at most `max`).
     int burning(float (*out)[3], int max, uint32_t* ids = nullptr) const;
     int biled(float (*out)[3], int max, uint32_t* ids = nullptr) const;
     // A gunshot at `src`: calm agents that hear it react (infected::hear_noise). Returns how many.
     int hear_noise(const coll::World& world, const float src[3]);
+    // v0.66.0 what infected `i` is about, and whether it sees the survivor it is after.
+    infected::Mood mood(int i) const { return mood_[i]; }
+    bool sees(int i) const { return sees_[i]; }
     const infected::Agent& agent(int i) const { return agents_[i]; }
     int kills() const { return kills_; }
     // v0.50.1: kills this chapter by survivor (-1 the player, 0.. the bots), for the report.
@@ -281,6 +348,10 @@ public:
     }
     // Who the damage calls that follow come from: -1 the player, 0.. a bot, -2 nobody known
     // (fire, explosions). Reset to -2 by take_protects().
+    // v0.66.0 what the next damage() comes from, until set to 0 again: a shotgun's pellets, a round that burns
+    // or one that bursts.
+    enum Round : uint8_t { kBuckshot = 1, kFireRound = 2, kBlastRound = 4 };
+    void set_round(uint8_t round) { round_ = round; }
     void set_attacker(int who) { attacker_ = who; }
     int attacker() const { return attacker_; }  // v0.62.0
     // [Obs] "%s1 protected %s2" (L4D_OnAwardProtector): an infected killed while attacking a
@@ -301,10 +372,6 @@ public:
     // Survivor slots: 0 the player, k + 1 bot k (the `who` elsewhere is slot - 1).
     static constexpr int kSurvivors = 1 + kMaxOthers;
     bool has_special(special::Class c) const { return special_model_[static_cast<int>(c)] >= 0; }
-    // One special of class `c` placed like a mob (out of sight, `min_dist`..`max_dist` away);
-    // it rushes the survivors. False when there was no room or no model.
-    bool spawn_special(special::Class c, const coll::World& world, const navm::NavMesh& nav, const float feet[3], float eye_height,
-                       float min_dist, float max_dist);
     // Living specials by class.
     void specials_alive(int out[special::kClassCount]) const;
     // Specials killed since the last call: their class and killer (-1 the player, 0.. a bot,
@@ -322,8 +389,12 @@ public:
         float at[3] = {0, 0, 0}; // the special's feet
         float dir[2] = {0, 0};   // Tongue: towards the Smoker; Ride: where the Jockey steers
         float speed = 0;         // Tongue / Ride: how fast the survivor is moved
+        float least = 1.f;       // v0.65.0 Ride: at least this share of its own speed
     };
-    bool pin_of(int who, PinInfo* out) const;
+    bool pin_of(int who, PinInfo* out) const;  // `out` may be null
+    // v0.65.0 [Bin] survivor `who` caught hold of an edge: a tongue lets go of it and a Jockey is
+    // thrown off (0x10320830).
+    void let_go_of(int who);
     // v0.50: survivor `who` (-1 the player, k bot k) is staggered or knocked aside: no control,
     // pushed along `vel` (horizontal, fading out). False when not.
     bool staggered(int who, float vel[2]) const {
@@ -338,8 +409,19 @@ public:
     float take_special_damage(int who);
     // Seconds survivor `who` stays covered in a Boomer's bile (0: not).
     float bile_left(int who) const { return surv_bile_[who + 1]; }
-    // Survivors newly vomited on since the last call ([Bin] each calls a mob).
-    int take_vomited() { const int n = vomited_; vomited_ = 0; return n; }
+    void put_bile(int who) { cover(who + 1); }  // v0.66.0 the test script's
+    // Survivors newly vomited on since the last call, up to kSurvivors, and for each how many
+    // infected within 1500 heard of it ([Bin] a mob makes up for the rest).
+    int take_vomited(int told[kSurvivors]) {
+        const int n = vomited_;
+        for (int k = 0; k < n; ++k) told[k] = told_[k];
+        vomited_ = 0;
+        return n;
+    }
+    // v0.66.0 the last survivor covered in bile, while it lasts (a slot; -1 none).
+    int last_biled() const { return last_biled_ >= 0 && surv_bile_[last_biled_] > 0 ? last_biled_ : -1; }
+    // v0.66.0 [Bin] living Tanks that are not calm.
+    int tanks_awake() const;
     // Smokers' tongues (mouth to the survivor or the tongue's tip), up to `max`.
     int tongues(float (*from)[3], float (*to)[3], int max) const;
     // Spit in flight and acid on the ground (centres), for their effects.
@@ -369,7 +451,8 @@ private:
     float stagger_t_[kSurvivors] = {}, stagger_len_[kSurvivors] = {}, stagger_vel_[kSurvivors][2] = {};
     void stagger(int sl, const float from[3], float speed, float len);
     float surv_acid_t_[kSurvivors] = {};
-    int vomited_ = 0;
+    int vomited_ = 0, told_[kSurvivors] = {}, last_biled_ = -1;
+    void cover(int slot);  // a Boomer's bile gets on it
     SpecialKill special_kills_[16];
     int special_kill_count_ = 0;
     struct Spit {
@@ -387,8 +470,10 @@ private:
     struct Rock {
         float pos[3], vel[3];
         float age, spin;
+        float damage;   // v0.66.0 0: the Tank's own
     };
-    Rock rock_[4];
+    static constexpr int kMaxRocks = 10;  // v0.66.0 c7m3's end throws six
+    Rock rock_[kMaxRocks];
     int rock_count_ = 0;
     int rock_part_ = -2;  // the Part with the rock's model (-2 not loaded yet, -1 none)
     void step_rocks(float dt, const coll::World& world);
@@ -403,9 +488,6 @@ private:
     };
     Acid acid_[8];
     int acid_count_ = 0;
-    // v0.59.1: the mob spawn areas, and the clock they are chosen again by.
-    mobarea::Spawner mob_areas_;
-    float mob_clock_ = 0;
     uint32_t next_acid_ = 1;
     void survivor_feet(int slot, float out[3]) const;
     bool survivor_alive(int slot) const;
@@ -415,6 +497,7 @@ private:
     population::Table population_;
     bool have_population_ = false;
     int region_set_ = -1;
+    std::vector<std::string> want_sets_, want_models_;  // v0.66.0
     render::TexFilter filter_ = render::TexFilter::Bilinear;
     void remove(int i);
     static void pose_job(void* self, int index, int worker);
@@ -461,13 +544,15 @@ private:
     infected::Agent agents_[kMaxAgents];
     float skin_[kMaxAgents][render::kMaxSkinBones * 12] = {};
     bool visible_[kMaxAgents] = {};
-    float deaths_pos_[32][3] = {};
+    Death death_[32] = {};
     int deaths_n_ = 0;
+    void note_death(int i);
     bool (*in_pvs_)(void*, const float*, const float*) = nullptr;
     void* pvs_ctx_ = nullptr;
     int posing_[kMaxAgents] = {};          // this frame's visible agents
     plat::Jobs jobs_;
     bool benched_ = false;  // v0.49: the CPU3 posing benchmark has run
+    bool simd_benched_ = false;  // v0.63.3: NEON against scalar posing, once
     anim::PoseScratch scratch_[plat::Jobs::kMaxWorkers];
     anim::Pose pose_[plat::Jobs::kMaxWorkers];
     int agent_count_ = 0;
@@ -479,19 +564,39 @@ private:
     CrowdStats stats_;
     int kills_ = 0;
     Tally tally_[kTallies];
-    // Task 19b: ragdolls. Per model, the joints' reference rotations (its "ragdoll" pose).
+    // Task 19b: ragdolls. Per model, the joints' reference rotations (its bind pose).
     float rag_ref_[kMaxModels][ragdoll::kMaxBodies][4] = {};
     bool rag_ok_[kMaxModels] = {};
     ragdoll::Ragdoll rag_[kMaxAgents];
     bool rag_on_[kMaxAgents] = {};
     uint32_t died_at_[kMaxAgents] = {};  // order of death (oldest corpse retired first)
-    wander::Population wanderers_;
-    int home_[kMaxAgents] = {};          // the nav area a wanderer came from (-1: a mob's)
+    // v0.66.0 what the rules of removal go by.
+    struct Stay {
+        int area = -1;                   // the nav area it stands in, or stood in last
+        float alive = 0;                 // for so long
+        float open = 1e9f, near = 1e9f;  // since its area had a survivor's in sight, since it was in one's active set
+        float behind = 0;                // a special infected left behind, for so long
+        bool reserved = false;           // one of NumReservedWanderers
+        float look_in = 0;               // [Ours] looked for by the survivors' eyes five times a second
+    };
+    Stay stay_[kMaxAgents];
+    int area_turn_ = 0, reserve_ = 0;
+    bool ruled_ = false;                 // discard() looks after them (else [Ours] gone beyond 3000)
+    infected::Agent* new_agent(int model, const float spot[3], float yaw_deg, uint32_t seed);  // null: no room for more
     // v0.44: throwables and fire.
     float burn_left_[kMaxAgents] = {};   // > 0: burning (seconds)
+    bool set_alight(int i, float seconds);  // v0.66.0 true: it burns from now on
+    bool alight_ = false;                // damage() is told of a death by fire
+    infected::Mood mood_[kMaxAgents] = {};  // v0.66.0 (a client: the host's)
+    bool sees_[kMaxAgents] = {};
+    int look_next_ = 0;                  // whose sight is tested next
+    float look_owed_ = 0;
+    void look_for_victims(float dt, const coll::World& world);
     float biled_left_[kMaxAgents] = {};  // > 0: covered in bile (seconds)
     bool lured_[kMaxAgents] = {};
     Other others_[kMaxOthers];
+    float others_last_[kMaxOthers][3] = {};  // v0.62.9 their feet at the last update
+    int others_seen_ = 0;
     int other_count_ = 0;
     bool player_dead_ = false;
     struct OtherHit {
@@ -512,7 +617,7 @@ private:
     uint32_t deaths_ = 0;
     int rag_awake_ = 0, rag_count_ = 0;
     ragdoll::Params rag_params_;
-    void start_ragdoll(int i, const anim::Animator& before, float dt);
+    void start_ragdoll(int i);
     // v0.49 (phase 10): one infected's behaviour or ragdoll step on a worker (update()).
     static void think_job(void* self, int index, int worker);
     struct Plan {
@@ -524,6 +629,7 @@ private:
     };
     Plan plan_[kMaxAgents];
     int attacker_ = -2;
+    uint8_t round_ = 0;             // v0.66.0 set_round
     bool melee_ = false;  // v0.60.0: the damage calls come from melee()
     bool puppet_ = false;  // v0.61.0
     struct PuppetSpawn {   // v0.61.0 appearances that came before their first state
@@ -533,11 +639,6 @@ private:
         uint32_t body;
     };
     std::vector<PuppetSpawn> puppet_looks_;
-    float team_feet_[kMaxTeam][3] = {};
-    float team_eye_[kMaxTeam][3] = {};
-    int team_n_ = 0;
-    // The team, or the one survivor given; returns how many.
-    int team_or(const float feet[3], float eye_height, float (*f)[3], float (*e)[3]) const;
     // v0.62.5 the host's recent snapshots (10 at 30 a second: a third of a second).
     struct PuppetSnap {
         double t = 0;
@@ -551,13 +652,22 @@ private:
     void pose_visible(const rmath::Mat4* vp, CrowdStats& s);
     Protect protects_[8];
     int protect_count_ = 0;
-    anim::Animator before_[kMaxAgents];  // a dying one's animation before this frame
+    // v0.63.5 each agent's feet and facing (x, y, z, yaw) at the start of its last frames, and
+    // when, for a ragdoll's start motion over the last 0.1 s; stamped with the agent's uid.
+    static constexpr int kTrail = 8;
+    float trail_[kMaxAgents][kTrail][4] = {};
+    double trail_t_[kMaxAgents][kTrail] = {};
+    uint8_t trail_n_[kMaxAgents] = {}, trail_head_[kMaxAgents] = {};
+    uint32_t trail_uid_[kMaxAgents] = {};
+    double clock_ = 0;  // seconds of crowd updates
+    void note_trail(int i, double t);
     float plan_ms_[kMaxAgents] = {};
     float think_total_ms_ = 0;  // v0.49: the think pass's summed work last frame (split above 2 ms)
     float think_dt_ = 0;
     const coll::World* think_world_ = nullptr;
     bool retire_corpse();
     bool add_agent(const float spot[3], int set = -1);
+    bool add_model(const float spot[3], int model);     // v0.66.0 one with this body
     float random01();
 };
 

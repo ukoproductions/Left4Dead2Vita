@@ -100,7 +100,7 @@ TEST(spawn_full_health_runs_at_survivor_speed) {
     CHECK_NEAR(p.health, 100.f, 1e-6f);
     CHECK(p.mv.on_ground);
     run(p, f, 2.f, 1.f);
-    CHECK_NEAR(speed(p), 210.f, 1.f);  // survivor_speed
+    CHECK_NEAR(speed(p), 220.f, 1.f);  // [Bin] 0x102c9a30
 }
 
 TEST(hit_from_behind_does_half) {
@@ -127,20 +127,50 @@ TEST(temporary_health_goes_first_and_decays) {
     CHECK_NEAR(p.temp_health, 20.f - 2.7f, 0.02f);  // pain_pills_decay_rate 0.27/s
 }
 
-TEST(limping_below_40_and_slowed_by_hits) {
+// v0.65.0 the game's own top speeds ([Bin] 0x102c9a30).
+TEST(running_speeds_and_the_slow_down_of_a_hit) {
     Floor f;
     player::Player p = fresh(f);
+    run(p, f, 2.f, 1.f);
+    CHECK_NEAR(speed(p), 220.f, 1.f);
     p.health = 39;
     CHECK(player::limping(p));
     run(p, f, 2.f, 1.f);
-    CHECK_NEAR(speed(p), 85.f, 1.f);  // survivor_limp_walk_speed
+    CHECK_NEAR(speed(p), 150.f, 1.f);
+    p.health = 1;  // put on its feet, and the temporary health is gone
+    CHECK_NEAR(player::current_max_speed(p), 150.f, 1e-3f);
+    p.fading = true;
+    CHECK_NEAR(player::current_max_speed(p), 85.f, 1e-3f);
+    p.temp_health = 5;
+    CHECK_NEAR(player::current_max_speed(p), 150.f, 1e-3f);
+    player::use_pills(p, true);
+    CHECK_NEAR(p.temp_health, 30.f, 1e-3f);
+    CHECK_NEAR(player::current_max_speed(p), 260.f, 1e-3f);
+    player::take_damage(p, claw(1, 50, 0));  // adrenaline: not slowed
+    CHECK_NEAR(player::current_max_speed(p), 260.f, 1e-3f);
+    run(p, f, 15.1f);
+    CHECK(player::current_max_speed(p) < 200.f);
+    p.mv.pos[0] = p.mv.pos[1] = 0;  // the floor ends
+    player::use_kit(p);
+    CHECK_NEAR(p.health, 80.f, 1e-3f);  // 1 and 0.8 of the 99 missing
+    CHECK_NEAR(p.temp_health, 0.f, 1e-3f);
+    CHECK(!p.fading);
     p.health = 100;
     run(p, f, 2.f, 1.f);
-    CHECK_NEAR(speed(p), 210.f, 1.f);
+    CHECK_NEAR(speed(p), 220.f, 1.f);
     player::take_damage(p, claw(1, 50, 0));
-    CHECK_NEAR(player::current_max_speed(p), 210.f * 0.25f, 1e-3f);  // survivor_damage_speed_factor
+    CHECK_NEAR(player::current_max_speed(p), 220.f * 0.25f, 1e-3f);  // survivor_damage_speed_factor
     run(p, f, 0.6f, 1.f);
-    CHECK_NEAR(player::current_max_speed(p), 210.f, 1e-3f);
+    CHECK_NEAR(player::current_max_speed(p), 220.f * 0.45f, 2.f);  // and a third more each second
+    run(p, f, 1.8f, 1.f);
+    CHECK_NEAR(player::current_max_speed(p), 220.f, 1e-3f);
+    player::take_damage(p, claw(1, 50, 0));
+    dmg::Info fall;
+    fall.amount = 1;
+    fall.type = dmg::kFall;
+    fall.attacker = dmg::Attacker::World;
+    player::take_damage(p, fall);  // anything else that hurts gives the speed back
+    CHECK_NEAR(player::current_max_speed(p), 220.f, 1e-3f);
 }
 
 TEST(incapacitated_at_zero_then_drains_and_dies) {
@@ -154,8 +184,8 @@ TEST(incapacitated_at_zero_then_drains_and_dies) {
     CHECK_NEAR(player::view_roll(p), 20.f, 1e-6f);
     run(p, f, 1.f, 1.f);  // cannot move
     CHECK(speed(p) < 1e-3f);
-    run(p, f, 9.f);
-    CHECK_NEAR(p.incap_health, 270.f, 0.1f);  // 3 per second
+    run(p, f, 9.5f);
+    CHECK_NEAR(p.incap_health, 270.f, 0.1f);  // v0.65.0 [Bin] 3 once a second
     // Hits while down: Normal 1.0, Easy 0.1.
     player::take_damage(p, claw(10, 50, 0));
     CHECK_NEAR(p.incap_health, 260.f, 0.1f);
@@ -192,11 +222,11 @@ TEST(hard_fall_kills_outright) {
     fall.amount = 150;
     CHECK(player::take_damage(p, fall).went_down);
     player::Player q = fresh(f);
-    fall.amount = 250;  // more than survivor_incap_max_fall_damage
+    fall.amount = 200;  // [Bin] survivor_incap_max_fall_damage and more
     CHECK(player::take_damage(q, fall).died);
 }
 
-// v0.50 [Bin] landing faster than 580 units/s costs (speed - 580) * 100 / 520 * 1.25.
+// v0.65.0 [Bin] landing at 560 units/s costs nothing, at 720 everything, by the square between.
 TEST(falls_hurt_by_the_landing_speed) {
     Floor f;
     auto drop = [&](float height) {
@@ -213,11 +243,239 @@ TEST(falls_hurt_by_the_landing_speed) {
     };
     const auto low = drop(150);   // lands at about 490 units/s: no harm
     CHECK(low.first == 0);
-    const auto mid = drop(400);   // about 800 units/s
-    std::printf("  400 unit fall: %.1f damage, health %.0f\n", mid.first, mid.second.health);
-    CHECK(mid.first > 40 && mid.first < 65);
-    const auto high = drop(1500);  // about 1550 units/s, 233 damage: over survivor_incap_max_fall_damage, dead
+    const auto mid = drop(280);   // about 670 units/s: ((670 - 560) / 160) squared
+    std::printf("  280 unit fall: %.1f damage, health %.0f\n", mid.first, mid.second.health);
+    CHECK(mid.first > 40 && mid.first < 55);
+    const auto down = drop(360);  // about 760 units/s, 155: more than its health, less than 200
+    CHECK(down.second.life == player::Life::Incapacitated);
+    const auto high = drop(420);  // about 820 units/s, 264: over survivor_incap_max_fall_damage, dead
     CHECK(high.second.life == player::Life::Dead);
+    CHECK_NEAR(ledge::fall_damage(560.f), 0.f, 1e-4f);
+    CHECK_NEAR(ledge::fall_damage(640.f), 25.f, 1e-3f);
+    CHECK_NEAR(ledge::fall_damage(720.f), 100.f, 1e-3f);
+    CHECK_NEAR(ledge::fall_damage(800.f), 225.f, 1e-3f);
+}
+
+// ---- v0.65.0 hanging from ledges ([Bin] docs/SPEC_ledges.md) --------------------------------
+
+// A roof 600 up, its east edge at x = 0, walked off (or jumped off) by a survivor.
+struct Roof {
+    Floor f;
+    player::Player p;
+    ledge::Env env;
+    explicit Roof(float height = 600, const std::string& more = "")
+        : f(box(3, -512, -512, height - 40, 0, 512, height) + more) {
+        const float at[3] = {-40, 0, height + 1};
+        player::spawn(p, at, 0.f, f.world);
+    }
+    player::Input in() {
+        player::Input i;
+        i.ledges = &env;
+        i.standing = env.standing;
+        return i;
+    }
+    // Walks east until it hangs, lies or stands on the floor below.
+    void off(bool jump_held = false) {
+        player::Input i = in();
+        i.forward = 1;
+        for (int k = 0; k < 600; ++k) {
+            i.jump_held = jump_held && !p.mv.on_ground;
+            player::update(p, i, 1.f / 60.f, f.world);
+            if (p.hang.on || p.life != player::Life::Alive || (p.mv.on_ground && p.mv.pos[2] < 40.f)) return;
+        }
+    }
+    void wait(float seconds, player::Input i) {
+        for (float t = 0; t < seconds; t += 1.f / 60.f) player::update(p, i, 1.f / 60.f, f.world);
+    }
+};
+
+TEST(ledge_grabbed_on_a_deadly_drop) {
+    Roof r;
+    r.off();
+    CHECK(r.p.hang.on);
+    CHECK_EQ(r.p.life, player::Life::Incapacitated);
+    CHECK_NEAR(r.p.incap_health, 300.f, 1e-3f);
+    CHECK_EQ(r.p.incap_count, 0);
+    CHECK_NEAR(r.p.hang.health, 100.f, 1e-3f);
+    const ledge::Hold& h = r.p.hang.hold;
+    std::printf("  hangs at %.1f %.1f %.1f, stands at %.1f %.1f %.1f\n", h.hang[0], h.hang[1], h.hang[2], h.stand[0], h.stand[1], h.stand[2]);
+    CHECK_NEAR(h.hang[0], 16.f, 0.2f);             // its hull against the wall
+    CHECK_NEAR(h.hang[2], 600.f - 71.f, 0.2f);     // the top of its head at the edge
+    CHECK_NEAR(h.stand[2], 600.f, 0.2f);
+    CHECK(h.stand[0] < -12.f && h.stand[0] > -18.f);  // 32 over the edge
+    CHECK_NEAR(h.normal[0], 1.f, 1e-3f);
+    CHECK_NEAR(player::hang_yaw(r.p), 180.f, 1e-2f);  // facing the wall
+    CHECK_NEAR(player::eye_height(r.p), 85.f, 1e-3f);
+    CHECK_NEAR(player::view_roll(r.p), 0.f, 1e-3f);
+    r.wait(1.1f, r.in());
+    for (int k = 0; k < 3; ++k) CHECK_NEAR(r.p.mv.pos[k], h.hang[k], 1e-3f);
+    // Hitting a hanging one takes its strength, not its own health.
+    player::take_damage(r.p, claw(10, 50, 0));
+    CHECK_NEAR(r.p.incap_health, 287.f, 0.1f);
+    CHECK_NEAR(r.p.hang.health, 100.f, 1e-3f);
+}
+
+TEST(ledge_not_grabbed_when_the_game_would_not) {
+    {
+        Roof r(280);  // a drop that costs about half its health
+        r.off();
+        CHECK(!r.p.hang.on);
+        CHECK_EQ(r.p.life, player::Life::Alive);
+        CHECK(r.p.health < 70.f && r.p.health > 35.f);
+    }
+    {
+        Roof r;  // the last one on their feet
+        r.env.standing = 1;
+        r.off();
+        CHECK_EQ(r.p.life, player::Life::Dead);
+    }
+    {
+        Roof r;  // jump held
+        r.off(true);
+        CHECK_EQ(r.p.life, player::Life::Dead);
+    }
+    {
+        Roof r;  // held by a special, or with both hands busy
+        r.env.able = false;
+        r.off();
+        CHECK_EQ(r.p.life, player::Life::Dead);
+    }
+    {
+        Roof r;  // the map said no (DisableLedgeHang)
+        r.env.enabled = false;
+        r.off();
+        CHECK_EQ(r.p.life, player::Life::Dead);
+    }
+    {
+        Roof r;  // thrown clear of the edge
+        r.p.mv.vel[0] = 600;
+        r.p.mv.vel[2] = 250;
+        r.p.mv.on_ground = false;
+        r.p.flung = true;
+        for (int k = 0; k < 600 && r.p.life == player::Life::Alive; ++k) player::update(r.p, r.in(), 1.f / 60.f, r.f.world);
+        CHECK_EQ(r.p.life, player::Life::Dead);
+    }
+    {
+        Roof r;  // nobody tells it of edges: a bare fall
+        player::Input i;
+        i.forward = 1;
+        for (int k = 0; k < 600 && r.p.life == player::Life::Alive; ++k) player::update(r.p, i, 1.f / 60.f, r.f.world);
+        CHECK_EQ(r.p.life, player::Life::Dead);
+    }
+}
+
+TEST(ledge_strength_drains_and_it_falls_to_its_death) {
+    Roof r;
+    r.off();
+    r.wait(10.5f, r.in());
+    CHECK_NEAR(r.p.incap_health, 270.f, 0.1f);  // 3 a second
+    player::Input i = r.in();
+    i.standing = 0;
+    r.wait(5.2f, i);
+    CHECK_NEAR(r.p.incap_health, 210.f, 12.1f);  // 12 with nobody left standing
+    const float left = r.p.incap_health;
+    i.standing = 2;
+    i.helped = true;
+    r.wait(4.f, i);
+    CHECK_NEAR(r.p.incap_health, left, 1e-3f);  // none while it is being pulled up
+    i.helped = false;
+    bool slipped = false;
+    for (int k = 0; k < 60 * 120 && r.p.life != player::Life::Dead; ++k) {
+        player::update(r.p, i, 1.f / 60.f, r.f.world);
+        if (r.p.hang.did == player::Hang::Did::Slipped) {
+            slipped = true;
+            CHECK_EQ(r.p.life, player::Life::Alive);
+            CHECK_NEAR(r.p.health, 1.f, 1e-3f);
+            CHECK(r.p.hang.falling);
+        }
+    }
+    CHECK(slipped);
+    CHECK_EQ(r.p.life, player::Life::Dead);
+    CHECK(r.p.mv.pos[2] < 5.f);  // on the ground below
+}
+
+TEST(ledge_pulled_up_with_what_strength_it_had) {
+    auto up = [](float strength, float health, float temp) {
+        Roof r;
+        r.p.health = health;
+        r.p.temp_health = temp + 0.4f;
+        r.off();
+        CHECK(r.p.hang.on);
+        r.p.incap_health = strength;
+        player::Input i = r.in();
+        i.helped = true;
+        static const float kEnd[3] = {38, 6, 70};  // [Data] the end of GetUpFrom_Ledge
+        i.climb = kEnd;
+        player::update(r.p, i, 1.f / 60.f, r.f.world);
+        player::revive(r.p, &r.f.world);
+        CHECK(!r.p.hang.on);
+        CHECK_EQ(r.p.life, player::Life::Alive);
+        const player::Player at_once = r.p;
+        r.wait(0.5f, r.in());
+        CHECK(r.p.mv.on_ground);
+        CHECK(r.p.mv.pos[2] >= 600.f && r.p.mv.pos[2] < 602.1f);  // [SDK] the ground is within 2 units
+        CHECK(r.p.mv.pos[0] < 0.f);
+        CHECK(!r.p.mv.ducked);
+        return at_once;
+    };
+    const player::Player a = up(150, 80, 20);  // half of 100 left
+    CHECK_NEAR(a.health, 50.f, 1e-3f);
+    CHECK_NEAR(a.temp_health, 0.f, 1e-3f);
+    const player::Player b = up(290, 80, 20);  // 96 left: the temporary health pays
+    CHECK_NEAR(b.health, 80.f, 1e-3f);
+    CHECK_NEAR(b.temp_health, 16.f, 1e-3f);
+    const player::Player c = up(5, 50, 0);  // next to nothing: as from being down
+    CHECK_NEAR(c.health, 1.f, 1e-3f);
+    CHECK_NEAR(c.temp_health, 30.f, 1e-3f);
+}
+
+TEST(ledge_steps_down_when_a_floor_comes_within_reach) {
+    Roof r;
+    ledge::Hold h;
+    h.hang[0] = 16.03f, h.hang[2] = 90;  // 90 above the floor
+    h.normal[0] = 1;
+    r.p.health = 63;
+    r.p.temp_health = 12;
+    player::start_hanging(r.p, h);
+    r.wait(2.8f, r.in());
+    CHECK(r.p.hang.on);
+    r.wait(0.4f, r.in());
+    CHECK(!r.p.hang.on);
+    CHECK_EQ(r.p.life, player::Life::Alive);
+    CHECK_NEAR(r.p.health, 63.f, 1e-3f);
+    CHECK(r.p.temp_health > 11.f && r.p.temp_health <= 12.f);
+}
+
+TEST(ladder_caught_in_a_fall) {
+    // [Data] a ladder is a brush model; here a world brush stands in for it (model 0 the world's).
+    Roof r;
+    CHECK_NEAR(ledge::falling_to(r.p.mv, r.p.mp, r.f.world), 0.f, 1e-3f);  // on the roof
+    move::State s = r.p.mv;
+    s.on_ground = false;
+    s.pos[0] = 40;
+    s.pos[2] = 500;
+    const float far = ledge::falling_to(s, r.p.mp, r.f.world);
+    s.pos[2] = 60;
+    const float near = ledge::falling_to(s, r.p.mp, r.f.world);
+    std::printf("  falling from 500: %.0f damage expected, from 60: %.0f\n", far, near);
+    CHECK(far > 200.f);
+    CHECK_NEAR(near, 0.f, 1e-3f);
+}
+
+// [Bin] nothing but a fall hurts one just lifted, for 2 s.
+TEST(just_lifted_it_cannot_be_hurt) {
+    Floor f;
+    player::Player p = fresh(f);
+    CHECK(player::take_damage(p, claw(200, 50, 0)).went_down);
+    player::revive(p, &f.world);
+    CHECK_EQ(p.life, player::Life::Alive);
+    CHECK_NEAR(player::take_damage(p, claw(10, 50, 0)).taken, 0.f, 1e-6f);
+    dmg::Info fall;
+    fall.type = dmg::kFall;
+    fall.amount = 5;
+    CHECK_NEAR(player::take_damage(p, fall).taken, 5.f, 1e-6f);
+    run(p, f, 2.1f);
+    CHECK_NEAR(player::take_damage(p, claw(10, 50, 0)).taken, 10.f, 1e-6f);
 }
 
 TEST(hit_flashes_and_kicks_the_view_then_settles) {
@@ -478,6 +736,55 @@ TEST(teammates_step_aside_and_bots_never_push_a_player) {
     player::Input still;
     player::avoid_teammates(p, true, &human, 1, f.world, &still);
     CHECK(still.right > 0.5f && fabsf(still.forward) < 1e-3f);
+}
+
+// v0.66.0 [Bin] docs/SPEC_director.md section 1: what a survivor reports to the director.
+TEST(what_wears_a_survivor_down) {
+    coll::World w;
+    player::Player p;
+    auto fresh = [&] {
+        p = player::Player();
+        p.health = 100;
+        p.felt = stress::Felt();
+    };
+    auto hit = [&](float amount, dmg::Attacker by, uint32_t type) {
+        dmg::Info d;
+        d.amount = amount;
+        d.attacker = by;
+        d.type = type;
+        player::take_damage(p, d);
+        return p.felt.take();
+    };
+    fresh();
+    CHECK_NEAR(hit(10, dmg::Attacker::Infected, dmg::kSlash).raise, stress::share(2) * stress::kFactor, 1e-6f);
+    CHECK_NEAR(hit(30, dmg::Attacker::Infected, dmg::kSlash).raise, stress::share(3) * stress::kFactor, 1e-6f);
+    fresh();
+    CHECK(!hit(30, dmg::Attacker::World, dmg::kFall).any());         // a fall: the ground's doing
+    CHECK(hit(5, dmg::Attacker::World, dmg::kBurn).raise > 0);        // fire counts
+    CHECK(hit(5, dmg::Attacker::World, dmg::kShock).raise > 0);       // so does electricity
+    CHECK(!hit(5, dmg::Attacker::Survivor, dmg::kBullet).any());     // a teammate's shot does not
+    fresh();
+    CHECK(hit(200, dmg::Attacker::Infected, dmg::kSlash).full);       // the first time down: to the top
+    CHECK(p.life == player::Life::Incapacitated);
+    fresh();
+    p.incap_count = 1;
+    const stress::Felt second = hit(200, dmg::Attacker::Infected, dmg::kSlash);
+    CHECK(!second.full);
+    CHECK_NEAR(second.raise, (stress::share(4) + stress::share(4)) * stress::kFactor, 1e-6f);  // the hit, then going down
+    // Put down by a teammate: only with an enemy about.
+    fresh();
+    CHECK(!hit(200, dmg::Attacker::Survivor, dmg::kBullet).any());
+    fresh();
+    p.enemy_seen_ago = 4.f;
+    CHECK(hit(200, dmg::Attacker::Survivor, dmg::kBullet).full);
+    // Bleeding holds it, a second at a time.
+    fresh();
+    hit(200, dmg::Attacker::Infected, dmg::kSlash);
+    player::Input in;
+    for (int k = 0; k < 40; ++k) player::update(p, in, 1.f / 30.f, w);
+    const stress::Felt bleed = p.felt.take();
+    CHECK(bleed.raise == 0 && !bleed.full);
+    CHECK_NEAR(bleed.hold, stress::kBleedHold, 1e-6f);
 }
 
 TEST_MAIN()

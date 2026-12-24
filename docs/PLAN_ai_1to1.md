@@ -75,6 +75,15 @@ About 270 [Bin] tuning values cover the specials: `tongue_*`, `z_hunter_*`, `z_v
 `z_charge_*`, `z_jockey_*`, `z_spit*`, `tank_*`, `z_witch_*` and more. They are listed in the
 scratchpad and go into each behaviour's spec as it is written.
 
+## Where it stands (0.66.0)
+
+| Phase | State |
+|---|---|
+| 1 Legs | done, 0.48.0 and 0.49.0. The path costs are read but not used (`docs/SPEC_survivor_bots.md`, 12) |
+| 2 Actions | first version 0.45.0; after the game's own rules 0.65.0 (sections 3 to 11 there, what is missing in 14) |
+| 3 Commons | postures, alert, attack, shoved, bile, burning, dying and wandering are in (0.43.2 to 0.51.0), and breaking doors and windows (0.65.0). They still run as states of our own, not as the game's behaviours; no fleeing |
+| 4 Specials | all of them: six in 0.50.0, the Tank and the Witch in 0.51.0 |
+
 ## Phases (each one is built, host-tested, then tried on the Vita)
 
 1. **Behaviour runner + survivor bot legs.** StayClose, MoveOn, Regroup, Retreat, Wait,

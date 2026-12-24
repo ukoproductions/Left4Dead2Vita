@@ -2,6 +2,7 @@
 
 #include "../game/bot_ladder.h"
 #include "../game/inferno.h"
+#include "../game/penetration.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include "../platform/timer.h"
 #include "game_feed.h"
 #include "infected_crowd.h"
+#include "ledge_map.h"
 #include "pickups.h"
 #include "vmap_format.h"
 
@@ -28,23 +30,6 @@ float frand(uint32_t* s) {  // 0..1, xorshift32
     *s ^= *s >> 17;
     *s ^= *s << 5;
     return static_cast<float>(*s & 0xFFFFFF) / static_cast<float>(0xFFFFFF);
-}
-
-// v0.51.5 the func_elevator a survivor stands on ([Bin] the bots' "leader on an elevator"
-// test reads the platform under the leader's feet), or -1: a player hull dropped 8 units
-// lands on a brush model that a func_elevator owns.
-int elevator_under(const coll::World* w, ent::System* ents, const float feet[3]) {
-    if (!w || !ents) return -1;
-    // v0.51.6: the point under the centre of the feet, not the hull: the game's elevator test
-    // is by nav area (GetElevatorAreas), which the centre decides. With the hull, a bot whose
-    // edge just reached the platform counted as on it and stopped in the doorway.
-    static const float mins[3] = {0.f, 0.f, 0.f}, maxs[3] = {0.f, 0.f, 0.f};
-    const float a[3] = {feet[0], feet[1], feet[2] + 2.f}, z[3] = {feet[0], feet[1], feet[2] - 8.f};
-    coll::Trace tr;
-    w->trace(a, z, mins, maxs, vmapfmt::MASK_PLAYERSOLID, &tr);
-    if (tr.fraction >= 1.f || tr.model < 0) return -1;
-    const int e = ents->model_entity(tr.model);
-    return e >= 0 && ents->is_class(e, "func_elevator") ? e : -1;
 }
 
 float dist3(const float a[3], const float b[3]) {
@@ -105,6 +90,7 @@ bool SurvivorBots::init() {
 void SurvivorBots::clear() {
     for (int i = 0; i < kMax; ++i) {
         Bot& b = bots_[i];
+        drop_face(b);
         if (b.model.ok) b.model.unload();
         for (int k = 0; k < b.lib_count; ++k) b.libs[k].unload();
         b.lib_count = 0;
@@ -114,6 +100,7 @@ void SurvivorBots::clear() {
         if (guns_[g].ok) guns_[g].unload();
     gun_count_ = 0;
     count_ = 0;
+    reload_count_ = 0;
     for (Bot& b : bots_) b.merge_gun = -1;  // v0.54.3: the gun indices are reused
 }
 
@@ -195,12 +182,7 @@ int SurvivorBots::spawn(int n, const char* const* models, const char* const* nam
         snprintf(b.name, sizeof b.name, "%s", names[i]);
         // [Bin] the survivor character numbers: Gambler 0, Producer 1, Coach 2, Mechanic 3,
         // NamVet 4, TeenGirl 5, Biker 6, Manager 7.
-        {
-            static const char* const kChars[] = {"Gambler", "Producer", "Coach", "Mechanic", "NamVet", "TeenGirl", "Biker", "Manager"};
-            b.character = 0;
-            for (int k = 0; k < 8; ++k)
-                if (strcasecmp(names[i], kChars[k]) == 0) b.character = k;
-        }
+        b.character = character_number(names[i]);
         if (!load_body(b, models[i])) continue;
         b.anim.reset(&b.rig);
         b.rng = 0x9E3779B9u ^ static_cast<uint32_t>(count_ * 7919 + 1);
@@ -232,13 +214,72 @@ bool SurvivorBots::load_body(Bot& b, const char* model) {
         b.lib_count = 0;
         return false;
     }
+    load_face(b, model);
     return true;
+}
+
+// v0.63.0 the face (chrconv's faces/<model>.vface): without one the survivor speaks with a still
+// face, as before.
+void SurvivorBots::load_face(Bot& b, const char* model) {
+    drop_face(b);
+    char path[192];
+    snprintf(path, sizeof path, "%s/faces/%s.vface", data_dir_, model);
+    if (!plat::read_file(path, &b.face_file)) {
+        LOGI("bots: no faces/%s.vface: a still face", model);
+        return;
+    }
+    const uint32_t nv = b.model.view.header->vertices.count;
+    std::vector<uint8_t> flexed(nv, 0);
+    if (!b.face_model.open(b.face_file.data, b.face_file.size, nv)) {
+        LOGI("bots: faces/%s.vface is not for this model's file (convert the survivors again): a still face", model);
+        b.face_file.release();
+        return;
+    }
+    for (uint32_t k = 0; k < b.face_model.h->deltas.count; ++k) flexed[b.face_model.deltas[k].vertex] = 1;
+    b.model.make_face(flexed.data());
+    b.face.rng = static_cast<uint32_t>(plat::now_us()) | 1u;
+    b.face.attach(face_scenes_, &b.face_model);
+    LOGI("bots: %s's face: %u flexes, %u vertices", model, b.face_model.h->flexes.count, static_cast<unsigned>(b.model.face.from.size()));
+}
+
+void SurvivorBots::drop_face(Bot& b) {
+    b.face.detach();
+    b.face_model.close();
+    b.face_file.release();
+    b.gesture_name.clear();
+}
+
+void SurvivorBots::act_scene(int i, const face::Scene& scene, int actor, float at) {
+    Bot& b = bots_[i < 0 ? kSelf : i];
+    if (i < kMax && b.ok && b.face.ok()) b.face.play(scene, actor, at);
+}
+
+void SurvivorBots::stop_scene(int i) {
+    if (i < kMax) bots_[i < 0 ? kSelf : i].face.stop();
+}
+
+void SurvivorBots::update_faces(float dt) {
+    for (Bot& b : bots_) {
+        if (!b.ok || !b.face.ok()) continue;
+        // [Ours] the dead do not blink.
+        if (b.p.life == player::Life::Dead && !b.face.playing() && !b.face.moved()) continue;
+        b.face.update(dt);
+        float cycle = 0, weight = 0;
+        const std::string* g = b.face.gesture(&cycle, &weight);
+        if (g && *g != b.gesture_name) {
+            b.gesture_name = *g;
+            b.gesture_seq = anim::find_sequence(b.rig, g->c_str());
+        }
+        b.anim.set_scene_gesture(g ? b.gesture_seq : anim::SeqRef(), cycle, weight);
+    }
 }
 
 bool SurvivorBots::load_self(const char* model) {
     Bot& b = bots_[kSelf];
     self_shown_ = false;
+    if (b.ok) b.face.stop();
     if (b.ok && strcmp(b.model.name, model) == 0) return true;
+    drop_face(b);
     if (b.model.ok) b.model.unload();
     for (int k = 0; k < b.lib_count; ++k) b.libs[k].unload();
     b.lib_count = 0;
@@ -304,7 +345,7 @@ void SurvivorBots::place(Bot& b, const float feet[3], float yaw, const coll::Wor
     b.spread = 0;
     b.next_shot = b.next_shove = 0;
     b.target = -1;
-    b.noticed_for = 0;
+    forget(b, yaw);  // v0.65.0
     b.help_who = -2;
     b.help_for = 0;
     b.fetch = -1;
@@ -315,8 +356,6 @@ void SurvivorBots::place(Bot& b, const float feet[3], float yaw, const coll::Wor
     b.legs.reset();
     b.legs_was = sbot::Legs::StayClose;
     b.seen_mate_at = clock_;
-    b.reach = true;
-    b.reach_at = -100.f;
     b.station = -1;
     b.station_next = 0;
     b.lonely_since = -1;
@@ -330,19 +369,43 @@ void SurvivorBots::place(Bot& b, const float feet[3], float yaw, const coll::Wor
     memcpy(b.last_pos, b.p.mv.pos, sizeof b.last_pos);
 }
 
+void SurvivorBots::forget(Bot& b, float yaw) {
+    b.mind = Mind();
+    b.mind.head.set(yaw, 0.f);
+    b.order = Order();
+    b.think_in = -1;
+    b.step = 0;
+    b.leaving = 0;
+    b.calm_from = b.room_next = b.door_next = 0;
+    b.room_walk = b.room_turn = false;
+    b.behind = b.last_area = b.closing = -1;
+    b.look_next = b.mate_look = b.stare_next = 0;
+    b.stare_who = sbot::kNobody;
+    b.backing = false;
+    b.ahead = 0;
+    b.trigger_until = 0;
+    b.trigger_down = b.trigger_flip = b.press_spent = false;
+    b.burst_left = 0;
+    b.shells = 0;
+    b.body.face(yaw);
+    b.air_for = 0;
+    b.fidget_at = 0;
+}
+
 net::BodyAction SurvivorBots::action(int i) const {
     if (i < 0 || i >= count_ || !bots_[i].ok) return net::BodyAction::None;
     const Bot& b = bots_[i];
     if (b.control != Control::Brain) return b.has_net ? b.net.action : net::BodyAction::None;
     if (b.help_who != -2 && b.help_for > 0) return net::BodyAction::Revive;
-    if (b.heal_left >= 0) return b.heal_who == -1 ? net::BodyAction::HealFriend : net::BodyAction::HealSelf;
+    if (b.heal_left >= 0) return b.heal_who == -3 ? net::BodyAction::HealSelf : net::BodyAction::HealFriend;
     return net::BodyAction::None;
 }
 
 const char* SurvivorBots::action_activity(net::BodyAction a) {  // [Data] anim_*.mdl
     switch (a) {
         case net::BodyAction::HealSelf: return "ACT_TERROR_HEAL_SELF";
-        case net::BodyAction::HealFriend: return "ACT_TERROR_HEAL_FRIEND";
+        case net::BodyAction::HealFriend:
+        case net::BodyAction::PressButton: return "ACT_TERROR_HEAL_FRIEND";  // v0.66.0 [Bin] 0x102fc350: the same motion
         case net::BodyAction::Revive: return "ACT_TERROR_HEAL_INCAPACITATED";
         case net::BodyAction::PourGas: return "ACT_TERROR_USE_GAS_CAN";
         case net::BodyAction::PlaceCola: return "ACT_TERROR_USE_COLA";
@@ -364,39 +427,77 @@ bool SurvivorBots::laser_from(int i, float pos[3], float fwd[3]) const {
 
 items::Held& SurvivorBots::gun(Bot& b) {
     if (b.control != Control::Brain && b.net_held.kind) return b.net_held;  // v0.61.0
+    if (&b == &bots_[kSelf]) {  // v0.65.0 the player's own body: what the player holds
+        items::Held& h = b.inv.slot(b.inv.active());
+        if (h.kind) return h;
+    }
     items::Held& p = b.inv.slot(items::kPrimary);
-    if (p.kind && p.kind->gun_like() && (p.state.clip != 0 || p.state.reserve != 0)) return p;
-    return b.inv.slot(items::kSecondary);
+    items::Held& s = b.inv.slot(items::kSecondary);
+    // v0.65.0 the bot may prefer its pistol (sbot::best_gun).
+    if (p.kind && p.kind->gun_like() && (p.state.clip != 0 || p.state.reserve != 0) && !(b.mind.pistol && s.kind)) return p;
+    return s;
 }
 
-// v0.45: `prefix` + the gun's suffix; where the survivors' libraries name that activity by
-// another set ([Data] anim_*.mdl: ACT_PRIMARYATTACK_XM1014 / _M3S90 for the shotguns,
-// ACT_RELOAD_SHOTGUN_START, the snipers firing and reloading with the RIFLE gestures), that one;
-// then the pistol's.
 void SurvivorBots::play_shot(int i) {
     if (i < 0 || i >= count_ || !bots_[i].ok) return;
     Bot& b = bots_[i];
     const items::Held& g = gun(b);
     if (!g.kind || b.p.life == player::Life::Dead) return;
+    team_[i + 1].combat.fired_at = clock_;  // v0.65.0
     ++motion_.gestures;  // v0.62.7
-    b.anim.play_gesture(find_act(b, "ACT_PRIMARYATTACK_", g.kind->survivor_suffix(g.state.dual)));
+    b.anim.play_gesture(find_act(b, fire_act(b, g)));
 }
 
-anim::SeqRef SurvivorBots::find_act(Bot& b, const char* prefix, const char* suf) {
-    const char* alt[4] = {suf, nullptr, nullptr, "PISTOL"};
-    if (!strcmp(suf, "SHOTGUN")) alt[1] = "XM1014", alt[2] = "SHOTGUN_START";
-    else if (!strcmp(suf, "PUMPSHOTGUN")) alt[1] = "M3S90", alt[2] = "PUMPSHOTGUN_START";
-    else if (!strcmp(suf, "SNIPER")) alt[1] = "RIFLE", alt[2] = "M4";
-    else if (!strcmp(suf, "RIFLE")) alt[1] = "M4";
-    else if (!strcmp(suf, "ELITES")) alt[1] = "ELITES_R";
-    char act[48];
-    for (const char* a : alt) {
-        if (!a) continue;
-        snprintf(act, sizeof act, "%s%s", prefix, a);
-        const anim::SeqRef s = anim::select_weighted(b.rig, act, &b.rng);
-        if (s.valid()) return s;
+anim::SeqRef SurvivorBots::find_act(Bot& b, const char* act) { return anim::select_weighted(b.rig, act, &b.rng); }
+
+// v0.65.0 a pair of pistols fires them in turn.
+const char* SurvivorBots::fire_act(Bot& b, const items::Held& g) {
+    b.left_gun = g.state.dual && !b.left_gun;
+    return g.kind->fire_act(g.state.dual, b.left_gun);
+}
+
+// v0.65.0 how long a reload takes: [SDK] the first-person model's sequence, a bot's as the player's
+// (0.45 waited for the body's gesture, which goes on for up to twice as long). Read once for each
+// kind of gun, when a bot first holds it.
+const SurvivorBots::ReloadLen* SurvivorBots::reload_len(const items::Kind* k, bool dual) {
+    if (!k || k->gun.clip_size <= 0) return nullptr;
+    dual = dual && !k->view_dual.empty();
+    for (int n = 0; n < reload_count_; ++n)
+        if (reloads_[n].kind == k && reloads_[n].dual == dual) return &reloads_[n];
+    if (reload_count_ == kMaxGuns) return nullptr;
+    ReloadLen& r = reloads_[reload_count_++];
+    r = ReloadLen();
+    r.kind = k;
+    r.dual = dual;
+    render::AnimLibrary lib;
+    if (!lib.load(data_dir_, (dual ? k->view_dual : k->view).c_str(), "weapons")) return &r;
+    const vchrfmt::VanmView& v = lib.view;
+    // [Data] a view model whose activities carry its own name (ACT_VM_RELOAD_SNIPER).
+    char fam[32] = "";
+    bool plain = false;
+    for (uint32_t s = 0; s < v.header->sequences.count; ++s) {
+        const char* a = v.str(v.sequences[s].activity);
+        if (strcmp(a, "ACT_VM_IDLE") == 0) plain = true;
+        if (!fam[0] && strncmp(a, "ACT_VM_IDLE_", 12) == 0 && !strstr(a, "_LAYER")) snprintf(fam, sizeof fam, "%s", a + 11);
     }
-    return anim::SeqRef();
+    if (plain) fam[0] = 0;
+    auto length = [&](const char* act) {
+        char want[64];
+        snprintf(want, sizeof want, "%s%s", act, fam);
+        for (uint32_t s = 0; s < v.header->sequences.count; ++s) {
+            const vchrfmt::VanmSequence& q = v.sequences[s];
+            if (strcmp(v.str(q.activity), want) != 0) continue;
+            const vchrfmt::VanmAnim& an = v.anims[v.grid(q)[0]];
+            return an.fps > 0 && an.frames > 1 ? static_cast<float>(an.frames - 1) / an.fps : 0.f;
+        }
+        return 0.f;
+    };
+    r.whole = length("ACT_VM_RELOAD");
+    r.empty = length("ACT_VM_RELOAD_EMPTY");
+    r.end = length("ACT_VM_RELOAD_END");
+    lib.unload();
+    LOGI("bots: %s%s reloads in %.2f s (empty %.2f, end %.2f)", k->cls.c_str(), dual ? " (two)" : "", r.whole, r.empty, r.end);
+    return &r;
 }
 
 float SurvivorBots::seq_time(Bot& b, const anim::SeqRef s) {
@@ -405,31 +506,31 @@ float SurvivorBots::seq_time(Bot& b, const anim::SeqRef s) {
     return rate > 0 ? 1.f / rate : 0;
 }
 
-bool SurvivorBots::sees(const Context& c, const float eye[3], const float to[3]) const {
-    const float zero[3] = {0, 0, 0};
-    coll::Trace t;
-    c.world->trace(eye, to, zero, zero, vmapfmt::MASK_SHOT, &t);
-    return !t.start_solid && t.fraction >= 1.f;
-}
-
+constexpr uint32_t kInTheWay = 0x40000000u;  // v0.65.0 the head's subject: what it ran into, by its model
 constexpr float kClimb = 48.f;
+constexpr float kThink = 0.1f;       // [Bin] nb_update_frequency
+constexpr float kWalkSpeed = 85.f;   // [Bin] a constant in CTerrorPlayer's walking speed
 
 // Moves along a nav path toward `goal`: [Bin] sb_path_lookahead_range, the waypoint steered
-// to is the farthest one within that range that the bot can walk straight to.
-void SurvivorBots::steer(Bot& b, const Context& c, const float goal[3], float dt, player::Input* in) {
+// to is the farthest one within that range that the bot can walk straight to. `look`: this frame
+// has a thought in it: that waypoint, and a door in the way, are looked for again.
+void SurvivorBots::steer(Bot& b, const Context& c, const float goal[3], float dt, bool look, player::Input* in) {
     const float* feet = b.p.mv.pos;
     b.climbing = false;
     // v0.62.8 on a ladder: the same path until it is off it ([Ours] 15 s at the most).
     b.climb_for = b.p.mv.ladder >= 0 ? b.climb_for + dt : 0.f;
     const bool on_ladder = b.p.mv.ladder >= 0 && b.climb_for < 15.f && b.path.count > 0 && b.path.ladder[b.path_next];
-    if (!on_ladder && ((b.repath_in -= dt) <= 0 || b.path.count == 0) && (b.p.mv.on_ground || b.path.count == 0 || !b.path.ladder[b.path_next])) {
+    const bool kept = b.backing && b.path.count > 0;  // v0.65.0 a retreat's path is its own
+    if (!kept && !on_ladder && ((b.repath_in -= dt) <= 0 || b.path.count == 0) && (b.p.mv.on_ground || b.path.count == 0 || !b.path.ladder[b.path_next])) {
         // [Ours] the infected's repath period (infected::Tuning::repath_period).
         b.repath_in = 0.5f;
         b.path.count = 0;
         b.path_next = 0;
+        b.ahead = 0;
+        look = true;
         // v0.47: rises a jump clears are on the way ([Ours] up to 48 units, under the ~56 of a
         // jump); before, any step over 18 units cut the bot off from the player.
-        if (c.nav && c.nav->ok()) c.nav->find_path(feet, goal, b.p.mp.step_height, 16.f, &b.path, kClimb, true);
+        if (c.nav && c.nav->ok()) c.nav->find_path(feet, goal, b.p.mp.step_height, 16.f, &b.path, kClimb, true, navm::NavMesh::kSurvivors);
         if (b.path.count == 0) {  // no mesh or no path: straight at the goal
             memcpy(b.path.pts[0], goal, 12);
             b.path.count = 1;
@@ -437,12 +538,21 @@ void SurvivorBots::steer(Bot& b, const Context& c, const float goal[3], float dt
             b.path.ladder[0] = 0;
         }
     }
-    while (b.path_next < b.path.count - 1) {
-        const float* p = b.path.pts[b.path_next];
+    // [Ours] reached: within the hull's width; the one steered at counts for those before it.
+    auto reached = [&](int k) {
+        const float* p = b.path.pts[k];
         const float dx = p[0] - feet[0], dy = p[1] - feet[1];
-        if (dx * dx + dy * dy > 24.f * 24.f) break;  // [Ours] reached: within the hull's width
-        if (b.path.ladder[b.path_next] && !(b.p.mv.on_ground && fabsf(p[2] - feet[2]) < 24.f)) break;  // v0.62.8 and off the ladder
+        return dx * dx + dy * dy <= 24.f * 24.f;
+    };
+    if (b.ahead > b.path_next && b.ahead < b.path.count && reached(b.ahead)) b.path_next = b.ahead;
+    while (b.path_next < b.path.count - 1) {
+        if (!reached(b.path_next)) break;
+        if (b.path.ladder[b.path_next] && !(b.p.mv.on_ground && fabsf(b.path.pts[b.path_next][2] - feet[2]) < 24.f)) break;  // v0.62.8 and off the ladder
         ++b.path_next;
+    }
+    if (b.ahead <= b.path_next) {
+        look = look || b.ahead < b.path_next || reached(b.ahead);
+        b.ahead = b.path_next;
     }
     // v0.62.8 a ladder: up to it, then along it looking up or down, its face ahead.
     if (c.nav && b.path.ladder[b.path_next]) {
@@ -462,45 +572,37 @@ void SurvivorBots::steer(Bot& b, const Context& c, const float goal[3], float dt
             return;
         }
     }
-    int k = b.path_next;
-    const float eye[3] = {feet[0], feet[1], feet[2] + 36.f};
-    for (int j = b.path_next + 1; j < b.path.count; ++j) {
-        const float* p = b.path.pts[j];
-        const float dx = p[0] - feet[0], dy = p[1] - feet[1];
-        if (dx * dx + dy * dy > tune_.path_lookahead * tune_.path_lookahead) break;
-        if (b.path.ladder[j]) break;  // v0.62.8 to the ladder first
-        // v0.51.5 [SDK] NextBot's PathFollower only skips ahead to a point its hull can move to
-        // straight (a traversability test with the bot's hull), not one merely in sight: a
-        // ray let the bots cut corners and catch on door frames and railings. The hull is
-        // swept a step height up so stairs and kerbs do not count as blocking.
-        if (c.world) {
-            const float lo[3] = {-16.f, -16.f, 0.f}, hi[3] = {16.f, 16.f, 71.f - b.p.mp.step_height};
-            const float a0[3] = {feet[0], feet[1], feet[2] + b.p.mp.step_height};
+    if (look && c.world) {
+        const float lo[3] = {-16.f, -16.f, 0.f}, hi[3] = {16.f, 16.f, 71.f - b.p.mp.step_height};
+        const float a0[3] = {feet[0], feet[1], feet[2] + b.p.mp.step_height};
+        coll::Trace tr;
+        int k = b.path_next;
+        for (int j = b.path_next + 1; j < b.path.count; ++j) {
+            const float* p = b.path.pts[j];
+            const float dx = p[0] - feet[0], dy = p[1] - feet[1];
+            if (dx * dx + dy * dy > tune_.path_lookahead * tune_.path_lookahead) break;
+            if (b.path.ladder[j]) break;  // v0.62.8 to the ladder first
+            // v0.51.5 [SDK] NextBot's PathFollower only skips ahead to a point its hull can move to
+            // straight (a traversability test with the bot's hull), not one merely in sight: a
+            // ray let the bots cut corners and catch on door frames and railings. The hull is
+            // swept a step height up so stairs and kerbs do not count as blocking.
             const float a1[3] = {p[0], p[1], p[2] + b.p.mp.step_height};
-            coll::Trace tr;
             c.world->trace(a0, a1, lo, hi, vmapfmt::MASK_PLAYERSOLID, &tr);
             if (tr.fraction < 1.f || tr.start_solid) break;
-        } else {
-            const float to[3] = {p[0], p[1], p[2] + 36.f};
-            if (!sees(c, eye, to)) break;
+            k = j;
         }
-        k = j;
-    }
-    // v0.52 [Bin] a closed door in the way (CBotDoorEnumerator, "Look at door to open it"):
-    // the hull swept toward the next waypoint, within the player's use reach ([Ours] 96, as
-    // ent::System's kUseRadius), hits a door's brush; the bot opens it.
-    if (c.world && c.ents) {
+        b.ahead = k;
+        // v0.52 [Bin] a closed door in the way (CBotDoorEnumerator, "Look at door to open it"):
+        // the hull swept toward the next waypoint, within the player's use reach ([Ours] 96, as
+        // ent::System's kUseRadius), hits a door's brush; the bot opens it.
         const float* q = b.path.pts[b.path_next];
         float dx = q[0] - feet[0], dy = q[1] - feet[1];
         const float d = sqrtf(dx * dx + dy * dy);
-        if (d > 1.f) {
+        if (c.ents && d > 1.f) {
             const float reach = d < 96.f ? d : 96.f;
             dx /= d;
             dy /= d;
-            const float lo[3] = {-16.f, -16.f, 0.f}, hi[3] = {16.f, 16.f, 71.f - b.p.mp.step_height};
-            const float a0[3] = {feet[0], feet[1], feet[2] + b.p.mp.step_height};
             const float a1[3] = {feet[0] + dx * reach, feet[1] + dy * reach, a0[2]};
-            coll::Trace tr;
             c.world->trace(a0, a1, lo, hi, vmapfmt::MASK_PLAYERSOLID, &tr);
             if (tr.fraction < 1.f && tr.model >= 0) c.ents->bot_open_door(tr.model, feet);
         }
@@ -511,198 +613,27 @@ void SurvivorBots::steer(Bot& b, const Context& c, const float goal[3], float dt
         const float qx = q[0] - feet[0], qy = q[1] - feet[1];
         if (qx * qx + qy * qy < 48.f * 48.f && q[2] > feet[2] + b.p.mp.step_height) in->jump = true;
     }
-    const float* p = b.path.pts[k];
+    const float* p = b.path.pts[b.ahead];
     const float dx = p[0] - feet[0], dy = p[1] - feet[1];
     const float len = sqrtf(dx * dx + dy * dy);
     if (len < 1.f) return;
+    // [Ours] straight at it; the game's bots press the four movement keys, so theirs go in one of
+    // eight directions from where they look ([SDK] PlayerLocomotion::Approach).
     const float wx = dx / len, wy = dy / len;
     const float yr = b.p.yaw * kDeg;
     in->forward = wx * cosf(yr) + wy * sinf(yr);
     in->right = wx * sinf(yr) - wy * cosf(yr);
 }
 
-// v0.45: items. A bot takes, from the items lying within sb_neighbor_range 300 of it (and
-// within sb_max_battlestation_range_from_human 750 of the player), a gun of a higher "Tier"
-// than its own, a kit or pills into an empty slot, and ammo when its primary is short. [Bin]
-// sb_max_team_melee_weapons 0: no melee weapons. It uses a kit on itself below
-// v0.49 the heal choice below (from the game's own thresholds).
-void SurvivorBots::use_items(int i, float dt, const Context& c, bool threat, std::vector<Event>* ev, const float** goal) {
-    Bot& b = bots_[i];
-    player::Player& p = b.p;
-    if (p.life != player::Life::Alive || !cat_) return;
-    // Using a kit.
-    if (b.heal_left >= 0) {
-        player::Player& t = b.heal_who == -1 ? *c.human : p;
-        if (threat || t.life != player::Life::Alive || (b.heal_who == -1 && dist3(p.mv.pos, t.mv.pos) > 96.f)) {
-            b.heal_left = -1;  // interrupted ([Obs] letting go cancels)
-        } else if ((b.heal_left -= dt) < 0) {
-            // [Bin] first_aid_heal_percent 0.8 of what is missing; clears black and white.
-            const float missing = t.tune.max_health - t.health;
-            t.health += missing * 0.8f;
-            t.temp_health = 0;
-            t.incap_count = 0;
-            b.inv.slot(items::kKit) = items::Held();
-            Event e;
-            e.type = Event::Healed;
-            e.bot = i;
-            e.target = b.heal_who == -1 ? -1 : i;
-            memcpy(e.pos, t.mv.pos, 12);
-            ev->push_back(e);
-            b.heal_who = -2;
-        }
-        *goal = nullptr;
-        return;
-    }
-    // v0.49 [Bin] the heal choice (SurvivorBehavior's item check), in this order:
-    //   health counts temporary health at sb_temp_health_consider_factor 0.5;
-    //   "safe": no Tank alive, the bot not fighting, and the player within 400;
-    //   the player below 50 and below the bot's own health + sb_toughness_buffer 15:
-    //     below 30, safe, the bot has a kit, within 1000: heal the player;
-    //     else the bot has pills, within 1000: give the player the pills;
-    //   the bot below 30, safe, with a kit: heal itself;
-    //   the bot's real health + temporary below 50, with pills: take them.
-    const items::Held& kit = b.inv.slot(items::kKit);
-    const bool have_kit = kit.kind && kit.kind->cls == "weapon_first_aid_kit";
-    items::Held& pills = b.inv.slot(items::kPills);
-    auto effective = [&](const player::Player& x) { return x.health + x.temp_health * tune_.temp_health_consider; };
-    const player::Player& h = *c.human;
-    const float to_human = dist3(p.mv.pos, h.mv.pos);
-    const bool safe = !c.tank_alive && !threat && to_human <= 400.f;
-    const float mine = effective(p);
-    if (h.life == player::Life::Alive) {
-        const float theirs = effective(h);
-        if (theirs < 50.f && theirs < mine + tune_.toughness_buffer && to_human < 1000.f) {
-            if (theirs < 30.f && safe && have_kit) {
-                if (to_human <= 96.f) {  // [Bin] player_use_radius
-                    b.heal_left = 5.f;   // [Bin] first_aid_kit_use_duration
-                    b.heal_who = -1;
-                } else {
-                    *goal = h.mv.pos;
-                }
-                return;
-            }
-            if (pills.kind && c.human_inv && !c.human_inv->slot(items::kPills).kind) {
-                if (to_human <= 96.f) {
-                    c.human_inv->slot(items::kPills) = pills;
-                    pills = items::Held();
-                    Event e;
-                    e.type = Event::GavePills;
-                    e.bot = i;
-                    memcpy(e.pos, h.mv.pos, 12);
-                    ev->push_back(e);
-                } else {
-                    *goal = h.mv.pos;
-                    return;
-                }
-            }
-        }
-    }
-    if (mine < 30.f && safe && have_kit) {
-        b.heal_left = 5.f;
-        b.heal_who = -3;
-        return;
-    }
-    if (pills.kind && player::total_health(p) < 50.f) {
-        // [Bin] pain_pills_health_value 50 temporary, up to 100 in all; adrenaline 25.
-        const float add = pills.kind->cls == "weapon_adrenaline" ? 25.f : 50.f;
-        p.temp_health += add;
-        if (p.health + p.temp_health > 100.f) p.temp_health = 100.f - p.health;
-        pills = items::Held();
-        Event e;
-        e.type = Event::Pills;
-        e.bot = i;
-        memcpy(e.pos, p.mv.pos, 12);
-        ev->push_back(e);
-    }
-    // Fetching.
-    if (!c.pickups || !c.ents || threat) {
-        b.fetch = -1;
-        return;
-    }
-    auto wanted = [&](int k) -> bool {
-        const items::Kind* kd = c.pickups->kind(k);
-        if (c.pickups->box_type(k)) return false;
-        if (c.pickups->is_ammo(k)) {
-            const items::Held& pr = b.inv.slot(items::kPrimary);
-            const int m = pr.kind ? items::ammo_max(pr.kind->ammo) : -1;
-            return m > 0 && pr.state.reserve < m / 2;
-        }
-        if (!kd || !kd->melee.empty() || kd->type == "melee" || kd->type == "chainsaw") return false;
-        if (kd->slot == items::kPrimary && kd->gun_like() && kd->type != "carried_prop") {
-            const items::Held& pr = b.inv.slot(items::kPrimary);
-            return !pr.kind || kd->tier > pr.kind->tier;
-        }
-        if (kd->cls == "weapon_first_aid_kit") return !b.inv.slot(items::kKit).kind;
-        if (kd->cls == "weapon_pain_pills" || kd->cls == "weapon_adrenaline") return !b.inv.slot(items::kPills).kind;
-        return false;
-    };
-    if (b.fetch >= 0) {
-        float at[3];
-        b.fetch_for += dt;
-        // Gone, taken by someone else, no longer wanted, or out of reach for too long
-        // ([Ours] 10 s, the proximity timeout).
-        const float eye_f[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + player::eye_height(p)};
-        if (!c.pickups->position(b.fetch, *c.ents, at) || !wanted(b.fetch) || b.fetch_for > tune_.enforce_proximity_timeout) {
-            if (b.fetch_for > tune_.enforce_proximity_timeout) {
-                // v0.50 [Ours] out of reach: not tried again for 30 s. Before, the same item was
-                // picked again the next frame, so bots circled under an item on a shelf or behind
-                // a counter for good, the one stuck beneath it jumping (your reports).
-                int slot = 0;
-                for (int k = 1; k < 4; ++k)
-                    if (b.given_up_until[k] < b.given_up_until[slot]) slot = k;
-                b.given_up[slot] = b.fetch;
-                b.given_up_until[slot] = clock_ + 30.f;
-                LOGI("bots: %s gave up on reaching pickup %d", b.name, b.fetch);
-            }
-            b.fetch = -1;
-        } else if (dist3(eye_f, at) <= 96.f) {  // [Bin] player_use_radius 96, from the eye as the player's use
-            const items::Kind* kd = c.pickups->kind(b.fetch);
-            const bool ammo = c.pickups->is_ammo(b.fetch);
-            if (c.pickups->take(b.fetch, b.inv, *c.ents, c.data_dir, c.filter)) {
-                items::Held& g = gun(b);
-                if (g.kind && g.state.clip < 0) g.state.clip = weapon::clip_cap(g.state, g.kind->gun);
-                b.reload_left = -1;
-                Event e;
-                e.type = Event::Took;
-                e.bot = i;
-                e.kind = ammo ? nullptr : kd;
-                memcpy(e.pos, at, 12);
-                ev->push_back(e);
-            }
-            b.fetch = -1;
-        } else {
-            static float fetch_at[kMax][3];
-            memcpy(fetch_at[i], at, 12);
-            *goal = fetch_at[i];
-            return;
-        }
-    }
-    if (b.fetch < 0 && c.human->life == player::Life::Alive && clock_ >= b.fetch_look) {
-        b.fetch_look = clock_ + 0.5f;  // [Ours] look twice a second (a sight trace per item)
-        const float eye[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 64.f};
-        float best = tune_.neighbor_range;
-        for (int k = 0; k < c.pickups->count(); ++k) {
-            float at[3];
-            bool skip = false;
-            for (int g = 0; g < 4; ++g) skip = skip || (b.given_up[g] == k && clock_ < b.given_up_until[g]);
-            for (int o = 0; o < count_; ++o) skip = skip || (o != i && bots_[o].fetch == k);  // [Ours] one bot per item
-            if (skip) continue;
-            if (!c.pickups->position(k, *c.ents, at) || !wanted(k)) continue;
-            const float d = dist3(p.mv.pos, at);
-            if (d >= best || dist3(c.human->mv.pos, at) > tune_.max_range_from_human) continue;
-            const float up[3] = {at[0], at[1], at[2] + 8.f};
-            if (!sees(c, eye, up)) continue;
-            best = d;
-            b.fetch = k;
-            b.fetch_for = 0;
-        }
-    }
-}
-
+// One frame of bot i: what the infected did to it, then ([Bin] nb_update_frequency 0.1) a thought
+// ten times a second (app/survivor_minds.cpp), and every frame the body that carries it out: the
+// legs, the head, the gun.
 void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* ev) {
     phase(kPhaseReact);  // v0.54.2: claws, pins, staggers
     Bot& b = bots_[i];
+    Mind& m = b.mind;
     player::Player& p = b.p;
+    const bool brain = b.control == Control::Brain;
     p.difficulty = c.difficulty;
     p.witch_always_kills = c.witch_always_kills;  // v0.56.0
     // Claw hits from the crowd ([Bin] the same damage as on the player).
@@ -734,7 +665,9 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             d.attacker = dmg::Attacker::Infected;
             d.has_from = true;
             memcpy(d.from, from[h], sizeof d.from);
-            player::take_damage(p, d);
+            const player::Result hit = player::take_damage(p, d);
+            if (hit.taken > 0 && cls[h] != special::Class::Tank) flinch(i);  // v0.65.0
+            if (brain) hurt_by(i, from[h]);  // v0.65.0
         }
         // v0.50: the specials' pins, spit and charges.
         const float sd = c.crowd && !c.stationed ? c.crowd->take_special_damage(i) : 0.f;
@@ -743,7 +676,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             d.amount = sd;
             d.type = dmg::kSlash;
             d.attacker = dmg::Attacker::Infected;
-            player::take_damage(p, d);
+            if (player::take_damage(p, d).taken > 0) flinch(i);
         }
     }
     if (p.life != b.was) {
@@ -753,20 +686,72 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
         e.target = i;
         memcpy(e.pos, p.mv.pos, 12);
         if (p.life != player::Life::Alive) ev->push_back(e);
-        if (p.life != player::Life::Alive) b.heal_left = -1;
+        if (p.life != player::Life::Alive && brain) finish(i, "it went down");
         b.was = p.life;
     }
+    b.runner.ents = c.ents;  // v0.65.0 a pane it runs into gives way
+    p.mp.gives_way = c.ents ? &ent::Runner::gives_way : nullptr;
+    p.mp.gives_way_to = &b.runner;
     player::Input in;
     in.ladders = c.ladders;
     in.ladder_count = c.ladder_count;
-    // v0.50: held by a special: the bot can do nothing; the special moves it.
     demo::InfectedCrowd::PinInfo held;
-    b.pin_act[0] = 0;
-    if (p.life != player::Life::Dead && c.crowd && !c.stationed && c.crowd->pin_of(i, &held)) {
-        b.heal_left = -1;
+    const bool pinned = p.life != player::Life::Dead && c.crowd && !c.stationed && c.crowd->pin_of(i, &held);
+    if (pinned && held.pin == infected::Pin::Ride) held.speed = player::ridden_speed(p, held.least);
+    // v0.65.0 hanging from ledges, and what being down goes by.
+    in.standing = standing_;
+    in.helped = lifted(i);
+    in.pounced = pinned && held.pin == infected::Pin::Pounce;
+    in.tongued = pinned && (held.pin == infected::Pin::Tongue || held.pin == infected::Pin::Choke);
+    in.climb = climb(i);
+    demo::LedgeMap ledge_map{c.ents, c.world, c.nav};
+    ledge::Env ledges;
+    if (c.ents && !c.stationed) {
+        ledges = ledge_map.env(p, b.character, standing_, !b.order.busy && (!pinned || in.tongued || held.pin == infected::Pin::Ride));
+        in.ledges = &ledges;
+    }
+    // Whatever takes its body from it ends what it was doing.
+    auto interrupted = [&](const char* why) {
+        if (!brain) return;
+        if (m.act != Act::None) finish(i, why);
+        b.order = Order();
+        b.trigger_down = false;
         b.reload_left = -1;
+        b.shells = 0;
+        b.path.count = 0;
+        b.backing = false;
+    };
+    // v0.65.0 what the step did with an edge.
+    auto ledge_step = [&]() {
+        using Did = player::Hang::Did;
+        if (p.hang.did == Did::Nothing) return;
+        Event e;
+        e.type = p.hang.did == Did::Grabbed ? Event::LedgeGrab : p.hang.did == Did::Released ? Event::LedgeRelease : Event::LedgeFall;
+        e.bot = e.target = i;
+        memcpy(e.pos, p.mv.pos, sizeof e.pos);
+        ev->push_back(e);
+        b.was = p.life;
+        put_by_host(b);
+        if (p.hang.did == Did::Grabbed) {
+            interrupted("it hangs from an edge");
+            if (c.crowd && !c.stationed) c.crowd->let_go_of(i);
+        }
+    };
+    b.pin_act[0] = 0;
+    if (p.hang.on) {  // v0.65.0
+        interrupted("it hangs from an edge");
+        player::update(p, in, dt, *c.world);
+        if (b.control == Control::Brain) p.yaw = player::hang_yaw(p), p.pitch = 0, b.mind.head.set(p.yaw, 0.f);
+        ledge_step();
+        return;
+    }
+    // v0.50: held by a special: the bot can do nothing; the special moves it.
+    if (pinned) {
+        interrupted("a special has it");
         held_activity(held.pin, held.speed > 0, p.mv.on_ground, b.pin_act, sizeof b.pin_act);
         player::update(p, in, dt, *c.world);
+        ledge_step();
+        if (p.hang.on) return;
         float to[3];
         memcpy(to, p.mv.pos, sizeof to);
         if (held.pin == infected::Pin::Tongue || held.pin == infected::Pin::Ride) {
@@ -790,491 +775,82 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
     // v0.61.0 played on another Vita: its movement and look come from that player.
     if (b.control == Control::Remote) {
         if (p.life == player::Life::Incapacitated) player::update(p, in, dt, *c.world);  // down: it stays
-        else if (player::controlled(p)) follow_net(b, c, dt);
-        else {
+        else if (player::controlled(p)) {
+            follow_net(b, c, dt);
+            // v0.65.0 its health, timers, falls and edges are the host's to work out (before, a
+            // client's survivor kept its temporary health, and only its first blow from the mob
+            // counted: the time between two blows never passed). A ladder it catches by itself.
+            in.ladders = nullptr;
+            in.ladder_count = 0;
+            if (clock_ < b.net_put_until) player::update(p, in, dt, *c.world);
+            else player::follow(p, in, b.landed, dt, *c.world);
+            b.landed = 0;
+        } else {
             flung_activity(p, b.pin_act, sizeof b.pin_act);
             player::update(p, in, dt, *c.world);
         }
+        ledge_step();
         return;
     }
     // v0.51.1: thrown by a Tank: flying, then getting up (player::update keeps control away).
     if (!player::controlled(p)) {
         flung_activity(p, b.pin_act, sizeof b.pin_act);
-        b.heal_left = -1;
-        b.reload_left = -1;
+        interrupted("thrown");
         player::update(p, in, dt, *c.world);
+        ledge_step();
         return;
     }
     // v0.50: staggered or knocked aside: carried along, no control.
     float sv[2];
     if (p.life == player::Life::Alive && c.crowd && !c.stationed && c.crowd->staggered(i, sv)) {
-        b.heal_left = -1;
+        interrupted("staggered");
         p.mv.vel[0] = sv[0];
         p.mv.vel[1] = sv[1];
         player::update(p, in, dt, *c.world);
+        ledge_step();
         return;
     }
-    const float eye_h = player::eye_height(p);
-    const float eye[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + eye_h};
-    const player::Player& h = *c.human;
-    phase(kPhaseTargets);  // v0.54.2
 
-    // Threats. v0.49 [Bin] the bot fires only at a threat that is dangerous to itself or to a
-    // teammate (sbot::common_dangerous_if_seen; "seen" by that survivor). [Ours] the target is
-    // the nearest such infected the bot can see, within sb_threat_very_far_range, looking at
-    // no more than 8 that it can see (the game's own choice among threats is not read yet).
-    int best = -1;
-    // v0.49 hardware fix: the scan below (sorting, line-of-sight traces) runs every 0.2 s per
-    // bot, the bots a frame or more apart; in between the bot keeps its target while that
-    // infected lives. [Ours] (the c1m1 logs: bots 16-41 ms of a frame scanning every frame).
-    constexpr float kThreatScanPeriod = 0.2f;
-    if (b.scan_in < 0) b.scan_in = 0.067f * static_cast<float>(i % 3);
-    b.scan_in -= dt;
-    bool scan = b.scan_in <= 0;
-    if (scan) b.scan_in += kThreatScanPeriod;
-    if (b.scan_in < 0) b.scan_in = kThreatScanPeriod;  // a long frame: no catching up
-    if (!scan && c.crowd && b.target_uid) {
-        for (int k = 0; k < c.crowd->count(); ++k)
-            if (c.crowd->uid(k) == b.target_uid) {
-                if (infected::alive(&c.crowd->agent(k))) best = k;
-                break;
-            }
-        if (best < 0) scan = true;  // the target died or went: look again now
-    }
-    if (scan && c.crowd) {
-        const infected::Tuning& it = c.crowd->tuning();
-        struct Cand {
-            float d;
-            int k;
-        };
-        static Cand cand[256];
-        int nc = 0;
-        for (int k = 0; k < c.crowd->count() && nc < 256; ++k) {
-            const infected::Agent& a = c.crowd->agent(k);
-            if (!infected::alive(&a)) continue;
-            const float chest[3] = {a.pos[0], a.pos[1], a.pos[2] + it.hull_height * 0.7f};
-            const float d = dist3(eye, chest);
-            if (d <= tune_.threat_very_far) cand[nc++] = {d, k};
-        }
-        std::sort(cand, cand + nc, [](const Cand& x, const Cand& y) { return x.d < y.d; });
-        // The survivors it may be dangerous to: this bot, the human, the other bots.
-        struct Surv {
-            float eye[3];
-            bool self;
-        };
-        Surv sv[kMax + 1];
-        int ns = 0;
-        sv[ns++] = {{eye[0], eye[1], eye[2]}, true};
-        if (h.life != player::Life::Dead) sv[ns++] = {{h.mv.pos[0], h.mv.pos[1], h.mv.pos[2] + player::eye_height(h)}, false};
-        for (int k = 0; k < count_; ++k) {
-            if (k == i || !bots_[k].ok || !bots_[k].shown || bots_[k].p.life == player::Life::Dead) continue;
-            const player::Player& o = bots_[k].p;
-            sv[ns++] = {{o.mv.pos[0], o.mv.pos[1], o.mv.pos[2] + player::eye_height(o)}, false};
-        }
-        // v0.49 hardware fix: every line-of-sight trace counts against a budget per bot per think
-        // (c1m1 log: ~230 calm wanderers within 1500 behind walls cost 45 ms a frame for three
-        // bots). A calm one farther than threat_far from every survivor can never be dangerous
-        // (common_dangerous_if_seen), so it is skipped before any trace. [Ours]
-        constexpr int kTraceBudget = 12;
-        int looked = 0, traces = 0;
-        for (int n = 0; n < nc && best < 0 && looked < 8 && traces < kTraceBudget; ++n) {
-            const infected::Agent& a = c.crowd->agent(cand[n].k);
-            const float chest[3] = {a.pos[0], a.pos[1], a.pos[2] + it.hull_height * 0.7f};
-            const bool calm = infected::is_calm(a.state);
-            if (calm) {
-                bool near_someone = false;
-                for (int s = 0; s < ns && !near_someone; ++s) near_someone = dist3(sv[s].eye, chest) < tune_.threat_far;
-                if (!near_someone) continue;
-            }
-            ++traces;
-            if (!sees(c, eye, chest)) continue;
-            ++looked;
-            int crowd = -1;  // counted when first needed
-            for (int s = 0; s < ns && best < 0; ++s) {
-                const float d = dist3(sv[s].eye, chest);
-                if (calm && crowd < 0 && d >= tune_.threat_medium && d < tune_.threat_far) {
-                    crowd = 0;
-                    for (int k = 0; k < c.crowd->count() && crowd < sbot::kThreatCrowd; ++k) {
-                        if (k == cand[n].k) continue;
-                        const infected::Agent& o = c.crowd->agent(k);
-                        if (infected::alive(&o) && dist3(o.pos, a.pos) < sbot::kThreatCrowdRange) ++crowd;
-                    }
-                }
-                if (!sbot::common_dangerous_if_seen(d, calm, crowd < 0 ? 0 : crowd, tune_)) continue;
-                if (sv[s].self) {
-                    best = cand[n].k;
-                } else if (traces < kTraceBudget) {
-                    ++traces;
-                    if (sees(c, sv[s].eye, chest)) best = cand[n].k;
-                }
+    // The thought ([Ours] the bots a third of the period apart).
+    if (b.think_in < 0) b.think_in = 0.0334f * static_cast<float>(i % 3);
+    b.step += dt;
+    b.think_in -= dt;
+    const bool thought = b.think_in <= 0;
+    if (thought) {
+        b.think_in = fmaxf(b.think_in + kThink, 0.f);
+        decide_all(i, b.step, c, ev);
+        b.step = 0;
+        // [Bin] FireWeapon: a gun that fires on (SMG, rifle, chainsaw) has its trigger held for 0.1
+        // to 0.15 s from each thought that wants it; any other is pulled and let go in turn.
+        bool pull = false;
+        if (b.order.trigger) {
+            const items::Kind* k = gun(b).kind;
+            if (k && (k->type == "smg" || k->type == "rifle" || k->type == "chainsaw")) {
+                b.trigger_until = clock_ + 0.1f + 0.05f * frand(&b.rng);
+                pull = true;
+            } else {
+                pull = !b.trigger_flip;
+                b.trigger_flip = !b.trigger_flip;
             }
         }
-    }
-    // v0.50 [Ours] a special holding a survivor comes first (the nearest the bot can see), then
-    // any other special in sight within the far threat range, then the commons above.
-    if (scan && c.crowd) {
-        int pick = -1;
-        float pd = 1e30f;
-        bool pick_pins = false;
-        for (int k = 0; k < c.crowd->count(); ++k) {
-            const infected::Agent& a = c.crowd->agent(k);
-            if (a.cls == special::Class::None || !infected::alive(&a)) continue;
-            const bool pins = a.pin != infected::Pin::None;
-            if (pick_pins && !pins) continue;
-            const float chest[3] = {a.pos[0], a.pos[1], a.pos[2] + 40.f};
-            const float d = dist3(eye, chest);
-            if (d > tune_.threat_very_far || (!pins && d > tune_.threat_far)) continue;
-            if ((pins == pick_pins && d >= pd) || !sees(c, eye, chest)) continue;
-            pick = k;
-            pd = d;
-            pick_pins = pins;
-        }
-        if (pick >= 0) best = pick;
-    }
-    const uint32_t best_uid = best >= 0 && c.crowd ? c.crowd->uid(best) : 0;
-    const bool same = best_uid == b.target_uid && (best >= 0) == (b.target >= 0);  // the same infected, index may differ
-    b.target_uid = best_uid;
-    if (!same) {
-        b.target = best;
-        b.noticed_for = 0;
-    } else if (best >= 0) {
-        b.target = best;
-        b.noticed_for += dt;
+        pull = pull || clock_ < b.trigger_until;
+        if (!pull || !b.trigger_down) b.press_spent = false;
+        b.trigger_down = pull;
     }
 
-    phase(kPhaseGoals);  // v0.54.2: revives, items, the legs
-    // Helping: an incapacitated survivor (the player first, then a bot) to revive.
-    // v0.52 [Bin] SurvivorReviveFriend ends with "SurvivorBotSomeoneElseReviveFriend" once
-    // another survivor has started the revive: a teammate someone else is reviving is left to
-    // them, and the bot goes back to covering the team.
-    auto revived_by_other = [&](int who) {
-        for (int k = 0; k < count_; ++k)
-            if (k != i && bots_[k].ok && bots_[k].help_who == who && bots_[k].help_for > 0) return true;
-        return false;
-    };
-    int help = -2;
-    const float* help_at = nullptr;
-    // v0.57.1 [Bin] L4D1SurvivorLegsBattleStations: a stationed survivor (the L4D1 survivors)
-    // holds its position and fights from there: no revives, items or following.
-    if (p.life == player::Life::Alive && !c.stationed) {
-        if (h.life == player::Life::Incapacitated && !revived_by_other(-1)) {
-            help = -1;
-            help_at = h.mv.pos;
-        } else if (h.life != player::Life::Incapacitated) {
-            float bd = 1e30f;
-            for (int k = 0; k < count_; ++k) {
-                if (k == i || bots_[k].p.life != player::Life::Incapacitated || revived_by_other(k)) continue;
-                const float d = dist3(p.mv.pos, bots_[k].p.mv.pos);
-                if (d < bd) {
-                    bd = d;
-                    help = k;
-                    help_at = bots_[k].p.mv.pos;
-                }
-            }
-        }
-    }
-    if (help != b.help_who) {
-        b.help_who = help;
-        b.help_for = 0;
-    }
-
-    // Movement goal: a revive first, then items, then the player.
-    const float* goal = nullptr;
-    const float to_human = dist3(p.mv.pos, h.mv.pos);
-    bool reviving = false;
-    if (help_at) {
-        b.heal_left = -1;
-        if (dist3(p.mv.pos, help_at) <= tune_.revive_friend_distance) {
-            reviving = true;
-            if (b.help_for == 0) {
-                Event e;
-                e.type = Event::ReviveStart;
-                e.bot = i;
-                e.target = help;
-                memcpy(e.pos, p.mv.pos, 12);
-                ev->push_back(e);
-            }
-            b.help_for += dt;
-            if (b.help_for >= tune_.revive_duration) {
-                player::Player& t = help < 0 ? *c.human : bots_[help].p;
-                player::revive(t);
-                if (help >= 0) bots_[help].was = player::Life::Alive;
-                Event e;
-                e.type = Event::Revived;
-                e.bot = i;
-                e.target = help;
-                memcpy(e.pos, t.mv.pos, 12);
-                ev->push_back(e);
-                b.help_who = -2;
-                b.help_for = 0;
-            }
-        } else {
-            goal = help_at;
-        }
-    } else if (!c.stationed) {
-        // v0.51.5 [Bin] SurvivorDislodgeVictim: a teammate held by a special is walked to (the
-        // nearest such victim) until within shove range, looking at the attacker; the shove and
-        // the shots below (which take a pinning special first) do the rest.
-        if (p.life == player::Life::Alive && c.crowd && b.heal_left < 0) {
-            float bd = 1e30f;
-            for (int k = 0; k < c.crowd->count(); ++k) {
-                const infected::Agent& a = c.crowd->agent(k);
-                if (a.pin == infected::Pin::None || !infected::alive(&a) || a.victim == i || a.victim < -1) continue;
-                const player::Player* v = a.victim == -1 ? &h : (a.victim < count_ && bots_[a.victim].ok ? &bots_[a.victim].p : nullptr);
-                if (!v || v->life == player::Life::Dead) continue;
-                const float d = dist3(p.mv.pos, v->mv.pos);
-                if (d < bd) {
-                    bd = d;
-                    memcpy(b.legs_goal, v->mv.pos, sizeof b.legs_goal);
-                }
-            }
-            if (bd < 1e29f && bd > shove_.range * 0.8f) goal = b.legs_goal;
-            if (bd < 1e29f) b.moving = goal != nullptr;
-        }
-        const bool dislodging = goal != nullptr;
-        if (!goal) use_items(i, dt, c, b.target >= 0, ev, &goal);
-        // v0.51.6: before the legs and over item collecting ([Ours] the order): a bot left
-        // collecting items kept a C1M4 elevator waiting.
-        if (!dislodging && b.heal_left < 0 && p.life == player::Life::Alive) {
-            // v0.51.5 [Bin] SurvivorLegsApproachElevator: the leader stands on an elevator
-            // platform: walk to the leader until this bot stands on the same elevator ("I'm on
-            // the elevator with the team leader"), then stand.
-            {
-                const int he = h.life != player::Life::Dead ? elevator_under(c.world, c.ents, h.mv.pos) : -1;
-                int es = 0;
-                if (he >= 0) {
-                    // v0.62.8 [Ours] "on it" is the whole hull on the platform: the game stops a bot
-                    // once any of it touches, and ours stopped dead in the doorway.
-                    bool on = true;
-                    for (int k = 0; k < 4 && on; ++k) {
-                        const float at[3] = {p.mv.pos[0] + (k & 1 ? 16.f : -16.f), p.mv.pos[1] + (k & 2 ? 16.f : -16.f), p.mv.pos[2]};
-                        on = elevator_under(c.world, c.ents, at) == he;
-                    }
-                    if (!on) {
-                        memcpy(b.legs_goal, h.mv.pos, sizeof b.legs_goal);
-                        goal = b.legs_goal;
-                        b.moving = true;
-                        es = 1;
-                    } else {
-                        goal = nullptr;
-                        b.moving = false;
-                        es = 2;
-                    }
-                }
-                if (es != b.elev_state) {
-                    LOGI("bots: %s %s (at %.0f %.0f %.0f)", b.name,
-                         es == 1 ? "approaching the leader's elevator" : es == 2 ? "on the elevator with the team leader" : "leader not on an elevator",
-                         p.mv.pos[0], p.mv.pos[1], p.mv.pos[2]);
-                    b.elev_state = es;
-                }
-            }
-        }
-        const bool on_elevator_duty = b.elev_state != 0;
-        if (!goal && b.heal_left < 0 && !on_elevator_duty) {
-            // v0.48: the legs (game/survivor_legs, docs/SPEC_survivor_bots.md).
-            sbot::LegsSense s;
-            s.now = clock_;
-            s.character = b.character;
-            s.down = p.life != player::Life::Alive;
-            s.in_combat = b.target >= 0;
-            s.human = h.life != player::Life::Dead;
-            s.human_alive = s.human;
-            memcpy(s.human_pos, h.mv.pos, sizeof s.human_pos);
-            s.human_dist = to_human;
-            s.human_in_combat = human_in_combat_;
-            // [Bin] sb_reachability_cache_lifetime: the walk test is kept 3 s.
-            if (clock_ - b.reach_at >= tune_.reachability_cache_lifetime) {
-                b.reach_at = clock_;
-                static navm::Path probe;
-                b.reach = !(c.nav && c.nav->ok()) || c.nav->find_path(p.mv.pos, h.mv.pos, p.mp.step_height, 16.f, &probe, kClimb, true);
-            }
-            s.human_reachable = b.reach;
-            // A teammate in sight: the human first, then the other bots.
-            {
-                bool seen = false;
-                if (h.life != player::Life::Dead) {
-                    const float he[3] = {h.mv.pos[0], h.mv.pos[1], h.mv.pos[2] + player::eye_height(h)};
-                    seen = sees(c, eye, he);
-                }
-                for (int k = 0; k < count_ && !seen; ++k) {
-                    if (k == i || !bots_[k].ok || !bots_[k].shown || bots_[k].p.life == player::Life::Dead) continue;
-                    const float be[3] = {bots_[k].p.mv.pos[0], bots_[k].p.mv.pos[1], bots_[k].p.mv.pos[2] + 48.f};
-                    seen = sees(c, eye, be);
-                }
-                if (seen) b.seen_mate_at = clock_;
-            }
-            s.teammate_seen_ago = clock_ - b.seen_mate_at;
-            // The end saferoom and the flows.
-            if (c.nav && c.nav->ok()) {
-                if (goal_nav_ != c.nav) find_goal(*c.nav);
-                const float fs = c.nav->flow(c.nav->find_area(p.mv.pos));
-                const float fh = h.life != player::Life::Dead ? c.nav->flow(c.nav->find_area(h.mv.pos)) : -1.f;
-                s.flow_self = fs;
-                s.flow_lead = fh;
-                if (goal_area_ >= 0) {
-                    const float fg = c.nav->flow(goal_area_);
-                    s.goal = true;
-                    memcpy(s.goal_pos, goal_pos_, sizeof s.goal_pos);
-                    s.move_on = fg >= 0 && ((fs >= 0 && fg - fs < tune_.move_on_flow) || (fh >= 0 && fg - fh < tune_.move_on_flow));
-                }
-            }
-            // The primary threat: the infected being shot. [Bin] a common one is dangerous when
-            // rushing within 36 units, and makes a bot back off (within 125) only when five or
-            // more are about within 500.
-            if (b.target >= 0 && c.crowd) {
-                const infected::Agent& a = c.crowd->agent(b.target);
-                s.threat = true;
-                s.threat_id = b.target;
-                memcpy(s.threat_pos, a.pos, sizeof s.threat_pos);
-                s.threat_dist = dist3(p.mv.pos, a.pos);
-                s.threat_visible = true;  // targets are only kept while in sight
-                s.threat_dangerous = s.threat_dist <= tune_.common_danger_close &&
-                                     (a.state == infected::State::Chase || a.state == infected::State::Attack);
-                if (s.threat_dangerous) {
-                    int near = 0;
-                    for (int k = 0; k < c.crowd->count() && near < tune_.common_danger_crowd; ++k) {
-                        const infected::Agent& o = c.crowd->agent(k);
-                        if (infected::alive(&o) && !infected::is_calm(o.state) && dist3(p.mv.pos, o.pos) < tune_.common_danger_crowd_range) ++near;
-                    }
-                    s.danger_range = near >= tune_.common_danger_crowd ? tune_.common_danger_range : 0.f;
-                }
-            }
-            memcpy(s.self_pos, p.mv.pos, sizeof s.self_pos);
-            // v0.48 battle stations and orphans.
-            if (c.nav && c.nav->ok()) {
-                const int ba = c.nav->find_area(p.mv.pos);
-                const int ha = h.life != player::Life::Dead ? c.nav->find_area(h.mv.pos) : -1;
-                const uint32_t arena = navm::kNavFinale | navm::kNavBattlefield;
-                s.in_battlefield = ba >= 0 && (c.nav->spawn_attr(ba) & arena);
-                s.human_in_battlefield = ha >= 0 && (c.nav->spawn_attr(ha) & arena);
-                if (b.legs.current() == sbot::Legs::BattleStations || (s.in_battlefield && b.station < 0)) {
-                    if (clock_ >= b.station_next) {
-                        b.station_next = clock_ + 0.5f + 1.5f * frand(&b.rng);  // [Bin] every 0.5 to 2 s
-                        pick_station(i, *c.nav, h.mv.pos);
-                    }
-                } else {
-                    b.station = -1;
-                }
-                if (b.station >= 0) {
-                    const vnavfmt::VnavArea& r = c.nav->area(b.station);
-                    s.station = true;
-                    s.station_pos[0] = (r.x0 + r.x1) * 0.5f;
-                    s.station_pos[1] = (r.y0 + r.y1) * 0.5f;
-                    s.station_pos[2] = c.nav->height(b.station, s.station_pos[0], s.station_pos[1]);
-                }
-            }
-            if (orphan_of_[i] != -2) {
-                const int o = orphan_of_[i];
-                const player::Player& op = o < 0 ? h : bots_[o].p;
-                s.orphan = true;
-                s.orphan_id = o;
-                memcpy(s.orphan_pos, op.mv.pos, sizeof s.orphan_pos);
-                s.orphan_dist = dist3(p.mv.pos, op.mv.pos);
-                s.orphan_alive = op.life != player::Life::Dead;
-                const float oe[3] = {op.mv.pos[0], op.mv.pos[1], op.mv.pos[2] + 48.f};
-                s.orphan_seen = sees(c, eye, oe);
-            } else if (b.legs.current() == sbot::Legs::CoverOrphan) {
-                s.orphan = true;  // still covering: was it reunited or did it stop being one?
-                s.orphan_id = -3;
-                s.orphan_still = false;
-            }
-            sbot::LegsOut lo;
-            b.legs.update(s, tune_, &b.rng, &lo);
-            if (b.legs.current() != b.legs_was) {
-                LOGI("bots: %s legs %s -> %s (%s)", b.name, sbot::legs_name(b.legs_was), sbot::legs_name(b.legs.current()), lo.reason ? lo.reason : "");
-                b.legs_was = b.legs.current();
-            }
-            if (lo.speak) {
-                Event e;
-                e.type = Event::Speak;
-                e.bot = i;
-                e.speech = lo.speak;
-                memcpy(e.pos, p.mv.pos, 12);
-                ev->push_back(e);
-            }
-            b.moving = lo.move != sbot::LegsOut::Stand;
-            if (lo.move == sbot::LegsOut::To) {
-                memcpy(b.legs_goal, lo.to, sizeof b.legs_goal);
-                goal = b.legs_goal;
-            } else if (lo.move == sbot::LegsOut::Away) {
-                // [Ours] backing off: a point sb_separation_range away, straight from the threat.
-                float dx = p.mv.pos[0] - lo.to[0], dy = p.mv.pos[1] - lo.to[1];
-                const float l = sqrtf(dx * dx + dy * dy);
-                dx = l > 1.f ? dx / l : 1.f;
-                dy = l > 1.f ? dy / l : 0.f;
-                b.legs_goal[0] = p.mv.pos[0] + dx * tune_.separation_range;
-                b.legs_goal[1] = p.mv.pos[1] + dy * tune_.separation_range;
-                b.legs_goal[2] = p.mv.pos[2];
-                goal = b.legs_goal;
-            }
-            // v0.50.1 [Obs] once the human is in the end saferoom the bots walk all the way in.
-            // v0.62.8 [Bin] SurvivorCheckpointReached: a bot inside waits there; every 1 to 2 s,
-            // if the saferoom's open door is within 150 units, it walks to a random point of the
-            // room's largest area, so none stands in the doorway.
-            if (c.nav && c.nav->ok() && goal_area_ >= 0 && h.life != player::Life::Dead) {
-                auto inside = [&](const float* at) {
-                    const int ar = c.nav->find_area(at);
-                    const uint32_t f = ar >= 0 ? c.nav->spawn_attr(ar) : 0u;
-                    return (f & navm::kNavCheckpoint) && !(f & navm::kNavPlayerStart);
-                };
-                if (inside(p.mv.pos)) {
-                    if (clock_ >= b.room_next) {
-                        b.room_next = clock_ + 1.f + frand(&b.rng);
-                        if (c.ents && c.ents->open_checkpoint_door_near(p.mv.pos, 150.f)) {
-                            const vnavfmt::VnavArea& r = c.nav->area(goal_area_);
-                            b.room_goal[0] = r.x0 + (r.x1 - r.x0) * frand(&b.rng);
-                            b.room_goal[1] = r.y0 + (r.y1 - r.y0) * frand(&b.rng);
-                            b.room_goal[2] = c.nav->height(goal_area_, b.room_goal[0], b.room_goal[1]);
-                            b.room_walk = true;
-                        }
-                    }
-                    const float dx = b.room_goal[0] - p.mv.pos[0], dy = b.room_goal[1] - p.mv.pos[1];
-                    if (dx * dx + dy * dy < 24.f * 24.f) b.room_walk = false;
-                    goal = b.room_walk ? b.room_goal : nullptr;
-                    b.moving = goal != nullptr;
-                } else {
-                    b.room_walk = false;
-                    b.room_next = 0;
-                    if (inside(h.mv.pos)) {
-                        memcpy(b.legs_goal, goal_pos_, sizeof b.legs_goal);
-                        goal = b.legs_goal;
-                        b.moving = true;
-                    }
-                }
-            }
-        }
-    }
-    // v0.56.1 [Ours] a bot in fire (within a flame's burn reach, fire::Inferno::burns) walks
-    // straight away from the flames around it, two flame spacings, before anything else. The
-    // game's own fire avoidance (nav areas marked damaging, [SDK]) is not done.
-    if (p.life == player::Life::Alive && c.flames && c.flame_count > 0) {
-        const float reach = fire::kSpacing * 0.5f + 16.f;
-        float sx = 0, sy = 0;
-        int n = 0;
-        for (int k = 0; k < c.flame_count; ++k) {
-            const float dx = p.mv.pos[0] - c.flames[k][0], dy = p.mv.pos[1] - c.flames[k][1], dz = p.mv.pos[2] - c.flames[k][2];
-            if (dx * dx + dy * dy <= reach * reach && dz > -fire::kSurfaceOffset * 2.f && dz < 64.f) {
-                sx += c.flames[k][0];
-                sy += c.flames[k][1];
-                ++n;
-            }
-        }
-        if (n > 0) {
-            float dx = p.mv.pos[0] - sx / n, dy = p.mv.pos[1] - sy / n;
-            const float l = sqrtf(dx * dx + dy * dy);
-            dx = l > 1.f ? dx / l : 1.f;
-            dy = l > 1.f ? dy / l : 0.f;
-            b.legs_goal[0] = p.mv.pos[0] + dx * fire::kSpacing * 2.f;
-            b.legs_goal[1] = p.mv.pos[1] + dy * fire::kSpacing * 2.f;
-            b.legs_goal[2] = p.mv.pos[2];
-            goal = b.legs_goal;
-            b.moving = true;
-        }
-    }
+    // The legs.
     phase(kPhaseSteer);  // v0.54.2
-    const bool healing = b.heal_left >= 0;
-    if (p.life == player::Life::Alive && goal && !reviving && !healing) {
-        steer(b, c, goal, dt, &in);
+    const Survivor& me = team_[i + 1];
+    const bool up = p.life == player::Life::Alive;
+    const float* goal = up && !b.order.busy ? b.order.goal : nullptr;
+    b.moving = goal != nullptr;
+    if (goal) {
+        steer(b, c, goal, dt, thought, &in);
+        if (b.order.walk) {  // [Bin] CTerrorPlayer's walking speed: 85
+            const float k = fminf(1.f, kWalkSpeed / fmaxf(player::current_max_speed(p), 1.f));
+            in.forward *= k;
+            in.right *= k;
+        }
         // Stuck: a jump ([Ours] after a second without progress).
         const float moved = dist3(p.mv.pos, b.last_pos);
         b.stuck_for = moved < 8.f * dt ? b.stuck_for + dt : 0;
@@ -1282,6 +858,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             in.jump = true;
             b.stuck_for = 0;
             b.repath_in = 0;  // v0.51.5 [Ours] and a fresh path from where it stands
+            b.backing = false;
         }
         // v0.47: no headway toward the goal, measured once a second ([Ours] 32 units), which a
         // jump does not reset (the stuck timer above did, so a bot against a wall was never
@@ -1306,229 +883,288 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
     phase(kPhaseAct);  // v0.54.2: aim, fire, shove, reload, the move
     // v0.53.5 [SDK] trigger_auto_crouch (the map fixes' low gaps): a survivor inside ducks.
     const float probe[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 1.f};
-    in.duck = reviving || (c.world && c.world->in_trigger(probe, 1));
+    in.duck = b.order.crouch || (b.hold & ent::Effects::kDuck) || (c.world && c.world->in_trigger(probe, 1));
+    in.walk = (b.hold & ent::Effects::kWalk) != 0;
+    if (b.hold & ent::Effects::kNoJump) in.jump = false;
 
-    // [Bin] sb_enforce_proximity_range / _lookat_timeout: a bot farther than 1500 from the player
-    // and out of their sight for 10 s is brought back to them.
-    if (p.life == player::Life::Alive && h.life == player::Life::Alive && c.human_eye && !c.stationed) {
+    // [Bin] sb_enforce_proximity_range / _lookat_timeout: a bot farther than 1500 from the closest
+    // human and out of every human's sight for 10 s is brought back to them.
+    const int human = closest_human(p.mv.pos);
+    if (thought && up && human != sbot::kNobody && !team_[human + 1].down && !c.stationed) {
+        const Survivor& h = team_[human + 1];
+        const float to_human = dist3(p.mv.pos, h.feet);
         const float chest[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 48.f};
-        const bool far = to_human > tune_.enforce_proximity_range || (b.blocked_for >= 2.f && to_human > tune_.max_range_from_human);
-        b.unseen_far_for = far && !sees(c, c.human_eye, chest) ? b.unseen_far_for + dt : 0;
+        bool lost = to_human > tune_.enforce_proximity_range || (b.blocked_for >= 2.f && to_human > tune_.max_range_from_human);
+        for (int s = 0; s <= count_ && lost; ++s) lost = !team_[s].here || !team_[s].human || !clear_line(c, team_[s].eye, chest);
+        b.unseen_far_for = lost ? b.unseen_far_for + kThink : 0;
         if (b.unseen_far_for > tune_.enforce_proximity_timeout) {
             b.unseen_far_for = 0;
-            player::spawn(p, h.mv.pos, h.yaw, *c.world);
+            player::spawn(p, h.feet, atan2f(h.fwd[1], h.fwd[0]) / kDeg, *c.world);
             b.path.count = 0;
             b.blocked_for = 0;
             b.progress_d = 1e30f;
-            LOGI("bots: %s brought back to the player", b.name);
+            LOGI("bots: %s brought back to %s", b.name, human < 0 ? "the player" : bots_[human].name);
         }
     }
 
-    // Aim: at the threat (combat saccade), else where it is going or the player's view.
-    float want_yaw = b.aim_yaw, want_pitch = 0;
-    float speed = tune_.normal_saccade_speed;
-    if (b.target >= 0 && c.crowd) {
-        const infected::Agent& a = c.crowd->agent(b.target);
-        const float chest[3] = {a.pos[0], a.pos[1], a.pos[2] + c.crowd->tuning().hull_height * 0.7f};
-        const float d[3] = {chest[0] - eye[0], chest[1] - eye[1], chest[2] - eye[2]};
-        want_yaw = atan2f(d[1], d[0]) / kDeg;
-        want_pitch = -atan2f(d[2], sqrtf(d[0] * d[0] + d[1] * d[1])) / kDeg;
-        speed = tune_.combat_saccade_speed;
-    } else if (help_at) {
-        want_yaw = atan2f(help_at[1] - p.mv.pos[1], help_at[0] - p.mv.pos[0]) / kDeg;
-        want_pitch = 30.f;
-    } else if (b.look_set) {  // v0.57.1
-        const float d[3] = {b.look_at[0] - eye[0], b.look_at[1] - eye[1], b.look_at[2] - eye[2]};
-        want_yaw = atan2f(d[1], d[0]) / kDeg;
-        want_pitch = -atan2f(d[2], sqrtf(d[0] * d[0] + d[1] * d[1])) / kDeg;
-    } else if (goal && (p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1]) > 100.f) {
-        want_yaw = atan2f(p.mv.vel[1], p.mv.vel[0]) / kDeg;
-    } else {
-        // v0.49 [Ours] idle glances: every 2 to 4 s the bot looks either at the player (their
-        // face, when the player is in sight within 600) or somewhere around it. It used to copy
-        // the player's own view, which made every bot stare where the player stared.
-        if (clock_ >= b.look_next) {
-            b.look_next = clock_ + 2.f + 2.f * frand(&b.rng);
-            b.look_player = frand(&b.rng) < 0.6f;
-            b.look_yaw = b.aim_yaw + (frand(&b.rng) - 0.5f) * 150.f;
-        }
-        bool at_player = false;
-        if (b.look_player && h.life != player::Life::Dead && c.human_eye && dist3(p.mv.pos, h.mv.pos) < 600.f) {
-            const float d[3] = {c.human_eye[0] - eye[0], c.human_eye[1] - eye[1], c.human_eye[2] - eye[2]};
-            if (sees(c, eye, c.human_eye)) {
-                want_yaw = atan2f(d[1], d[0]) / kDeg;
-                want_pitch = -atan2f(d[2], sqrtf(d[0] * d[0] + d[1] * d[1])) / kDeg;
-                at_player = true;
-            }
-        }
-        if (!at_player) want_yaw = b.look_yaw;
+    // The head. [SDK] PathFollower: it faces along its path when nothing else wants its eyes.
+    const float eye[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + player::eye_height(p)};
+    if (thought && goal && !b.climbing && b.ahead < b.path.count) {
+        const float at[3] = {b.path.pts[b.ahead][0], b.path.pts[b.ahead][1], eye[2]};
+        if (hypotf(at[0] - eye[0], at[1] - eye[1]) > 24.f) m.head.look(at, sbot::Head::Boring, 0.1f, clock_);
     }
-    b.aim_yaw = sbot::saccade(b.aim_yaw, want_yaw, speed, dt);
-    b.aim_pitch = sbot::saccade(b.aim_pitch, want_pitch, speed, dt);
-    if (b.climbing) b.aim_yaw = b.climb_yaw, b.aim_pitch = b.climb_pitch;  // v0.62.8 it climbs where it looks
-    p.yaw = b.aim_yaw;
-    p.pitch = b.aim_pitch;
+    track(i, c, dt);
+    m.head.update(eye, me.fighting(clock_) ? tune_.combat_saccade_speed : tune_.normal_saccade_speed, clock_, dt);
+    if (b.reply != Reply::None) {  // v0.65.0 what it ran into, looked at now
+        if (m.head.subject() != (kInTheWay | static_cast<uint32_t>(b.reply_model))) b.reply = Reply::None;  // something else has its eyes
+        else if (m.head.on_target()) {
+            if (b.reply == Reply::Shove) b.order.shove = true;
+            else if (c.ents) c.ents->bot_use_door(b.reply_model, p.mv.pos);
+            b.reply = Reply::None;
+        }
+    }
+    if (b.climbing) m.head.set(b.climb_yaw, b.climb_pitch);  // v0.62.8 it climbs where it looks
+    p.yaw = b.aim_yaw = m.head.yaw;
+    p.pitch = b.aim_pitch = m.head.pitch;
 
-    // The gun in hand: [Data] its script's cycle time, clip, bullets, spread and range;
-    // reloads draw on the reserve ([Bin] ammo maximums; the pistol's never runs out).
-    // Incapacitated: the pistol, [Bin] survivor_incapacitated_cycle_time 0.3 at the least,
-    // accuracy penalty 0.4, reload multiplier 1.25.
-    auto shoulder = [&] {  // v0.62.8 [Bin] player::avoid_teammates
-        if (c.stationed || reviving || healing) return;
-        if (b.climbing) return;
-        player::Mate m[kMax + 1];
-        player::avoid_teammates(p, true, m, mates(i, c.human, m, kMax + 1), *c.world, &in);
-    };
-    const bool down = p.life == player::Life::Incapacitated;
-    items::Held& g = down ? b.inv.slot(items::kSecondary) : gun(b);
-    if (!g.kind) {
-        shoulder();
-        player::update(p, in, dt, *c.world);
+    work_gun(i, dt, c, ev);
+    // Shove: [Bin] z_gun_range 75, z_gun_swing_interval 0.7.
+    if (b.order.shove && up && clock_ >= b.next_shove) {
+        b.next_shove = clock_ + shove_.interval;
+        b.next_shot = fmaxf(b.next_shot, clock_ + shove_.duration);
+        const float yr = b.aim_yaw * kDeg;
+        const float fwd[3] = {cosf(yr), sinf(yr), 0};
+        if (c.crowd) {
+            c.crowd->set_attacker(c.stationed ? -2 : i);
+            c.crowd->shove(eye, fwd, shove_.range, shove_.cone_cos);
+            c.crowd->set_attacker(-2);
+        }
+        if (c.ents) {  // v0.65.0 [Bin] a shove's z_gun_damage, as the player's does
+            float at[3];
+            m.head.forward(at);
+            c.ents->damage_breakables_near(eye, at, shove_.range, shove_.cone_cos, shove_.damage, ent::System::kDmgClub);
+        }
+        Event e;
+        e.type = Event::Shove;
+        e.bot = i;
+        memcpy(e.pos, eye, 12);
+        ev->push_back(e);
+        b.anim.play_gesture(anim::select_weighted(b.rig, "ACT_MELEE_Shove_Rifle_IDLE", &b.rng));
+    }
+    b.order.shove = false;  // once
+    // v0.62.8 [Bin] player::avoid_teammates.
+    if (!c.stationed && !b.order.busy && !b.climbing) {
+        player::Mate mate[kMax + 1];
+        player::avoid_teammates(p, true, mate, mates(i, c.human, mate, kMax + 1), *c.world, &in);
+    }
+    player::update(p, in, dt, *c.world);
+    ledge_step();
+    ran_into(b, c);
+}
+
+// v0.65.0 [Bin] SurvivorBehavior::OnContact (server.dll 0x103aafb0). A door: locked, use is
+// pressed at once; shut, it is looked at first (Critical, 1 s). Anything else that a blow breaks
+// ([Bin] 0x1012a600, the test the infected use): looked at, then shoved.
+void SurvivorBots::ran_into(Bot& b, const Context& c) {
+    const move::State& mv = b.p.mv;
+    if (c.ents && mv.on_ground && mv.ground_model >= 0) c.ents->stand_on(mv.ground_model);
+    if (b.runner.hurt > 0) {
+        dmg::Info d;
+        d.amount = b.runner.hurt;
+        d.type = dmg::kSlash;
+        d.attacker = dmg::Attacker::World;
+        player::take_damage(b.p, d);
+        b.runner.hurt = 0;
+    }
+    if (!c.ents || mv.touched < 0 || b.reply != Reply::None) return;
+    obst::Obstacle o;
+    if (!c.ents->obstacle(mv.touched, obst::By::Survivor, &o)) return;
+    const bool door = o.is_door();
+    if (door && o.locked) {
+        if (clock_ >= b.use_next) c.ents->bot_use_door(mv.touched, mv.pos);
+        b.use_next = clock_ + 1.f;  // [Ours] the button is held, not pressed every frame
         return;
     }
+    if (door ? o.door != obst::Door::Closed : o.kind != obst::Kind::Smashable) return;
+    float at[3];
+    o.centre(at);
+    if (!b.mind.head.look(at, sbot::Head::Critical, 1.f, clock_, kInTheWay | static_cast<uint32_t>(mv.touched))) return;
+    b.reply = door ? Reply::Use : Reply::Shove;
+    b.reply_model = mv.touched;
+}
+
+// The gun in hand: [Data] its script's cycle time, clip, bullets, spread and range; reloads draw on
+// the reserve ([Bin] ammo maximums; the pistol's never runs out). Incapacitated: the pistol, [Bin]
+// survivor_incapacitated_cycle_time 0.3 at the least, accuracy penalty 0.4, reload multiplier 1.25.
+void SurvivorBots::work_gun(int i, float dt, const Context& c, std::vector<Event>* ev) {
+    Bot& b = bots_[i];
+    const player::Player& p = b.p;
+    const bool down = p.life == player::Life::Incapacitated;
+    items::Held& g = down ? b.inv.slot(items::kSecondary) : gun(b);
+    if (!g.kind) return;
     const weapon::Script& gs = g.kind->gun;
-    const char* suf = g.kind->survivor_suffix(g.state.dual);
-    if (g.state.clip < 0) g.state.clip = weapon::clip_cap(g.state, gs);
-    const float now = clock_;
-    if (b.reload_left >= 0) {
-        b.reload_left -= dt * (down ? 1.f / 1.25f : 1.f);
-        if (b.reload_left < 0) {
-            int need = weapon::clip_cap(g.state, gs) - g.state.clip;
+    const int cap = weapon::clip_cap(g.state, gs);
+    if (g.state.clip < 0) g.state.clip = cap;
+    if (b.reload_left >= 0 && (b.reload_left -= dt * (down ? 1.f / 1.25f : 1.f)) < 0) {
+        char act[48];
+        if (b.shells == 0) {  // a magazine
+            int need = cap - g.state.clip;
             if (g.state.reserve >= 0 && need > g.state.reserve) need = g.state.reserve;
             if (need > 0) {
                 g.state.clip += need;
                 if (g.state.reserve >= 0) g.state.reserve -= need;
             }
-        }
-    }
-    const bool moving_now = (p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1]) > 100.f;
-    float floor_spread = p.mv.ducked ? gs.min_ducking : gs.min_standing;
-    if (!p.mv.on_ground) floor_spread = gs.min_in_air;
-    else if (moving_now) floor_spread = gs.max_movement;
-    b.spread -= gs.spread_decay * dt;
-    if (b.spread < floor_spread) b.spread = floor_spread;
-    auto start_reload = [&]() {
-        if (g.state.reserve == 0 || g.state.clip >= weapon::clip_cap(g.state, gs)) return;
-        // [SDK] a reload lasts its sequence: here the survivor's own reload gesture; a shotgun's
-        // ([Data] _START, _LOOP per shell, _END) the three for the shells it needs.
-        const anim::SeqRef rs = find_act(b, "ACT_RELOAD_", suf);
-        float t = seq_time(b, rs);
-        if (!strcmp(suf, "SHOTGUN") || !strcmp(suf, "PUMPSHOTGUN")) {
-            char la[48];
-            snprintf(la, sizeof la, "ACT_RELOAD_%s_LOOP", suf);
-            const float loop = seq_time(b, anim::select_weighted(b.rig, la, &b.rng));
-            snprintf(la, sizeof la, "ACT_RELOAD_%s_END", suf);
-            const float end = seq_time(b, anim::select_weighted(b.rig, la, &b.rng));
-            int shells = weapon::clip_cap(g.state, gs) - g.state.clip;
-            if (g.state.reserve >= 0 && shells > g.state.reserve) shells = g.state.reserve;
-            t += loop * static_cast<float>(shells) + end;
-        }
-        if (t <= 0) t = 1.70f;  // v_pistolA's reload (weapon::State's default)
-        b.reload_left = t;
-        b.anim.play_gesture(rs);
-        Event r;
-        r.type = Event::Reload;
-        r.bot = i;
-        r.kind = g.kind;
-        memcpy(r.pos, eye, 12);
-        ev->push_back(r);
-    };
-    if (b.target >= 0 && c.crowd && b.noticed_for >= tune_.notice_time && b.reload_left < 0 && now >= b.next_shot && !reviving &&
-        b.heal_left < 0 && g.state.clip > 0 && !b.hide_gun) {
-        const infected::Agent& a = c.crowd->agent(b.target);
-        const infected::Tuning& it = c.crowd->tuning();
-        // On target when the aim is within the infected's width at that range.
-        const float chest[3] = {a.pos[0], a.pos[1], a.pos[2] + it.hull_height * 0.7f};
-        const float d = dist3(eye, chest);
-        const float yr = b.aim_yaw * kDeg, pr = b.aim_pitch * kDeg;
-        const float fwd[3] = {cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), -sinf(pr)};
-        const float to[3] = {(chest[0] - eye[0]) / d, (chest[1] - eye[1]) / d, (chest[2] - eye[2]) / d};
-        const float dot = fwd[0] * to[0] + fwd[1] * to[1] + fwd[2] * to[2];
-        if (dot > cosf(atan2f(it.hull_radius, d))) {
-            const float cyc = down && gs.cycle_time < 0.3f ? 0.3f : gs.cycle_time;
-            b.next_shot = now + cyc;
-            --g.state.clip;
-            const float rgt[3] = {sinf(yr), -cosf(yr), 0};
-            const float upv[3] = {sinf(pr) * cosf(yr), sinf(pr) * sinf(yr), cosf(pr)};
-            const float sp = (b.spread + (down ? 0.4f * b.spread : 0.f)) * kDeg;
-            const int pellets = gs.bullets > 0 ? gs.bullets : 1;
-            // Each pellet: its own direction in the spread cone, then whichever living infected
-            // it meets first ([SDK] a uniform cone of the current spread).
-            for (int pl = 0; pl < pellets; ++pl) {
-                if (!c.stationed) c.crowd->note_shot(i);  // v0.60.0 accuracy
-                const float ang = frand(&b.rng) * 6.2831853f, r = sp * sqrtf(frand(&b.rng));
-                float dir[3];
-                for (int k = 0; k < 3; ++k) dir[k] = fwd[k] + rgt[k] * tanf(r) * cosf(ang) + upv[k] * tanf(r) * sinf(ang);
-                const float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-                for (int k = 0; k < 3; ++k) dir[k] /= dl;
-                int hit = -1;
-                float ht = gs.range;
-                for (int k = 0; k < c.crowd->count(); ++k) {
-                    const infected::Agent& o = c.crowd->agent(k);
-                    if (!infected::alive(&o)) continue;
-                    const float ox = o.pos[0] - eye[0], oy = o.pos[1] - eye[1];
-                    if (ox * ox + oy * oy > ht * ht) continue;
-                    const float top[3] = {o.pos[0], o.pos[1], o.pos[2] + it.hull_height};
-                    const float t = ray_capsule(eye, dir, o.pos, top, it.hull_radius);
-                    if (t > 0 && t < ht) {
-                        ht = t;
-                        hit = k;
-                    }
-                }
-                if (hit < 0) continue;
-                const infected::Agent& o = c.crowd->agent(hit);
-                const float at[3] = {eye[0] + dir[0] * ht, eye[1] + dir[1] * ht, eye[2] + dir[2] * ht};
-                if (!sees(c, eye, at)) continue;
-                // [Bin] away from the head: z_non_head_damage_factor_<difficulty>; the head
-                // ([Ours] the top 8 units of the hull) kills a common outright.
-                const bool head = at[2] > o.pos[2] + it.hull_height - 8.f;
-                float bonus = 1.f;  // v0.56.1 [Bin] tune::shotgun_bonus
-                if (gs.buckshot_ammo && (o.cls == special::Class::None || (o.cls == special::Class::Witch && c.witch_shotgun_bonus))) {
-                    const float dx = o.pos[0] - p.mv.pos[0], dy = o.pos[1] - p.mv.pos[1], dz = o.pos[2] - p.mv.pos[2];
-                    bonus = tune::shotgun_bonus(sqrtf(dx * dx + dy * dy + dz * dz));
-                }
-                const float dmg = weapon::damage_at(gs, ht) * bonus * (head ? 1.f : tune::non_head_damage_factor(p.difficulty, c.next_difficulty_damage, c.non_head_multiplier));
-                c.crowd->set_attacker(c.stationed ? -2 : i);  // v0.57.1 the stationed team: no feed line
-                c.crowd->damage(hit, dmg, head, eye, head ? 1 : 2);
-                c.crowd->set_attacker(-2);
+        } else if (b.shells == 3) {
+            b.shells = 0;
+        } else {  // v0.65.0 a shotgun, a shell at a time as the player's ([Data] ReloadDuration each)
+            if (b.shells == 2 && g.state.clip < cap && g.state.reserve != 0) {
+                ++g.state.clip;
+                if (g.state.reserve > 0) --g.state.reserve;
             }
-            b.spread += gs.spread_per_shot;
-            if (b.spread > gs.max_spread) b.spread = gs.max_spread;
-            Event e;
-            e.type = Event::Shot;
-            e.bot = i;
-            e.kind = g.kind;
-            memcpy(e.pos, eye, 12);
-            ev->push_back(e);
-            b.anim.play_gesture(find_act(b, "ACT_PRIMARYATTACK_", suf));
-            if (g.state.clip <= 0) start_reload();
+            const bool more = g.state.clip < cap && g.state.reserve != 0 && !b.shells_stop;
+            snprintf(act, sizeof act, "%s_%s", g.kind->reload_act(g.state.dual), more ? "LOOP" : "END");
+            b.anim.play_gesture(find_act(b, act));
+            const ReloadLen* len = reload_len(g.kind, g.state.dual);
+            b.reload_left += more ? gs.reload_duration : len && len->end > 0 ? len->end : 0.475f;
+            if (b.reload_left < 0) b.reload_left = 0;
+            b.shells = more ? 2 : 3;
         }
     }
-    // Shove: [Bin] z_gun_range 75, z_gun_swing_interval 0.7, an attacking infected within the cone.
-    if (p.life == player::Life::Alive && c.crowd && now >= b.next_shove && b.target >= 0) {
-        const infected::Agent& a = c.crowd->agent(b.target);
-        const float dx = a.pos[0] - p.mv.pos[0], dy = a.pos[1] - p.mv.pos[1];
-        // v0.50: a special holding someone is shoved off ([Bin] z_gun_range), the Charger excepted.
-        const bool pinning = a.pin != infected::Pin::None && a.cls != special::Class::Charger;
-        if (dx * dx + dy * dy < shove_.range * shove_.range && (!infected::is_calm(a.state) || pinning)) {
-            const float yr = b.aim_yaw * kDeg;
-            const float fwd[3] = {cosf(yr), sinf(yr), 0};
-            if (c.crowd->shove(eye, fwd, shove_.range, shove_.cone_cos) > 0) {
-                b.next_shove = now + shove_.interval;
-                Event e;
-                e.type = Event::Shove;
-                e.bot = i;
-                memcpy(e.pos, eye, 12);
-                ev->push_back(e);
-                b.anim.play_gesture(anim::select_weighted(b.rig, "ACT_MELEE_Shove_Rifle_IDLE", &b.rng));
+    if (b.shells == 2 && b.trigger_down && g.state.clip > 0) b.shells_stop = true;  // [SDK] fire ends it after this shell
+    const bool moving = (p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1]) > 100.f;
+    const float rest = !p.mv.on_ground ? gs.min_in_air : moving ? gs.max_movement : p.mv.ducked ? gs.min_ducking : gs.min_standing;
+    b.spread = fmaxf(b.spread - gs.spread_decay * dt, rest);
+    if (g.state.clip <= 0 || b.reload_left >= 0) b.burst_left = 0;
+    // v0.50.1 [Bin] a burst gun: a pull starts a burst, whose other shots follow by themselves.
+    const bool pulled = b.trigger_down && !(gs.semi_auto && b.press_spent);
+    const bool go = gs.burst > 0 ? b.burst_left > 0 || (b.trigger_down && clock_ >= b.burst_next) : pulled;
+    if (go && c.crowd && b.reload_left < 0 && clock_ >= b.next_shot && !b.order.busy && g.state.clip > 0 && !b.hide_gun) {
+        if (gs.burst > 0) {
+            if (b.burst_left <= 0) {
+                b.burst_left = gs.burst;
+                b.burst_next = clock_ + weapon::kBurstInterval;
+            }
+            --b.burst_left;
+        }
+        b.press_spent = true;
+        b.next_shot = clock_ + (down && gs.cycle_time < 0.3f ? 0.3f : gs.cycle_time);
+        fire(i, c, g, ev);
+    }
+    if (b.reload_left >= 0 || clock_ < b.next_shot || b.order.busy) return;
+    // [SDK] an empty gun reloads by itself. [Bin] a shotgun is topped up once it has not been fired
+    // for a second; any other gun once not for five, and free of anything pressing.
+    const float idle = clock_ - team_[i + 1].combat.fired_at;
+    if (g.state.clip <= 0 || (g.kind->type == "shotgun" && idle > 1.f) || (idle > 5.f && free_to_help(i))) start_reload(i, g, ev);
+}
+
+void SurvivorBots::start_reload(int i, items::Held& g, std::vector<Event>* ev) {
+    Bot& b = bots_[i];
+    const weapon::Script& gs = g.kind->gun;
+    if (b.reload_left >= 0 || g.state.reserve == 0 || gs.clip_size <= 0 || g.state.clip >= weapon::clip_cap(g.state, gs)) return;
+    // A shotgun's ([Data] _START, _LOOP for each shell, _END) goes on in work_gun.
+    b.shells = gs.reload_duration > 0 ? 1 : 0;
+    b.shells_stop = false;
+    const ReloadLen* len = reload_len(g.kind, g.state.dual);
+    b.reload_left = !len ? 0.f : g.state.clip <= 0 && len->empty > 0 ? len->empty : len->whole;
+    if (b.reload_left <= 0) b.reload_left = b.shells ? 0.475f : 1.70f;  // weapon::State's defaults
+    char act[48];
+    snprintf(act, sizeof act, "%s%s", g.kind->reload_act(g.state.dual), b.shells ? "_START" : "");
+    b.anim.play_gesture(find_act(b, act));
+    Event r;
+    r.type = Event::Reload;
+    r.bot = i;
+    r.kind = g.kind;
+    eye(i, r.pos);
+    ev->push_back(r);
+}
+
+// One shot of the gun in hand, along the head's aim.
+void SurvivorBots::fire(int i, const Context& c, items::Held& g, std::vector<Event>* ev) {
+    Bot& b = bots_[i];
+    const player::Player& p = b.p;
+    const bool down = p.life == player::Life::Incapacitated;
+    const weapon::Script& gs = g.kind->gun;
+    const infected::Tuning& it = c.crowd->tuning();
+    float from[3];
+    eye(i, from);
+    const float yr = b.aim_yaw * kDeg, pr = b.aim_pitch * kDeg;
+    const float fwd[3] = {cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), -sinf(pr)};
+    --g.state.clip;
+    team_[i + 1].combat.fired_at = clock_;  // v0.65.0
+    const float rgt[3] = {sinf(yr), -cosf(yr), 0};
+    const float upv[3] = {sinf(pr) * cosf(yr), sinf(pr) * sinf(yr), cosf(pr)};
+    const float sp = (b.spread + (down ? 0.4f * b.spread : 0.f)) * (g.state.laser ? 0.4f : 1.f) * kDeg;  // v0.65.0 [Bin] upgrade_laser_sight_spread_factor 0.4
+    const int pellets = gs.bullets > 0 ? gs.bullets : 1;
+    // Each pellet: its own direction in the spread cone, then whichever living infected
+    // it meets first ([SDK] a uniform cone of the current spread).
+    for (int pl = 0; pl < pellets; ++pl) {
+        if (!c.stationed) c.crowd->note_shot(i);  // v0.60.0 accuracy
+        const float ang = frand(&b.rng) * 6.2831853f, r = sp * sqrtf(frand(&b.rng));
+        float dir[3];
+        for (int k = 0; k < 3; ++k) dir[k] = fwd[k] + rgt[k] * tanf(r) * cosf(ang) + upv[k] * tanf(r) * sinf(ang);
+        const float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        for (int k = 0; k < 3; ++k) dir[k] /= dl;
+        int hit = -1;
+        float ht = gs.range;
+        for (int k = 0; k < c.crowd->count(); ++k) {
+            const infected::Agent& o = c.crowd->agent(k);
+            if (!infected::alive(&o)) continue;
+            const float ox = o.pos[0] - from[0], oy = o.pos[1] - from[1];
+            if (ox * ox + oy * oy > ht * ht) continue;
+            const float top[3] = {o.pos[0], o.pos[1], o.pos[2] + it.hull_height};
+            const float t = ray_capsule(from, dir, o.pos, top, it.hull_radius);
+            if (t > 0 && t < ht) {
+                ht = t;
+                hit = k;
             }
         }
+        if (hit < 0) continue;
+        const infected::Agent& o = c.crowd->agent(hit);
+        const float at[3] = {from[0] + dir[0] * ht, from[1] + dir[1] * ht, from[2] + dir[2] * ht};
+        {
+            // v0.62.9 the walls and doors between, as the player's bullets.
+            const float zero[3] = {0, 0, 0};
+            float a0[3] = {from[0], from[1], from[2]};
+            int layers = gs.penetration_layers > 0 ? gs.penetration_layers : 1;
+            bool open = false;
+            for (int n = 0; n < 16; ++n) {
+                coll::Trace wt;
+                c.world->trace(a0, at, zero, zero, vmapfmt::MASK_SHOT, &wt);
+                if (wt.start_solid) break;
+                if (wt.fraction >= 1.f) {
+                    open = true;
+                    break;
+                }
+                float out[3];
+                if (!pen::through(*c.world, wt, dir, dist3(from, wt.end), gs.penetration_power, gs.penetration_max_distance, c.material,
+                                  c.material_ctx, &layers, out))
+                    break;
+                if (dist3(from, out) >= ht) break;  // the hit was inside the wall
+                memcpy(a0, out, sizeof a0);
+            }
+            if (!open) continue;
+        }
+        // [Bin] away from the head: z_non_head_damage_factor_<difficulty>; the head
+        // ([Ours] the top 8 units of the hull) kills a common outright.
+        const bool head = at[2] > o.pos[2] + it.hull_height - 8.f;
+        float bonus = 1.f;  // v0.56.1 [Bin] tune::shotgun_bonus
+        if (gs.buckshot_ammo && (o.cls == special::Class::None || (o.cls == special::Class::Witch && c.witch_shotgun_bonus)))
+            bonus = tune::shotgun_bonus(dist3(o.pos, p.mv.pos));
+        const float dmg = weapon::damage_at(gs, ht) * bonus *
+                          infected::bullet_factor(o.cls, head ? 1 : 2, gs.buckshot_ammo,  // v0.62.9
+                                                  tune::non_head_damage_factor(p.difficulty, c.next_difficulty_damage, c.non_head_multiplier));
+        c.crowd->set_attacker(c.stationed ? -2 : i);  // v0.57.1 the stationed team: no feed line
+        c.crowd->damage(hit, dmg, head, from, head ? 1 : 2);
+        c.crowd->set_attacker(-2);
     }
-    // Topping up the clip between fights ([Obs] bots reload when clear).
-    if (p.life == player::Life::Alive && !reviving && b.reload_left < 0 && b.target < 0) start_reload();
-    if (g.state.clip <= 0 && b.reload_left < 0 && g.state.reserve == 0) b.reload_left = -1;  // empty: the pistol next frame
-    shoulder();
-    player::update(p, in, dt, *c.world);
+    b.spread = fminf(b.spread + gs.spread_per_shot, gs.max_spread);
+    Event e;
+    e.type = Event::Shot;
+    e.bot = i;
+    e.kind = g.kind;
+    memcpy(e.pos, from, 12);
+    ev->push_back(e);
+    b.anim.play_gesture(find_act(b, fire_act(b, g)));
 }
 
 namespace {
@@ -1538,7 +1174,10 @@ namespace {
 struct GestureSounds : anim::EventSink {
     const char* names[8];
     int n = 0;
+    bool feet[4];  // v0.65.0 AE_FOOTSTEP_LEFT / _RIGHT ([Data] the run and walk sequences): left?
+    int nfeet = 0;
     void on_event(const char* name, int32_t id, const char* options) override {
+        if (name && strncmp(name, "AE_FOOTSTEP_", 12) == 0 && nfeet < 4) feet[nfeet++] = strcmp(name + 12, "LEFT") == 0;
         const bool sound = id == 5004 || (name && (strcmp(name, "AE_CL_PLAYSOUND") == 0 || strcmp(name, "AE_SV_PLAYSOUND") == 0));
         if (sound && options && options[0] && n < 8) names[n++] = options;
     }
@@ -1550,57 +1189,113 @@ void SurvivorBots::animate(int i, float dt, std::vector<Event>* events) {
     pose_bot(i, 0);
 }
 
-void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events) {
+void SurvivorBots::step_self(const player::Player& p, const items::Inventory& inv, float dt) {
+    Bot& b = bots_[kSelf];
+    if (!b.ok) return;
+    b.p = p;
+    b.inv = inv;
+    b.aim_yaw = p.yaw;
+    b.aim_pitch = p.pitch;
+    b.pin_act[0] = 0;
+    advance_anim(kSelf, dt, nullptr, false);
+}
+
+// v0.65.0 [Bin] CTerrorPlayer's "calm" (survivor_calm_*): the guns come down when nothing has
+// happened for a while: not hurt, firing or seeing an enemy for 5 s, nor changing guns for 2, nor
+// with a flashlight on for 4; standing, never brought down since the last kit, and the survivor's
+// own intensity under 0.25.
+bool SurvivorBots::calm(int i) const {
+    const Survivor& t = team_[i == kSelf ? 0 : i + 1];
+    const Bot& b = bots_[i];
+    return t.here && !t.down && t.by == special::Class::None && b.p.incap_count == 0 && t.intensity < 0.25f && clock_ - t.combat.fired_at >= 5.f &&
+           clock_ - t.combat.hurt_at >= 5.f && clock_ - t.combat.sighted_at >= 5.f && clock_ - b.drawn_at >= 2.f && clock_ - lit_at_ >= 4.f;
+}
+
+// v0.65.0 [Bin] (0x103400b0) the poses of hanging: the grab once, then by the strength left, two
+// thirds and one third of it; pulled up, the climb; and the fall after letting go.
+const char* SurvivorBots::ledge_act(int i) {
+    static const char* const kGrab = "ACT_TERROR_FALL_GRAB_LEDGE";
+    const Bot& b = bots_[i];
+    const player::Player& p = b.p;
+    if (p.life == player::Life::Dead) return nullptr;
+    if (!p.hang.on) return p.hang.falling && !p.mv.on_ground ? "ACT_TERROR_FALL" : nullptr;
+    if (lifted(i == kSelf ? -1 : i)) return "ACT_TERROR_LEDGE_CLIMB";
+    const bool hung = strncmp(b.act, "ACT_TERROR_LEDGE_", 17) == 0 || (strcmp(b.act, kGrab) == 0 && b.anim.finished());
+    if (!hung) return kGrab;
+    const float left = p.incap_health / p.tune.ledge_health;
+    return left >= 2.f / 3.f ? "ACT_TERROR_LEDGE_HANG_FIRM" : left >= 1.f / 3.f ? "ACT_TERROR_LEDGE_HANG_WEAK" : "ACT_TERROR_LEDGE_HANG_DANGLE";
+}
+
+void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events, bool drawn) {
+    using S = items::Kind::Stance;
+    static const items::Kind kBare;  // nothing in hand: held as a pistol
     Bot& b = bots_[i];
     const player::Player& p = b.p;
-    const float sp2 = p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1];
-    const bool hurt = player::limping(p);
-    const items::Held& g = p.life == player::Life::Incapacitated ? b.inv.slot(items::kSecondary) : gun(b);
-    const char* suf = g.kind ? g.kind->survivor_suffix(g.state.dual) : "PISTOL";
-    const net::BodyAction doing = action(i);  // v0.62.8 (the other players' too)
-    char act[48];
-    if (b.pin_act[0]) snprintf(act, sizeof act, "%s", b.pin_act);  // v0.51.1 held or flung
-    else if (p.life == player::Life::Dead) snprintf(act, sizeof act, "ACT_DIE_INCAP");
-    else if (p.life == player::Life::Incapacitated) snprintf(act, sizeof act, "ACT_IDLE_INCAP_%s", suf);
-    else if (doing != net::BodyAction::None) snprintf(act, sizeof act, "%s", action_activity(doing));
-    else if (!p.mv.on_ground && p.mv.ladder < 0) snprintf(act, sizeof act, "ACT_JUMP_%s", suf);
-    else if (p.mv.ducked) snprintf(act, sizeof act, sp2 > 100.f ? "ACT_RUN_CROUCH_%s" : "ACT_CROUCHIDLE_%s", suf);
-    else if (sp2 > 100.f) snprintf(act, sizeof act, hurt ? "ACT_RUN_INJURED_%s" : "ACT_RUN_%s", suf);
-    else snprintf(act, sizeof act, hurt ? "ACT_IDLE_INJURED_%s" : "ACT_IDLE_%s", suf);
-    // v0.62.8 [Data] a melee weapon in hand: its script's third-person activities for the same
-    // states (it was drawn with the pistol's; still the fallback when the survivor has none).
-    char base_act[48];
-    snprintf(base_act, sizeof base_act, "%s", act);
-    if (g.kind && !g.kind->melee.empty() && p.life == player::Life::Alive && !b.pin_act[0] && doing == net::BodyAction::None) {
-        const items::Kind::MeleeActs& ma = g.kind->melee_acts;
-        const std::string* m = !p.mv.on_ground && p.mv.ladder < 0 ? &ma.jump
-                               : p.mv.ducked ? (sp2 > 100.f ? &ma.crouchrun : &ma.crouchidle)
-                               : sp2 > 100.f ? (hurt && !ma.runinjured.empty() ? &ma.runinjured : &ma.run)
-                                             : (hurt && !ma.idleinjured.empty() ? &ma.idleinjured : &ma.idle);
-        if (!m->empty()) snprintf(act, sizeof act, "%s", m->c_str());
+    const bool up = p.life == player::Life::Alive, down = p.life == player::Life::Incapacitated;
+    const float speed = hypotf(p.mv.vel[0], p.mv.vel[1]);
+    const bool moving = speed > 0.5f;  // [Bin]
+    const items::Held& g = down ? b.inv.slot(items::kSecondary) : gun(b);
+    const items::Kind& kd = g.kind ? *g.kind : kBare;
+    if (b.in_hand != g.kind) {
+        b.in_hand = g.kind;
+        b.drawn_at = clock_;
+        if (b.control == Control::Brain && i != kSelf) reload_len(g.kind, g.state.dual);  // read now, not in a fight
     }
+    const net::BodyAction doing = action(i);  // v0.62.8 (the other players' too)
+    const bool ladder = up && p.mv.ladder >= 0;
+    // [Bin] the jump's clip lasts a second at the most; coming down after more than 0.2 s, a landing.
+    const bool air = up && !p.mv.on_ground && !ladder;
+    if (!air && b.air_for > 0.2f && up && !b.pin_act[0] && !p.hang.on) b.anim.play_aside(find_act(b, "ACT_TERROR_JUMP_LANDING"));
+    b.air_for = air ? b.air_for + dt : 0.f;
+    // [Bin] walking is a key held (IN_SPEED), not a speed: only the bots do it here. On a client a
+    // bot's is told from its speed.
+    const bool walks = i != kSelf && b.control == Control::Brain ? b.order.walk
+                                                                 : i != kSelf && b.control == Control::Puppet && !demo::survivor_has_player(b.name) && speed < kWalkSpeed * 1.1f;
+    const bool hurt = player::limping(p);
+    const S base = !moving ? S::Idle : walks ? S::Walk : S::Run;
+    S st = base;
+    if (air && b.air_for <= 1.f) st = S::Jump;
+    else if (p.mv.ducked) st = moving ? S::RunCrouch : S::CrouchIdle;
+    else if (hurt) st = base == S::Idle ? S::IdleInjured : base == S::Walk ? S::WalkInjured : S::RunInjured;
+    else if (calm(i)) st = base == S::Idle ? S::IdleCalm : base == S::Walk ? S::WalkCalm : S::RunCalm;
+    char act[48];
+    float rate = 1.f;
+    const char* edge = ledge_act(i);  // v0.65.0
+    if (edge) snprintf(act, sizeof act, "%s", edge);
+    else if (b.pin_act[0]) snprintf(act, sizeof act, "%s", b.pin_act);  // v0.51.1 held or flung
+    else if (p.life == player::Life::Dead) snprintf(act, sizeof act, "ACT_DIE_INCAP");
+    else if (down) snprintf(act, sizeof act, "ACT_IDLE_INCAP_%s", kd.stance_set(g.state.dual));
+    else if (doing != net::BodyAction::None) {
+        snprintf(act, sizeof act, "%s", action_activity(doing));
+        if (p.mv.ducked && strncmp(act, "ACT_TERROR_HEAL_", 16) == 0) {  // [Data] ACT_TERROR_CROUCH_HEAL_...
+            char low[48];
+            snprintf(low, sizeof low, "ACT_TERROR_CROUCH_%.28s", act + 11);
+            if (find_act(b, low).valid()) snprintf(act, sizeof act, "%s", low);
+        }
+    } else if (ladder) {  // [Bin] its clip runs at a hundredth of the climbing speed
+        snprintf(act, sizeof act, "%s", p.mv.vel[2] < 0 ? "ACT_CLIMB_DOWN" : "ACT_CLIMB_UP");
+        rate = fabsf(p.mv.vel[2]) * 0.01f;
+    } else kd.stance(st, g.state.dual, act, sizeof act);
     if (strcmp(act, b.act) != 0) {
-        anim::SeqRef s = anim::select_weighted(b.rig, act, &b.rng);
+        anim::SeqRef s = find_act(b, act);
+        // [Ours] a clip this survivor does not have: its plain one, then the pistol's, then standing.
         char alt[48];
-        if (!s.valid() && hurt) {  // no injured variant: the plain one
-            snprintf(alt, sizeof alt, "%s", act);
-            char* inj = strstr(alt, "INJURED_");
-            if (inj) memmove(inj, inj + 8, strlen(inj + 8) + 1);
-            s = anim::select_weighted(b.rig, alt, &b.rng);
+        // (v0.65.0 converted before 0.65: nothing for the edge; the tongue's hanging stands in)
+        if (!s.valid() && edge) s = find_act(b, "ACT_TERROR_HANGING_FROM_TONGUE");
+        if (!s.valid() && edge) s = find_act(b, "ACT_JUMP_PISTOL");
+        if (!s.valid() && down) s = find_act(b, "ACT_IDLE_INCAP_PISTOL");
+        if (!s.valid() && up && st != base) {
+            kd.stance(st == S::Jump || p.mv.ducked ? st : base, g.state.dual, alt, sizeof alt);
+            s = find_act(b, alt);
         }
-        if (!s.valid() && strcmp(suf, "PISTOL") != 0) {  // a set without this activity: the pistol's
-            snprintf(alt, sizeof alt, "%s", act);
-            char* at = strstr(alt, suf);
-            if (at) {
-                snprintf(at, sizeof alt - static_cast<size_t>(at - alt), "PISTOL");
-                s = anim::select_weighted(b.rig, alt, &b.rng);
-            }
+        if (!s.valid() && up && doing == net::BodyAction::None && !b.pin_act[0]) {
+            kBare.stance(st, false, alt, sizeof alt);
+            s = find_act(b, alt);
         }
-        if (!s.valid() && (doing != net::BodyAction::None || b.pin_act[0])) {  // not converted yet: standing
-            snprintf(alt, sizeof alt, "ACT_IDLE_%s", suf);
-            s = anim::select_weighted(b.rig, alt, &b.rng);
+        if (!s.valid() && up) {
+            kd.stance(S::Idle, g.state.dual, alt, sizeof alt);
+            s = find_act(b, alt);
         }
-        if (!s.valid() && strcmp(base_act, act) != 0) s = anim::select_weighted(b.rig, base_act, &b.rng);
         if (s.valid()) b.anim.play(s);
         if (b.control == Control::Puppet || b.control == Control::Remote) {  // v0.62.6
             ++motion_.act_changes;
@@ -1616,14 +1311,43 @@ void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events) {
         }
         snprintf(b.act, sizeof b.act, "%s", act);
     }
-    // [SDK] pose parameters: move_x / move_y from the velocity in the body's frame; the aim's
-    // pitch on body_pitch (the body turns with the aim, so body_yaw stays 0).
-    float mx = 0, my = 0;
-    sbot::move_params(p.mv.vel, b.aim_yaw, b.anim.ground_speed(), &mx, &my);
-    b.anim.set_param("move_x", mx);
-    b.anim.set_param("move_y", my);
-    b.anim.set_param("body_pitch", p.life == player::Life::Alive ? b.aim_pitch : 0.f);
-    b.anim.set_param("body_yaw", 0.f);
+    b.anim.set_rate(rate);
+    if (ladder && !b.anim.aside_active()) b.anim.play_aside(find_act(b, "ACT_TERROR_IDLE_LADDER"));
+    if (!ladder && b.on_ladder) b.anim.stop_aside();
+    b.on_ladder = ladder;
+    // [Bin] a fidget every 10 to 20 s, standing or walking, with nothing fired for 4 s.
+    if (clock_ >= b.fidget_at) {
+        const bool first = b.fidget_at == 0;
+        b.fidget_at = clock_ + 10.f + floorf(frand(&b.rng) * 10.999f);
+        if (!first && up && !b.pin_act[0] && doing == net::BodyAction::None && !air && !ladder && (st == S::Idle || st == S::Walk || st == S::IdleCalm || st == S::WalkCalm || st == S::IdleInjured || st == S::WalkInjured) &&
+            clock_ - team_[i == kSelf ? 0 : i + 1].combat.fired_at >= 4.f)
+            b.anim.play_aside(find_act(b, "ACT_TERROR_FIDGET"));
+    }
+    // v0.65.0 the feet, the legs' blend and the turn of the body and the head (sbot::Body). Before,
+    // the legs' blend came from the clip's own speed, which came from the blend: below a full run it
+    // flipped every frame; steps to the side were the mirrored clips.
+    if (b.pin_act[0] || edge || p.life == player::Life::Dead) {
+        b.body.face(p.hang.on ? player::hang_yaw(p) : b.aim_yaw);
+        b.body.move_x = b.body.move_y = 0;
+        b.body.body_pitch = b.body.head_pitch = 0;
+    } else {
+        sbot::Body::In in;
+        in.eye_yaw = b.aim_yaw;
+        in.eye_pitch = b.aim_pitch;
+        memcpy(in.vel, p.mv.vel, sizeof in.vel);
+        in.top_speed = !p.mv.ducked && base == S::Walk ? kWalkSpeed : player::current_max_speed(p);
+        in.down = down;
+        in.square = ladder || doing != net::BodyAction::None || (!kd.melee.empty() && b.anim.gesture_active());
+        in.now = clock_;
+        in.dt = dt;
+        b.body.update(in);
+    }
+    b.anim.set_param("move_x", b.body.move_x);
+    b.anim.set_param("move_y", b.body.move_y);
+    b.anim.set_param("body_pitch", b.body.body_pitch);
+    b.anim.set_param("body_yaw", b.body.body_yaw);
+    b.anim.set_param("head_pitch", b.body.head_pitch);
+    b.anim.set_param("head_yaw", b.body.head_yaw);
     GestureSounds gs_sink;
     const bool remote = b.control == Control::Puppet || b.control == Control::Remote;
     const anim::SeqRef seq_before = b.anim.current();
@@ -1641,9 +1365,13 @@ void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events) {
         e.pos[2] += 48.f;
         events->push_back(e);
     }
-    model_matrix(p.mv.pos, b.aim_yaw, b.world_m);
-    // The gun drawn (loaded on first use, so here on the main thread).
-    drawn_gun_[i] = p.life == player::Life::Dead ? -1 : gun_model(g.kind);
+    if (p.life == player::Life::Alive)  // v0.65.0
+        for (int k = 0; k < gs_sink.nfeet; ++k) feet_.push_back({i, gs_sink.feet[k]});
+    // v0.65.0 where the clip that climbs up has carried it by now (player::update puts it there).
+    b.climbs = p.hang.on && edge && strcmp(edge, "ACT_TERROR_LEDGE_CLIMB") == 0 && anim::root_motion(b.rig, b.anim.current(), b.anim.cycle(), b.climb);
+    model_matrix(p.mv.pos, b.body.feet, b.world_m);
+    // The gun drawn (loaded on first use, so here on the main thread); away while it hangs.
+    drawn_gun_[i] = p.life == player::Life::Dead || !drawn || edge ? -1 : gun_model(g.kind);
 }
 
 void SurvivorBots::pose_bot(int i, int worker) {
@@ -1654,6 +1382,12 @@ void SurvivorBots::pose_bot(int i, int worker) {
     const float* m = b.world_m;
     b.anim.pose(&pose, &scratch);
     anim::skin_matrices(b.model.view, pose, m, b.skin, &scratch);
+    b.model.face.moved = b.model.face.ok() && b.face.ok() && b.face.moved();
+    if (b.model.face.moved) {  // v0.63.0
+        b.model.reset_face();
+        b.face.apply(reinterpret_cast<uint8_t*>(b.model.face.cur.data()), sizeof(vchrfmt::VchrVertex), offsetof(vchrfmt::VchrVertex, pos),
+                     offsetof(vchrfmt::VchrVertex, normal), b.model.face.to.data());
+    }
     // The gun, bone-merged ([SDK] EF_BONEMERGE): its bones follow the survivor's bones of the
     // same name (ValveBiped.weapon_bone and its parents).
     if (drawn_gun_[i] >= 0) {
@@ -1734,23 +1468,23 @@ void SurvivorBots::pose_bot(int i, int worker) {
 
 void SurvivorBots::find_goal(const navm::NavMesh& nav) {
     goal_nav_ = &nav;
-    goal_area_ = -1;
+    goal_area_ = nav.goal();  // v0.66.0 [Bin] what the flow is measured to
     float best = 0;
-    for (uint32_t a = 0; a < nav.area_count(); ++a) {
+    // [Ours] a map whose end cannot be walked to: the largest saferoom reached, else the rescue's place.
+    for (uint32_t a = 0; a < nav.area_count() && nav.goal() < 0; ++a) {
         const uint32_t f = nav.spawn_attr(static_cast<int>(a));
         if (!(f & navm::kNavCheckpoint) || (f & navm::kNavPlayerStart)) continue;
         const vnavfmt::VnavArea& r = nav.area(static_cast<int>(a));
         const float size = (r.x1 - r.x0) * (r.y1 - r.y0);
-        if (size > best && nav.flow(static_cast<int>(a)) >= 0) {
+        if (size > best && nav.has_flow(static_cast<int>(a))) {
             best = size;
             goal_area_ = static_cast<int>(a);
         }
     }
-    // [Ours] a finale has no end saferoom: its rescue area, else the farthest flow.
     if (goal_area_ < 0) {
         best = 0;
         for (uint32_t a = 0; a < nav.area_count(); ++a) {
-            if (!(nav.spawn_attr(static_cast<int>(a)) & navm::kNavRescueVehicle) || nav.flow(static_cast<int>(a)) < 0) continue;
+            if (!(nav.spawn_attr(static_cast<int>(a)) & navm::kNavRescueVehicle) || !nav.has_flow(static_cast<int>(a))) continue;
             const vnavfmt::VnavArea& r = nav.area(static_cast<int>(a));
             const float size = (r.x1 - r.x0) * (r.y1 - r.y0);
             if (size > best) {
@@ -1764,7 +1498,7 @@ void SurvivorBots::find_goal(const navm::NavMesh& nav) {
         goal_pos_[0] = (r.x0 + r.x1) * 0.5f;
         goal_pos_[1] = (r.y0 + r.y1) * 0.5f;
         goal_pos_[2] = nav.height(goal_area_, goal_pos_[0], goal_pos_[1]);
-        LOGI("bots: end saferoom at nav area %d (flow %.0f)", goal_area_, nav.flow(goal_area_));
+        LOGI("bots: the map's end at nav area %d (flow %.0f)", goal_area_, nav.flow(goal_area_));
     }
 }
 
@@ -1837,15 +1571,8 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
     clock_ += dt;
     if (!c.world || !c.human) return;
     phase(kPhasePre);  // v0.54.2
-    // [Ours] the human is fighting: an infected after the survivors within
-    // sb_threat_medium_range of them.
-    human_in_combat_ = false;
-    if (c.crowd && c.human->life != player::Life::Dead) {
-        for (int k = 0; k < c.crowd->count() && !human_in_combat_; ++k) {
-            const infected::Agent& a = c.crowd->agent(k);
-            human_in_combat_ = infected::alive(&a) && !infected::is_calm(a.state) && dist3(a.pos, c.human->mv.pos) < tune_.threat_medium;
-        }
-    }
+    watch_team(c, dt);  // v0.65.0
+    if (c.human_flashlight) lit_at_ = clock_;
     // v0.48: [Bin] sb_battlestation_human_hold_time: how long the human has held one spot
     // ([Ours] within 64 units).
     if (dist3(c.human->mv.pos, human_anchor_) > 64.f) {
@@ -1907,6 +1634,9 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
             b.p.temp_health = n.temp_health;
             b.p.incap_health = n.incap_health;
             b.p.incap_count = n.incap_count;
+            hang_as_told(b.p, n.hanging, n.pos, n.yaw);  // v0.65.0
+            b.p.hang.falling = n.life == player::Life::Alive && !n.on_ground && n.health <= 1.f && n.temp_health <= 0.f;
+            set_net_lifted(i, n.helped);
             b.pin_act[0] = 0;
             continue;
         }
@@ -2043,9 +1773,24 @@ void SurvivorBots::follow_net(Bot& b, const Context& c, float dt) {
         memcpy(end, tr.end, 12);
         return true;
     };
+    // v0.65.0 the host has just put it somewhere (pulled up, let go of an edge): what the client
+    // sent before it knew is passed over.
+    if (clock_ < b.net_put_until) {
+        const float* at = b.hist.size() > 0 ? b.hist.newest().pos : b.net_put;
+        if (b.hist.size() == 0 || dist3(at, p.mv.pos) > 48.f) return;
+        b.net_put_until = 0;
+        b.net_checked = false;
+        while (b.hist.size() > 1) b.hist.drop_oldest();
+        b.net_air = false;
+    }
     for (int k = 0; k < b.hist.size(); ++k) {
         NetState& s = b.hist.at(k);
         if (b.net_checked && s.t <= b.net_checked_t) continue;
+        // v0.65.0 how fast it landed: its last word in the air, and the rest of the way down.
+        if (b.net_air && s.on_ground) b.landed = fmaxf(b.landed, sqrtf(b.net_down * b.net_down + 2.f * p.mp.gravity * fmaxf(b.net_z - s.pos[2], 0.f)));
+        b.net_air = !s.on_ground;
+        b.net_down = fmaxf(-s.vel[2], 0.f);
+        b.net_z = s.pos[2];
         const float* from = b.net_checked ? b.net_checked_pos : p.mv.pos;
         float to[3];
         memcpy(to, s.pos, sizeof to);
@@ -2071,6 +1816,84 @@ void SurvivorBots::follow_net(Bot& b, const Context& c, float dt) {
     p.pitch = b.aim_pitch = n.pitch;
 }
 
+// v0.65.0 the host moved a survivor played on another Vita: it stays there until that Vita has it
+// there too, a second at the most.
+void SurvivorBots::put_by_host(Bot& b) {
+    if (b.control != Control::Remote) return;
+    memcpy(b.net_put, b.p.mv.pos, sizeof b.net_put);
+    b.net_put_until = clock_ + 1.f;
+    b.landed = 0;
+}
+
+void SurvivorBots::revive(int i, const coll::World& w, const navm::NavMesh* nav) {
+    if (i < 0 || i >= count_) return;
+    Bot& b = bots_[i];
+    player::revive(b.p, &w, nav);
+    b.was = b.p.life;
+    put_by_host(b);
+}
+
+void SurvivorBots::hang_as_told(player::Player& p, bool on, const float at[3], float yaw) {
+    if (!on) {
+        p.hang.on = false;
+        return;
+    }
+    const float yr = yaw * kDeg;
+    ledge::Hold h;
+    h.normal[0] = -cosf(yr);
+    h.normal[1] = -sinf(yr);
+    memcpy(h.hang, at, sizeof h.hang);
+    memcpy(h.drop, at, sizeof h.drop);
+    for (int k = 0; k < 2; ++k) h.stand[k] = at[k] - h.normal[k] * 32.f;
+    h.stand[2] = at[2] + p.mp.hull_maxs[2];
+    p.hang.on = true;
+    p.hang.hold = h;
+    p.hang.check = p.drain_in = 1e9f;  // the host decides
+}
+
+void SurvivorBots::lift_point(const player::Player& p, float out[3]) {
+    memcpy(out, p.mv.pos, 3 * sizeof(float));
+    if (!p.hang.on) {
+        out[2] += player::eye_height(p) * 0.5f;
+        return;
+    }
+    const ledge::Hold& h = p.hang.hold;
+    for (int k = 0; k < 3; ++k) out[k] = h.hang[k] - h.normal[k] * 32.f;
+    out[2] += p.tune.ledge_eye_height;
+}
+
+int SurvivorBots::down_in_use(const float eye[3], const float fwd[3], int self, const coll::World& w, const player::Player* human) const {
+    int best = sbot::kNobody;
+    float cos_best = 0.85f;
+    for (int id = -1; id < count_; ++id) {
+        if (id == self || (id >= 0 && (!bots_[id].ok || !bots_[id].shown)) || (id < 0 && !human)) continue;
+        const player::Player& p = id < 0 ? *human : bots_[id].p;
+        if (p.life != player::Life::Incapacitated || team_[id + 1].by != special::Class::None) continue;  // v0.66.0 and free
+        float at[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 1.f};
+        if (p.hang.on) at[2] += p.mp.eye_height;  // [Bin] a standing eye higher
+        const float d[3] = {at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]};
+        const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (l >= 96.f || l < 1.f) continue;  // [Bin] player_incap_use_radius
+        const float dot = (d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) / l;
+        if (dot <= cos_best) continue;
+        const float zero[3] = {0, 0, 0};
+        coll::Trace t;
+        w.trace(at, eye, zero, zero, vmapfmt::MASK_SOLID, &t);
+        if (t.start_solid || t.fraction < 1.f) continue;
+        cos_best = dot;
+        best = id;
+    }
+    return best;
+}
+
+void SurvivorBots::flinch(int who) {
+    Bot& b = bots_[who < 0 ? kSelf : who];
+    if (!b.ok || b.p.life == player::Life::Dead) return;
+    // [Bin] not again before the last one is half done.
+    if (b.anim.aside_active() && b.anim.aside_cycle() < 0.5f) return;
+    b.anim.play_aside(find_act(b, b.p.hang.on ? "ACT_TERROR_FLINCH_LEDGE" : "ACT_TERROR_FLINCH"));
+}
+
 void SurvivorBots::eye(int i, float out[3]) const {
     const player::Player& p = bots_[i].p;
     out[0] = p.mv.pos[0];
@@ -2094,6 +1917,7 @@ void SurvivorBots::place(int i, const float feet[3], float yaw, bool hide_gun, c
     b.hide_gun = hide_gun;
     b.path.count = 0;
     b.target = -1;
+    forget(b, yaw);  // v0.65.0
 }
 
 void SurvivorBots::pose_job(void* self, int index, int worker) {
@@ -2109,6 +1933,7 @@ void SurvivorBots::draw(const rmath::Mat4& vp, const float fog[3], const float f
         const float* bp = bots_[i].p.mv.pos;
         const float c[3] = {bp[0], bp[1], bp[2] + 36.f};  // v0.50 [Ours] the body's middle
         renderer_.light_at(c);
+        bots_[i].model.upload_face();
         renderer_.draw(bots_[i].model, bots_[i].skin, 0, stats);
         if (drawn_gun_[i] >= 0 && !bots_[i].hide_gun) renderer_.draw(guns_[drawn_gun_[i]], bots_[i].gun_skin, 0, stats);
     }
@@ -2116,6 +1941,7 @@ void SurvivorBots::draw(const rmath::Mat4& vp, const float fog[3], const float f
         const float* bp = bots_[kSelf].p.mv.pos;
         const float c[3] = {bp[0], bp[1], bp[2] + 36.f};
         renderer_.light_at(c);
+        bots_[kSelf].model.upload_face();
         renderer_.draw(bots_[kSelf].model, bots_[kSelf].skin, 0, stats);
         if (drawn_gun_[kSelf] >= 0) renderer_.draw(guns_[drawn_gun_[kSelf]], bots_[kSelf].gun_skin, 0, stats);
     }
@@ -2174,8 +2000,18 @@ int SurvivorBots::mates(int self, const player::Player* human, player::Mate* out
     return n;
 }
 
-float SurvivorBots::reviving_player() const {
+int SurvivorBots::reviving_player(float* frac) const {
     for (int i = 0; i < count_; ++i)
-        if (bots_[i].ok && bots_[i].help_who == -1 && bots_[i].help_for > 0) return bots_[i].help_for / tune_.revive_duration;
-    return -1.f;
+        if (bots_[i].ok && bots_[i].help_who == -1 && bots_[i].help_for > 0) {
+            if (frac) *frac = fminf(bots_[i].help_for / tune_.revive_duration, 1.f);
+            return i;
+        }
+    return -1;
+}
+
+int SurvivorBots::character_number(const char* name) {
+    static const char* const kChars[] = {"Gambler", "Producer", "Coach", "Mechanic", "NamVet", "TeenGirl", "Biker", "Manager"};
+    for (int k = 0; k < 8; ++k)
+        if (strcasecmp(name, kChars[k]) == 0) return k;
+    return 0;
 }

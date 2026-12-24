@@ -14,15 +14,16 @@ float Inferno::rand01() {
     return static_cast<float>(x >> 8) / 16777216.f;
 }
 
-void Inferno::start(const float pos[3], uint32_t seed) {
+void Inferno::start(const float pos[3], uint32_t seed, int most) {
     *this = Inferno();
+    most_ = most;
     rng_ = seed ? seed : 0x2545F491u;
     memcpy(origin_, pos, sizeof origin_);
     add(pos, rand01() * 360.f, 0);
 }
 
 bool Inferno::add(const float pos[3], float heading, int depth) {
-    if (made_ >= kMaxFlames) return false;  // [Bin] inferno_max_flames over the fire's life
+    if (made_ >= most_) return false;  // [Bin] inferno_max_flames over the fire's life
     for (int i = 0; i < kMaxFlames; ++i) {
         const Flame& f = flames_[i];
         if (!f.alive) continue;
@@ -48,6 +49,10 @@ bool Inferno::add(const float pos[3], float heading, int depth) {
         return true;
     }
     return false;
+}
+
+void Inferno::put_out() {
+    for (Flame& f : flames_) f.life = f.spawn_for = 0;  // they go with the next update
 }
 
 void Inferno::update(float dt, GroundFn ground, void* ctx) {
@@ -80,13 +85,52 @@ void Inferno::update(float dt, GroundFn ground, void* ctx) {
     }
 }
 
-bool Inferno::burns(const float p[3], float radius) const {
-    const float r = radius + kSpacing * 0.5f;
-    for (int i = 0; i < kMaxFlames; ++i) {
-        const Flame& f = flames_[i];
+float Inferno::tick(float dt) {
+    if (!active()) return 0;
+    age_ += dt;
+    if ((next_tick_ -= dt) > 0) return 0;
+    next_tick_ = kTick;
+    return kDamage * kTick * (age_ < kGrow ? age_ / kGrow : 1.f);
+}
+
+bool Inferno::box(float mins[3], float maxs[3]) const {
+    bool any = false;
+    for (const Flame& f : flames_) {
         if (!f.alive) continue;
-        const float dx = p[0] - f.pos[0], dy = p[1] - f.pos[1], dz = p[2] - f.pos[2];
-        if (dx * dx + dy * dy <= r * r && dz > -kSurfaceOffset * 2.f && dz < 64.f) return true;
+        for (int k = 0; k < 3; ++k) {
+            const float lo = f.pos[k] - (k == 2 ? 0.f : kFlameWidth), hi = f.pos[k] + (k == 2 ? kFlameHeight : kFlameWidth);
+            if (!any || lo < mins[k]) mins[k] = lo;
+            if (!any || hi > maxs[k]) maxs[k] = hi;
+        }
+        any = true;
+    }
+    return any;
+}
+
+int Inferno::centres(float (*out)[3]) const {
+    int n = 0;
+    for (const Flame& f : flames_) {
+        if (!f.alive) continue;
+        memcpy(out[n], f.pos, sizeof out[n]);
+        out[n++][2] += kFlameMiddle;
+    }
+    return n;
+}
+
+bool Inferno::touches(const float mins[3], const float maxs[3], LineFn clear, void* ctx) const {
+    float lo[3], hi[3];
+    if (!box(lo, hi)) return false;
+    for (int k = 0; k < 3; ++k)
+        if (mins[k] > hi[k] || maxs[k] < lo[k]) return false;
+    for (const Flame& f : flames_) {
+        if (!f.alive) continue;
+        const float c[3] = {f.pos[0], f.pos[1], f.pos[2] + kFlameMiddle};
+        float near[3], d2 = 0;
+        for (int k = 0; k < 3; ++k) {
+            near[k] = c[k] < mins[k] ? mins[k] : c[k] > maxs[k] ? maxs[k] : c[k];
+            d2 += (near[k] - c[k]) * (near[k] - c[k]);
+        }
+        if (d2 < kReach * kReach && (!clear || clear(ctx, c, near))) return true;
     }
     return false;
 }

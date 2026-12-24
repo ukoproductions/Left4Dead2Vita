@@ -90,8 +90,37 @@ bool common_dangerous_if_seen(float dist, bool calm, int crowd, const Tuning& t)
 constexpr float kThreatCrowdRange = 250.f;  // [Bin]
 constexpr int kThreatCrowd = 3;             // [Bin]
 
-// [SDK] multiplayer anim state: move_x / move_y pose parameters from the ground velocity in
-// the body's frame, scaled by the speed over the sequence's ground speed.
-void move_params(const float vel[3], float body_yaw_deg, float seq_ground_speed, float* move_x, float* move_y);
+// v0.65.0 how a survivor's body stands under its view: [SDK] the multiplayer animation state with
+// [Bin] L4D2's own numbers (CTerrorPlayerAnimState). The model faces where the feet do. At a run
+// the feet go with the movement (or against it, running backwards) and the body and the head turn
+// from there to the aim; standing they stay put until the aim is 90 degrees off, or has rested for
+// 2 s (mp_facefronttime), and then turn after it (mp_feetmaxyawrate 100 a second, twice that
+// moving).
+struct Body {
+    float feet = 0;                            // the model's yaw
+    float body_yaw = 0, head_yaw = 0;          // pose parameters of the same names
+    float body_pitch = 0, head_pitch = 0;
+    float move_x = 0, move_y = 0;              // the legs' blend: 1 = the stance's full speed
+
+    struct In {
+        float eye_yaw = 0, eye_pitch = 0;
+        float vel[3] = {0, 0, 0};
+        float top_speed = 0;   // the most this stance goes: running, walking 85, crouched 75
+        bool down = false;     // incapacitated: the feet stay where they fell
+        bool square = false;   // the body faces the view (a ladder, a swing, a mounted gun)
+        float now = 0, dt = 0;
+    };
+    void update(const In& in);
+    // Standing square to `yaw` (a spawn, a special holding it).
+    void face(float yaw) {
+        feet = goal = yaw;
+        body_yaw = head_yaw = 0;
+        set = false;
+    }
+
+private:
+    bool set = false;
+    float goal = 0, eye_was = 0, turned_at = 0;
+};
 
 }  // namespace sbot

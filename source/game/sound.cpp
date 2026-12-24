@@ -17,28 +17,67 @@ namespace {
 
 constexpr uint32_t kStreamBytes = 2048u * 1024u;     // [Ours] longer waves stream (music, long one-shots)
 constexpr uint32_t kCacheBudget = 12u * 1024u * 1024u;  // [Ours] on-demand waves kept in memory
-constexpr int kMaxStreams = 6;
+constexpr int kMaxStreams = 10;  // v0.66.0: the music's tracks overlap (0.7 MB each while it plays)
 constexpr uint32_t kChunk = 16384;                   // frames read per refill
 
 inline float clampf(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
 
 }  // namespace
 
-float distance_gain(float soundlevel, float dist) {
-    if (soundlevel <= 0.f) return 1.f;
-    const float mult = powf(10.f, (60.f - soundlevel) / 20.f) / 36.f;
-    const float rel = dist * mult;
-    const float g = rel > 0.1f ? 1.f / rel : 10.f;
-    return g > 1.f ? 1.f : g;
+namespace {
+// [Bin engine.dll] the loss in dB over distance every sound has besides its level's fall-off
+// (snd_foliage_db_loss 4 dB per 1200 units), snd_gain_min and snd_gain_max.
+constexpr float kLossPerUnit = 1.f / 1200.f * 4.f * 0.05f;
+constexpr float kGainMin = 0.01f;
+constexpr float kCompFrom = 0.5f;  // gains over this are compressed towards 1
+
+struct Curve {
+    float mult = 0, p = 2.5f, y = 0;
+};
+Curve curve(float soundlevel) {
+    Curve c;
+    if (soundlevel <= 0.f) return c;  // 0: heard everywhere
+    c.mult = powf(10.f, (60.f - soundlevel) / 20.f) / 36.f;  // snd_refdb 60, snd_refdist 36
+    const int l = static_cast<int>(soundlevel);
+    if (l > 90) c.p = 2.5f - static_cast<float>(l - 90) * 1.7f * 0.02f;
+    c.y = 1.f / (powf(kCompFrom, c.p) * (1.f - kCompFrom));
+    return c;
+}
+float curve_gain(const Curve& c, float dist) {
+    if (c.mult <= 0.f) return 1.f;
+    const float rel = dist * c.mult * powf(10.f, dist * kLossPerUnit);
+    float g = rel > 0.1f ? 1.f / rel : 10.f;
+    if (g > kCompFrom) g = 1.f - 1.f / (c.y * powf(g, c.p));
+    if (g < kGainMin) {
+        g = kGainMin * (2.f - rel * kGainMin);
+        if (g <= 0.f) g = 0.001f;
+    }
+    return g;
+}
+}  // namespace
+
+// [Bin engine.dll] the gain of a sound `dist` units away at `soundlevel` dB. v0.65.0: with the
+// engine's compression (2 : 1 near full volume), its extra loss over distance and its floor,
+// where it was 1 / distance alone.
+float distance_gain(float soundlevel, float dist) { return curve_gain(curve(soundlevel), dist); }
+
+void Sounds::set_level(Voice& v, float soundlevel) {
+    v.soundlevel = soundlevel;
+    const Curve c = curve(soundlevel);
+    v.mult = c.mult;
+    v.comp_p = c.p;
+    v.comp_y = c.y;
 }
 
 Sounds::~Sounds() {
     for (Clip& c : clips_) free(c.data);
     if (f_) fclose(f_);
-    if (f2_) fclose(f2_);
+    for (Extra& e : extra_)
+        if (e.f) fclose(e.f);
 #ifdef __vita__
     if (fd_ >= 0) sceIoClose(fd_);
-    if (fd2_ >= 0) sceIoClose(fd2_);
+    for (Extra& e : extra_)
+        if (e.fd >= 0) sceIoClose(e.fd);
 #endif
 }
 
@@ -105,7 +144,7 @@ bool Sounds::open(const char* path, const char** err) {
 bool Sounds::add(const char* path, const char** err) {
     static const char* dummy;
     if (!err) err = &dummy;
-    if (!f_ || f2_) return (*err = "no first bank, or a second one already", false);
+    if (!f_) return (*err = "no first bank", false);
     Sounds o;  // reads and checks the file like the first
     if (!o.open(path, err)) return false;
     const vsnd::View &a = v_, &b = o.v_;
@@ -149,10 +188,15 @@ bool Sounds::add(const char* path, const char** err) {
         w.name += sa;
         memcpy(t.data() + h.waves.offset + size_t(wa + i) * sizeof w, &w, sizeof w);
     }
-    samples2_offset_ = o.samples_offset_;
-    wave2_ = wa;
-    f2_ = o.f_;
-    fd2_ = o.fd_;
+    // The mixer and loader threads may already run (no voice plays yet): swap under their locks.
+    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<std::mutex> fl(fm_);
+    Extra e;
+    e.samples_offset = o.samples_offset_;
+    e.first_wave = wa;
+    e.f = o.f_;
+    e.fd = o.fd_;
+    extra_.push_back(e);
     o.f_ = nullptr;
     o.fd_ = -1;
     table_.swap(t);
@@ -225,27 +269,34 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
 bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) {
     std::lock_guard<std::mutex> fl(fm_);
     const vsnd::Wave& w = v_.waves[wave];
-    const bool second = static_cast<uint32_t>(wave) >= wave2_;  // v0.62.8
-    const uint64_t off = (second ? samples2_offset_ : samples_offset_) + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u;
+    const Extra* bank = nullptr;  // the last bank whose waves start at or before it
+    for (const Extra& x : extra_)
+        if (static_cast<uint32_t>(wave) >= x.first_wave) bank = &x;
+    const uint64_t off = (bank ? bank->samples_offset : samples_offset_) + (uint64_t(w.first) + uint64_t(frame) * w.channels) * 2u;
     const size_t bytes = size_t(frames) * w.channels * 2u;
 #ifdef __vita__
-    const int fd = second ? fd2_ : fd_;
+    const int fd = bank ? bank->fd : fd_;
     if (fd >= 0) return sceIoPread(fd, out, bytes, static_cast<SceOff>(off)) == static_cast<int>(bytes);
     if (off > 0x7fffffffu) return false;
 #endif
-    FILE* f = second ? f2_ : f_;
+    FILE* f = bank ? bank->f : f_;
     if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0) return false;
     return fread(out, 1, bytes, f) == bytes;
 }
 
 void Sounds::gains(Voice& v) const {
+    const float mix = mixers_ ? mixers_->factor(v.match.mix) : 1.f;
     if (!v.placed) {
-        v.tl = v.tr = v.volume * v.mix;
+        v.tl = v.tr = v.volume * mix;
         return;
     }
     const float d[3] = {v.pos[0] - lpos_[0], v.pos[1] - lpos_[1], v.pos[2] - lpos_[2]};
     const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    const float g = v.volume * v.mix * distance_gain(v.soundlevel, dist);
+    Curve c;
+    c.mult = v.mult;
+    c.p = v.comp_p;
+    c.y = v.comp_y;
+    const float g = v.volume * mix * curve_gain(c, dist);
     // Pan [Ours]: centred both sides at the gain; to the side the far ear falls to 0.
     const float dot = dist > 1e-3f ? (d[0] * lright_[0] + d[1] * lright_[1] + d[2] * lright_[2]) / dist : 0.f;
     v.tl = g * clampf(1.f - dot, 0.f, 1.f);
@@ -266,6 +317,27 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
     if (p.entity >= 0 && chan != vsnd::CHAN_AUTO)
         for (Voice& o : voices_)
             if (o.id && o.entity == p.entity && o.channel == chan) release(o);
+    // v0.65.0 [Bin engine.dll] at most snd_max_same_sounds (4) voices play one wave, 3 of them on
+    // the weapon channel; one more takes the place of the quietest, then of the one nearest its
+    // end. Static-channel sounds (ambients, music) are not counted.
+    if (chan != vsnd::CHAN_STATIC) {
+        int same = 0;
+        Voice* q = nullptr;
+        float qv = 1e9f;
+        double qleft = 0;
+        for (Voice& o : voices_) {
+            if (!o.id || o.wave != wave || o.done || o.music || o.channel == vsnd::CHAN_STATIC) continue;
+            ++same;
+            const float vol = (o.tl + o.tr) * o.fade;
+            const double left = o.stream >= 0 || w.loop_start >= 0 ? 1e18 : double(w.frames) - o.t;
+            if (!q || vol < qv || (vol == qv && left < qleft)) {
+                q = &o;
+                qv = vol;
+                qleft = left;
+            }
+        }
+        if (q && same >= (chan == vsnd::CHAN_WEAPON ? 3 : 4)) release(*q);
+    }
     Voice* v = nullptr;
     for (Voice& o : voices_)
         if (!o.id) {
@@ -304,8 +376,8 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
     v->channel = chan;
     v->placed = p.pos != nullptr;
     if (p.pos) memcpy(v->pos, p.pos, sizeof v->pos);
-    v->volume = vol;
-    v->soundlevel = lvl;
+    v->volume = v->own = vol;
+    set_level(*v, lvl);
     if (mixers_) {
         MixSource ms;
         ms.wave = v_.str(w.name);
@@ -313,14 +385,16 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
         ms.local_player = p.local_player;
         ms.channel = chan;
         ms.soundlevel = lvl;
-        float lv = 1.f;
-        v->mix = mixers_->volume(ms, &lv);
+        v->match = mixers_->match(ms);
+        const float lv = mixers_->level(v->match.mix);
         // [Bin engine.dll] the group's level factor on the whole-dB sound level, for fall-off
         // only (0, "everywhere", stays 0).
-        if (lvl > 0.f && lv != 1.f) v->soundlevel = static_cast<float>(static_cast<int>(static_cast<float>(static_cast<int>(lvl)) * lv));
+        if (lvl > 0.f && lv != 1.f) set_level(*v, static_cast<float>(static_cast<int>(static_cast<float>(static_cast<int>(lvl)) * lv)));
     }
     v->step = double(w.rate) * pitch / 100.0 / kRate;
     v->stream = si;
+    v->held = p.held;
+    v->music = p.music;
     if (!stream) {
         ++clips_[wave].users;
         clips_[wave].last_use = ++tick_;
@@ -356,7 +430,7 @@ int Sounds::play(const char* name, const PlayParams& p) {
     // [SDK] rndwave: one of the waves at random.
     uint32_t k = s.wave_count > 1 ? uint32_t(rnd() * float(s.wave_count)) : 0;
     if (k >= s.wave_count) k = s.wave_count - 1;
-    const float vol = (s.volume[0] + (s.volume[1] - s.volume[0]) * rnd()) * p.volume;
+    const float vol = p.exact_volume ? p.volume : (s.volume[0] + (s.volume[1] - s.volume[0]) * rnd()) * p.volume;
     const float lvl = p.soundlevel >= 0.f ? p.soundlevel : s.soundlevel[0] + (s.soundlevel[1] - s.soundlevel[0]) * rnd();
     const float pitch = p.pitch > 0.f ? p.pitch : s.pitch[0] + (s.pitch[1] - s.pitch[0]) * rnd();
     return start_voice(si, int(s.wave_first + k), p, vol, lvl, pitch);
@@ -380,13 +454,47 @@ void Sounds::set_volume(int id, float volume) {
         }
 }
 
+void Sounds::set_share(int id, float share) {
+    std::lock_guard<std::mutex> l(m_);
+    for (Voice& v : voices_)
+        if (v.id == id) {
+            v.volume = v.own * share;
+            gains(v);
+        }
+}
+
 void Sounds::stop(int id, float fade) {
     std::lock_guard<std::mutex> l(m_);
     for (Voice& v : voices_)
         if (v.id == id) {
-            if (fade > 0.f) v.fade_rate = 1.f / (fade * kRate);
+            if (fade > 0.f && !v.held) v.fade_rate = 1.f / (fade * kRate);
             else release(v);
         }
+}
+
+void Sounds::go(int id) {
+    std::lock_guard<std::mutex> l(m_);
+    for (Voice& v : voices_)
+        if (v.id == id && v.held) {
+            v.held = false;
+            gains(v);
+            v.gl = v.tl;
+            v.gr = v.tr;
+        }
+}
+
+bool Sounds::clock(int id, Clock* out) const {
+    std::lock_guard<std::mutex> l(m_);
+    for (const Voice& v : voices_) {
+        if (!id || v.id != id) continue;
+        const vsnd::Wave& w = v_.waves[v.wave];
+        const double rate = v.step * kRate;  // wave frames a second
+        out->length = rate > 0 ? w.frames / rate : 0.0;
+        out->loops = w.loop_start >= 0;
+        out->played = v.begun && rate > 0 ? (static_cast<double>(v.turned) + v.t) / rate : -1.0;
+        return true;
+    }
+    return false;
 }
 
 bool Sounds::playing(int id) const {
@@ -406,46 +514,27 @@ void Sounds::set_listener(const float pos[3], const float right[3]) {
 
 bool Sounds::known(const char* name) const { return v_.find(name) >= 0; }
 
-void Sounds::music(const char* name) {
-    if (!f_) return;
-    const int si = v_.find(name);
-    int old = 0;
-    float fade = 0.f;
-    {
-        std::lock_guard<std::mutex> l(m_);
-        old = music_voice_;
-        if (music_script_ >= 0) fade = v_.scripts[music_script_].fade_out;
-        music_voice_ = 0;
-        music_script_ = -1;
-    }
-    if (old) stop(old, fade);
-    if (si < 0) return;
-    PlayParams p;
-    p.entity = -2;  // the music's own owner [Ours]
-    p.channel = vsnd::CHAN_STREAM;
-    const int id = play(name, p);
+void Sounds::set_layer(const char* name, float amount) {
     std::lock_guard<std::mutex> l(m_);
-    music_voice_ = id;
-    music_script_ = id ? si : -1;
-    for (Voice& v : voices_)
-        if (v.id == id) v.music = true;
+    if (mixers_) mixers_->set_layer(name, amount);
 }
 
-void Sounds::update() {
-    int next = -1;
+void Sounds::update(double now) {
     {
         std::lock_guard<std::mutex> l(m_);
-        if (!music_voice_) return;
-        bool alive = false;
-        for (const Voice& v : voices_)
-            if (v.id == music_voice_) alive = true;
-        if (alive) return;
-        // [Data] MusicAutoQueue: the next track when this one ends.
-        if (music_script_ >= 0 && v_.scripts[music_script_].auto_queue != vsnd::kNone) next = int(v_.scripts[music_script_].auto_queue);
-        music_voice_ = 0;
-        music_script_ = -1;
+        // v0.65.0 the mix layers and the groups' solo change every playing voice's level.
+        if (mixers_ && mixers_->ready()) {
+            group_vol_.assign(mixers_->group_count(), 0.f);
+            for (const Voice& v : voices_) {
+                if (!v.id || v.done) continue;
+                const float vol = (v.tl > v.tr ? v.tl : v.tr) * v.fade;
+                for (int k = 0; k < v.match.count; ++k) group_vol_[static_cast<size_t>(v.match.groups[k])] += vol;
+            }
+            mixers_->update(group_vol_.data(), now);
+            for (Voice& v : voices_)
+                if (v.id) gains(v);
+        }
     }
-    if (next >= 0) music(v_.str(v_.scripts[next].name));
 }
 
 void Sounds::mix(int16_t* out, int frames) {
@@ -458,6 +547,7 @@ void Sounds::mix(int16_t* out, int frames) {
         for (Voice& v : voices_) {
             if (!v.id) continue;
             ++active;
+            if (v.held) continue;
             const vsnd::Wave& w = v_.waves[v.wave];
             const int ch = int(w.channels);
             const int16_t* data = nullptr;
@@ -482,6 +572,7 @@ void Sounds::mix(int16_t* out, int frames) {
                 data = c.data;
                 c.last_use = tick_;
             }
+            v.begun = true;
             const float dl = (v.tl - v.gl) / float(frames), dr = (v.tr - v.gr) / float(frames);
             // v0.49 hardware fix: the position in 32.32 fixed point and the stream ring index
             // carried along, so no doubles or 64-bit divides (a library call on the Vita's
@@ -499,6 +590,7 @@ void Sounds::mix(int16_t* out, int frames) {
                     if (i0 >= nf) {  // past the end: loop back, or finished
                         if (w.loop_start >= 0 && uint32_t(w.loop_start) < nf) {
                             pos -= uint64_t(nf - uint32_t(w.loop_start)) << 32;
+                            v.turned += nf - uint32_t(w.loop_start);
                             continue;
                         }
                         v.done = true;

@@ -54,6 +54,8 @@ public:
     // xf: rigid transform from the model's spawn position to where it is now, rows {R | t}
     // (world point = R * spawn point + t). Task 24b: rotation for doors.
     void set_model(uint32_t m, const float xf[12], bool solid);
+    // v0.66.0 traces go through it for now (a mover looking whether there is room for what it pushes).
+    void set_hidden(uint32_t m, bool on) { if (m < models_.size()) models_[m].hidden = on; }
     // v0.53.4: boxes made at run time (the game scripts' env_physics_blocker, anv_mapfixes'
     // clips), world-space, with the contents they block. Returns its index.
     int add_box(const float mn[3], const float mx[3], uint32_t contents, bool enabled);
@@ -65,16 +67,36 @@ public:
     uint32_t box_count() const { return static_cast<uint32_t>(boxes_.size()); }
     // Does a box at `pos` overlap any brush of model m (at its offset), whatever their
     // contents? For trigger volumes.
-    bool box_in_model(uint32_t m, const float pos[3], const float mins[3], const float maxs[3]) const;
+    // v0.66.0 `mask`: only its brushes with one of these contents (0: any).
+    bool box_in_model(uint32_t m, const float pos[3], const float mins[3], const float maxs[3], uint32_t mask = 0) const;
     // Sweep against model m's brushes only, whatever their contents (use traces).
     void trace_model(uint32_t m, const float start[3], const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
     // Current world bounds of model m's brushes.
     void model_bounds(uint32_t m, float mn[3], float mx[3]) const;
     uint32_t model_contents(uint32_t m) const;  // v0.62.8 of all its brushes
+    bool has_water() const { return has_water_; }  // v0.65.0 any brush of water
+    // v0.66.0 the brushes made to be climbed (CONTENTS_LADDER) that are no func_simpleladder's: of the static
+    // world, or of another entity. None in a map converted before v0.66.0, which does not say for whom.
+    const std::vector<uint32_t>& ladder_brushes() const { return ladders_; }
+    int brush_model(uint32_t b) const { return b < model_of_.size() ? model_of_[b] : -1; }
+    // Is the side of brush b that looks along n one that only the infected climb?
+    bool side_for_infected(uint32_t b, const float n[3]) const;
+    bool any_side_for_infected(uint32_t b) const;
+    // Brush b by itself, where its model is now; nothing is met while that is not solid.
+    void trace_one(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
+    void brush_bounds(uint32_t b, float mn[3], float mx[3]) const;
+    bool model_solid(uint32_t m) const { return m < models_.size() && models_[m].solid && !models_[m].trigger; }
     // Number of brush tests done by the last trace (broadphase effectiveness, for stats).
     uint32_t last_tests() const { return last_tests_[par::slot()]; }
+    // v0.63.3: tests only. Line traces normally visit only the cells and brushes the line can
+    // touch; this turns that off, so the plain scan of every cell in the trace's box can be
+    // compared with it.
+    void set_reference_broadphase(bool on) { reference_ = on; }
 
 private:
+    // v0.63.3: the grid part of a line trace (mins = maxs = 0). True when it ended all solid.
+    bool scan_line(const float start[3], const float end[3], uint32_t mask, const float lo[3], const float hi[3], const int c0[3],
+                   const int c1[3], Trace* tr) const;
     void trace_brush(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3],
                      Trace* tr) const;
     // The same against explicit planes (a moved model's world-space copy).
@@ -86,7 +108,7 @@ private:
     struct Model {
         uint32_t first = 0, count = 0;
         float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};  // spawn bounds of its brushes
-        bool solid = true, trigger = false, moved = false;
+        bool solid = true, trigger = false, moved = false, hidden = false;
         // While moved: world-space planes (brush by brush, same order) and bounds.
         std::vector<vmapfmt::Plane> planes;
         std::vector<uint32_t> first_plane;  // per brush, into planes
@@ -100,6 +122,9 @@ private:
     const vmapfmt::CollisionBrush* brushes_ = nullptr;
     const vmapfmt::Plane* planes_ = nullptr;
     uint32_t brush_count_ = 0;
+    bool has_water_ = false;
+    std::vector<uint32_t> ladders_;        // v0.66.0 ladder_brushes
+    std::vector<uint32_t> ladder_sides_;   // their planes only the infected climb
 
     // Uniform grid over brush AABBs: cell -> list of brush indices.
     float cell_ = 256.f;
@@ -111,6 +136,9 @@ private:
     mutable std::vector<uint32_t> stamp_[par::kSlots];  // per brush: last trace id that tested it
     mutable uint32_t trace_id_[par::kSlots] = {};
     mutable uint32_t last_tests_[par::kSlots] = {};
+    mutable std::vector<uint64_t> found_[par::kSlots];  // v0.63.3: scan_line's brushes, by scan order
+    mutable std::vector<float> slabs_[par::kSlots];     // v0.63.3: scan_line's x columns
+    bool reference_ = false;
     struct Box {
         vmapfmt::Plane planes[6];
         float mn[3], mx[3];

@@ -83,4 +83,27 @@ TEST(frame_stats_window) {
     CHECK_NEAR(fs.min_ms(), 16.667f, 1e-3);
 }
 
+TEST(frame_times_median_and_tail) {
+    plat::FrameTimes ft;
+    CHECK_EQ(ft.take().frames, uint32_t(0));
+    // 100 frames: 1..100 ms. Nearest rank: median 50, p95 95, p99 99.
+    for (int i = 100; i >= 1; --i) ft.add(static_cast<float>(i));
+    const plat::FrameTimes::Summary s = ft.take();
+    CHECK_EQ(s.frames, uint32_t(100));
+    CHECK_NEAR(s.avg, 50.5f, 1e-4);
+    CHECK_EQ(s.median, 50.f);
+    CHECK_EQ(s.p95, 95.f);
+    CHECK_EQ(s.p99, 99.f);
+    CHECK_EQ(s.worst, 100.f);
+    CHECK_EQ(s.over_16, uint32_t(84));  // 17..100
+    CHECK_EQ(s.over_33, uint32_t(67));  // 34..100
+    CHECK_NEAR(s.seconds, 5.05f, 1e-4);
+    // Started over; one frame is its own median and tail.
+    ft.add(12.5f);
+    const plat::FrameTimes::Summary one = ft.take();
+    CHECK_EQ(one.frames, uint32_t(1));
+    CHECK_EQ(one.median, 12.5f);
+    CHECK_EQ(one.p99, 12.5f);
+}
+
 TEST_MAIN()

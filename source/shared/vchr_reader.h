@@ -26,6 +26,13 @@ struct VchrView {
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
 };
 
+// A name's key, the same whatever its case.
+inline uint32_t name_key(const char* s) {
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s >= 'A' && *s <= 'Z' ? *s + 32 : *s)) * 16777619u;
+    return h;
+}
+
 struct VanmView {
     const VanmHeader* header = nullptr;
     const VanmBone* bones = nullptr;
@@ -41,6 +48,8 @@ struct VanmView {
     uint32_t strings_size = 0;
     // v0.54.7 (diagnostics, optional): one byte per animation, set to 1 when it is sampled.
     uint8_t* used = nullptr;
+    // v0.65.0 (optional) name_key() of each sequence's activity, to find one without comparing text.
+    uint32_t* act_keys = nullptr;
     // v0.55 on-demand animation data (see VanmSplit). Whole: every animation's data is in
     // `blob`. Split: the blob bytes from `hole_from` to `hole_from + hole_len` (every
     // animation's data) are not in memory; the blob's later bytes are `hole_len` nearer, and an

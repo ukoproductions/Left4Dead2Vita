@@ -1,4 +1,5 @@
 #include "world_renderer.h"
+#include "shader_cache.h"
 
 #include "flashlight.h"
 
@@ -205,13 +206,14 @@ const char* kVsLitEnv =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1, float4 vRefl : TEXCOORD2/*FOGIN*/,\n" \
     "            uniform sampler2D uTex, uniform sampler2D uLightmap, uniform samplerCUBE uEnv, uniform sampler2D uEnvMask,\n" \
     "            uniform float4 uEnvTint, uniform float4 uEnvParams) : COLOR\n"
-#define WR_FS_ENV_BODY \
+#define WR_FS_ENV_REFL \
     "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n" \
     "    float3 s = texCUBE(uEnv, vRefl.xyz).rgb;\n    s = lerp(s, s * s, uEnvParams.y);\n" \
     "    float g = dot(s, float3(0.3, 0.59, 0.11));\n    s = lerp(float3(g, g, g), s, uEnvParams.z);\n" \
     "    float4 mk = tex2D(uEnvMask, vTex);\n    float3 mm = lerp(mk.rgb, mk.aaa, uEnvTint.w);\n" \
-    "    s = s * uEnvTint.rgb * mm * (lerp(1.0, 1.0 - t.a, uEnvParams.x) * vRefl.w);\n" \
-    "    return float4(t.rgb * vColor.rgb * lit + s * vColor.rgb/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+    "    s = s * uEnvTint.rgb * mm * (lerp(1.0, 1.0 - t.a, uEnvParams.x) * vRefl.w);\n"
+#define WR_FS_ENV_BODY WR_FS_ENV_REFL \
+    "    return float4((t.rgb * vColor.rgb * lit + s * vColor.rgb)/*FOGADD*/, t.a/*FOGA*/);\n}\n"
 const char* kFsLitEnv = WR_FS_ENV_IN "{\n    float4 t = tex2D(uTex, vTex);\n" WR_FS_ENV_BODY;
 const char* kFsLitEnvAlpha = WR_FS_ENV_IN "{\n    float4 t = tex2D(uTex, vTex);\n    if (t.a < 0.5) discard;\n" WR_FS_ENV_BODY;
 
@@ -236,6 +238,140 @@ const char* kFsWindow =
     "float4 main(float4 vColor : COLOR, float3 vEye : TEXCOORD0/*FOGIN*/, uniform samplerCUBE uEnv, uniform float2 uFade) : COLOR\n"
     "{\n    float3 s = texCUBE(uEnv, vEye).rgb;\n    return float4(s * vColor.rgb/*FOGADD*/, uFade.x/*FOGA*/);\n}\n";
 
+// v0.64.0 the flashlight in the surface's own pass. Until 0.63 it was a second, added pass
+// (kVsFlash/kFsFlash below, the engine's way: [SDK] DrawFlashlight_dx90 draws it as its own
+// additive pass): every lit surface in the light's frustum drawn twice, 13.5-15.8 ms of GPU time
+// on PS Vita 1000 (0.63.4 GPU breakdown). These programs add the same term in the surface's own
+// pass: base + albedo x cookie x saturate(N.L) x attenuation x fade x scale x (1 - fog), which is
+// what the added pass put on top of the base (the base is then not rounded to 8 bits before the
+// add, so a channel can differ by 1 of 255). The numbers are kFsFlash's: the cookie's (0.5, -0.5)
+// scale and 0.5 offset are folded into uFlashTex (so the cookie is a projected read, xy / w), 1/d
+// comes from one rsqrt, and the fade from 0.6 x far to far is 2.5 - d / (0.4 x far) with
+// uFlashFar = 1 / (0.4 x far). vColor.a is the fog amount (these programs always carry the fog
+// code; with fog off its density is 0). The albedo is the base texture's; v0.64.1 for two-layer
+// blends both layers blended, as the surface's own ([SDK] flashlight_ps2x.fxc WORLDVERTEXTRANSITION:
+// lerp(base2, base1, 1 - the vertex's blend), colour only).
+#define WR_VS_FLASH_UNI "    uniform float4x4 uModel,\n    uniform float4x4 uFlashTex,\n    uniform float3 uFlashPos,\n"
+#define WR_VS_FLASH                                                \
+    "    float4 wp = mul(float4(aPosition, 1.0), uModel);\n"       \
+    "    vProj = mul(wp, uFlashTex).xyw;\n"                        \
+    "    vLight = uFlashPos - wp.xyz;\n"                           \
+    "    vNormal = mul(float4(aNormal.xyz, 0.0), uModel).xyz;\n"
+#define WR_FS_FLASH_UNI "            uniform sampler2D uCookie, uniform float4 uAtten, uniform float uFlashFar"
+// /*FLCOOKIE*/ is the projected read, or (if that does not compile) the divide as kFsFlash.
+#define WR_FS_FLASH_TERM                                                                                     \
+    "    float dd = dot(vLight, vLight);\n"                                                                 \
+    "    float rd = rsqrt(dd);\n"                                                                           \
+    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                 \
+    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n" \
+    "    float3 flash = /*FLCOOKIE*/.rgb * (step(0.0, vProj.z) * nl * at * uAtten.w * (1.0 - vColor.a));\n"
+// v0.66.0 the light on a held or hanging survivor (render/flashlight.h `cinematic`): the same light
+// in the surface's own pass, but added in linear light, where the game adds it: the surface's own
+// light (vColor x lit, a display value) and the light's (its cookie, too, read as a display value)
+// go to linear with the power 2.2 and the sum comes back with 1 / 2.2. The cookie
+// (effects/spotlight) is grey, so its red is all of it. The fog's 1 - f that vColor.rgb carries
+// goes with the cookie.
+#define WR_FS_CINE_UNI WR_FS_FLASH_UNI ", uniform float3 uFlashColor"
+#define WR_FS_CINE_TERM                                                                                      \
+    "    float dd = dot(vLight, vLight);\n"                                                                 \
+    "    float rd = rsqrt(dd);\n"                                                                           \
+    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                 \
+    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n" \
+    "    float ck = /*FLCOOKIE*/.r;\n"                                                                      \
+    "    ck = pow(max(ck * (1.0 - vColor.a), 0.0001), 2.2);\n"                                             \
+    "    float3 flash = uFlashColor * (step(0.0, vProj.z) * nl * at * ck);\n"
+#define WR_SUM_FLASH(own) "(" own " + flash)"
+#define WR_SUM_CINE(own) \
+    "pow(pow(max(" own ", float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) + flash, float3(0.4545455, 0.4545455, 0.4545455))"
+#define WR_DISCARD "    if (t.a < 0.5) discard;\n"
+const char* kVsFlLit =
+    "void main(\n" WR_VS_LIT_IN "    float2 aLightmap,\n    float4 aNormal,\n" WR_VS_FLASH_UNI
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float2 out vLm : TEXCOORD1,\n    float3 out vProj : TEXCOORD2,\n    float3 out vLight : TEXCOORD3,\n"
+    "    float3 out vNormal : TEXCOORD4/*FOGOUT*/)\n"
+    "{\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n" WR_VS_FLASH WR_VS_POS
+    "}\n";
+#define WR_FS_FLLIT(cut, uni, term, sum)                                                                              \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1, float3 vProj : TEXCOORD2,\n" \
+    "            float3 vLight : TEXCOORD3, float3 vNormal : TEXCOORD4/*FOGIN*/, uniform sampler2D uTex, uniform sampler2D uLightmap,\n" \
+    uni ") : COLOR\n"                                                                                                \
+    "{\n    float4 t = tex2D(uTex, vTex);\n" cut "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n" term \
+    "    return float4(t.rgb * " sum("vColor.rgb * lit") "/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlLit = WR_FS_FLLIT("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
+const char* kFsCiLit[2] = {WR_FS_FLLIT("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
+                           WR_FS_FLLIT(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+const char* kVsFlLitBlend =
+    "void main(\n" WR_VS_LIT_IN "    float4 aNormal,\n    float2 aLightmap,\n" WR_VS_FLASH_UNI
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float out vBlend : TEXCOORD1,\n    float2 out vLm : TEXCOORD2,\n    float3 out vProj : TEXCOORD3,\n"
+    "    float3 out vLight : TEXCOORD4,\n    float3 out vNormal : TEXCOORD5/*FOGOUT*/)\n"
+    "{\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vBlend = aNormal.w;\n    vLm = aLightmap;\n" WR_VS_FLASH WR_VS_POS
+    "}\n";
+#define WR_FS_FLBLEND(cut, uni, term, sum)                                                                            \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2,\n" \
+    "            float3 vProj : TEXCOORD3, float3 vLight : TEXCOORD4, float3 vNormal : TEXCOORD5/*FOGIN*/,\n"          \
+    "            uniform sampler2D uTex, uniform sampler2D uTex2, uniform sampler2D uLightmap,\n" uni ") : COLOR\n"   \
+    "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n" cut \
+    "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n" term                                       \
+    "    return float4(t.rgb * " sum("vColor.rgb * lit") "/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlLitBlend = WR_FS_FLBLEND("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
+const char* kFsCiLitBlend[2] = {WR_FS_FLBLEND("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
+                                WR_FS_FLBLEND(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+const char* kVsFlLitEnv =
+    "void main(\n" WR_VS_LIT_IN "    float4 aNormal,\n    float2 aLightmap,\n    uniform float3 uEye,\n    uniform float4 uEnvParams,\n"
+    WR_VS_FLASH_UNI
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float2 out vLm : TEXCOORD1,\n    float4 out vRefl : TEXCOORD2,\n    float3 out vProj : TEXCOORD3,\n"
+    "    float3 out vLight : TEXCOORD4,\n    float3 out vNormal : TEXCOORD5/*FOGOUT*/)\n"
+    "{\n"
+    "    vColor = uColor;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n"
+    "    float3 n = normalize(aNormal.xyz);\n    float3 e = aPosition - uEye;\n"
+    "    float fr = 1.0 - saturate(dot(n, -normalize(e)));\n    fr = fr * fr * fr * fr * fr;\n"
+    "    vRefl = float4(reflect(e, n), uEnvParams.w + (1.0 - uEnvParams.w) * fr);\n" WR_VS_FLASH WR_VS_POS
+    "}\n";
+#define WR_FS_FLENV(cut, uni, term, sum)                                                                              \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1, float4 vRefl : TEXCOORD2,\n" \
+    "            float3 vProj : TEXCOORD3, float3 vLight : TEXCOORD4, float3 vNormal : TEXCOORD5/*FOGIN*/,\n"          \
+    "            uniform sampler2D uTex, uniform sampler2D uLightmap, uniform samplerCUBE uEnv, uniform sampler2D uEnvMask,\n" \
+    "            uniform float4 uEnvTint, uniform float4 uEnvParams,\n" uni ") : COLOR\n"                              \
+    "{\n    float4 t = tex2D(uTex, vTex);\n" cut WR_FS_ENV_REFL term                                                  \
+    "    return float4((t.rgb * " sum("vColor.rgb * lit") " + s * vColor.rgb)/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlLitEnv = WR_FS_FLENV("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
+const char* kFsCiLitEnv[2] = {WR_FS_FLENV("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
+                              WR_FS_FLENV(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+const char* kVsFlVcol =
+    "void main(\n" WR_VS_LIT_IN "    float4 aColor,\n    float4 aNormal,\n" WR_VS_FLASH_UNI
+    "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
+    "    float3 out vProj : TEXCOORD1,\n    float3 out vLight : TEXCOORD2,\n    float3 out vNormal : TEXCOORD3/*FOGOUT*/)\n"
+    "{\n"
+    "    vColor = float4(uColor.rgb * aColor.rgb * 2.0, uColor.a);\n    vTex = aTexCoord;\n" WR_VS_FLASH WR_VS_POS
+    "}\n";
+#define WR_FS_FLVCOL(cut, uni, term, sum)                                                                             \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float3 vProj : TEXCOORD1, float3 vLight : TEXCOORD2,\n" \
+    "            float3 vNormal : TEXCOORD3/*FOGIN*/, uniform sampler2D uTex,\n" uni ") : COLOR\n"                     \
+    "{\n    float4 t = tex2D(uTex, vTex);\n" cut term                                                                 \
+    "    return float4(t.rgb * " sum("vColor.rgb") "/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlVcol = WR_FS_FLVCOL("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
+const char* kFsCiVcol[2] = {WR_FS_FLVCOL("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
+                            WR_FS_FLVCOL(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+// The tinted props (kFsTint) in it.
+const char* kFsCiTint =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float3 vProj : TEXCOORD1, float3 vLight : TEXCOORD2,\n"
+    "            float3 vNormal : TEXCOORD3/*FOGIN*/, uniform sampler2D uTex, uniform sampler2D uTex2, uniform float4 uTint,\n"
+    WR_FS_CINE_UNI ") : COLOR\n"
+    "{\n    float4 b = tex2D(uTex, vTex);\n    float u = b.a * uTint.z + uTint.w;\n"
+    "    float3 ts = tex2D(uTex2, float2(u, uTint.x)).rgb;\n    float3 tc = tex2D(uTex2, float2(u, uTint.y)).rgb;\n"
+    "    float3 tinted = lerp(tc, ts, b.g);\n" WR_FS_CINE_TERM
+    "    return float4(tinted * " WR_SUM_CINE("vColor.rgb") "/*FOGADD*/, 1.0/*FOGA*/);\n}\n";
+#undef WR_FS_FLLIT
+#undef WR_FS_FLBLEND
+#undef WR_FS_FLENV
+#undef WR_FS_FLVCOL
+#undef WR_DISCARD
+#undef WR_SUM_CINE
+#undef WR_SUM_FLASH
 // Marker replacements: off (fog off) and on. The fog programs are only used in the textured
 // view, where uColor is white, so vColor.a (otherwise uColor.a) is free to carry the fog amount
 // and the fragment alpha is the texture's alone.
@@ -245,14 +381,15 @@ struct FogText {
     const char* on;
 };
 const FogText kFogVs[] = {
-    {"/*FOGIN*/", "", "    uniform float3 uFog,\n"},
+    {"/*FOGIN*/", "", "    uniform float4 uFog[3],\n"},
     {"/*FOGOUT*/", "", ""},
     {"/*FOGCODE*/", "",
-     "    float f = saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z;\n    vColor = float4(vColor.rgb * (1.0 - f), f);\n"},
+     "    float f = min(saturate((length(float2(dot(gl_Position, uFog[1]), dot(gl_Position, uFog[2]))) - uFog[0].x) * uFog[0].y), uFog[0].z);\n    vColor = float4(vColor.rgb * (1.0 - f), f);\n"},
 };
 const FogText kFogFs[] = {
     {"/*FOGIN*/", "", ", uniform float3 uFogColor"},
-    {"/*FOGADD*/", "", " + uFogColor * vColor.a"},
+    // The rgb comes scaled by 1 - f; (1 - f)(1 + f) = 1 - f^2 (fog_math.h).
+    {"/*FOGADD*/", "", " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a)"},
     {"/*FOGA*/", " * vColor.a", ""},
 };
 
@@ -273,22 +410,6 @@ char* expand_fog(const char* src, const FogText* t, int n, bool fog, const char*
     }
     out[o] = 0;
     return out;
-}
-
-GLuint compile(GLenum type, const char* src, const char* what) {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char msg[512] = {};
-        glGetShaderInfoLog(s, sizeof msg, nullptr, msg);
-        LOGI("%s shader compile failed: %s", what, msg);
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
 }
 
 // Distinct colour per chunk index (golden-ratio hue walk).
@@ -327,23 +448,28 @@ static const char kFsGlow[] = "float4 main(uniform float4 uColor) : COLOR {\n   
 static const char kVsFlash[] =
     "void main(\n"
     "    float3 aPosition,\n    float2 aTexCoord,\n    float4 aNormal,\n"
-    "    uniform float4x4 uMVP,\n    uniform float4x4 uModel,\n    uniform float4x4 uFlashVP,\n    uniform float3 uFog,\n"
+    "    uniform float4x4 uMVP,\n    uniform float4x4 uModel,\n    uniform float4x4 uFlashVP,\n    uniform float4 uFog[3],\n"
     "    float4 out gl_Position : POSITION,\n    float2 out vTex : TEXCOORD0,\n    float4 out vProj : TEXCOORD1,\n"
-    "    float3 out vWorld : TEXCOORD2,\n    float4 out vNormal : TEXCOORD3)\n"
+    "    float3 out vWorld : TEXCOORD2,\n    float4 out vNormal : TEXCOORD3,\n    float out vBlend : TEXCOORD4)\n"
     "{\n"
+    "    vBlend = aNormal.w;\n"
     "    float4 wp = mul(float4(aPosition, 1.0), uModel);\n"
     "    gl_Position = mul(float4(aPosition, 1.0), uMVP);\n"
     "    vProj = mul(wp, uFlashVP);\n"
     "    vWorld = wp.xyz;\n"
     "    vNormal.xyz = mul(float4(aNormal.xyz, 0.0), uModel).xyz;\n"
-    "    vNormal.w = saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z;\n"
+    "    vNormal.w = min(saturate((length(float2(dot(gl_Position, uFog[1]), dot(gl_Position, uFog[2]))) - uFog[0].x) * uFog[0].y), uFog[0].z);\n"
     "    vTex = aTexCoord;\n"
     "}\n";
+// v0.64.1 a two-layer blend's albedo is both layers blended as its own pass blends them (uBlend2
+// 1; 0 for every other surface, which keeps the first layer).
 #define WR_FS_FLASH(alpha)                                                                                           \
     "float4 main(float2 vTex : TEXCOORD0, float4 vProj : TEXCOORD1, float3 vWorld : TEXCOORD2, float4 vNormal : TEXCOORD3,\n" \
-    "            uniform sampler2D uTex, uniform sampler2D uCookie, uniform float4 uFlashPos, uniform float4 uAtten) : COLOR\n" \
+    "            float vBlend : TEXCOORD4, uniform sampler2D uTex, uniform sampler2D uTex2, uniform sampler2D uCookie,\n"       \
+    "            uniform float4 uFlashPos, uniform float4 uAtten, uniform float uBlend2) : COLOR\n"                          \
     "{\n"                                                                                                            \
-    "    float4 t = tex2D(uTex, vTex);\n" alpha                                                                     \
+    /* through locals: two half4 reads and a float weight are an ambiguous lerp to the Vita's compiler */         \
+    "    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend) * uBlend2);\n" alpha \
     "    float3 l = uFlashPos.xyz - vWorld;\n"                                                                      \
     "    float d = length(l);\n"                                                                                    \
     "    l = l / d;\n"                                                                                              \
@@ -351,7 +477,7 @@ static const char kVsFlash[] =
     "    float a = saturate(uAtten.x + uAtten.y / d + uAtten.z / (d * d)) * saturate((uFlashPos.w - d) / (0.4 * uFlashPos.w));\n" \
     "    float inside = step(0.0, vProj.w);\n"                                                                      \
     "    float3 c = tex2D(uCookie, float2(0.5, -0.5) * (vProj.xy / max(vProj.w, 0.001)) + 0.5).rgb * inside;\n"                  \
-    "    return float4(t.rgb * c * (nl * a * uAtten.w * (1.0 - vNormal.w)), 1.0);\n"                              \
+    "    return float4(t.rgb * c * (nl * a * uAtten.w * (1.0 - vNormal.w * vNormal.w)), 1.0);\n"                              \
     "}\n"
 static const char kFsFlash[] = WR_FS_FLASH("");
 static const char kFsFlashAlpha[] = WR_FS_FLASH("    if (t.a < 0.5) discard;\n");
@@ -361,8 +487,8 @@ bool WorldRenderer::link(const char* vs_src, const char* fs_src, const char* nam
     char vname[48], fname[48];
     snprintf(vname, sizeof vname, "%s vertex", name);
     snprintf(fname, sizeof fname, "%s fragment", name);
-    const GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, vs_src, vname);
-    const GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, fs_src, fname);
+    const GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, vs_src, vname);
+    const GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, fs_src, fname);
     if (!vs || !fs) return false;
     p.id = glCreateProgram();
     glAttachShader(p.id, vs);
@@ -475,9 +601,88 @@ bool WorldRenderer::init() {
         f.flash_pos = glGetUniformLocation(f.id, "uFlashPos");
         f.atten = glGetUniformLocation(f.id, "uAtten");
         f.cookie = glGetUniformLocation(f.id, "uCookie");
-        if (f.model == -1 || f.flash_vp == -1 || f.flash_pos == -1 || f.cookie == -1) f = Program();
+        f.blend2 = glGetUniformLocation(f.id, "uBlend2");
+        if (f.model == -1 || f.flash_vp == -1 || f.flash_pos == -1 || f.cookie == -1 || f.blend2 == -1 || f.tex2 == -1) f = Program();
     }
     LOGI("flashlight programs: %s", flashp_[0].id && flashp_[1].id ? "ready" : "unavailable (no flashlight on the world)");
+    // v0.64.0 the same-pass flashlight programs (kFsFlLit), linked once with the fog code and
+    // shared by both sets. Optional: a surface without its program takes the added pass, so they
+    // need the added pass's programs too. The cookie is a projected read; if that does not
+    // compile, the divide kFsFlash makes.
+    have_flash_merge_ = false;
+    if (have_fog_ && flashp_[0].id && flashp_[1].id) {
+        static const FogText kCookie[] = {
+            {"/*FLCOOKIE*/", "tex2D(uCookie, vProj.xy / max(vProj.z, 0.001))", "tex2Dproj(uCookie, vProj)"},
+        };
+        struct FlDef { const char* vs; const char* fs; const char* name; int index; };
+        const FlDef fl_defs[] = {
+            {kVsFlLit, kFsFlLit, "lit base +flashlight", kFlLit},
+            {kVsFlLitBlend, kFsFlLitBlend, "lit blend +flashlight", kFlLitBlend},
+            {kVsFlLitEnv, kFsFlLitEnv, "lit reflect +flashlight", kFlLitEnv},
+            {kVsFlVcol, kFsFlVcol, "vertex-lit +flashlight", kFlVcol},
+            // v0.66.0 the light on a held survivor.
+            {kVsFlLit, kFsCiLit[0], "lit base +red light", kCiLit},
+            {kVsFlLit, kFsCiLit[1], "lit base alphatest +red light", kCiLitAlpha},
+            {kVsFlLitBlend, kFsCiLitBlend[0], "lit blend +red light", kCiLitBlend},
+            {kVsFlLitBlend, kFsCiLitBlend[1], "lit blend alphatest +red light", kCiLitBlendAlpha},
+            {kVsFlLitEnv, kFsCiLitEnv[0], "lit reflect +red light", kCiLitEnv},
+            {kVsFlLitEnv, kFsCiLitEnv[1], "lit reflect alphatest +red light", kCiLitEnvAlpha},
+            {kVsFlVcol, kFsCiVcol[0], "vertex-lit +red light", kCiVcol},
+            {kVsFlVcol, kFsCiVcol[1], "vertex-lit alphatest +red light", kCiVcolAlpha},
+            {kVsFlVcol, kFsCiTint, "vertex-lit tint +red light", kCiTint},
+        };
+        have_cine_ = true;
+        for (const FlDef& d : fl_defs) {
+            Program p;
+            const bool cine = d.index >= kCiLit;
+            const bool is_env = d.index == kFlLitEnv || d.index == kCiLitEnv || d.index == kCiLitEnvAlpha;
+            const bool is_vcol = d.index == kFlVcol || d.index == kCiVcol || d.index == kCiVcolAlpha || d.index == kCiTint;
+            const bool is_two = d.index == kFlLitBlend || d.index == kCiLitBlend || d.index == kCiLitBlendAlpha || d.index == kCiTint;
+            if (is_env && !have_env_) {  // reflecting surfaces draw as plain lit ones then
+                prog_[0][d.index] = prog_[1][d.index] = p;
+                continue;
+            }
+            char* vs = expand_fog(d.vs, kFogVs, 3, true, "");
+            char* fs_fog = expand_fog(d.fs, kFogFs, 3, true, "");
+            bool ok = false;
+            for (int projected = 1; projected >= 0 && !ok; --projected) {
+                char* fs = expand_fog(fs_fog, kCookie, 1, projected != 0, "");
+                char name[64];
+                snprintf(name, sizeof name, "%s%s", d.name, projected ? "" : " (cookie divided)");
+                ok = link(vs, fs, name, p);
+                free(fs);
+                if (!ok && p.id) {
+                    glDeleteProgram(p.id);
+                    p = Program();
+                }
+            }
+            free(vs);
+            free(fs_fog);
+            if (ok) {
+                p.model = glGetUniformLocation(p.id, "uModel");
+                p.flash_vp = glGetUniformLocation(p.id, "uFlashTex");
+                p.flash_pos = glGetUniformLocation(p.id, "uFlashPos");
+                p.atten = glGetUniformLocation(p.id, "uAtten");
+                p.cookie = glGetUniformLocation(p.id, "uCookie");
+                p.flash_far = glGetUniformLocation(p.id, "uFlashFar");
+                p.flash_rgb = glGetUniformLocation(p.id, "uFlashColor");
+                ok = p.model != -1 && p.flash_vp != -1 && p.flash_pos != -1 && p.atten != -1 && p.cookie != -1 && p.flash_far != -1 &&
+                     p.fog != -1 && p.fog_color != -1 && (is_vcol || p.lightmap != -1) && (!is_two || p.tex2 != -1) &&
+                     (!is_env || (p.env != -1 && p.env_mask != -1 && p.env_tint != -1 && p.env_params != -1 && p.eye != -1)) &&
+                     (!cine || p.flash_rgb != -1) && (d.index != kCiTint || p.tint != -1);
+            }
+            if (!ok) {
+                LOGI("%s: unavailable (%s)", d.name, cine ? "that light stays off" : "those surfaces take the flashlight's added pass");
+                if (p.id) glDeleteProgram(p.id);
+                p = Program();
+                if (cine) have_cine_ = false;
+            }
+            prog_[0][d.index] = prog_[1][d.index] = p;
+            if (!cine) have_flash_merge_ = have_flash_merge_ || p.id != 0;
+        }
+    }
+    LOGI("same-pass flashlight programs: %s", have_flash_merge_ ? "ready" : "unavailable (the flashlight is an added pass)");
+    LOGI("red light programs: %s", have_cine_ ? "ready" : "unavailable (no light on a held survivor)");
     return true;
 }
 
@@ -531,6 +736,7 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
     visible_dist_ = static_cast<float*>(malloc(sizeof(float) * (chunk_count_ ? chunk_count_ : 1)));
     calpha_ = static_cast<float*>(malloc(sizeof(float) * (chunk_count_ ? chunk_count_ : 1)));
     for (uint32_t c = 0; c < chunk_count_; ++c) calpha_[c] = 1.f;
+    vis_lit_ = static_cast<uint8_t*>(calloc(chunk_count_ ? chunk_count_ : 1, 1));  // v0.64.0
     visible_count_ = 0;
     for (uint32_t i = 0; i < chunk_count_; ++i) {
         const vmapfmt::Chunk& c = v.chunks[i];
@@ -617,6 +823,32 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
         ptrans_ = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * pinst_count_));
         ptrans_dist_ = static_cast<float*>(malloc(sizeof(float) * pinst_count_));
         palpha_ = static_cast<float*>(malloc(sizeof(float) * pinst_count_));
+        pvis_lit_ = static_cast<uint8_t*>(calloc(pinst_count_ ? pinst_count_ : 1, 1));  // v0.64.0
+        {  // v0.63.3 the quick look's data (prop_cull.h)
+            const uint32_t blocks = (pinst_count_ + 3) / 4, words = (pinst_count_ + 31) / 32;
+            pbox4_ = static_cast<Box4*>(malloc(sizeof(Box4) * blocks));
+            pdyn_ = static_cast<uint32_t*>(calloc(words, sizeof(uint32_t)));
+            pcand_ = static_cast<uint32_t*>(calloc(words, sizeof(uint32_t)));
+            if (pbox4_) memset(pbox4_, 0, sizeof(Box4) * blocks);
+            for (uint32_t i = 0; pbox4_ && pdyn_ && i < pinst_count_; ++i) {
+                const vmapfmt::PropInstance& pi = v.prop_instances[i];
+                Box4& b = pbox4_[i / 4];
+                const uint32_t k = i % 4;
+                b.mnx[k] = pi.bounds_min[0];
+                b.mny[k] = pi.bounds_min[1];
+                b.mnz[k] = pi.bounds_min[2];
+                b.mxx[k] = pi.bounds_max[0];
+                b.mxy[k] = pi.bounds_max[1];
+                b.mxz[k] = pi.bounds_max[2];
+                // [Ours] ent::System only ever changes the state of an entity's props and of
+                // break pieces (door damage stages are pieces too).
+                if (pi.entity != vmapfmt::kNone || (pi.flags & vmapfmt::PROP_BREAK_PIECE)) pdyn_[i / 32] |= 1u << (i % 32);
+            }
+            for (uint32_t i = 0; pdyn_ && i < h.prop_breaks.count; ++i)
+                if (v.prop_breaks[i].piece < pinst_count_) pdyn_[v.prop_breaks[i].piece / 32] |= 1u << (v.prop_breaks[i].piece % 32);
+            pcull_off_ = !pbox4_ || !pdyn_ || !pcand_;
+            pcull_frames_ = pcull_checks_ = pcull_skipped_ = 0;
+        }
         for (uint32_t i = 0; i < pdraw_count_; ++i)
             pdraws_[i] = {v.prop_draws[i].material, v.prop_draws[i].lightmap, v.prop_draws[i].first_index, v.prop_draws[i].index_count};
         glGenBuffers(1, &prop_ibo_);
@@ -784,15 +1016,20 @@ void WorldRenderer::unload() {
     free(pdraws_); pdraws_ = nullptr; pdraw_count_ = 0;
     free(pinst_); pinst_ = nullptr; pinst_count_ = 0;
     free(pvis_); pvis_ = nullptr; pvis_count_ = 0;
+    free(pbox4_); pbox4_ = nullptr;
+    free(pdyn_); pdyn_ = nullptr;
+    free(pcand_); pcand_ = nullptr;
     free(ptrans_); ptrans_ = nullptr;
     free(ptrans_dist_); ptrans_dist_ = nullptr; ptrans_count_ = 0;
     free(palpha_); palpha_ = nullptr;
+    free(pvis_lit_); pvis_lit_ = nullptr;
     any_prop_translucent_ = false;
     vis_ = vmapfmt::VmapView();
     pvs_cluster_ = -2;
     free(visible_); visible_ = nullptr;
     free(visible_dist_); visible_dist_ = nullptr;
     free(calpha_); calpha_ = nullptr;
+    free(vis_lit_); vis_lit_ = nullptr;
     fading_chunks_ = 0;
     visible_count_ = 0;
     free(draws_); draws_ = nullptr; draw_count_ = 0;
@@ -809,12 +1046,51 @@ void WorldRenderer::set_vec4(int pi, int loc, const float v[4], float (UniformCa
     u.*has = true;
 }
 
+WorldRenderer::Pick WorldRenderer::pick(uint32_t c, const DrawInfo& dr, const MatInfo& m, ShadeMode mode) const {
+    Pick k;
+    const bool textured = mode == ShadeMode::Textured;
+    const bool use_lightmaps = mode == ShadeMode::Textured || mode == ShadeMode::MaterialLit;
+    k.is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
+    k.is_alpha = textured && !k.is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
+    // v0.62.8: a brush model an areaportal window draws faded: every draw of it, blended, in the
+    // translucent pass only.
+    const float wblend = calpha_ ? calpha_[c] : 1.f;
+    k.wfade = wblend < 1.f && textured;
+    k.two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
+    const bool vcol = use_lightmaps && dr.lightmap == vmapfmt::kVertexColor && !k.two;
+    k.lit = use_lightmaps && dr.lightmap != vmapfmt::kNone && dr.lightmap != vmapfmt::kVertexColor;
+    // v0.62.8 WindowImposter materials: the cube map along the eye ray (any pass).
+    k.imposter = textured && m.env >= 0 && envs_[static_cast<size_t>(m.env)].imposter && prog_[set_][kWindow].id;
+    k.env = !k.imposter && textured && k.lit && !k.two && m.env >= 0 && have_env_ && prog_[set_][kLitEnv].id &&
+            !envs_[static_cast<size_t>(m.env)].imposter && !k.wfade;
+    k.fade_prog = k.wfade && !k.imposter && prog_[set_][k.lit ? kLitFade : kBaseFade].id;
+    k.pi = k.imposter    ? kWindow
+         : k.fade_prog   ? (k.lit ? kLitFade : kBaseFade)
+         : k.env ? (k.is_alpha ? kLitEnvAlpha : kLitEnv)
+         : vcol ? (k.is_alpha ? kVcolBaseAlpha : kVcolBase)
+                : (k.two ? (k.is_alpha ? kBlendAlpha : kBlend) : (k.is_alpha ? kBaseAlpha : kBase)) + (k.lit ? kLitBase : 0);
+    // v0.62.8: the Black shader's materials (no texture, colour 0 0 0 from the converter) draw
+    // black in the textured view too ([SDK] Black: a flat black surface).
+    k.black = textured && !k.imposter && (m.flags & vmapfmt::MAT_NO_TEXTURE) && m.color[0] == 0.f && m.color[1] == 0.f &&
+              m.color[2] == 0.f;
+    return k;
+}
+
+void WorldRenderer::reset_mvp(const Program& p, const rmath::Mat4& vp) {
+    if (!p.id) return;
+    glUseProgram(p.id);
+    glUniformMatrix4fv(p.mvp, 1, GL_FALSE, vp.m);
+    if (p.model != -1) {
+        const rmath::Mat4 ident = rmath::identity();
+        glUniformMatrix4fv(p.model, 1, GL_FALSE, ident.m);
+    }
+}
+
 void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s) {
     unsigned bound = 0, bound2 = 0, bound_lm = 0, bound_env = 0, bound_mask = 0;
     const Program* cur = nullptr;
     const bool textured = mode == ShadeMode::Textured;
-    const bool use_lightmaps = mode == ShadeMode::Textured || mode == ShadeMode::MaterialLit;
-    const float white[4] = {1, 1, 1, 1};
+    const float white[4] = {g_scene, g_scene, g_scene, 1};  // v0.66.0 (1 unless the scene is dimmed)
     const bool back_to_front = pass == Pass::Translucent;
     for (uint32_t k = 0; k < visible_count_; ++k) {
         const uint32_t c = visible_[back_to_front ? visible_count_ - 1 - k : k];
@@ -827,8 +1103,11 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
         const int want = off ? static_cast<int>(c) : -1;
         float cc[4];
         if (mode == ShadeMode::Chunks) chunk_color(c, cc);
+        // v0.64.0 the flashlight in this pass: an opaque draw of a chunk in its light.
+        const bool in_light = flash_merge_ && (pass == Pass::Opaque || (flash_cine_ && pass == Pass::AlphaTest)) && vis_lit_[k];
         for (uint32_t d = 0; d < ch.draw_count; ++d) {
             const DrawInfo& dr = draws_[ch.first_draw + d];
+            if (left_out(dr.material)) continue;  // v0.65.0
             const MatInfo& m = mats_[dr.material];
             const bool is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
             const bool is_alpha = textured && !is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
@@ -863,19 +1142,10 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
                 pointers_set = true;
             }
 
-            const bool two = textured && (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
-            const bool vcol = use_lightmaps && dr.lightmap == vmapfmt::kVertexColor && !two;
-            const bool lit = use_lightmaps && dr.lightmap != vmapfmt::kNone && dr.lightmap != vmapfmt::kVertexColor;
-            // v0.62.8 WindowImposter materials: the cube map along the eye ray (any pass).
-            const bool imposter = textured && m.env >= 0 && envs_[static_cast<size_t>(m.env)].imposter && prog_[set_][kWindow].id;
-            const bool env = !imposter && textured && lit && !two && m.env >= 0 && have_env_ && prog_[set_][kLitEnv].id &&
-                             !envs_[static_cast<size_t>(m.env)].imposter && !wfade;
-            const bool fade_prog = wfade && !imposter && prog_[set_][lit ? kLitFade : kBaseFade].id;
-            const int pi = imposter    ? kWindow
-                         : fade_prog   ? (lit ? kLitFade : kBaseFade)
-                         : env ? (is_alpha ? kLitEnvAlpha : kLitEnv)
-                         : vcol ? (is_alpha ? kVcolBaseAlpha : kVcolBase)
-                                : (two ? (is_alpha ? kBlendAlpha : kBlend) : (is_alpha ? kBaseAlpha : kBase)) + (lit ? kLitBase : 0);
+            const Pick pk = pick(c, dr, m, mode);
+            const bool two = pk.two, lit = pk.lit, imposter = pk.imposter, env = pk.env, fade_prog = pk.fade_prog;
+            const int fpi = in_light && !(m.flags & vmapfmt::MAT_UNLIT) ? flash_program(pk) : -1;  // v0.64.0
+            const int pi = fpi >= 0 ? fpi : pk.pi;
             const Program& p = prog_[set_][pi];
             if (&p != cur) {
                 glUseProgram(p.id);
@@ -944,18 +1214,20 @@ void WorldRenderer::draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex
             }
             if (mvp_state_[pi] != want) {
                 glUniformMatrix4fv(p.mvp, 1, GL_FALSE, off ? cmvp.m : vp.m);
+                if (p.model != -1) {  // v0.64.0 the same-pass flashlight's model matrix goes with it
+                    const rmath::Mat4 model = off ? xf_matrix(*off) : rmath::identity();
+                    glUniformMatrix4fv(p.model, 1, GL_FALSE, model.m);
+                }
                 mvp_state_[pi] = want;
             }
-            // v0.62.8: the Black shader's materials (no texture, colour 0 0 0 from the converter)
-            // draw black in the textured view too ([SDK] Black: a flat black surface).
-            const bool black = textured && !imposter && (m.flags & vmapfmt::MAT_NO_TEXTURE) && m.color[0] == 0.f && m.color[1] == 0.f &&
-                               m.color[2] == 0.f;
+            const bool black = pk.black;
             const float black4[4] = {0.f, 0.f, 0.f, 1.f};
             set_vec4(pi, p.color, mode == ShadeMode::Chunks ? cc : black ? black4 : textured ? white : m.color, &UniformCache::color,
                      &UniformCache::has_color);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
             ++s.draws;
+            s.flash_merged += fpi >= 0;
             s.triangles += dr.index_count / 3;
         }
     }
@@ -971,8 +1243,13 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
     const uint32_t* list = pass == Pass::Translucent ? ptrans_ : pvis_;
     const uint32_t n = pass == Pass::Translucent ? ptrans_count_ : pvis_count_;
     if (!n) return;
-    const float white[4] = {1, 1, 1, 1};
-    glDisableVertexAttribArray(2);
+    const float white[4] = {g_scene, g_scene, g_scene, 1};
+    // v0.64.0 the flashlight in this pass for the opaque draws of props in its light: their
+    // normals ride on attribute 2 (unused by the other programs). v0.66.0 the light on a held
+    // survivor: the alpha-tested and the tinted ones too.
+    const bool merge = flash_merge_ && prop_normals_ &&
+                       (flash_cine_ ? pass != Pass::Translucent : pass == Pass::Opaque && prog_[set_][kFlVcol].id);
+    if (!merge) glDisableVertexAttribArray(2);
     glDisableVertexAttribArray(3);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
     unsigned bound = 0;
@@ -985,11 +1262,13 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
         // every draw of it, blended, in the translucent pass only.
         const float fade = palpha_[list[k]];
         const bool fading = fade < 1.f && pass == Pass::Translucent && textured;
+        const bool in_light = merge && pvis_lit_[k];
         bool inst_ready = false;
-        rmath::Mat4 mvp;
+        rmath::Mat4 mvp, model;
         const Program* mvp_for = nullptr;
         for (uint32_t d = 0; d < pm.draw_count; ++d) {
             const DrawInfo& dr = pdraws_[pm.first_draw + d];
+            if (left_out(dr.material)) continue;  // v0.65.0
             const MatInfo& m = mats_[dr.material];
             const bool is_trans = (m.flags & vmapfmt::MAT_TRANSLUCENT) != 0;
             const bool is_alpha = textured && !is_trans && (m.flags & vmapfmt::MAT_ALPHATEST);
@@ -1007,11 +1286,13 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                                           reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, pos)));
                     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, prop_stride_,
                                           reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, uv)));
+                    if (merge)
+                        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, prop_stride_,
+                                              reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, normal)));
                     bound_model = in.model_index;
                 }
                 glBindBuffer(GL_ARRAY_BUFFER, in.color_vbo);
                 glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
-                rmath::Mat4 model;
                 memcpy(model.m, in.model, sizeof model.m);
                 const uint32_t ii = list[k];
                 if (pstate_ && ii < pstate_n_ && !pstate_[ii].xf.identity())  // task 24: moved with its entity
@@ -1020,7 +1301,9 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                 inst_ready = true;
             }
             const bool tinted = textured && !fading && (m.flags & vmapfmt::MAT_TINTED) && prog_[set_][kVcolTint].id;
-            const int pi = tinted ? kVcolTint : fading ? kVcolFade : is_alpha ? kVcolBaseAlpha : kVcolBase;
+            int pi = tinted ? kVcolTint : fading ? kVcolFade : is_alpha ? kVcolBaseAlpha : kVcolBase;
+            const bool flash = in_light && (pi == kVcolBase || flash_cine_) && !(m.flags & vmapfmt::MAT_UNLIT);  // v0.64.0 (draw_flashlight leaves these out)
+            if (flash) pi = !flash_cine_ ? kFlVcol : tinted ? kCiTint : is_alpha ? kCiVcolAlpha : kCiVcol;
             const Program& p = prog_[set_][pi];
             if (&p != cur) {
                 glUseProgram(p.id);
@@ -1029,6 +1312,7 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
             }
             if (mvp_for != cur) {
                 glUniformMatrix4fv(p.mvp, 1, GL_FALSE, mvp.m);
+                if (p.model != -1) glUniformMatrix4fv(p.model, 1, GL_FALSE, model.m);
                 mvp_for = cur;
             }
             const unsigned t = textured ? tex.get(m.texture) : tex.white();
@@ -1058,6 +1342,7 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
             ++s.draws;
             ++s.prop_draws;
+            s.flash_merged += flash;
             s.triangles += dr.index_count / 3;
             s.prop_triangles += dr.index_count / 3;
         }
@@ -1066,31 +1351,53 @@ void WorldRenderer::draw_props(Pass pass, ShadeMode mode, const TextureCache& te
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
-    for (int pi : {kVcolBase, kVcolBaseAlpha, kVcolFade, kVcolTint}) {
-        if (!prog_[set_][pi].id) continue;
-        glUseProgram(prog_[set_][pi].id);
-        glUniformMatrix4fv(prog_[set_][pi].mvp, 1, GL_FALSE, vp.m);
+    for (int pi : {kVcolBase, kVcolBaseAlpha, kVcolFade, kVcolTint, kFlVcol, kCiVcol, kCiVcolAlpha, kCiTint}) {
+        if (!prog_[set_][pi].id || (pi >= kCiLit && !flash_cine_)) continue;
+        reset_mvp(prog_[set_][pi], vp);
         mvp_state_[pi] = -1;
     }
 }
 
 void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& vp, const float fog[3], DrawStats& s) {
     const Flashlight* fl = g_flashlight;
-    if (!fl || !fl->lit() || !flashp_[0].id || !flashp_[1].id) return;
-    const rmath::Frustum lf = rmath::frustum_from(fl->vp);
+    if (!flash_lit_ || !fl || flash_cine_) return;  // (draw() set flash_lit_ and the in-light flags this frame)
     const float pos4[4] = {fl->pos[0], fl->pos[1], fl->pos[2], fl->far_z};
+    float fog_u[12];
+    rmath::fog_uniforms(vp, fog, fog_u);
     for (Program& f : flashp_) {
         glUseProgram(f.id);
         glUniformMatrix4fv(f.flash_vp, 1, GL_FALSE, fl->vp.m);
         glUniform4fv(f.flash_pos, 1, pos4);
         if (f.atten != -1) glUniform4f(f.atten, Flashlight::kConstant, Flashlight::kLinear, Flashlight::kQuadratic, Flashlight::kScale);
-        if (f.fog != -1) glUniform3f(f.fog, fog[0], fog[1], fog[2]);
+        if (f.fog != -1) glUniform4fv(f.fog, 3, fog_u);
         glUniform1i(f.tex, 0);
+        glUniform1i(f.tex2, 1);
         glUniform1i(f.cookie, 5);
+        glUniform1f(f.blend2, 0.f);
     }
+    float blend2[2] = {0.f, 0.f};  // what each program's uBlend2 holds
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D, fl->cookie);
+    glActiveTexture(GL_TEXTURE1);  // v0.64.1 the second layer's unit holds a texture throughout
+    unsigned bound2 = tex.white();
+    glBindTexture(GL_TEXTURE_2D, bound2);
     glActiveTexture(GL_TEXTURE0);
+    // v0.64.1 a two-layer blend's second layer and weight (uBlend2) for the draw about to be made.
+    auto layer2 = [&](const Program& p, int slot, const MatInfo& m) {
+        const bool two = (m.flags & vmapfmt::MAT_BLEND2) && m.texture2 != vmapfmt::kNone;
+        const float want = two ? 1.f : 0.f;
+        if (blend2[slot] != want) {
+            glUniform1f(p.blend2, want);
+            blend2[slot] = want;
+        }
+        if (two && tex.get(m.texture2) != bound2) {
+            bound2 = tex.get(m.texture2);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, bound2);
+            glActiveTexture(GL_TEXTURE0);
+            ++s.texture_binds;
+        }
+    };
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
     glDepthMask(GL_FALSE);
@@ -1109,22 +1416,25 @@ void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& 
         bound = t;
         ++s.texture_binds;
     };
-    // The world's chunks in the light's frustum.
+    // The world's chunks in the light's frustum. v0.64.0: less the draws the opaque pass lit
+    // itself (flash_program: the same choice draw_pass made).
     for (uint32_t k = 0; k < visible_count_; ++k) {
+        if (!vis_lit_[k]) continue;
         const uint32_t c = visible_[k];
         const ChunkInfo& ch = chunks_[c];
         const ent::Xf* off = chunk_xf(c);
-        float mn[3], mx[3];
-        xf_box(off, ch.mn, ch.mx, mn, mx);
-        if (rmath::aabb_outside(lf, mn, mx)) continue;
         const rmath::Mat4 model = off ? xf_matrix(*off) : ident;
         const rmath::Mat4 mvp = off ? rmath::mul(vp, model) : vp;
         bool pointers_set = false;
         const Program* mats_for[2] = {nullptr, nullptr};
         for (uint32_t d = 0; d < ch.draw_count; ++d) {
             const DrawInfo& dr = draws_[ch.first_draw + d];
+            if (left_out(dr.material)) continue;  // v0.65.0
             const MatInfo& m = mats_[dr.material];
-            if (m.flags & vmapfmt::MAT_TRANSLUCENT) continue;
+            if (m.flags & (vmapfmt::MAT_TRANSLUCENT | vmapfmt::MAT_UNLIT)) continue;  // v0.64.1 unlit: no flashlight
+            if (flash_merge_ && flash_program(pick(c, dr, m, ShadeMode::Textured)) >= 0 &&
+                !((tweaks_.skip & SKIP_PROPS) && dr.lightmap == vmapfmt::kVertexColor))
+                continue;
             const bool is_alpha = (m.flags & vmapfmt::MAT_ALPHATEST) != 0;
             if (!pointers_set) {
                 glBindBuffer(GL_ARRAY_BUFFER, ch.vbo);
@@ -1141,6 +1451,7 @@ void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& 
                 mats_for[is_alpha ? 1 : 0] = &p;
             }
             bind(tex.get(m.texture));
+            layer2(p, is_alpha ? 1 : 0, m);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                            reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
             ++s.draws;
@@ -1154,13 +1465,12 @@ void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& 
         glDisableVertexAttribArray(4);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
         uint32_t bound_model = 0xFFFFFFFFu;
+        const bool merged = flash_merge_ && prog_[set_][kFlVcol].id;  // v0.64.0 as draw_props
         for (uint32_t k = 0; k < pvis_count_; ++k) {
+            if (!pvis_lit_[k]) continue;
             const uint32_t ii = pvis_[k];
             const PropInstInfo& in = pinst_[ii];
             const ent::Xf* off = pstate_ && ii < pstate_n_ && !pstate_[ii].xf.identity() ? &pstate_[ii].xf : nullptr;
-            float mn[3], mx[3];
-            xf_box(off, in.mn, in.mx, mn, mx);
-            if (rmath::aabb_outside(lf, mn, mx)) continue;
             const PropModelInfo& pm = pmodels_[in.model_index];
             rmath::Mat4 model;
             memcpy(model.m, in.model, sizeof model.m);
@@ -1169,9 +1479,12 @@ void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& 
             const Program* mats_for[2] = {nullptr, nullptr};
             for (uint32_t d = 0; d < pm.draw_count; ++d) {
                 const DrawInfo& dr = pdraws_[pm.first_draw + d];
-                const MatInfo& m = mats_[dr.material];
-                if (m.flags & vmapfmt::MAT_TRANSLUCENT) continue;
+                if (left_out(dr.material)) continue;  // v0.65.0
+            const MatInfo& m = mats_[dr.material];
+                if (m.flags & (vmapfmt::MAT_TRANSLUCENT | vmapfmt::MAT_UNLIT)) continue;
                 const bool is_alpha = (m.flags & vmapfmt::MAT_ALPHATEST) != 0;
+                const bool tinted = (m.flags & vmapfmt::MAT_TINTED) && prog_[set_][kVcolTint].id;
+                if (merged && !is_alpha && !tinted) continue;  // lit in draw_props (kFlVcol)
                 if (in.model_index != bound_model) {
                     glBindBuffer(GL_ARRAY_BUFFER, pm.vbo);
                     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, prop_stride_, reinterpret_cast<void*>(offsetof(vmapfmt::PropVertex, pos)));
@@ -1187,6 +1500,7 @@ void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& 
                     mats_for[is_alpha ? 1 : 0] = &p;
                 }
                 bind(tex.get(m.texture));
+                layer2(p, is_alpha ? 1 : 0, m);
                 glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(dr.index_count), GL_UNSIGNED_SHORT,
                                reinterpret_cast<void*>(static_cast<uintptr_t>(dr.first_index) * sizeof(uint16_t)));
                 ++s.draws;
@@ -1201,28 +1515,27 @@ void WorldRenderer::draw_flashlight(const TextureCache& tex, const rmath::Mat4& 
     glDisable(GL_BLEND);
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE0);
     // The world programs' own state again (the next passes expect their uMVP and texture).
     glBindTexture(GL_TEXTURE_2D, 0);
     for (int& m : mvp_state_) m = -1;
     for (const Program& pr : prog_[set_])
-        if (pr.id) {
-            glUseProgram(pr.id);
-            glUniformMatrix4fv(pr.mvp, 1, GL_FALSE, vp.m);
-        }
+        if (pr.flash_rgb == -1 || flash_cine_) reset_mvp(pr, vp);
 }
 
 void WorldRenderer::draw_glows(const rmath::Mat4& vp, DrawStats& s) {
     if (!glow_.id || !pstate_ || !pinst_count_) return;
+    if (pglows_ && *pglows_ == 0) return;  // v0.63.4 nothing glows: no look at every state
     const uint32_t n = pinst_count_ < pstate_n_ ? pinst_count_ : pstate_n_;
     bool any = false;
     for (uint32_t i = 0; i < n && !any; ++i) any = pstate_[i].glow;
     if (!any) return;
-    // [Bin] client.dll cl_glow_item_r/g/b 0.7 0.7 1.0; the shape (an outline of the silhouette,
-    // through walls) is what the game shows. [Obs]
-    const float color[4] = {0.7f, 0.7f, 1.0f, 1.0f};
+    // The shape (an outline of the silhouette, through walls) is what the game shows. [Obs]
+    // v0.66.0 each in its own colour (PropState::glow, by the rules of docs/SPEC_use.md).
+    uint32_t colour = 0;
     glUseProgram(glow_.id);
-    glUniform4fv(glow_.color, 1, color);
     for (int a = 1; a <= 4; ++a) glDisableVertexAttribArray(a);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
     glDisable(GL_DEPTH_TEST);
@@ -1248,6 +1561,12 @@ void WorldRenderer::draw_glows(const rmath::Mat4& vp, DrawStats& s) {
             if (!pstate_[i].glow) continue;
             const PropInstInfo& in = pinst_[i];
             const PropModelInfo& pm = pmodels_[in.model_index];
+            if (pass == 1 && pstate_[i].glow != colour) {
+                colour = pstate_[i].glow;
+                const float rgb[4] = {static_cast<float>(colour & 255u) / 255.f, static_cast<float>(colour >> 8 & 255u) / 255.f,
+                                      static_cast<float>(colour >> 16 & 255u) / 255.f, 1.f};
+                glUniform4fv(glow_.color, 1, rgb);
+            }
             if (in.model_index != bound_model) {
                 glBindBuffer(GL_ARRAY_BUFFER, pm.vbo);
                 glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, prop_stride_,
@@ -1293,6 +1612,77 @@ void WorldRenderer::take_parts(PartTimes* busy, PartTimes* idle) {
     parts_[1] = PartTimes();
 }
 
+void WorldRenderer::precull_props(const rmath::Frustum& fr, const Frustum4& f4) {
+    if (!pcand_) return;
+    const uint32_t words = (pinst_count_ + 31) / 32;
+    check_prop_bits();
+    // v0.63.4 an entity prop or break piece is a candidate only while shown (the loop below skips
+    // a hidden one first thing; c1m1 has 1,217 hidden pieces, all looked at every frame before),
+    // and one that has not moved stands in the box it spawned in, which the quick look tests as
+    // it tests a static prop's. A moved one always takes the full test.
+    const bool bits = pshown_ && pmoved_ && pdyn_ && !pbits_off_ && pstate_ && pstate_n_ >= pinst_count_;
+    if (pcull_off_ || !pbox4_ || !pdyn_) {
+        for (uint32_t w = 0; w < words; ++w) pcand_[w] = bits ? ~pdyn_[w] | pshown_[w] : ~0u;
+    } else {
+        for (uint32_t w = 0; w < words; ++w) {
+            const uint32_t blocks = w + 1 < words ? 8 : ((pinst_count_ - w * 32) + 3) / 4;
+            const uint32_t keep = ~outside32(pbox4_ + w * 8, blocks, f4) & (blocks == 8 ? ~0u : (1u << (4 * blocks)) - 1u);
+            const uint32_t dyn = pdyn_[w];
+            pcand_[w] = bits ? (keep & ~dyn) | (dyn & pshown_[w] & (pmoved_[w] | keep)) : keep | dyn;
+        }
+    }
+    if (pinst_count_ % 32) pcand_[words - 1] &= (1u << (pinst_count_ % 32)) - 1u;
+    check_precull(fr);
+}
+
+// v0.63.4 the entities' prop bits against their states: on the first frame of a map and every
+// 300th after. If one differs (a change the entities did not note), the bits are not used again
+// on this map.
+void WorldRenderer::check_prop_bits() {
+    if (!pshown_ || !pmoved_ || !pstate_ || pbits_off_ || pbits_frames_++ % 300 != 0) return;
+    const uint32_t n = pinst_count_ < pstate_n_ ? pinst_count_ : pstate_n_;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t bit = 1u << (i % 32);
+        const bool shown = (pshown_[i / 32] & bit) != 0, moved = (pmoved_[i / 32] & bit) != 0;
+        if (shown == pstate_[i].visible && moved == !pstate_[i].xf.identity()) continue;
+        LOGI("props: instance %u is %s and %s, its bits say %s and %s: the bits are not used on this map", i,
+             pstate_[i].visible ? "shown" : "hidden", pstate_[i].xf.identity() ? "unmoved" : "moved", shown ? "shown" : "hidden",
+             moved ? "moved" : "unmoved");
+        pbits_off_ = true;
+        return;
+    }
+}
+
+// The first frames of a map, now and then: everything the quick look dropped must fail the full
+// frustum test and be an instance no entity touches, in its default state.
+void WorldRenderer::check_precull(const rmath::Frustum& fr) {
+    if (pcull_off_ || pcull_checks_ >= 12 || pcull_frames_++ % 30 != 0) return;
+    ++pcull_checks_;
+    uint32_t wrong = 0, dropped = 0;
+    for (uint32_t i = 0; i < pinst_count_; ++i) {
+        if (pcand_[i / 32] & (1u << (i % 32))) continue;
+        ++dropped;
+        // v0.63.4 dropped right if the loop would drop it too: hidden, or outside the frustum
+        // where it stands.
+        const PropInstInfo& in = pinst_[i];
+        const bool has_state = pstate_ && i < pstate_n_;
+        if (has_state && !pstate_[i].visible) continue;
+        const ent::Xf* off = has_state && !pstate_[i].xf.identity() ? &pstate_[i].xf : nullptr;
+        float mn[3], mx[3];
+        xf_box(off, in.mn, in.mx, mn, mx);
+        const bool bad = !rmath::aabb_outside(fr, mn, mx);
+        if (bad && wrong++ == 0) LOGI("props: the quick frustum look dropped instance %u, which the full test keeps", i);
+    }
+    pcull_skipped_ += dropped;
+    if (wrong) {
+        LOGI("props: quick frustum look wrong on %u instances: off for this map (every instance takes the full test)", wrong);
+        pcull_off_ = true;
+    } else if (pcull_checks_ == 12) {
+        LOGI("props: quick frustum look (%s) checked on 12 frames against the full test: right on all, %u of %u instances a frame "
+             "left out on average", PROP_CULL_NEON ? "NEON" : "scalar", pcull_skipped_ / 12, pinst_count_);
+    }
+}
+
 void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* st) {
     DrawStats s;
     s.chunks_total = chunk_count_;
@@ -1312,6 +1702,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         part_d = s.draws;
     };
     const rmath::Frustum fr = rmath::frustum_from(vp);
+    const Frustum4 f4 = prepare4(fr);  // v0.64.1 the planes' signs once a frame (prop_cull.h)
 
     // Visible chunks, optionally sorted front to back by the distance from the eye to the
     // nearest point of each chunk's box (translucent draws walk the list backwards).
@@ -1334,7 +1725,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         if (ch.model >= 0 && mstate_ && static_cast<uint32_t>(ch.model) < mstate_n_ && !mstate_[ch.model].visible) continue;
         float mn[3], mx[3];
         xf_box(chunk_xf(c), ch.mn, ch.mx, mn, mx);
-        if (rmath::aabb_outside(fr, mn, mx)) continue;
+        if (box_outside(f4, mn, mx)) continue;
         if (!vmapfmt::vis_chunk_visible(vis_, ch.vis, pvs)) { ++s.chunks_pvs_culled; continue; }
         float d2 = 0;
         for (int a = 0; a < 3; ++a) {
@@ -1387,7 +1778,14 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     pvis_count_ = ptrans_count_ = 0;
     const float zfar_view = propfade::zfar(fog_.far_z);  // the view's zFar ([Bin]; the fog farz, else the extents)
     const float zfar_sq = zfar_view * zfar_view;
-    for (uint32_t i = 0; i < pinst_count_; ++i) {
+    precull_props(fr, f4);
+    // v0.63.3: the candidates in instance order, so everything below runs as it did on every one.
+    uint32_t looked = 0;
+    for (uint32_t w = 0, words = (pinst_count_ + 31) / 32; w < words; ++w)
+    for (uint32_t bits = pcand_ ? pcand_[w] : ~0u; bits; bits &= bits - 1) {
+        const uint32_t i = w * 32 + static_cast<uint32_t>(__builtin_ctz(bits));
+        if (i >= pinst_count_) break;
+        ++looked;
         const PropInstInfo& in = pinst_[i];
         // Task 24: entity props can be hidden or moved (then their spawn clusters no longer
         // apply, so only the frustum culls them).
@@ -1398,7 +1796,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         }
         float mn[3], mx[3];
         xf_box(off, in.mn, in.mx, mn, mx);
-        if (rmath::aabb_outside(fr, mn, mx)) continue;
+        if (box_outside(f4, mn, mx)) continue;
         float d2 = 0;
         for (int a = 0; a < 3; ++a) {
             const float v = eye[a] < mn[a] ? mn[a] - eye[a] : (eye[a] > mx[a] ? eye[a] - mx[a] : 0.f);
@@ -1432,6 +1830,7 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
             ptrans_[ptrans_count_++] = i;
         }
     }
+    props_looked_ = looked;
     mark(kPartPropCull);
     if (pvis_count_) {
         qsort(pvis_, pvis_count_, sizeof(uint32_t), [](const void* a, const void* b) {
@@ -1466,11 +1865,18 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     const rmath::Vec3 light = rmath::normalize({0.35f, 0.55f, 0.75f});
     const bool fog_on = have_fog_ && fog_.enabled && tweaks_.fog && mode == ShadeMode::Textured;
     set_ = fog_on ? 1 : 0;
-    float fog[3];
+    float fog[3], fog_u[12];
     rmath::fog_params(fog_on, fog_.start, fog_.end, fog_.max_density, fog);
+    rmath::fog_uniforms(vp, fog, fog_u);
+    // v0.66.0 the light on a held survivor takes the flashlight's place, lit in the surfaces' own
+    // passes or not at all.
+    const Flashlight* fl = g_flashlight;
+    flash_cine_ = mode == ShadeMode::Textured && fl && fl->lit() && fl->cinematic && have_cine_;
+    const bool other_light = fl && fl->cinematic && !flash_cine_;
     for (const Program& pr : prog_[set_]) {
         const Program* p = &pr;
         if (!p->id) continue;  // v0.49: the optional tint program
+        if (p->flash_rgb != -1 && !flash_cine_) continue;
         glUseProgram(p->id);
         glUniformMatrix4fv(p->mvp, 1, GL_FALSE, vp.m);
         if (p->light != -1) glUniform3f(p->light, light.x, light.y, light.z);
@@ -1481,11 +1887,55 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         if (p->env != -1) glUniform1i(p->env, 3);
         if (p->env_mask != -1) glUniform1i(p->env_mask, 4);
         if (p->eye != -1) glUniform3f(p->eye, eye[0], eye[1], eye[2]);
-        if (p->fog != -1) glUniform3f(p->fog, fog[0], fog[1], fog[2]);
-        if (p->fog_color != -1) glUniform3f(p->fog_color, fog_.color[0], fog_.color[1], fog_.color[2]);
+        if (p->fog != -1) glUniform4fv(p->fog, 3, fog_u);
+        if (p->fog_color != -1) glUniform3f(p->fog_color, fog_.color[0] * g_scene, fog_.color[1] * g_scene, fog_.color[2] * g_scene);
     }
     for (int& m : mvp_state_) m = -1;
     memset(ucache_, 0, sizeof ucache_);  // v0.54.2: nothing assumed from the last frame
+    // v0.64.0 the flashlight this frame: the visible chunks and props its frustum reaches (as the
+    // added pass tested them), and the same-pass programs' light.
+    flash_lit_ = mode == ShadeMode::Textured && fl && fl->lit() && !other_light && flashp_[0].id && flashp_[1].id && vis_lit_ &&
+                 (pvis_lit_ || !pinst_count_);
+    flash_cine_ = flash_cine_ && flash_lit_;
+    flash_merge_ = flash_lit_ && (flash_cine_ || (have_flash_merge_ && !tweaks_.flash_two_pass));
+    if (flash_lit_) {
+        const rmath::Frustum lf = rmath::frustum_from(fl->vp);
+        for (uint32_t k = 0; k < visible_count_; ++k) {
+            const uint32_t c = visible_[k];
+            float mn[3], mx[3];
+            xf_box(chunk_xf(c), chunks_[c].mn, chunks_[c].mx, mn, mx);
+            vis_lit_[k] = !rmath::aabb_outside(lf, mn, mx);
+        }
+        for (uint32_t k = 0; k < pvis_count_; ++k) {
+            const uint32_t ii = pvis_[k];
+            const PropInstInfo& in = pinst_[ii];
+            const ent::Xf* off = pstate_ && ii < pstate_n_ && !pstate_[ii].xf.identity() ? &pstate_[ii].xf : nullptr;
+            float mn[3], mx[3];
+            xf_box(off, in.mn, in.mx, mn, mx);
+            pvis_lit_[k] = !rmath::aabb_outside(lf, mn, mx);
+        }
+    }
+    if (flash_merge_) {
+        // The cookie's [SDK] (0.5, -0.5) scale and 0.5 offset (texture v runs down) after the
+        // light's projection: x' = 0.5 x + 0.5 w, y' = -0.5 y + 0.5 w (column-major).
+        const rmath::Mat4 bias = {{0.5f, 0.f, 0.f, 0.f, 0.f, -0.5f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.5f, 0.5f, 0.f, 1.f}};
+        const rmath::Mat4 tex_vp = rmath::mul(bias, fl->vp);
+        const rmath::Mat4 ident = rmath::identity();
+        for (int pi = kFlLit; pi < kProgramCount; ++pi) {
+            const Program& p = prog_[set_][pi];
+            if (!p.id || (pi >= kCiLit) != flash_cine_) continue;
+            glUseProgram(p.id);
+            glUniformMatrix4fv(p.model, 1, GL_FALSE, ident.m);
+            glUniformMatrix4fv(p.flash_vp, 1, GL_FALSE, tex_vp.m);
+            glUniform3f(p.flash_pos, fl->pos[0], fl->pos[1], fl->pos[2]);
+            glUniform4f(p.atten, Flashlight::kConstant, Flashlight::kLinear, Flashlight::kQuadratic, Flashlight::kScale);
+            glUniform1f(p.flash_far, 1.f / (0.4f * fl->far_z));
+            glUniform1i(p.cookie, 5);
+            if (p.flash_rgb != -1) glUniform3f(p.flash_rgb, fl->rgb[0], fl->rgb[1], fl->rgb[2]);
+        }
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D, fl->cookie);
+    }
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
     glEnableVertexAttribArray(0);
@@ -1506,6 +1956,16 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     mark(kPartAlphaTest);
     if (mode == ShadeMode::Textured) draw_flashlight(tex, vp, fog, s);  // v0.51.1
     mark(kPartFlashlight);
+    if (before_blended && mode == ShadeMode::Textured) {  // v0.65.0 the water
+        before_blended(vp, eye, fog);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        glActiveTexture(GL_TEXTURE0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+        for (GLuint a = 0; a < 5; ++a) glEnableVertexAttribArray(a);
+    }
     if ((any_translucent_ || any_prop_translucent_ || ptrans_count_ || fading_chunks_) && !(tweaks_.skip & SKIP_TRANSLUCENT)) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1537,7 +1997,8 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     mark(kPartEnd);
     PartTimes& pt = parts_[gpu_idle ? 1 : 0];
     ++pt.frames;
-    pt.props_visited += pinst_count_;
+    pt.props_visited += props_looked_;
+    pt.flash_merged += s.flash_merged;
     for (int k = 0; k < kPartCount; ++k) {
         pt.ms[k] += part_ms[k];
         if (part_ms[k] > pt.max_ms[k]) pt.max_ms[k] = part_ms[k];

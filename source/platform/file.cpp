@@ -92,4 +92,49 @@ void FileWindow::close() {
     cap = len = 0;
 }
 
+bool FileAt::open(const char* path) {
+    close();
+    const SceUID f = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (f < 0) return false;
+    const SceOff n = sceIoLseek(f, 0, SCE_SEEK_END);
+    if (n < 0) {
+        sceIoClose(f);
+        return false;
+    }
+    fd = f;
+    size = static_cast<size_t>(n);
+    return true;
+}
+
+bool FileAt::read(uint32_t offset, void* out, size_t bytes) const {
+    return fd >= 0 && sceIoPread(fd, out, static_cast<SceSize>(bytes), static_cast<SceOff>(offset)) == static_cast<int>(bytes);
+}
+
+void FileAt::close() {
+    if (fd >= 0) sceIoClose(fd);
+    fd = -1;
+    size = 0;
+}
+
+bool read_range(const char* path, uint32_t offset, void* out, size_t size) {
+    const SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return false;
+    bool ok = sceIoLseek(fd, offset, SCE_SEEK_SET) == static_cast<SceOff>(offset);
+    for (size_t got = 0; ok && got < size;) {
+        const int r = sceIoRead(fd, static_cast<uint8_t*>(out) + got, static_cast<SceSize>(size - got));
+        if (r <= 0) ok = false;
+        else got += static_cast<size_t>(r);
+    }
+    sceIoClose(fd);
+    return ok;
+}
+
+bool write_file(const char* path, const void* data, size_t size) {
+    const SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return false;
+    const bool ok = sceIoWrite(fd, data, static_cast<SceSize>(size)) == static_cast<int>(size);
+    sceIoClose(fd);
+    return ok;
+}
+
 }  // namespace plat

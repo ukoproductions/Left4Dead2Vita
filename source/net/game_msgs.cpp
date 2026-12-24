@@ -74,7 +74,7 @@ bool write(Writer& w, const HitsMsg& m) {
         const HitMsg& h = m.h[i];
         w.u32(h.uid);
         w.f32(h.amount);
-        w.u8(h.headshot ? 1 : 0);
+        w.u8(static_cast<uint8_t>((h.headshot ? 1 : 0) | h.round << 1));
         w.u8(h.group);
         vec(w, h.from);
     }
@@ -88,7 +88,9 @@ bool read(Reader& r, HitsMsg* m) {
         h.uid = r.u32();
         h.amount = r.f32();
         if (!(h.amount > 0.f && h.amount <= kMaxDamage)) r.fail();
-        h.headshot = r.boolean();
+        const uint8_t how = r.u8_max(15);
+        h.headshot = how & 1;
+        h.round = how >> 1;
         h.group = r.u8_max(15);
         pos(r, h.from);
     }
@@ -153,7 +155,7 @@ bool write(Writer& w, const SurvivorsMsg& m) {
         w.angle16(s.yaw);
         put_pitch(w, s.pitch);
         w.u8(s.life);
-        w.u8(static_cast<uint8_t>((s.ducked ? 1 : 0) | (s.on_ground ? 2 : 0) | (s.pinned ? 4 : 0) | (s.laser ? 8 : 0)));
+        w.u8(static_cast<uint8_t>((s.ducked ? 1 : 0) | (s.on_ground ? 2 : 0) | (s.pinned ? 4 : 0) | (s.laser ? 8 : 0) | (s.hanging ? 16 : 0) | (s.helped ? 32 : 0)));
         w.u16(s.health);
         w.u16(s.temp_health);
         w.u16(s.incap_health);
@@ -162,6 +164,7 @@ bool write(Writer& w, const SurvivorsMsg& m) {
         w.str(s.weapon, kClsMax);
         w.u8(s.shots);
         w.u8(static_cast<uint8_t>(s.action));
+        w.u8(static_cast<uint8_t>(s.held | (s.biled ? 8 : 0) | (s.burned ? 16 : 0) | (s.falling ? 32 : 0)));
     }
     return w.ok();
 }
@@ -179,8 +182,10 @@ bool read(Reader& r, SurvivorsMsg* m) {
         s.yaw = r.angle16();
         s.pitch = pitch_of(r);
         s.life = r.u8_max(2);
-        const uint8_t f = r.u8_max(15);
+        const uint8_t f = r.u8_max(63);
         s.laser = (f & 8) != 0;
+        s.hanging = (f & 16) != 0;
+        s.helped = (f & 32) != 0;
         s.ducked = f & 1;
         s.on_ground = (f & 2) != 0;
         s.pinned = (f & 4) != 0;
@@ -192,6 +197,12 @@ bool read(Reader& r, SurvivorsMsg* m) {
         r.str(s.weapon, sizeof s.weapon, kClsMax);
         s.shots = r.u8();
         s.action = static_cast<BodyAction>(r.u8_max(static_cast<uint8_t>(BodyAction::kCount) - 1));
+        const uint8_t g = r.u8_max(63);
+        s.held = g & 7;
+        if (s.held > kMaxHeld) r.fail();
+        s.biled = (g & 8) != 0;
+        s.burned = (g & 16) != 0;
+        s.falling = (g & 32) != 0;
     }
     return done(r);
 }
@@ -212,7 +223,8 @@ bool write(Writer& w, const InfectedMsg& m) {
         w.u8(static_cast<uint8_t>(a.glib));
         w.u16(static_cast<uint16_t>(a.gseq));
         w.unorm16(a.gcycle, 0.f, 1.f);
-        w.u8(static_cast<uint8_t>((a.dead ? 1 : 0) | (a.burning ? 2 : 0)));
+        w.u8(static_cast<uint8_t>((a.dead ? 1 : 0) | (a.burning ? 2 : 0) | (a.mood & 7) << 2 | (a.sees ? 32 : 0) | (a.fallen ? 64 : 0) |
+                                  (a.head_shot ? 128 : 0)));
     }
     return w.ok();
 }
@@ -236,9 +248,13 @@ bool read(Reader& r, InfectedMsg* m) {
         a.gseq = static_cast<int16_t>(r.u16());
         if (a.glib < -1 || a.glib > 7 || a.gseq < -1 || a.gseq > 4095) r.fail();
         a.gcycle = r.unorm16(0.f, 1.f);
-        const uint8_t f = r.u8_max(3);
+        const uint8_t f = r.u8();
         a.dead = f & 1;
         a.burning = (f & 2) != 0;
+        a.mood = (f >> 2) & 7;
+        a.sees = (f & 32) != 0;
+        a.fallen = (f & 64) != 0;
+        a.head_shot = (f & 128) != 0;
     }
     return done(r);
 }
@@ -363,7 +379,7 @@ void item_read(Reader& r, NetItem* it) {
     r.str(it->cls, sizeof it->cls, kClsMax);
     pos(r, it->pos);
     velocity(r, it->vec);
-    it->flags = r.u8_max(63);
+    it->flags = r.u8_max(127);
     it->clip = r.i16();
     if (it->clip < -1 || it->clip > 1000) r.fail();
     it->reserve = r.i16();
@@ -501,6 +517,27 @@ bool read(Reader& r, FeedMsg* m) {
     m->cls = r.u8_max(15);
     r.str(m->by, sizeof m->by, kCharMax);
     if (!m->by[0]) r.fail();
+    return done(r);
+}
+
+bool write(Writer& w, const MusicMsg& m) {
+    w.u8(static_cast<uint8_t>(m.cue));
+    w.u32(m.piece);
+    w.u8(static_cast<uint8_t>((m.finale ? 1 : 0) | (m.resting ? 2 : 0)));
+    w.u8(m.spawn);
+    w.u8(m.stop);
+    w.u8(m.scan);
+    return w.ok();
+}
+bool read(Reader& r, MusicMsg* m) {
+    m->cue = static_cast<Cue>(r.u8_max(static_cast<uint8_t>(Cue::kCount) - 1));
+    m->piece = r.u32();
+    const uint8_t f = r.u8_max(3);
+    m->finale = f & 1;
+    m->resting = (f & 2) != 0;
+    m->spawn = r.u8();
+    m->stop = r.u8();
+    m->scan = r.u8();
     return done(r);
 }
 

@@ -16,6 +16,7 @@ enum Type : uint32_t {
     kFall = 1u << 5,
     kBlast = 1u << 6,
     kClub = 1u << 7,
+    kShock = 1u << 8,
 };
 
 enum class Attacker : uint8_t { World, Infected, Survivor, Debug };

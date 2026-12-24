@@ -19,6 +19,7 @@
 #include "chr_writer.h"
 #include "collision.h"
 #include "infected.h"
+#include "infected_voice.h"
 #include "tuning.h"
 #include "mdl.h"
 #include "mesh.h"
@@ -830,6 +831,66 @@ TEST(punching_commons_land_claw_hits_about_once_a_second) {
     CHECK(tune::common_claw_damage(tune::Difficulty::Easy, true) == 10.f);
 }
 
+// v0.62.9: nobody outruns a common ([Bin] z_speed 250 against survivor_speed 210). A survivor
+// runs laps of the pen; one behind them closes in and lands hits, whoever the survivor is (their
+// velocity is given), without giving the chase up.
+TEST(a_running_survivor_is_caught) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-450, 100, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::rush(&a, t);
+    float p[3] = {-200, 100, 0}, vel[3] = {210, 0, 0};
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = p;
+    ctx.player_vel = vel;
+    // A lap: right along y 100, up to y 400, back along it, down again.
+    const float way[4][2] = {{400, 100}, {400, 400}, {-400, 400}, {-400, 100}};
+    int leg = 0, hits = 0;
+    float caught = -1;
+    for (int i = 0; i < 30 * 30; ++i) {
+        const float dt = 1.f / 30.f;
+        float dx = way[leg][0] - p[0], dy = way[leg][1] - p[1];
+        float l = std::sqrt(dx * dx + dy * dy);
+        if (l < 10.f) {
+            leg = (leg + 1) % 4;
+            dx = way[leg][0] - p[0], dy = way[leg][1] - p[1];
+            l = std::sqrt(dx * dx + dy * dy);
+        }
+        vel[0] = dx / l * 210.f, vel[1] = dy / l * 210.f;
+        p[0] += vel[0] * dt, p[1] += vel[1] * dt;
+        infected::update(&a, dt, ctx, t);
+        CHECK(a.state != infected::State::Lost);
+        if (a.hits_on_player > 0 && caught < 0) caught = i * dt;
+        hits += a.hits_on_player;
+        a.hits_on_player = 0;
+    }
+    std::printf("    first hit on a survivor running with a 250 unit start: %.1f s, %d hits in 30 s\n", caught, hits);
+    CHECK(caught > 0 && caught < 10.f);
+    CHECK(hits >= 8);
+}
+
+// v0.62.9 [Bin] the damage a bullet does by where it lands.
+TEST(bullet_damage_by_hit_group) {
+    using C = special::Class;
+    CHECK(infected::bullet_factor(C::Tank, 1, false, 0.5f) == 1.f);
+    CHECK(infected::bullet_factor(C::Tank, 6, true, 0.5f) == 1.f);
+    CHECK(infected::bullet_factor(C::Witch, 1, false, 0.5f) == 1.f);
+    CHECK(infected::bullet_factor(C::Witch, 2, false, 0.5f) == 0.5f);
+    CHECK(infected::bullet_factor(C::None, 2, false, 0.5f) == 0.5f);
+    CHECK(infected::bullet_factor(C::Hunter, 1, false, 0.5f) == 4.f);
+    CHECK(infected::bullet_factor(C::Hunter, 1, true, 0.5f) == 1.25f);
+    CHECK(infected::bullet_factor(C::Charger, 3, false, 0.5f) == 1.25f);
+    CHECK(infected::bullet_factor(C::Charger, 7, false, 0.5f) == 0.75f);
+    CHECK(infected::bullet_factor(C::Smoker, 2, false, 0.5f) == 1.f);
+}
+
 // Task 18/19: bullets against the posed hitboxes; [Bin] a headshot kills a common, body shots
 // take z_health (50) down; the dead play a death clip and are removed after the corpse time.
 TEST(shots_find_the_head_and_body_hitboxes_and_kill) {
@@ -900,6 +961,115 @@ TEST(shots_find_the_head_and_body_hitboxes_and_kill) {
     std::printf("    death clip over after %.1f s\n", t_dead);
     CHECK(b.anim.finished());
     CHECK(b.hits_on_player == 0);
+}
+
+// v0.66.0 [Bin] InfectedBurn: a common that catches fire is dead at once, but runs on for 5 to 8 s; only a
+// hit to the head stops it sooner.
+TEST(a_common_on_fire_runs_on_and_falls) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    const float start[3] = {-200, 0, 0}, player[3] = {200, 0, 0};
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    infected::Agent a;
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    for (int i = 0; i < 30; ++i) infected::update(&a, 1.f / 30.f, ctx, t);
+    const float from[2] = {a.pos[0], a.pos[1]};
+    CHECK(infected::catch_fire(&a, t));
+    CHECK(!infected::alive(&a) && a.burn_run >= 5.f && a.burn_run <= 8.f && a.death_clip);
+    std::printf("    on fire: %s at %.0f units a second\n", a.activity, a.anim.ground_speed());
+    const float heading = a.yaw_deg;
+    float ran = 0, far = 0;
+    int hits = 0;
+    bool turned = false;
+    float turn_for = 0;
+    while (a.burn_run > 0 && ran < 10.f) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        ran += 1.f / 30.f;
+        hits += a.hits_on_player;
+        if (ran < 1.f) CHECK_NEAR(a.yaw_deg, heading, 0.01f);  // straight on, out of the flames
+        if (ran > 1.f && !turned) {
+            turned = true;
+            CHECK(!infected::catch_fire(&a, t));  // the flames again
+            CHECK(a.burn_turn_for >= 0.3f && a.burn_turn_for <= 0.6f);
+            a.burn_turn = 40.f;  // the most it can be
+            turn_for = a.burn_turn_for;
+        }
+        far = std::max(far, std::hypot(a.pos[0] - from[0], a.pos[1] - from[1]));
+        CHECK(!infected::damage(&a, 100.f, false, player, t, 2));  // body shots do nothing
+        CHECK(a.burn_run > 0 || !a.death_clip);
+    }
+    std::printf("    ran %.1f s, %.0f units away, turned %.0f degrees\n", ran, far, a.yaw_deg - heading);
+    CHECK(ran >= 4.9f && ran <= 8.1f);
+    CHECK(far > 100.f);
+    CHECK_NEAR(a.yaw_deg - heading, 40.f * turn_for, 40.f / 30.f + 0.01f);  // to a frame
+    CHECK_EQ(hits, 0);
+    CHECK(!a.death_clip);  // now the ragdoll has it
+    infected::Agent b;
+    CHECK(infected::spawn(&b, &c.rig, start, 0.f, 12, t));
+    CHECK(infected::catch_fire(&b, t));
+    infected::update(&b, 1.f / 30.f, ctx, t);
+    infected::damage(&b, 10.f, true, player, t, 1);
+    CHECK(b.burn_run == 0.f && b.head_shot);
+}
+
+// v0.66.0 the commons' own words (game/infected_voice.h).
+TEST(what_the_commons_say) {
+    uint32_t rng = 7;
+    auto rnd = [&](float lo, float hi) { return lo + (hi - lo) * static_cast<float>(anim::next_random(&rng) >> 8) / 16777216.f; };
+    ivoice::Voice v;
+    ivoice::Now n;
+    std::map<std::string, int> said;
+    auto run = [&](float seconds) {
+        said.clear();
+        for (float s = 0; s < seconds; s += 1.f / 30.f)
+            if (const char* line = ivoice::step(v, n, 1.f / 30.f, rnd)) ++said[line];
+    };
+    run(60);  // every 4 to 6 seconds
+    CHECK(said["Zombie.Wander"] >= 10 && said["Zombie.Wander"] <= 15 && said.size() == 1);
+    n.mood = infected::Mood::Resting;
+    run(30);
+    CHECK(said["Zombie.Sleeping"] >= 5 && said["Zombie.Sleeping"] <= 8);
+    n.mood = infected::Mood::Alert;
+    run(10);
+    CHECK(said["Zombie.BecomeAlert"] == 1 && said["Zombie.Alert"] >= 2 && said["Zombie.Alert"] <= 5);
+    n.mood = infected::Mood::Enraged;
+    run(20);  // a line every 1 to 2 s was asked for, and the mouth is free after 1 to 2 s
+    CHECK(said["Zombie.BecomeEnraged"] == 1 && said["Zombie.Rage"] >= 6 && said["Zombie.Rage"] <= 20 && said["Zombie.RageAtVictim"] == 0);
+    n.sees = true;
+    run(20);
+    CHECK(said["Zombie.RageAtVictim"] >= 6 && said["Zombie.Rage"] == 0);
+    n.mood = infected::Mood::Punching;
+    run(5);
+    CHECK(said["Zombie.BecomeEnraged"] == 0 && said["Zombie.RageAtVictim"] >= 1);
+    const int alone = said["Zombie.RageAtVictim"];
+    n.music = true;  // the music asks all the time: as often as the mouth is free
+    run(5);
+    CHECK(said["Zombie.RageAtVictim"] >= alone && said["Zombie.RageAtVictim"] <= 6);
+    n.music = false;
+    n.shoved = true;
+    run(1);
+    CHECK(said["Zombie.Shoved"] == 1 && said.size() == 1);
+    n.shoved = false;
+    CHECK(ivoice::shot(v) != nullptr);
+    CHECK(ivoice::shot(v) == nullptr);
+    n.dead = n.burning = true;
+    run(10);
+    CHECK(said["Zombie.IgniteScream"] >= 4 && said["Zombie.IgniteScream"] <= 11 && said.size() == 1);
+    n.burning = false;
+    run(3);
+    CHECK(said.empty());
+    ivoice::Voice o;
+    n = ivoice::Now();
+    ivoice::step(o, n, 0.1f, rnd);
+    n.dead = n.head_shot = true;
+    CHECK(std::strcmp(ivoice::step(o, n, 0.1f, rnd), "Zombie.HeadlessCough") == 0);
+    CHECK(ivoice::step(o, n, 0.1f, rnd) == nullptr);
 }
 
 // [Bin] z_gun_*: a shove staggers a common away from the shover with the clip for its push
@@ -1519,6 +1689,141 @@ TEST(infected_squeeze_through_a_gap_narrower_than_their_line) {
     CHECK(attacked && a.pos[1] > 20.f);
 }
 
+// v0.65.0 [Bin] what stands in an infected's way (game/obstacle.h). A wall with a hole, the hole
+// closed by a brush entity: a closed door, a pane of glass, a wooden gate.
+namespace {
+struct Gate {
+    TestWorld tw;
+    obst::Obstacle o;
+    float health = 0;
+    int common = 0, burst = 0, run = 0, claw = 0, charge = 0, pounce = 0, tank = 0;
+    bool built = false;
+    void hit(const infected::Agent::Blow& b) {
+        using S = obst::Striker;
+        for (int i = 0; i < b.count; ++i) {
+            float d = 0;
+            switch (b.who) {
+                case S::Common: ++common, d = o.is_door() ? 75.f : 4.f; break;
+                case S::Burst: ++burst, d = 100.f; break;
+                case S::RunInto: ++run, d = 10.f; break;
+                case S::Claw: ++claw, d = o.is_door() ? 375.f : 4.f; break;
+                case S::Charge: ++charge, d = o.is_door() ? 1250.f : 20.f; break;
+                case S::Pounce: ++pounce, d = 500.f; break;
+                case S::Tank: ++tank, d = 1500.f; break;
+                default: break;
+            }
+            health -= d;
+        }
+        if (health > 0) return;
+        const float at[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        tw.world.set_model(0, at, false);
+    }
+};
+Gate* s_gate = nullptr;
+
+Gate& gate() {
+    static Gate g;
+    if (!g.built) {
+        std::string s = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+        s += box(2, -512, -512, -64, 512, 512, 0);
+        s += box(3, -512, -8, 0, -32, 8, 256);
+        s += box(4, 32, -8, 0, 512, 8, 256);
+        s += box(5, -32, -8, 112, 32, 8, 256);
+        s += box(6, -32, -2, 0, 32, 2, 112);
+        s += "}\n";
+        if (build_world(s, g.tw)) {  // the last of them becomes a brush model (a map's come from its BSP)
+            static vmapfmt::BrushModel bm{};
+            for (uint32_t b = 0; b < g.tw.view.header->coll_brushes.count; ++b)
+                if (std::fabs(g.tw.view.coll_brushes[b].bounds_max[1] - 2.f) < 0.1f) bm.first_brush = b, bm.brush_count = 1;
+            static auto header = *g.tw.view.header;
+            header.brush_models.count = 1;
+            vmapfmt::VmapView v = g.tw.view;
+            v.header = &header;
+            v.brush_models = &bm;
+            g.tw.world.init(v);
+            g.built = bm.brush_count == 1 && g.tw.world.model_count() == 1;
+        }
+    }
+    s_gate = &g;
+    return g;
+}
+
+// Closes the hole again with `kind`; one infected chases a survivor behind it for `seconds`.
+// How long it took to be through, or -1.
+float chase(Gate& g, Character& c, obst::Kind kind, float health, float seconds, special::Class cls = special::Class::None, bool walkable = true) {
+    g.o = obst::Obstacle();
+    g.o.kind = kind;
+    g.o.walkable = walkable;
+    g.o.thin = kind == obst::Kind::Smashable && health <= obst::kThinHealth;
+    g.health = health;
+    g.common = g.burst = g.run = g.claw = g.charge = g.pounce = g.tank = 0;
+    const float at[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    g.tw.world.set_model(0, at, true);
+    g.tw.world.model_bounds(0, g.o.mins, g.o.maxs);
+    if (health <= 0) g.tw.world.set_model(0, at, false);  // already gone: an open hole
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {0, -300, 0}, player[3] = {0, 300, 0};
+    if (!infected::spawn(&a, &c.rig, start, 90.f, 4, t)) return -2.f;
+    a.cls = cls;
+    infected::Context ctx;
+    ctx.world = &g.tw.world;
+    ctx.player = player;
+    ctx.obstacle = [](int m, obst::By, obst::Obstacle* o) {
+        if (m != 0 || s_gate->health <= 0) return false;
+        *o = s_gate->o;
+        return true;
+    };
+    infected::rush(&a, t);  // it knows where the survivor is, as a mob does
+    for (int i = 0; i < 30 * seconds; ++i) {
+        infected::update(&a, 1.f / 30.f, ctx, t);
+        for (int k = 0; k < a.blow_count; ++k) g.hit(a.blows[k]);
+        a.blow_count = 0;
+        if (a.pos[1] > 20.f) return i / 30.f;
+    }
+    std::printf("    stopped at (%.0f %.0f %.0f), %s\n", a.pos[0], a.pos[1], a.pos[2], infected::state_name(a.state));
+    return -1.f;
+}
+}  // namespace
+
+TEST(infected_break_what_is_in_their_way) {
+    if (!have_game() || !commons().ok) return;
+    Gate& g = gate();
+    CHECK(g.built);
+    if (!g.built) return;
+    // [Bin] glass: a common bursts through on the run, losing no time.
+    const float open = chase(g, commons(), obst::Kind::Smashable, -1.f, 20.f);
+    const float glass = chase(g, commons(), obst::Kind::Smashable, 1.f, 20.f);
+    std::printf("    common: hole %.1f s, glass %.1f s (%d burst)\n", open, glass, g.burst);
+    CHECK(open > 0 && glass > 0 && g.burst == 1 && glass < open + 0.3f);
+    // A closed door: beaten on until it breaks, 14 blows ([Bin] 60 each, [Data] club 1.25 of 1000).
+    const float door = chase(g, commons(), obst::Kind::PropDoor, 1000.f, 60.f);
+    std::printf("    common: door %.1f s (%d blows)\n", door, g.common);
+    CHECK(door > open + 1.f && g.common >= 14);
+    // Something it is not to walk on: beaten on at once; anything else only once it is stuck.
+    const float gate_now = chase(g, commons(), obst::Kind::Smashable, 40.f, 60.f, special::Class::None, false);
+    const int blows = g.common;
+    const float gate_late = chase(g, commons(), obst::Kind::Smashable, 40.f, 60.f);
+    std::printf("    common: gate %.1f s (%d blows), one to walk on %.1f s (%d)\n", gate_now, blows, gate_late, g.common);
+    CHECK(gate_now > 0 && blows >= 10);
+    CHECK(gate_late > gate_now + 1.f && g.common >= 10);
+}
+
+TEST(specials_claw_through_doors) {
+    if (!have_game() || !hunter().ok) return;
+    Gate& g = gate();
+    if (!g.built) return;
+    // [Bin] any special at a door looks at it and claws: 300 a blow, 1.25 of it counts, 3 blows.
+    const float door = chase(g, hunter(), obst::Kind::PropDoor, 1000.f, 30.f, special::Class::Boomer);
+    std::printf("    special: door %.1f s (%d claws)\n", door, g.claw);
+    CHECK(door > 0 && g.claw == 3);
+    const float glass = chase(g, hunter(), obst::Kind::Smashable, 1.f, 30.f, special::Class::Boomer);
+    std::printf("    special: glass %.1f s (%d run into, %d claws)\n", glass, g.run, g.claw);
+    CHECK(glass > 0 && g.run + g.claw >= 1);
+}
+
+
 
 // Task 19b. [Data] the clips' AE_HIT_* tags choose the death clip for where a shot lands.
 TEST(death_clips_follow_the_hit_location) {
@@ -1560,11 +1865,13 @@ TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
     std::printf("    %u ragdoll bodies\n", nr);
     CHECK(nr == 16);
     if (nr == 0) return;
-    // The joints' reference: the "ragdoll" sequence pose.
+    // The joints' reference: v0.63.5 [SDK] the bind pose (RagdollAddConstraint); the commons'
+    // "ragdoll" sequence is the same pose [Data].
     static anim::Pose pose;
     static anim::PoseScratch scratch;
-    static float skin[anim::kMaxBones * 12], now[anim::kMaxBones * 12], prev[anim::kMaxBones * 12], next[anim::kMaxBones * 12];
-    float ref[ragdoll::kMaxBodies][4];
+    static float skin[anim::kMaxBones * 12], now[anim::kMaxBones * 12], hist[4][anim::kMaxBones * 12];
+    float ref[ragdoll::kMaxBodies][4], seq_ref[ragdoll::kMaxBodies][4];
+    CHECK(ragdoll::bind_reference(c.body, ref));
     {
         anim::Animator ra;
         ra.reset(&c.rig);
@@ -1574,10 +1881,17 @@ TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
         ra.pose(&pose, &scratch);
         const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
         anim::skin_matrices(c.body, pose, id, skin, &scratch);
-        CHECK(ragdoll::reference(c.body, scratch.world, ref));
+        CHECK(ragdoll::reference(c.body, scratch.world, seq_ref));
+        float apart = 0;
+        for (uint32_t i = 1; i < nr; ++i) {
+            const float d = std::fabs(ref[i][0] * seq_ref[i][0] + ref[i][1] * seq_ref[i][1] + ref[i][2] * seq_ref[i][2] + ref[i][3] * seq_ref[i][3]);
+            apart = std::max(apart, 2.f * std::acos(std::min(d, 1.f)) * 57.29578f);
+        }
+        std::printf("    bind pose against the \"ragdoll\" sequence: %.2f degrees apart at most\n", apart);
+        CHECK(apart < 0.5f);
     }
-    // Kill one with a chest shot from the front and play its clip out, keeping the last two
-    // frames' bones.
+    // Kill one with a chest shot from the front and play its clip out, keeping the last frames'
+    // bones (the ragdoll starts with their motion over [SDK] 0.1 s: three frames here).
     infected::Tuning t;
     t.ambient_chance = 0;
     infected::Agent a;
@@ -1597,15 +1911,17 @@ TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
         std::memcpy(out, scratch.world, nb * 12 * sizeof(float));
     };
     world_of(now);
+    int nh = 0;
+    std::memcpy(hist[nh++ % 4], now, sizeof now);
     for (int f = 0; f < 300 && !a.anim.finished(); ++f) {
-        std::memcpy(prev, now, sizeof now);
         infected::update(&a, dt, ctx, t);
         world_of(now);
+        std::memcpy(hist[nh++ % 4], now, sizeof now);
     }
     CHECK(a.anim.finished());
-    for (uint32_t k = 0; k < nb * 12; ++k) next[k] = now[k] + (now[k] - prev[k]);
-    // Out-of-limit joints in the clip's last frame, against the ragdoll pose and the bind pose
-    // as the reference: the right reference leaves fewer.
+    CHECK(nh >= 4);
+    const float* back = hist[(nh - 4) % 4];  // three frames before the last
+    // Joints outside the limits in the clip's last frame ([Data] the clips end outside them).
     static ragdoll::Ragdoll probe;
     auto out_of_limits = [&](const ragdoll::Ragdoll& rd, const float (*rf)[4]) {
         const ragdoll::Ragdoll& probe = rd;
@@ -1642,29 +1958,30 @@ TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
         }
         return n;
     };
-    float bind_ref[ragdoll::kMaxBodies][4];
-    {
-        anim::bind_pose(c.body, &pose);
-        const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
-        anim::skin_matrices(c.body, pose, id, skin, &scratch);
-        ragdoll::reference(c.body, scratch.world, bind_ref);
-    }
     ragdoll::start(&probe, c.body, now, now, dt, ref);
-    const int off_ragdoll = out_of_limits(probe, ref), off_bind = out_of_limits(probe, bind_ref);
-    std::printf("    clip end: %d joint axes out of limits against the ragdoll pose, %d against the bind pose\n", off_ragdoll, off_bind);
-    CHECK(off_ragdoll <= off_bind);
+    std::printf("    clip end: %d joint axes out of limits (5 degrees slack)\n", out_of_limits(probe, ref));
     // The ragdoll from there.
     static ragdoll::Ragdoll r;
-    CHECK(ragdoll::start(&r, c.body, now, next, dt, ref));
+    CHECK(ragdoll::start(&r, c.body, back, now, 3 * dt, ref));
+    const float start_z = r.b[0].x[2];
     ragdoll::Params p;
     p.mask = vmapfmt::MASK_SOLID;
-    float lowest = 1e9f, worst_gap = 0;
+    float lowest = 1e9f, worst_gap = 0, rise = 0, fastest = 0;
     double ms = 0;
     int frames = 0;
     for (; frames < 30 * 12 && !r.asleep; ++frames) {
+        float was[ragdoll::kMaxBodies][3];
+        for (int i = 0; i < r.count; ++i) std::memcpy(was[i], r.b[i].x, sizeof was[i]);
         const auto t0 = std::chrono::steady_clock::now();
         ragdoll::step(&r, c.body, dt, w.world, p);
         ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        // v0.63.5 it drops: the pelvis does not rise and no body is thrown (the first frame also
+        // puts the start pose right, a move without speed, so it is left out).
+        rise = std::max(rise, r.b[0].x[2] - start_z);
+        for (int i = 0; frames > 0 && i < r.count; ++i) {
+            const float d[3] = {r.b[i].x[0] - was[i][0], r.b[i].x[1] - was[i][1], r.b[i].x[2] - was[i][2]};
+            fastest = std::max(fastest, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / dt);
+        }
         for (int i = 0; i < r.count; ++i) {
             const vchrfmt::VchrRagdollBody& rb = c.body.ragdoll[i];
             const ragdoll::Body& B = r.b[i];
@@ -1707,9 +2024,12 @@ TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
     }
     float root[3];
     ragdoll::root_origin(r, root);
-    std::printf("    asleep after %d frames (%.1f s); pelvis at z %.1f; lowest hull point %.2f; worst joint gap %.2f; %.3f ms a step\n",
-                frames, frames * dt, root[2], lowest, worst_gap, ms / std::max(frames, 1));
+    std::printf("    asleep after %d frames (%.1f s); pelvis at z %.1f, rose %.2f at most; fastest body %.0f u/s; lowest hull point %.2f; "
+                "worst joint gap %.2f; %.3f ms a step\n",
+                frames, frames * dt, root[2], rise, fastest, lowest, worst_gap, ms / std::max(frames, 1));
     CHECK(r.asleep);
+    CHECK(rise < 6.f);  // measured 4.0 (0.63.4 on the maps: 10-18 on average)
+    CHECK(fastest < 300.f);
     CHECK(lowest > -2.f);              // nothing sinks into the floor (top at z 0)
     CHECK(root[2] > 0.f && root[2] < 20.f);  // lying down
     CHECK(worst_gap < 1.f);

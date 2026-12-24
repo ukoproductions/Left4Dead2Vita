@@ -99,22 +99,11 @@ inline Step update(Gun& g, bool trigger, float dt) {
     return s;
 }
 
-// The gun a survivor with their eye there and looking that way would take, or -1. [Est] from behind
-// it, looking at it within about 45 degrees (the game's own check is not read in full).
-inline int find(const Gun* guns, int count, const float eye[3], const float fwd[3]) {
-    int best = -1;
-    float best_d = kUseRange;
-    for (int i = 0; i < count; ++i) {
-        const float d[3] = {guns[i].pos[0] - eye[0], guns[i].pos[1] - eye[1], guns[i].pos[2] + 40.f - eye[2]};
-        const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        if (len > best_d || len < 1e-3f) continue;
-        if ((d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) / len < 0.7f) continue;
-        const float y = guns[i].yaw0 * 3.14159265f / 180.f;
-        if (d[0] * cosf(y) + d[1] * sinf(y) < 0.f) continue;  // in front of it
-        best = i;
-        best_d = len;
-    }
-    return best;
+// v0.66.0 [Bin] server.dll 0x103da950: nobody has it, and the survivor stands behind it: the way from
+// them to it is within 45 degrees of where it points at rest. (Which gun: use_search.h.)
+inline bool may_take(const Gun& g, const float feet[3]) {
+    const float yaw = atan2f(g.pos[1] - feet[1], g.pos[0] - feet[0]) * 180.f / 3.14159265f;
+    return fabsf(wrap(yaw - g.yaw0)) <= 45.f;
 }
 
 // The gun the body at `feet` holds (it stands by it): the nearest, or -1.

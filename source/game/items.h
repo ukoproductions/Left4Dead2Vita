@@ -63,18 +63,24 @@ struct Kind {
     // v0.45: "PlayerAnimationExtension" (the third-person animation set: "m4", "mp5", "xm1014",
     // "pistol", ...) and "Tier" (0 none, 1 or 2 for the guns).
     std::string anim_ext;
-    // v0.62.8 [Data] a melee script's third-person activities ("activity_idle" ... "activity_jump"):
-    // what a survivor holding it plays. Empty for other weapons.
-    struct MeleeActs {
-        std::string idle, run, crouchidle, crouchrun, idleinjured, runinjured, jump;
-    } melee_acts;
     int tier = 0;
     int weight = 0;           // v0.62.8 [Data] "weight": a heavier pickup goes in hand
-    // v0.45: the survivors' third-person activity suffix for this item ("RIFLE", "SMG",
-    // "PUMPSHOTGUN", "SHOTGUN", "SNIPER", "PISTOL"): the anim_ext mapped to the activity names
-    // the survivors' animation libraries use ([Data] anim_*.mdl: ACT_RELOAD_M4 sits with the
-    // RIFLE set, ACT_PRIMARYATTACK_XM1014 with SHOTGUN, M3S90 with PUMPSHOTGUN).
-    const char* survivor_suffix(bool dual = false) const;
+    // v0.65.0 what a survivor's body plays with this in its hands: [Bin] each weapon class's own
+    // table from the plain activity to its set's, and its firing and reload gestures (0.45 guessed
+    // them from anim_ext: the MP5 is held as a rifle, the M60 and the military sniper have a set of
+    // their own, the grenade launcher is held as a pump shotgun, a medkit is not held as a pistol).
+    // `out` holds at least 48 characters. [Data] a melee weapon's script names its own
+    // ("activity_idle" ... "activity_jump"): those.
+    enum class Stance : uint8_t { Idle, CrouchIdle, RunCrouch, Walk, Run, IdleInjured, WalkInjured, RunInjured, IdleCalm, WalkCalm, RunCalm, Jump };
+    static constexpr int kStances = 12;
+    std::string melee_stance[kStances];
+    void stance(Stance s, bool dual, char* out, size_t n) const;
+    // The set's name ("RIFLE"), for ACT_IDLE_INCAP_<set>.
+    const char* stance_set(bool dual = false) const;
+    // ACT_PRIMARYATTACK_...; `left` for the second of a pair of pistols.
+    const char* fire_act(bool dual, bool left) const;
+    // ACT_RELOAD_...; a shotgun's come as _START, _LOOP and _END.
+    const char* reload_act(bool dual) const;
     bool gun_like() const { return slot == kPrimary || (slot == kSecondary && melee.empty() && cls != "weapon_chainsaw"); }
 };
 
@@ -103,6 +109,9 @@ private:
 struct Held {
     const Kind* kind = nullptr;
     weapon::State state;      // clip, reserve ammo (-2: unlimited), dual pistols, timers
+    // v0.66.0 [Bin] server.dll 0x103ce330, 0x103c87d0: a gas can that glowed where it was made (a scavenge
+    // spawn's) does not in somebody's hands, and glows again once it is put down or thrown, now orange.
+    bool glows = false;
 };
 
 class Inventory {

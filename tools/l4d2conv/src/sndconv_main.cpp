@@ -19,7 +19,9 @@
 #include "gamefs.h"
 #include "phy.h"
 #include "preview.h"
+#include "faces.h"
 #include "sound_convert.h"
+#include "vmap_format.h"
 #include "vsnd_format.h"
 
 int main(int argc, char** argv) {
@@ -31,7 +33,11 @@ int main(int argc, char** argv) {
     if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;
     std::vector<std::string> names, maps;
     std::string first_bank;    // v0.62.8 the first bank, when not in OUTDIR (--second-only)
+    bool talk_only = false;    // v0.63.0 just scripts/talker, scenes/lines.txt and scenes/faces.vfsc
+    bool extra = false;        // v0.66.0 that and sound/extra.vsnd: what banks made before it lack
     bool second_only = false;  // v0.62.8 just sound/sounds2.vsnd, for a bank made before it
+    bool steps_only = false;   // v0.65.0 just sound/footsteps.vsnd, for banks made before it
+    bool calm_only = false;    // v0.66.0 just sound/atmosphere.vsnd: the quiet music between fights
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -40,9 +46,13 @@ int main(int argc, char** argv) {
         else if (a == "--mod") mod = next();
         else if (a == "--map") maps.push_back(next());
         else if (a == "--second-only") second_only = true;
+        else if (a == "--footsteps-only") steps_only = true;
+        else if (a == "--talk-only") talk_only = true;
+        else if (a == "--dialogue-only") talk_only = extra = true;
+        else if (a == "--atmosphere-only") calm_only = true;
         else if (a == "--first") first_bank = next();
         else if (!a.empty() && a[0] == '-') {
-            std::fprintf(stderr, "usage: sndconv [--game-dir DIR] [--mod NAME] [-o OUTDIR] [--map NAME]... [--second-only [--first sounds.vsnd]] [sound...]\n");
+            std::fprintf(stderr, "usage: sndconv [--game-dir DIR] [--mod NAME] [-o OUTDIR] [--map NAME]... [--talk-only] [--dialogue-only] [--footsteps-only] [--atmosphere-only] [--second-only [--first sounds.vsnd]] [sound...]\n");
             return 1;
         } else names.push_back(a);
     }
@@ -54,6 +64,50 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "game filesystem: %s\n", err.c_str());
         return 2;
     }
+    // What a bank already has, by name, lower case (none: false).
+    auto in_bank = [](const std::filesystem::path& fp, std::set<std::string>* seen) {
+        std::ifstream ff(fp, std::ios::binary);
+        vsnd::Header fh{};
+        if (!ff.read(reinterpret_cast<char*>(&fh), sizeof fh) || std::memcmp(fh.magic, vsnd::kMagic, 4) != 0 || fh.version != vsnd::kVersion) return false;
+        std::vector<char> st(fh.strings.count);
+        std::vector<vsnd::Script> sc(fh.scripts.count);
+        ff.seekg(fh.strings.offset);
+        ff.read(st.data(), static_cast<std::streamsize>(st.size()));
+        ff.seekg(fh.scripts.offset);
+        ff.read(reinterpret_cast<char*>(sc.data()), static_cast<std::streamsize>(sc.size() * sizeof(vsnd::Script)));
+        for (const vsnd::Script& x : sc)
+            if (ff && x.name < st.size()) {
+                std::string n(st.data() + x.name, strnlen(st.data() + x.name, st.size() - x.name));
+                seen->insert(n.substr(0, n.find('@')));
+            }
+        return true;
+    };
+    // v0.66.0 [Data] the music between fights, one piece for the calm and one for the unease of each
+    // campaign: a bank of its own, which the game does without when it is not there.
+    auto is_calm = [](std::string k) {
+        for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return k.rfind("event.dangeratmosphere", 0) == 0 || k.rfind("event.safeatmosphere", 0) == 0;
+    };
+    // v0.66.0 sound/music.txt: how the pieces of music follow each other (source/game/music.h).
+    std::vector<std::string> pieces;
+    auto write_music = [&]() -> bool {
+        std::string text;
+        if (!sndc::music_table(fs, &text, &pieces, &err)) {
+            std::fprintf(stderr, "sndconv: music: %s\n", err.c_str());
+            return false;
+        }
+        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/music.txt";
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary);
+        f << text;
+        f.close();
+        if (!f) {
+            std::fprintf(stderr, "error     could not write sound/music.txt. Is the drive full?\n");
+            return false;
+        }
+        std::printf("music     %zu pieces -> sound/music.txt\n", pieces.size());
+        return true;
+    };
     // v0.62.8 the second bank, sound/sounds2.vsnd: every sound of the game's own script files
     // (the Special Infected, Witch and Tank, the music, players, doors, the world and the HUD),
     // which the game names in its code. The game reads both; what is in the first wins.
@@ -67,30 +121,10 @@ int main(int argc, char** argv) {
             "scripts/game_sounds_world_dlc3.txt", "scripts/game_sounds_world_patch.txt"};
         std::vector<std::string> all;
         std::set<std::string> seen;
-        // What the first bank has is left out; so is the music the game does not play yet (the
-        // campaigns' ambient tracks, about 1 GB) and the jukebox songs (a map's own are found
-        // through the map).
+        // What the first bank has is left out; so are the campaigns' quiet tracks between fights
+        // (about 1 GB: sound/atmosphere.vsnd, write_calm).
         const std::filesystem::path fp = first_bank.empty() ? std::filesystem::path(out_dir) / "sound/sounds.vsnd" : std::filesystem::path(first_bank);
-        std::ifstream ff(fp, std::ios::binary);
-        vsnd::Header fh{};
-        if (ff.read(reinterpret_cast<char*>(&fh), sizeof fh) && std::memcmp(fh.magic, vsnd::kMagic, 4) == 0 && fh.version == vsnd::kVersion) {
-            std::vector<char> st(fh.strings.count);
-            std::vector<vsnd::Script> sc(fh.scripts.count);
-            ff.seekg(fh.strings.offset);
-            ff.read(st.data(), static_cast<std::streamsize>(st.size()));
-            ff.seekg(fh.scripts.offset);
-            ff.read(reinterpret_cast<char*>(sc.data()), static_cast<std::streamsize>(sc.size() * sizeof(vsnd::Script)));
-            for (const vsnd::Script& x : sc)
-                if (ff && x.name < st.size()) {
-                    std::string n(st.data() + x.name, strnlen(st.data() + x.name, st.size() - x.name));
-                    seen.insert(n.substr(0, n.find('@')));
-                }
-        } else {
-            std::printf("warning   %s not found: sounds2.vsnd repeats what it has\n", fp.string().c_str());
-        }
-        auto skip = [](const std::string& k) {
-            return k.rfind("event.dangeratmosphere", 0) == 0 || k.rfind("event.safeatmosphere", 0) == 0 || k.rfind("jukebox.", 0) == 0;
-        };
+        if (!in_bank(fp, &seen)) std::printf("warning   %s not found: sounds2.vsnd repeats what it has\n", fp.string().c_str());
         for (const char* fn : kFiles) {
             std::vector<uint8_t> b;
             if (!fs.read(fn, b)) continue;
@@ -99,7 +133,7 @@ int main(int argc, char** argv) {
                 for (const kv::Node& n : d.root.children) {
                     std::string k(n.key);
                     for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    if (n.is_block && !k.empty() && !skip(k) && seen.insert(k).second) all.emplace_back(n.key);
+                    if (n.is_block && !k.empty() && !is_calm(k) && seen.insert(k).second) all.emplace_back(n.key);
                 }
             } catch (const std::exception& e) {
                 std::printf("warning   %s: %s\n", fn, e.what());
@@ -125,7 +159,152 @@ int main(int argc, char** argv) {
         std::printf("sounds 2  %d scripts, %d waves, %.1f MB of samples -> sound/sounds2.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
         return true;
     };
+    // v0.65.0 the third bank, sound/footsteps.vsnd: [Data] every script named
+    // "...RunLeft/RunRight/WalkLeft/WalkRight" in the manifest's files: each class's steps on each
+    // surface ("Survivor.Concrete.RunLeft") and the surfaces' own.
+    auto write_steps = [&]() -> bool {
+        std::vector<std::string> files, all;
+        std::vector<uint8_t> mb;
+        if (fs.read("scripts/game_sounds_manifest.txt", mb)) {
+            try {
+                const kv::Document d = kv::parse(std::string(mb.begin(), mb.end()));
+                for (const kv::Node& top : d.root.children)
+                    for (const kv::Node& f : top.children)
+                        if (!f.is_block && (kv::iequals(f.key, "precache_file") || kv::iequals(f.key, "preload_file"))) files.emplace_back(f.value);
+            } catch (const std::exception& e) {
+                std::printf("warning   scripts/game_sounds_manifest.txt: %s\n", e.what());
+            }
+        }
+        // [Data] and the cry of a survivor falling to their death, in each one's own voice.
+        all.push_back("Player.Fall");
+        std::set<std::string> seen;
+        for (const std::string& fn : files) {
+            std::vector<uint8_t> b;
+            if (!fs.read(fn, b)) continue;
+            try {
+                const kv::Document d = kv::parse(std::string(b.begin(), b.end()));
+                for (const kv::Node& n : d.root.children) {
+                    std::string k(n.key);
+                    for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (!n.is_block || k.size() < 8) continue;
+                    static const char* const kEnds[] = {"runleft", "runright", "walkleft", "walkright"};
+                    bool step = false;
+                    for (const char* e : kEnds) step |= k.size() >= std::strlen(e) && k.compare(k.size() - std::strlen(e), std::string::npos, e) == 0;
+                    if (step && seen.insert(k).second) all.emplace_back(n.key);
+                }
+            } catch (const std::exception& e) {
+                std::printf("warning   %s: %s\n", fn.c_str(), e.what());
+            }
+        }
+        sndc::Result r;
+        if (!sndc::convert(fs, all, &r, &err)) {
+            std::fprintf(stderr, "sndconv: footsteps: %s\n", err.c_str());
+            return false;
+        }
+        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
+        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/footsteps.vsnd";
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary);
+        r.write(f);
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            std::fprintf(stderr, "error     could not finish writing sound/footsteps.vsnd. Is the drive full?\n");
+            return false;
+        }
+        std::printf("footsteps %d scripts, %d waves, %.1f MB of samples -> sound/footsteps.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
+        return true;
+    };
+    // v0.66.0 sound/atmosphere.vsnd: the quiet music (is_calm).
+    auto write_calm = [&]() -> bool {
+        std::vector<std::string> all;
+        if (pieces.empty() && !write_music()) return false;
+        for (const std::string& n : pieces)
+            if (is_calm(n)) all.push_back(n);
+        sndc::Result r;
+        std::printf("waves     reading the quiet music of %zu pieces (about 1 GB)\n", all.size());
+        if (!sndc::convert(fs, all, &r, &err)) {
+            std::fprintf(stderr, "sndconv: %s\n", err.c_str());
+            return false;
+        }
+        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
+        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/atmosphere.vsnd";
+        std::ofstream f(p, std::ios::binary);
+        r.write(f);
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            std::fprintf(stderr, "error     could not finish writing sound/atmosphere.vsnd (%.0f MB). Is the drive full?\n", r.sample_bytes / 1048576.0);
+            return false;
+        }
+        std::printf("quiet     %d scripts, %d waves, %.1f MB of samples -> sound/atmosphere.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
+        return true;
+    };
+    // v0.66.0 sound/extra.vsnd: those of `wanted` that neither of the first two banks has (the maps'
+    // scenes and the radio voices in banks made before it).
+    auto write_extra = [&](const std::vector<std::string>& wanted) -> bool {
+        std::set<std::string> have;
+        const std::filesystem::path dir = std::filesystem::path(out_dir) / "sound";
+        if (!in_bank(first_bank.empty() ? dir / "sounds.vsnd" : std::filesystem::path(first_bank), &have))
+            std::printf("warning   sound/sounds.vsnd not found: sound/extra.vsnd repeats what it has\n");
+        in_bank(dir / "sounds2.vsnd", &have);
+        std::vector<std::string> all;
+        for (const std::string& n : wanted) {
+            std::string k(n);
+            for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (have.insert(k).second) all.push_back(n);
+        }
+        const std::filesystem::path p = dir / "extra.vsnd";
+        std::error_code ec;
+        if (all.empty()) {
+            std::filesystem::remove(p, ec);
+            return true;
+        }
+        sndc::Result r;
+        if (!sndc::convert(fs, all, &r, &err)) {
+            std::fprintf(stderr, "sndconv: %s\n", err.c_str());
+            return false;
+        }
+        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
+        std::filesystem::create_directories(dir);
+        std::ofstream f(p, std::ios::binary);
+        r.write(f);
+        f.close();
+        if (!f) {
+            std::filesystem::remove(p, ec);
+            std::fprintf(stderr, "error     could not finish writing sound/extra.vsnd. Is the drive full?\n");
+            return false;
+        }
+        std::printf("sounds 3  %d scripts, %d waves, %.1f MB of samples -> sound/extra.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
+        return true;
+    };
+    if (steps_only) return write_steps() ? 0 : 4;
     if (second_only) return write_second() ? 0 : 4;
+    if (calm_only) return write_calm() ? 0 : 4;
+    if (!write_music()) return 4;
+    // v0.66.0 the scenes a map plays itself ([Data] logic_choreographed_scene "SceneFile"): the rescue
+    // pilot's voice, the introductions, what the survivors say to each other at a place.
+    std::vector<std::string> map_scenes;
+    auto map_scenes_of = [&](const std::vector<vmf::Entity>& es) {
+        for (const vmf::Entity& e : es)
+            if (e.classname == "logic_choreographed_scene")
+                for (const vmf::KeyValue& kv : e.keys)
+                    if (kv::iequals(kv.key, "SceneFile") && !kv.value.empty()) map_scenes.push_back(kv.value);
+    };
+    if (talk_only)
+        for (const std::string& m : maps) {  // from the converted map: its entities as the game has them
+            std::ifstream f(std::filesystem::path(out_dir) / "maps" / (m + ".vmap"), std::ios::binary);
+            vmapfmt::VmapHeader h{};
+            if (!f.read(reinterpret_cast<char*>(&h), sizeof h) || std::memcmp(h.magic, vmapfmt::kVmapMagic, 4) != 0 || h.version != vmapfmt::kVmapVersion) {
+                std::printf("warning   maps/%s.vmap is not there (convert the map first): its scenes are left out\n", m.c_str());
+                continue;
+            }
+            std::string text(h.entities.count, '\0');
+            f.seekg(h.entities.offset);
+            if (f.read(text.data(), static_cast<std::streamsize>(text.size()))) map_scenes_of(bsp::parse_entities(text.c_str()));
+        }
     // v0.44: every weapon sound ([Data] scripts/game_sounds_weapons.txt: the guns' shots and the
     // reload events in their viewmodels, melee, throwables, fire, explosions, the chainsaw).
     {
@@ -207,6 +386,7 @@ int main(int argc, char** argv) {
     breakmodels::Surfaces surfaces;
     bool surfaces_loaded = false;
     for (const std::string& m : maps) {
+        if (talk_only) break;
         std::vector<uint8_t> bb;
         std::string src;
         if (!fs.read("maps/" + m + ".bsp", bb, &src)) {
@@ -223,7 +403,9 @@ int main(int argc, char** argv) {
         try {
             const bsp::Map bm = bsp::load_memory(bb, src, &patches);
             int found = 0;
-            for (const vmf::Entity& e : bsp::parse_entities(bm.entities)) {
+            const std::vector<vmf::Entity> es = bsp::parse_entities(bm.entities);
+            map_scenes_of(es);
+            for (const vmf::Entity& e : es) {
                 // [Data] worldspawn "musicpostfix" names the campaign's music ("mall": c1);
                 // [Bin] client.dll builds the names from "Event.MissionStart" and the like.
                 if (e.classname == "worldspawn")
@@ -320,63 +502,44 @@ int main(int argc, char** argv) {
         };
         take("scripts/talker/response_rules.txt");
         take("scripts/talker/terror_player.txt");
-        std::vector<uint8_t> img;
-        size_t found = 0, missing = 0, sounds_added = 0;
-        if (fs.read("scenes/scenes.image", img) && img.size() > 20 && std::memcmp(img.data(), "VSIF", 4) == 0) {
-            auto rd = [&](size_t o) -> uint32_t {
-                if (o + 4 > img.size()) return 0;
-                uint32_t v;
-                std::memcpy(&v, img.data() + o, 4);
-                return v;
-            };
-            const uint32_t version = rd(4), nscenes = rd(8), nstrings = rd(12), entries = rd(16);
-            const size_t esize = version >= 2 ? 16 : 12;
-            auto str = [&](uint32_t i) -> std::string {
-                if (i >= nstrings) return std::string();
-                const uint32_t o = rd(20 + 4 * i);
-                if (o >= img.size()) return std::string();
-                const char* c = reinterpret_cast<const char*>(img.data() + o);
-                return std::string(c, strnlen(c, img.size() - o));
-            };
-            std::map<uint32_t, size_t> by_crc;
-            for (uint32_t k = 0; k < nscenes; ++k) by_crc[rd(entries + k * esize)] = entries + k * esize;
-            std::string table = "// sndconv: per scene, its length (ms) and sound scripts ([SDK] scenes/scenes.image)\n";
-            std::set<std::string> written, sound_set;
-            for (const std::string& sn : scene_names) {
-                std::string key = lower(sn);
-                for (char& c : key)
-                    if (c == '/') c = '\\';
-                if (written.count(key)) continue;
-                written.insert(key);
-                const uint32_t crc = preview::crc32(reinterpret_cast<const uint8_t*>(key.data()), key.size());
-                const auto it = by_crc.find(crc);
-                if (it == by_crc.end()) { ++missing; continue; }
-                ++found;
-                const uint32_t sum = rd(it->second + (esize == 16 ? 12 : 8));
-                const uint32_t ms = rd(sum);
-                const uint32_t ns = version >= 3 ? rd(sum + 8) : rd(sum + 4);
-                const size_t first = version >= 3 ? sum + 12 : sum + 8;
-                std::string line = "\"" + sn + "\" " + std::to_string(ms);
-                for (uint32_t k = 0; k < ns && k < 64; ++k) {
-                    const std::string snd = str(rd(first + 4 * k));
-                    if (snd.empty()) continue;
-                    line += " " + snd;
-                    if (sound_set.insert(lower(snd)).second) {
-                        names.push_back(snd);
-                        ++sounds_added;
-                    }
-                }
-                table += line + "\n";
-            }
-            const std::filesystem::path sp = std::filesystem::path(out_dir) / "scenes/scenes.txt";
-            std::filesystem::create_directories(sp.parent_path());
-            std::ofstream sf(sp, std::ios::binary);
-            sf << table;
-        } else {
-            std::printf("warning   scenes/scenes.image not found: no spoken lines\n");
+        std::set<std::string> of_maps;
+        for (const std::string& n : map_scenes) {
+            std::string k = lower(n);
+            for (char& c : k) c = c == '\\' ? '/' : c;
+            if (of_maps.insert(k).second) scene_names.push_back(n);
         }
-        std::printf("talker    %zu files, %zu scenes (%zu not in the scene image), %zu voice sounds -> scripts/talker, scenes/scenes.txt\n",
-                    done.size(), found, missing, sounds_added);
+        if (!maps.empty()) std::printf("scenes    %zu that the maps play themselves\n", of_maps.size());
+        // v0.63.0: the lines' table and the faces' file (faces.h); scenes.txt is for older builds.
+        std::vector<uint8_t> face_bytes;
+        std::vector<std::string> voice, fw;
+        std::string table;
+        faces::SceneStats fs_st;
+        if (faces::build_scenes(fs, scene_names, of_maps, &face_bytes, &table, &voice, &fs_st, &fw, &err)) {
+            for (const std::string& w : fw) std::printf("warning   %s\n", w.c_str());
+            if (talk_only) names = voice;
+            else names.insert(names.end(), voice.begin(), voice.end());
+            const std::filesystem::path sd = std::filesystem::path(out_dir) / "scenes";
+            std::filesystem::create_directories(sd);
+            std::ofstream(sd / "lines.txt", std::ios::binary) << table;
+            std::ofstream ff(sd / "faces.vfsc", std::ios::binary);
+            ff.write(reinterpret_cast<const char*>(face_bytes.data()), static_cast<std::streamsize>(face_bytes.size()));
+            if (!ff) {
+                std::fprintf(stderr, "error     could not write scenes/faces.vfsc\n");
+                return 4;
+            }
+        } else {
+            std::printf("warning   no spoken lines: %s\n", err.c_str());
+        }
+        std::printf("talker    %zu files, %zu scenes (%zu not in the scene image), %zu voice sounds -> scripts/talker, scenes/lines.txt\n",
+                    done.size(), fs_st.scenes, fs_st.missing, voice.size());
+        std::printf("faces     %zu events, %zu of %zu spoken lines with mouth shapes, %.1f MB -> scenes/faces.vfsc\n", fs_st.events,
+                    fs_st.with_phonemes, fs_st.spoken, static_cast<double>(fs_st.bytes) / 1048576.0);
+    }
+    if (talk_only) {
+        // ... and the music the banks lack (the jukeboxes' songs).
+        for (const std::string& n : pieces)
+            if (!is_calm(n)) names.push_back(n);
+        return !extra || write_extra(names) ? 0 : 4;
     }
     sndc::Result r;
     std::printf("waves     reading %zu sounds (with every voice line this is over 2 GB and takes several minutes)\n", names.size());
@@ -444,5 +607,6 @@ int main(int argc, char** argv) {
         return 4;
     }
     std::printf("sounds    %d scripts, %d waves, %.1f MB of samples -> sound/sounds.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
-    return write_second() ? 0 : 4;
+    if (!write_second()) return 4;
+    return write_steps() ? 0 : 4;
 }

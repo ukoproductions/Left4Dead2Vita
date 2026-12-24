@@ -5,10 +5,16 @@
 //
 //   frames <warmup> <measured>                      default 45 180
 //   config <name> [shade=textured|material] [split=0|1] [f2b=0|1] [fog=0|1] [farclip=0|1]
-//          [overlay=none|compact|full]
+//          [overlay=none|compact|full] [shot=0|1]  (shot: each view's last frame is written to
+//          captures/bench_<view>_<config>.ppm)
 //   view <map> <x> <y> <z> <yaw> <pitch>            eye position, degrees
 //
-// Every view is measured under every config (views are grouped by map in file order).
+//   play <map> <seconds> [shots=<s>] [walk=<s>] [stand=<s>]
+//          v0.65.0 a round of the map with its bots and infected, the player walking to its end
+//          (app/play_script.h); a picture every `shots` seconds
+//
+// Every view is measured under every config (views are grouped by map in file order), then the
+// rounds are played.
 // Platform-independent parsing so it can be unit-tested on the host.
 #pragma once
 
@@ -17,7 +23,7 @@
 
 namespace bench {
 
-constexpr int kMaxConfigs = 8, kMaxViews = 32;
+constexpr int kMaxConfigs = 8, kMaxViews = 32, kMaxPlays = 8;
 
 struct Config {
     char name[24] = "default";
@@ -27,6 +33,7 @@ struct Config {
     bool fog = true;       // task 13a
     bool far_clip = true;  // task 13a
     int overlay = 1;  // 0 none, 1 compact, 2 full
+    bool shot = false;  // v0.65.0
 };
 
 struct View {
@@ -35,8 +42,26 @@ struct View {
     float yaw = 0, pitch = 0;
 };
 
+struct Play {  // v0.65.0
+    char map[64] = {};
+    float seconds = 60, shots = 0;
+    float walk = 8, stand = 4;  // by turns
+    // Over an edge, "drop=<who>,<at s>,<x>,<y>,<z>,<yaw>": survivor `who` (0 the player, 1.. a bot) is
+    // put there at that time and runs straight on.
+    struct Drop { int who = 0; float at = 0, pos[3] = {0, 0, 0}, yaw = 0; } drops[4];
+    int drop_count = 0;
+    // v0.66.0 "put=<what>,<at s>": the player, at that time, down (d), in a Boomer's bile (b), on the
+    // last life (l) or healed again (h), to look at the screen effects; before the nearest cabinet (c),
+    // fuel barrel (e), dead body (r) or button to hold down (t), which it then uses. "put=t:<name>,<at s>":
+    // the button of that name. "put=g:<name>,<at s>": to the middle of the entity of that name, on its floor.
+    struct Put { char what = 0; char name[40] = {}; float at = 0; } puts[6];
+    int put_count = 0;
+};
+
 struct Script {
     int warmup = 45, measured = 180;
+    Play plays[kMaxPlays];
+    int play_count = 0;
     Config configs[kMaxConfigs];
     int config_count = 0;
     View views[kMaxViews];
@@ -44,7 +69,7 @@ struct Script {
 };
 
 // Parses `text` (not necessarily NUL-terminated). Unknown lines are skipped; returns the
-// number of views. With views but no config line, one "default" config is added.
+// number of views and rounds. With views but no config line, one "default" config is added.
 int parse(const char* text, size_t len, Script* out);
 
 struct Result {

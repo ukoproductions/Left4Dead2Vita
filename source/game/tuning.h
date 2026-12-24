@@ -76,18 +76,32 @@ struct Survivor {
     float max_health = 100.f;              // [SDK] player default; [Pending] where L4D2 sets it
     int max_incapacitated_count = 2;       // [Bin] survivor_max_incapacitated_count
     float incap_health = 300.f;            // [Bin] survivor_incap_health
-    float incap_decay_rate = 3.f;          // [Bin] survivor_incap_decay_rate, per second
+    float incap_decay_rate = 3.f;          // [Bin] survivor_incap_decay_rate, once a second
+    float incap_hopeless_decay_rate = 12.f;  // v0.65.0 [Bin] ... with nobody left standing, or on a tongue
     float incap_max_fall_damage = 200.f;   // [Bin] survivor_incap_max_fall_damage
     float incap_eye_height = 24.f;         // [Bin] survivor_incapacitated_eye_height
     float incap_roll = 20.f;               // [Bin] survivor_incapacitated_roll, degrees
+    float ledge_health = 300.f;            // v0.65.0 [Bin] survivor_ledge_grab_health
+    float ledge_check_time = 3.f;          // [Bin] survivor_ledge_grab_ground_check_time
+    float ledge_eye_height = 85.f;         // [Bin] survivor_hanging_eye_height
+    float rescued_time = 2.f;              // [Bin] nothing but a fall hurts one just lifted or let go by a special
     float revive_health = 30.f;            // [Bin] survivor_revive_health (temporary)
     float temp_decay_rate = 0.27f;         // [Bin] pain_pills_decay_rate, per second
     float limp_health = 40.f;              // [Bin] survivor_limp_health
-    float limp_walk_speed = 85.f;          // [Bin] survivor_limp_walk_speed
-    float speed = 210.f;                   // [Bin] survivor_speed
+    // v0.65.0 [Bin] the running speeds as the survivor's own top speed has them (server.dll
+    // 0x102c9a30): constants there, except adrenaline's and the last one. (survivor_speed 210,
+    // which 0.17 to 0.64 used, isn't read by the movement at all.)
+    float speed = 220.f;
+    float limp_speed = 150.f;              // below survivor_limp_health (0.17 to 0.64: 85)
+    float water_speed = 115.f;             // feet in water, unless the script says WaterSlowsMovement false
+    float fading_speed = 85.f;             // [Bin] survivor_fumes_walk_speed: put on its feet, and the temporary health gone
+    float adrenaline_speed = 260.f;        // [Bin] adrenaline_run_speed
+    float adrenaline_time = 15.f;          // [Bin] adrenaline_duration
+    float adrenaline_help = 0.5f;          // [Bin] adrenaline_revive_speedup, adrenaline_backpack_speedup
     float crouch_speed = 75.f;             // [Bin] survivor_crouch_speed
+    float walk_speed = 85.f;               // v0.66.0 [Bin] 0x102c9e80: walking, every survivor
     float damage_speed_factor = 0.25f;     // [Bin] survivor_damage_speed_factor
-    float damage_slow_time = 0.5f;         // [Ours] how long a hit slows; [Pending]
+    float damage_speed_recover = 1.f / 3.f;  // v0.65.0 [Bin] (0x102d593b) back to full by this a second, on the ground
     float hit_from_behind_factor = 0.5f;   // [Bin] z_hit_from_behind_factor
     float hit_from_behind_cosine = 0.f;    // [Bin] z_hit_from_behind_cosine
     float hit_incap_factor[4] = {0.1f, 1.f, 1.f, 1.f};  // [Bin] z_hit_incap_factor_easy/normal/hard/expert
@@ -95,7 +109,7 @@ struct Survivor {
     float claw_hit_yaw[2] = {-20.f, 20.f};    // [Bin] z_claw_hit_yaw_min/max
     float screen_fade_alpha = 30.f;        // [Bin] z_damage_screen_fade_alpha (of 255)
     float screen_fade_duration = 0.5f;     // [Bin] z_damage_screen_fade_duration, seconds
-    float first_aid_heal_percent = 0.8f;   // [Bin] first_aid_heal_percent (health kits, later)
+    float first_aid_heal_percent = 0.8f;   // [Bin] first_aid_heal_percent
     float pain_pills_health = 50.f;        // [Bin] pain_pills_health_value (pills, later)
 };
 

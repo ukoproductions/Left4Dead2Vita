@@ -138,6 +138,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             if (e.vmt.translucent()) mat.flags |= MAT_TRANSLUCENT;
             if (e.vmt.base_alpha_is_mask()) mat.flags |= MAT_ALPHA_MASK;
             if (e.vmt.shader == "worldvertextransition") mat.flags |= MAT_BLEND2;
+            if (e.vmt.shader == "unlitgeneric") mat.flags |= MAT_UNLIT;  // v0.64.1 (no flashlight)
             if (e.texture >= 0) {
                 const assets::TextureImage& t = in.lib->textures[static_cast<size_t>(e.texture)];
                 if (!t.rgba.empty()) {  // average colour of the decoded mip as flat fallback
@@ -375,6 +376,14 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     };
     std::vector<uint8_t> pmats;  // v0.50.1: parallel to cplanes
     std::vector<uint8_t> pm;     // the brush being built: its sides' game materials
+    // v0.66.0 [Bin] 0x102d2f00: no survivor climbs a side textured so.
+    std::vector<uint32_t> ladder_sides;
+    std::vector<uint8_t> pi;     // the brush being built: its sides that are
+    auto side_infected = [&](int texinfo) -> uint8_t {
+        if (texinfo < 0 || !in.bsp || static_cast<size_t>(texinfo) >= in.bsp->texinfo_material.size()) return 0;
+        const std::string& m = in.bsp->texinfo_material[static_cast<size_t>(texinfo)];
+        return m == "tools/climb_versus" || m == "noclimb";
+    };
     auto side_mat = [&](int texinfo) -> uint8_t {
         const std::vector<uint8_t>* t = in.texinfo_gamematerial;
         return t && texinfo >= 0 && static_cast<size_t>(texinfo) < t->size() ? (*t)[static_cast<size_t>(texinfo)] : uint8_t(0);
@@ -382,6 +391,10 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     auto push_brush = [&](const vmf::Bounds& bb, uint32_t contents, const std::vector<Plane>& planes) {
         for (size_t k = 0; k < planes.size(); ++k) pmats.push_back(k < pm.size() ? pm[k] : uint8_t(0));
         pm.clear();
+        if (contents & CONTENTS_LADDER)
+            for (size_t k = 0; k < planes.size() && k < pi.size(); ++k)
+                if (pi[k]) ladder_sides.push_back(static_cast<uint32_t>(cplanes.size() + k));
+        pi.clear();
         CollisionBrush b{};
         b.bounds_min[0] = static_cast<float>(bb.lo.x); b.bounds_min[1] = static_cast<float>(bb.lo.y); b.bounds_min[2] = static_cast<float>(bb.lo.z);
         b.bounds_max[0] = static_cast<float>(bb.hi.x); b.bounds_max[1] = static_cast<float>(bb.hi.y); b.bounds_max[2] = static_cast<float>(bb.hi.z);
@@ -390,6 +403,21 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         b.plane_count = static_cast<uint32_t>(planes.size());
         b.contents = contents;
         cbrushes.push_back(b);
+    };
+    // A brush of a brush entity where the entity stands (v0.66.0: turned by its angles too).
+    auto entity_brush = [&](const bspmesh::BrushEntity& be, int brush, std::vector<Plane>& planes, vmf::Bounds* box) {
+        bspmesh::PlacedBrush pb;
+        pm.clear();
+        pi.clear();
+        if (!bspmesh::place_brush(*in.bsp, brush, be, &pb)) return false;
+        for (size_t k = 0; k < pb.planes.size(); ++k) {
+            const geom::Plane& p = pb.planes[k];
+            planes.push_back({{static_cast<float>(p.n.x), static_cast<float>(p.n.y), static_cast<float>(p.n.z)}, static_cast<float>(p.d)});
+            pm.push_back(pb.texinfo[k] >= 0 ? side_mat(pb.texinfo[k]) : uint8_t(0));
+            pi.push_back(be.classname == "func_simpleladder" ? uint8_t(0) : side_infected(pb.texinfo[k]));
+        }
+        *box = pb.box;
+        return true;
     };
     if (opt.collision && in.bsp) {
         // Exact compiled brushes of the world model (includes merged func_detail and all clip
@@ -408,11 +436,13 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             size_t bevels = 0;
             std::vector<Plane> planes;
             pm.clear();
+            pi.clear();
             for (int k = 0; k < br.num_sides; ++k) {
                 const bsp::BrushSide& sd = bm.sides[static_cast<size_t>(br.first_side + k)];
                 const bsp::Plane& p = bm.planes[sd.plane];
                 planes.push_back({{static_cast<float>(p.n.x), static_cast<float>(p.n.y), static_cast<float>(p.n.z)}, p.d});
                 pm.push_back(side_mat(sd.texinfo));
+                pi.push_back(side_infected(sd.texinfo));
                 if (sd.bevel) ++bevels;
                 if (p.n.x == 1) { bb.hi.x = p.d; ++axial; } else if (p.n.x == -1) { bb.lo.x = -p.d; ++axial; }
                 if (p.n.y == 1) { bb.hi.y = p.d; ++axial; } else if (p.n.y == -1) { bb.lo.y = -p.d; ++axial; }
@@ -435,26 +465,11 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         for (const bspmesh::BrushEntity& be : bspmesh::brush_entities(bm)) {
             if (!be.merged || !be.solid) continue;
             for (int bi : bm.model_brushes(be.model)) {
-                const bsp::Brush& br = bm.brushes[static_cast<size_t>(bi)];
-                const uint32_t contents = br.contents & kCollisionContents;
+                const uint32_t contents = bm.brushes[static_cast<size_t>(bi)].contents & kCollisionContents;
                 if (!contents) { ++st.coll_skipped; continue; }
-                vmf::Bounds bb;
-                bb.lo = {-1e30, -1e30, -1e30};
-                bb.hi = {1e30, 1e30, 1e30};
-                int axial = 0;
                 std::vector<Plane> planes;
-                pm.clear();
-                for (int k = 0; k < br.num_sides; ++k) {
-                    const bsp::BrushSide& sd = bm.sides[static_cast<size_t>(br.first_side + k)];
-                    const bsp::Plane& p = bm.planes[sd.plane];
-                    const double d = p.d + geom::dot(p.n, be.origin);
-                    planes.push_back({{static_cast<float>(p.n.x), static_cast<float>(p.n.y), static_cast<float>(p.n.z)}, static_cast<float>(d)});
-                    pm.push_back(side_mat(sd.texinfo));
-                    if (p.n.x == 1) { bb.hi.x = d; ++axial; } else if (p.n.x == -1) { bb.lo.x = -d; ++axial; }
-                    if (p.n.y == 1) { bb.hi.y = d; ++axial; } else if (p.n.y == -1) { bb.lo.y = -d; ++axial; }
-                    if (p.n.z == 1) { bb.hi.z = d; ++axial; } else if (p.n.z == -1) { bb.lo.z = -d; ++axial; }
-                }
-                if (axial < 6 || bb.lo.x > bb.hi.x || bb.lo.y > bb.hi.y || bb.lo.z > bb.hi.z) { ++st.coll_skipped; continue; }
+                vmf::Bounds bb;
+                if (!entity_brush(be, bi, planes, &bb)) { ++st.coll_skipped; continue; }
                 if (in.bbox) {
                     const vmf::Bounds& r = *in.bbox;
                     if (bb.hi.x < r.lo.x || bb.lo.x > r.hi.x || bb.hi.y < r.lo.y || bb.lo.y > r.hi.y || bb.hi.z < r.lo.z || bb.lo.z > r.hi.z) continue;
@@ -592,6 +607,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             pm.clear();
             for (const phy::Plane& q : h.planes)
                 planes.push_back({{static_cast<float>(q.n.x), static_cast<float>(q.n.y), static_cast<float>(q.n.z)}, static_cast<float>(q.d)});
+            pm.assign(planes.size(), h.surface);  // v0.65.0
             push_brush(h.bounds, CONTENTS_SOLID, planes);
             ++st.coll_prop_hulls;
         }
@@ -626,23 +642,9 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                 const size_t first = cbrushes.size(), first_plane = cplanes.size();
                 for (int bi : bm.model_brushes(be.model)) {
                     const bsp::Brush& br = bm.brushes[static_cast<size_t>(bi)];
-                    vmf::Bounds bb;
-                    bb.lo = {-1e30, -1e30, -1e30};
-                    bb.hi = {1e30, 1e30, 1e30};
-                    int axial = 0;
                     std::vector<Plane> planes;
-                    pm.clear();
-                    for (int k = 0; k < br.num_sides; ++k) {
-                        const bsp::BrushSide& sd = bm.sides[static_cast<size_t>(br.first_side + k)];
-                        const bsp::Plane& p = bm.planes[sd.plane];
-                        const double d = p.d + geom::dot(p.n, be.origin);  // n.(x + o) = d + n.o
-                        planes.push_back({{static_cast<float>(p.n.x), static_cast<float>(p.n.y), static_cast<float>(p.n.z)}, static_cast<float>(d)});
-                        pm.push_back(side_mat(sd.texinfo));
-                        if (p.n.x == 1) { bb.hi.x = d; ++axial; } else if (p.n.x == -1) { bb.lo.x = -d; ++axial; }
-                        if (p.n.y == 1) { bb.hi.y = d; ++axial; } else if (p.n.y == -1) { bb.lo.y = -d; ++axial; }
-                        if (p.n.z == 1) { bb.hi.z = d; ++axial; } else if (p.n.z == -1) { bb.lo.z = -d; ++axial; }
-                    }
-                    if (axial < 6 || bb.lo.x > bb.hi.x || bb.lo.y > bb.hi.y || bb.lo.z > bb.hi.z) { ++st.coll_skipped; continue; }
+                    vmf::Bounds bb;
+                    if (!entity_brush(be, bi, planes, &bb)) { ++st.coll_skipped; continue; }
                     if (in.bbox) {
                         const vmf::Bounds& q = *in.bbox;
                         in_region = in_region || !(bb.hi.x < q.lo.x || bb.lo.x > q.hi.x || bb.hi.y < q.lo.y || bb.lo.y > q.hi.y ||
@@ -655,6 +657,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                 if (!in_region && r.chunk_count == 0) {  // wholly outside the region: dropped
                     cbrushes.resize(first);
                     cplanes.resize(first_plane);
+                    while (!ladder_sides.empty() && ladder_sides.back() >= first_plane) ladder_sides.pop_back();
                     continue;
                 }
             }
@@ -693,6 +696,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                 pm.clear();
                 for (const phy::Plane& q : h->planes)
                     planes.push_back({{static_cast<float>(q.n.x), static_cast<float>(q.n.y), static_cast<float>(q.n.z)}, static_cast<float>(q.d)});
+                pm.assign(planes.size(), h->surface);  // v0.65.0
                 push_brush(h->bounds, CONTENTS_SOLID, planes);
                 mb.add(h->bounds.lo);
                 mb.add(h->bounds.hi);
@@ -897,7 +901,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             pb.burst = b.burst;
             pb.elasticity = b.elasticity;
             pb.friction = b.friction;
-            pb.flags = b.motion_disabled ? BREAK_MOTION_DISABLED : 0u;
+            pb.flags = (b.motion_disabled ? BREAK_MOTION_DISABLED : 0u) | (b.fuel == 1 ? BREAK_FUEL_BASE : b.fuel == 2 ? BREAK_FUEL_PIECE : 0u);
             std::strncpy(pb.break_sound, b.break_sound.c_str(), sizeof pb.break_sound - 1);
             pbreaks.push_back(pb);
         }
@@ -928,6 +932,8 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     h.textures = o.put(textures);
     h.coll_brushes = o.put(cbrushes);
     h.coll_planes = o.put(cplanes);
+    h.ladder_sides = o.put(ladder_sides);
+    if (in.bsp) h.flags |= VMAP_LADDER_SIDES;
     h.strings = o.put(strings.data);
     h.vis_nodes = o.put(vis_nodes);
     h.vis_leaves = o.put(vis_leaves);

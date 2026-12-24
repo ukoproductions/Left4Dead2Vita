@@ -27,22 +27,38 @@ enum Key : uint8_t {
     kSustainPeakMinTime, kSustainPeakMaxTime, kIntensityRelaxThreshold, kRelaxMinInterval, kRelaxMaxInterval,
     kRelaxMaxFlowTravel, kLockTempo, kAlwaysAllowWanderers, kNumReservedWanderers, kPanicForever,
     kPausePanicWhenRelaxing, kHordeEscapeCommonLimit, kMinimumStageTime,
-    // Kept for the special infected and bosses (not spawned yet).
+    // The special infected and bosses.
     kProhibitBosses, kSpecialRespawnInterval, kMaxSpecials, kTankLimit, kWitchLimit, kBoomerLimit, kSmokerLimit,
     kHunterLimit, kSpitterLimit, kJockeyLimit, kChargerLimit, kEscapeSpawnTanks, kCustomTankKiteDistance,
     // v0.59.1 [Bin] the special infected's own timers (CDirector's special spawn update).
     kSpecialInitialSpawnDelayMin, kSpecialInitialSpawnDelayMax, kDominatorLimit,
     // v0.59.1 [Bin] the mob spawn areas' finale rules (ZombieManager's spawn area filter).
     kEnforceFinaleNavSpawnRules,
+    // v0.66.0 [Bin] the tempo, mobs, panic waves and gauntlets as the game reads them.
+    kIntensityThreshold, kIntensityRelaxAllowWanderersThreshold, kBuildUpMinInterval,
+    kPanicWavePauseMin, kPanicWavePauseMax, kShouldAllowMobsWithTank, kBileMobSize, kZombieDiscardRange,
+    kSpawnBehindSurvivorsDistance, kShouldConstrainLargeVolumeSpawn, kShouldIgnoreClearStateForSpawn,
+    kGauntletMovementThreshold, kGauntletMovementTimerLength, kGauntletMovementBonus, kGauntletMovementBonusMax,
+    // v0.66.0 [Bin] where infected come from, and the threats.
+    kZombieDontClear, kWanderingZombieDensityModifier, kPreferredSpecialDirection, kDisallowThreatType,
+    // v0.66.0 [Bin] a special infected's slot after its death, and how many of a class at most when
+    // no <Class>Limit says.
+    kSpecialSlotCountdown, kBaseSpecialLimit,
     kKeyCount
 };
+static_assert(kKeyCount <= 64, "Options keeps one bit a key in 64");
 const char* key_name(Key k);
+// v0.66.0 [Bin] (0x10275700 on) some keys have a second name, with "cm_" before it, for a mutation: set in
+// any of the scripts it comes before the plain one, a survival round's and an event's own number. Null: none.
+const char* mutation_key_name(Key k);
 
 // PreferredMobDirection values (the game's SPAWN_* constants; [Obs] numbering as documented
-// for L4D2 scripting, c6m2_minifinale writes 7 for in front).
+// for L4D2 scripting, c6m2_minifinale writes 7 for in front). v0.66.0 [Bin] what each accepts:
+// game/mob_areas.h.
 enum MobDirection : int {
-    kSpawnNoPreference = -1, kSpawnAnywhere = 0, kSpawnBehind = 1, kSpawnNearItVictim = 2, kSpawnFarAway = 5,
-    kSpawnAbove = 6, kSpawnInFront = 7, kSpawnLargeVolume = 9,
+    kSpawnNoPreference = -1, kSpawnAnywhere = 0, kSpawnBehind = 1, kSpawnNearItVictim = 2, kSpawnSpecialsInFront = 3,
+    kSpawnSpecialsAnywhere = 4, kSpawnFarAway = 5, kSpawnAbove = 6, kSpawnInFront = 7, kSpawnVersusFinale = 8,
+    kSpawnLargeVolume = 9, kSpawnNearPosition = 10,
 };
 
 struct Opt {

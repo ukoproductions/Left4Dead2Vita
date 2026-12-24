@@ -25,6 +25,7 @@
 #include "population.h"
 #include "cutouts.h"
 #include "infected_material.h"
+#include "faces.h"
 #include "mdl.h"
 #include "phy.h"
 #include "studio.h"
@@ -75,84 +76,6 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-// v0.45 --survivors: a survivor's animation libraries hold about 800 sequences (10 MB), most of
-// them for melee weapons, carried props and special-infected grabs the bots do not play yet.
-// Keeps the gun, incapacitation, revive, heal, shove, ladder and death sequences (and what their
-// layers use), so three bots fit in the Vita's memory. The kept data is the game's, unchanged.
-bool survivor_keeps(const studio::Sequence& s) {
-    std::string a = s.activity;
-    for (char& c : a) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    if (s.label == "ragdoll") return true;
-    if (a.empty()) return false;
-    if (a.find("ZOOMED") != std::string::npos) return false;  // the scope view: the bots do not zoom
-    // v0.62.8: and the melee weapons' third-person sets ([Data] scripts/melee/*.txt "activity_*":
-    // _BAT, _AXE, _FRYINGPAN, _GUITAR, _KATANA), so another player's melee is held as it is;
-    // and the gas can and cola being poured or placed (ACT_TERROR_USE_GAS_CAN, _USE_COLA).
-    static const char* const kGun[] = {"PISTOL", "ELITES", "SMG", "RIFLE", "SHOTGUN", "_M4", "M3S90", "XM1014", "SNIPER"};
-    static const char* const kMelee[] = {"_BAT", "_AXE", "_FRYINGPAN", "_GUITAR", "_KATANA"};  // every set the scripts name
-    for (const char* m : kMelee) {
-        const size_t at = a.rfind(m);
-        if (at != std::string::npos && at + strlen(m) == a.size() && a.rfind("ACT_MELEE_", 0) != 0) return true;
-    }
-    if (a == "ACT_TERROR_USE_GAS_CAN" || a == "ACT_TERROR_USE_COLA") return true;
-    if (a == "ACT_IDLE_MINIGUN") return true;  // v0.62.8 at a mounted gun
-    const bool gun = std::any_of(std::begin(kGun), std::end(kGun), [&](const char* k) { return a.find(k) != std::string::npos; });
-    if (gun && a.find("MELEE_") == std::string::npos) return true;
-    static const char* const kKeep[] = {"ACT_DIE", "ACT_IDLE_INCAP", "ACT_CLIMB_", "ACT_FALL", "ACT_TERROR_INCAP_",
-                                        "ACT_TERROR_REVIVE_FROM_DEATH", "ACT_TERROR_HEAL_", "ACT_TERROR_CROUCH_HEAL_",
-                                        "ACT_TERROR_USE_DEFIBRILLATOR", "ACT_TERROR_CROUCH_USE_DEFIBRILLATOR",
-                                        "ACT_TERROR_DEFIBRILLATOR_SHOCK", "ACT_TERROR_SHOVED_", "ACT_TERROR_FLINCH",
-                                        "ACT_TERROR_JUMP_LANDING", "ACT_TERROR_IDLE_LADDER", "ACT_TERROR_FALL",
-                                        "ACT_TERROR_DIE_FROM_STAND", "ACT_TERROR_FIDGET", "ACT_TERROR_ITEM_PICKUP",
-                                        "ACT_PUSH", "ACT_TERROR_USE_PILLS", "ACT_MELEE_SHOVE_",
-                                        // v0.51.1: held by a special, thrown by a Tank or a Charger (the
-                                        // survivor seen in third person, and the bots).
-                                        "ACT_IDLE_POUNCED", "ACT_TERROR_POUNCED_TO_STAND", "ACT_TERROR_DRAGGING_FROM_TONGUE",
-                                        "ACT_TERROR_CHOKING_TONGUE_GROUND", "ACT_TERROR_STANDING_CHOKE_FROM_TONGUE",
-                                        "ACT_TERROR_HANGING_FROM_TONGUE", "ACT_TERROR_IDLE_FALL_FROM_TONGUE", "ACT_TERROR_JOCKEY_RIDDEN",
-                                        "ACT_TERROR_CARRIED", "ACT_TERROR_CHARGER_", "ACT_TERROR_HIT_BY_", "ACT_TERROR_CHARGERHIT_",
-                                        "ACT_TERROR_IDLE_FALL_FROM_", "ACT_TERROR_TANKPUNCH_LAND", "ACT_TERROR_TANKROCK_TO_STAND"};
-    return std::any_of(std::begin(kKeep), std::end(kKeep), [&](const char* k) { return a.rfind(k, 0) == 0; });
-}
-
-void filter_library(studio::Library* lib) {
-    const size_t n = lib->sequences.size();
-    std::vector<char> keep(n, 0);
-    for (size_t i = 0; i < n; ++i) keep[i] = survivor_keeps(lib->sequences[i]) ? 1 : 0;
-    for (bool grew = true; grew;) {  // what kept sequences' layers play is kept too
-        grew = false;
-        for (size_t i = 0; i < n; ++i)
-            if (keep[i])
-                for (const studio::Sequence::Layer& l : lib->sequences[i].layers)
-                    if (l.sequence >= 0 && static_cast<size_t>(l.sequence) < n && !keep[static_cast<size_t>(l.sequence)]) {
-                        keep[static_cast<size_t>(l.sequence)] = 1;
-                        grew = true;
-                    }
-    }
-    std::vector<int> seq_map(n, -1), anim_map(lib->anims.size(), -1);
-    std::vector<studio::Sequence> seqs;
-    std::vector<studio::Animation> anims;
-    for (size_t i = 0; i < n; ++i) {
-        if (!keep[i]) continue;
-        seq_map[i] = static_cast<int>(seqs.size());
-        seqs.push_back(lib->sequences[i]);
-    }
-    for (studio::Sequence& s : seqs) {
-        for (int& a : s.anims) {
-            if (a < 0 || static_cast<size_t>(a) >= anim_map.size()) continue;
-            if (anim_map[static_cast<size_t>(a)] < 0) {
-                anim_map[static_cast<size_t>(a)] = static_cast<int>(anims.size());
-                anims.push_back(std::move(lib->anims[static_cast<size_t>(a)]));
-            }
-            a = anim_map[static_cast<size_t>(a)];
-        }
-        for (studio::Sequence::Layer& l : s.layers)
-            l.sequence = l.sequence >= 0 && static_cast<size_t>(l.sequence) < n ? seq_map[static_cast<size_t>(l.sequence)] : -1;
-    }
-    lib->sequences = std::move(seqs);
-    lib->anims = std::move(anims);
-}
-
 void usage() {
     std::fprintf(stderr,
                  "usage: chrconv [--game DIR] [--out DIR] [--variants N] [--tex-max N] [--body a,b,..] [--dir NAME] model.mdl...\n"
@@ -164,8 +87,7 @@ void usage() {
                  "  --dir NAME      output folder under the root (default characters; weapons for viewmodels)\n"
                  "  --map NAME      also every animated prop_dynamic model of the map (use with --dir props)\n"
                  "  --population    also every common infected model scripts/population.txt names\n"
-                 "  --survivors     also the eight survivors' models (for the bots), keeping the gun,\n"
-                 "                  incap, revive, heal, shove, ladder and death animations\n"
+                 "  --survivors     also the eight survivors' models, with all their animations\n"
                  "  --weapons view  also every weapon and melee script's viewmodel and survivor arms; copies the\n"
                  "                  scripts to <out>/scripts/ with an index (scripts/weapons.txt)\n"
                  "  --weapons world also every weapon and melee script's world model, and with --map the map's\n"
@@ -433,8 +355,11 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 for (const vmf::Entity& e : ents) {
-                    // v0.62.8 the mounted guns: posed by whoever aims them.
-                    const bool mounted = e.classname == "prop_mounted_machine_gun" || e.classname.rfind("prop_minigun", 0) == 0;
+                    // v0.62.8 the mounted guns: posed by whoever aims them. v0.66.0 the medicine cabinets' doors.
+                    // v0.66.0 the dead bodies too (prop_ragdoll), but for the infected's, which are among the characters.
+                    const bool dead = e.classname == "prop_ragdoll" && lower(std::string(e.get("model"))).find("infected") == std::string::npos;
+                    const bool mounted = dead || e.classname == "prop_mounted_machine_gun" || e.classname.rfind("prop_minigun", 0) == 0 ||
+                                         e.classname == "prop_health_cabinet";
                     if (!mounted && e.classname != "prop_dynamic" && e.classname != "prop_dynamic_override") continue;
                     const std::string tn = lower(std::string(e.get("targetname")));
                     bool want = mounted || !e.get("DefaultAnim").empty() || (!tn.empty() && targets.count(tn));
@@ -501,7 +426,6 @@ int main(int argc, char** argv) {
                 ++failures;
                 continue;
             }
-            if (survivor_models.count(lower(model_path))) filter_library(&lib);
             std::vector<uint8_t> bytes;
             chrw::VanmStats st;
             if (!chrw::build_vanm(lib, bytes, &err, &st) || !write_file(fs::path(out_dir) / sub_dir / (name + ".vanm"), bytes, &err)) {
@@ -596,6 +520,21 @@ int main(int argc, char** argv) {
                 in.materials.push_back(cm);
             }
             in.mesh_material.push_back(idx);
+        }
+
+        if (survivor_models.count(lower(model_path))) {  // v0.63.0 the face (faces.h)
+            std::vector<uint8_t> mb, fb;
+            faces::ModelStats fst;
+            std::string ferr;
+            if (gfs.read(model_path, mb) && faces::build_model(mb, m, &fb, &fst, &ferr)) {
+                if (!write_file(fs::path(out_dir) / "faces" / (stem(model_path) + ".vface"), fb, &ferr)) ++failures;
+                std::printf("  face     %zu controllers, %zu rules, %zu flexes, %zu vertex moves (%zu of vertices not drawn), %.1f KB\n", fst.controllers,
+                            fst.rules, fst.flexes, fst.deltas, fst.dropped, fb.size() / 1024.0);
+            }
+            if (!ferr.empty()) {
+                std::fprintf(stderr, "  face: %s\n", ferr.c_str());
+                ++failures;
+            }
         }
 
         // Task 19b: the ragdoll. [Data] the model's own .phy, else its first included model's

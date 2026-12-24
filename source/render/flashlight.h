@@ -26,11 +26,27 @@ struct Flashlight {
     float far_z = 750.f;
     rmath::Mat4 vp{};     // world -> the light's clip space
     unsigned cookie = 0;  // GL texture (0: none loaded, no flashlight passes)
+    // v0.64.1 light the characters as an added pass after each one's own draw, as before 0.64.1
+    // (the breakdown's and the capture's comparison; false in play: in their own pass).
+    bool two_pass = false;
+
+    // v0.66.0 this is the light on a held or hanging survivor (game/cinematic_light.h), which takes
+    // the flashlight's place while it is on ([SDK] Alien Swarm's CFlashlightEffectManager: the
+    // override and the flashlight are one light). `rgb`: its colour over the albedo, in linear
+    // light; the renderers add it in linear light as the game does, cookie and all.
+    bool cinematic = false;
+    float rgb[3] = {1, 1, 1};
 
     bool lit() const { return on && cookie != 0; }
 };
 
 // The flashlight this frame (null or off: none); read by the world and character renderers.
 extern const Flashlight* g_flashlight;
+
+// v0.66.0 how bright the scene is drawn this frame: 1, or less while that light dims it (the
+// game's tonemap scale; here as a factor on display values). Read by every renderer whose game
+// shader takes the tonemap scale ([SDK] FinalOutput with TONEMAP_SCALE_LINEAR); the fog colour
+// the application hands them is scaled by the application.
+extern float g_scene;
 
 }  // namespace render

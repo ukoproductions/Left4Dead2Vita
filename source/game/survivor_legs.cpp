@@ -24,8 +24,12 @@ constexpr float kCoverWalk = 75.f;
 // has not seen a teammate for kLostSight seconds regroups.
 constexpr float kMoveOnRegroupPad = 48.f;
 constexpr float kLostSight = 3.f;
-// [Bin] Retreat ends once the threat is this many times its danger range away.
-constexpr float kRetreatSafe = 1.5f;
+// [Bin] Retreat ends once the threat is this many times its danger range away, or has not been
+// seen for this long.
+constexpr float kRetreatSafe = 1.5f, kRetreatUnseen = 1.f;
+// [Bin] a pipe bomb's danger range.
+constexpr float kBombRange = 425.f;
+constexpr int kBomb = -2;  // Retreat's subject
 // [Bin] Wait with no duration waits this long.
 constexpr float kWaitDefault = 10.f;
 // [Bin] MoveOn looks for a battlefield every 3 to 5 s, and after BattleStations found no
@@ -65,10 +69,7 @@ void LegsBrain::push(Legs k, float now, const LegsSense& s) {
         f.child = Legs::Wait;
         f.until = now + kWaitDefault;
     }
-    if (k == Legs::Retreat) {
-        memcpy(f.subject, s.threat_pos, sizeof f.subject);
-        f.subject_id = s.threat_id;
-    }
+    if (k == Legs::Retreat) f.subject_id = s.bomb && s.bomb_dist < kBombRange ? kBomb : s.threat_id;
     if (k == Legs::CoverOrphan) f.subject_id = s.orphan_id;
 }
 
@@ -99,6 +100,11 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
         return s.human && s.human_alive && s.human_in_combat && !s.in_combat && !s.move_on && s.human_reachable && !in_position();
     };
 
+    // [Bin] what a bot backs off from: a pipe bomb, then the most dangerous infected.
+    auto wants_retreat = [&]() {
+        return (s.bomb && s.bomb_dist < kBombRange) || (s.threat && s.threat_dangerous && s.threat_visible && s.threat_dist < s.danger_range);
+    };
+
     switch (f.kind) {
     case Legs::StayClose:
         if (s.move_on) {  // ChangeTo: StayClose is replaced
@@ -108,7 +114,7 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
             out->reason = "Near the end saferoom: moving on";
             return;
         }
-        if (s.threat && s.threat_dangerous && s.threat_visible && s.threat_dist < s.danger_range) {
+        if (wants_retreat()) {
             suspend_for(Legs::Retreat, "Retreating from dangerous threat!");
             return;
         }
@@ -171,7 +177,21 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
         }
         return;
 
-    case Legs::Retreat:
+    case Legs::Retreat: {
+        if (f.subject_id == kBomb) {
+            if (!s.bomb) {
+                done("Threat is gone");
+                return;
+            }
+            if (s.bomb_dist > kBombRange * kRetreatSafe) {
+                done("Retreated a safe distance");
+                return;
+            }
+            out->move = LegsOut::Away;
+            memcpy(out->to, s.bomb_pos, sizeof out->to);
+            out->range = kBombRange;
+            return;
+        }
         if (!s.threat) {
             done("Threat is gone");
             return;
@@ -183,8 +203,7 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
             }
             f.subject_id = s.threat_id;  // "Changing retreat threat to more dangerous threat"
         }
-        memcpy(f.subject, s.threat_pos, sizeof f.subject);
-        if (!s.threat_visible) {
+        if (s.threat_unseen > kRetreatUnseen) {
             out->speak = "SurvivorBotRetreatedOutOfSight";
             done("Retreated out of sight of threat");
             return;
@@ -194,8 +213,10 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
             return;
         }
         out->move = LegsOut::Away;
-        memcpy(out->to, f.subject, sizeof out->to);
+        memcpy(out->to, s.threat_pos, sizeof out->to);
+        out->range = s.danger_range;
         return;
+    }
 
     case Legs::MoveOn: {
         // [Bin] in this order: a battlefield, a friend in combat, an orphan, too far from the
@@ -225,7 +246,7 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
         }
         // [Bin] the pace: with sb_allow_leading 0 a bot ahead of the humans stops for 1 to 2 s.
         if (s.now < f.until) return;  // "Pace == STOP"
-        if (!t.allow_leading && s.flow_self >= 0 && s.flow_lead >= 0 && s.flow_self > s.flow_lead) {
+        if (!t.allow_leading && s.flow_self > kNoFlow && s.flow_lead > kNoFlow && s.flow_self > s.flow_lead) {
             f.until = s.now + 1.f + frand(rng);
             return;
         }

@@ -556,7 +556,7 @@ bool build_ragdoll(const PhyInput& phy, const mdl::Model& model, std::vector<vch
         if (b.bone < 0) return fail("phy: no bone " + std::string(name));
         b.parent = -1;
         const std::string_view parent = n.get("parent");
-        if (!parent.empty()) {
+        if (!parent.empty() && !kv::iequals(parent, name)) {  // v0.66.0 [Data] dead_police_male01's root names itself
             for (size_t k = 0; k < names.size(); ++k)
                 if (kv::iequals(names[k], parent)) b.parent = static_cast<int32_t>(k);
             if (b.parent < 0) return fail("phy: parent " + std::string(parent) + " not before " + std::string(name));

@@ -17,8 +17,30 @@ const char* key_name(Key k) {
         "SpecialRespawnInterval", "MaxSpecials", "TankLimit", "WitchLimit", "BoomerLimit", "SmokerLimit", "HunterLimit",
         "SpitterLimit", "JockeyLimit", "ChargerLimit", "EscapeSpawnTanks", "CustomTankKiteDistance",
         "SpecialInitialSpawnDelayMin", "SpecialInitialSpawnDelayMax", "DominatorLimit", "EnforceFinaleNavSpawnRules",
+        "IntensityThreshold", "IntensityRelaxAllowWanderersThreshold", "BuildUpMinInterval", "PanicWavePauseMin",
+        "PanicWavePauseMax", "ShouldAllowMobsWithTank", "BileMobSize", "ZombieDiscardRange", "SpawnBehindSurvivorsDistance",
+        "ShouldConstrainLargeVolumeSpawn", "ShouldIgnoreClearStateForSpawn", "GauntletMovementThreshold",
+        "GauntletMovementTimerLength", "GauntletMovementBonus", "GauntletMovementBonusMax",
+        "ZombieDontClear", "WanderingZombieDensityModifier", "PreferredSpecialDirection", "DisallowThreatType",
+        "GetSpecialSlotCountdownTime",  // [Bin] the game reads it by this name
+        "cm_BaseSpecialLimit",
     };
     return k < kKeyCount ? kNames[k] : "?";
+}
+
+const char* mutation_key_name(Key k) {
+    switch (k) {
+        case kCommonLimit: return "cm_CommonLimit";
+        case kMaxSpecials: return "cm_MaxSpecials";
+        case kBaseSpecialLimit: return "cm_BaseSpecialLimit";
+        case kTankLimit: return "cm_TankLimit";
+        case kWitchLimit: return "cm_WitchLimit";
+        case kProhibitBosses: return "cm_ProhibitBosses";
+        case kSpecialRespawnInterval: return "cm_SpecialRespawnInterval";
+        case kSpecialSlotCountdown: return "cm_SpecialSlotCountdownTime";
+        case kWanderingZombieDensityModifier: return "cm_WanderingZombieDensityModifier";
+        default: return nullptr;
+    }
 }
 
 const char* stage_type_name(StageType t) {

@@ -1,4 +1,5 @@
 #include "pixel_vis.h"
+#include "shader_cache.h"
 
 #include <math.h>
 #include <string.h>
@@ -24,30 +25,14 @@ const char* kFs =
     "    return float4(0.0, 0.0, 0.0, 0.0);\n"
     "}\n";
 
-GLuint compile(GLenum type, const char* src, const char* what) {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char msg[512] = {};
-        glGetShaderInfoLog(s, sizeof msg, nullptr, msg);
-        LOGI("%s shader compile failed: %s", what, msg);
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
-}
-
 // The proxy's four triangles from its centre (pixel_vis_math.h Proxy).
 const uint16_t kIdx[12] = {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1};
 
 }  // namespace
 
 bool PixelVis::init() {
-    GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kVs, "pixel visibility vertex");
-    GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kFs, "pixel visibility fragment");
+    GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVs, "pixel visibility vertex");
+    GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFs, "pixel visibility fragment");
     if (!vs || !fs) return false;
     prog_ = glCreateProgram();
     glAttachShader(prog_, vs);

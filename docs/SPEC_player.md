@@ -14,6 +14,10 @@ Status: **approved 2026-12-03 and implemented** (`source/game/player.*`, `tuning
 The user chose health, damage and death on 2026-12-03, replacing the earlier "abilities affect
 the player, no health" decision.
 
+**Since 0.65.0** falling, hanging from ledges, being lifted, the running speeds and the camera from outside are
+specified in `docs/SPEC_ledges.md`. Where the two differ, that one is right. How a survivor's body stands and
+turns: `docs/SPEC_survivor_bots.md`, section 11.
+
 Tags as in `docs/PLAN_faithful_port.md`. [Bin] values are the defaults in the install's
 `server.dll`, in our own words.
 
@@ -30,8 +34,10 @@ Tags as in `docs/PLAN_faithful_port.md`. [Bin] values are the defaults in the in
 | A fall that kills outright instead of incapacitating | more than `survivor_incap_max_fall_damage` 200 |
 | Revived with temporary health | `survivor_revive_health` 30, after `survivor_revive_duration` 5 s |
 | Hanging from a ledge | `survivor_ledge_grab_health` 300 |
-| Limping below | `survivor_limp_health` 40, walking at `survivor_limp_walk_speed` 85 |
-| Slowed when hit by an infected | `survivor_damage_speed_factor` 0.25 |
+| Limping below | `survivor_limp_health` 40, running at 150; at the last health point 85 |
+| Slowed when hit by an infected | to a quarter (`survivor_damage_speed_factor` 0.25), back at a third a second while on the ground; not with adrenaline |
+| Fall damage | ((speed − 560) ÷ 160)² × 100 |
+| Eye height | hanging 85, on a tongue 40, incapacitated 24, under a Hunter 12 |
 | Hit from behind | `z_hit_from_behind_factor` 0.5, behind meaning a cosine below `z_hit_from_behind_cosine` 0 |
 | Hit while incapacitated | `z_hit_incap_factor_<difficulty>`: easy 0.1, others 1.0 |
 | Damage screen flash | `z_damage_screen_fade_alpha` 30, `z_damage_screen_fade_duration` 0.5 s |
@@ -39,12 +45,12 @@ Tags as in `docs/PLAN_faithful_port.md`. [Bin] values are the defaults in the in
 | Difficulty | `z_difficulty` Easy / Normal / Hard / Impossible |
 | Temporary health drains per second | `pain_pills_decay_rate` 0.27 (found in both DLLs after the proposal) |
 | Health kits, pills (later tasks) | `first_aid_heal_percent` 0.8, `first_aid_kit_max_heal` 100, `pain_pills_health_value` 50 |
-| [Pending] | the fall-damage curve, the standing and crouching eye heights, how long a hit slows you |
 
 ### Movement values to replace our guesses
 
-`source/game/movement.h` still uses typical Source defaults. [Bin] gives:
-- `survivor_speed` 210 (ours: 220);
+`source/game/movement.h` used typical Source defaults before this task. [Bin] gives:
+- `survivor_speed` 210; since 0.65.0 the speeds come from the game's own speed function, which has 220 for a
+  healthy survivor (`docs/SPEC_ledges.md`, section 7);
 - `survivor_crouch_speed` 75;
 - `survivor_limp_walk_speed` 85.
 
@@ -54,17 +60,26 @@ string pushed with each convar's name):
 - `sv_stopspeed` 75 (ours 100).
 
 `sv_gravity` 800, `sv_friction` 4, `sv_airaccelerate` 10 and `sv_stepsize` 18 already matched.
-Crouching itself is part of task 18 or later.
+Crouching and ladders came with 0.39.0.
+
+**Walking [Bin] 0x102c9e80 (0.66.0).** A survivor who walks goes 85 units a second at most, whoever it is; crouched it stays
+75. The Vita has no walk button. Some places in a map make everybody walk, crouch or keep their feet on the ground
+(`docs/SPEC_entities.md`, section 4).
+
+**Ladders [Bin] 0x102d2f00, 0x100fbfbd (0.66.0).**
+- A `func_simpleladder` is climbed on the side its `normal` gives, or on every side when that points up. Its `team` says by
+  whom.
+- Any other brush made to be climbed takes a survivor on every side, except those textured `TOOLS/CLIMB_VERSUS`: they are
+  the infected's (`docs/SPEC_maps.md`, section 7).
+- Whoever looks at the ladder and does not mainly go sideways is drawn to its middle, however wide it is. A brush of the
+  world has no middle to go to.
 
 ### [Ours] rules in this task (debt)
 
-- A hit slows you for 0.5 s. The factor 0.25 is [Bin], but the duration is not known. The
-  factor is read as a speed multiplier (speed × 0.25).
 - Damage takes temporary health first ([Obs]).
 - The claw kick enters the [SDK] view-punch spring at 4× the [Bin] angle range: about 4°
   at most, measured in the host test. The SDK's own ×20 would swing the view about 25°.
 - The damage flash is red. The alpha and duration are [Bin].
-- The debug test hit (L) does 10 damage.
 
 ### Damage ([SDK] `CTakeDamageInfo`, `OnTakeDamage`)
 
@@ -83,7 +98,7 @@ The app today keeps the camera and `move::State` as loose variables in `main.cpp
 ```
 source/game/damage.h      DamageInfo {amount, type bits, attacker, from[3], hitgroup}
 source/game/player.h/.cpp Player: movement state + view angles + health state machine
-                            (Alive -> Incapacitated -> Dead; ledge hang later), permanent
+                            (Alive -> Incapacitated -> Dead; hanging since 0.65.0), permanent
                             and temporary health, incap count, limp, slow-down timer,
                             take_damage(DamageInfo) applying the [Bin] rules,
                             eye position for the camera (standing, incapacitated 24).
@@ -102,8 +117,7 @@ source/app/player_view.*  camera from Player: eye, view punch (claw kick), damag
   full line in the debug overlay). The damage flash is drawn as a full-screen tint.
 - Infected attacking a downed survivor use the low punch (`ACT_TERROR_ATTACK_LOW_CONTINUOUSLY`,
   [Data] `AttackIncap_*`). Their damage, `z_attack_incapacitated_damage` 10 [Bin], is task 19.
-- Controls (walk mode): L was the test hit until 0.29.0, when the infected's claws took its
-  place and L became shove; SELECT+L toggles player clips. O respawns with full health.
+- Controls: see the table in `README.md`. (L was a test hit until 0.29.0; it is shove now.)
 
 ## 3. Tests
 
@@ -114,11 +128,16 @@ source/app/player_view.*  camera from Player: eye, view punch (claw kick), damag
   you are incapacitated: the view drops to 24 units, health drains at 3/s, and you can't move.
   Respawn resets everything.
 
-## 4. Not in this task
+## 4. What has come since
 
-- Weapons (18).
-- Infected dealing damage (19).
-- HUD art (20).
-- Survivor body and third person (21).
-- Revive, ledge hang, pills and health kits: they need items and teammates. The state machine
-  leaves room for them.
+| Then left out | Where it is now |
+|---|---|
+| Weapons | 0.29.0 the pistol, 0.44.0 the rest: `game/weapon.*`, `game/items.*` |
+| Infected dealing damage | 0.28.0 and 0.29.0: `game/infected.*` |
+| HUD | 0.29.0 and 0.32.0: `app/health_panel.*`, from the game's own layout files |
+| Survivor bodies | 0.45.0: `app/survivor_bots.*` |
+| Kits and pills, being lifted | 0.44.0, 0.45.0 |
+| Hanging from ledges | 0.65.0: `game/ledge.*`, `docs/SPEC_ledges.md` |
+
+The screen effects of being down, in bile, on a tongue and on the last life came with 0.66.0
+(`source/game/screen_effect.h`). Still open: a sniper rifle's zoom, and swimming.

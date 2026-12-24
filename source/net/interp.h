@@ -109,6 +109,11 @@ public:
     const S& at(int k) const { return buf_[(head_ + k) % N]; }
     S& at(int k) { return buf_[(head_ + k) % N]; }
     const S& newest() const { return at(n_ - 1); }
+    void drop_oldest() {
+        if (n_ == 0) return;
+        head_ = (head_ + 1) % N;
+        --n_;
+    }
 
     // False (and nothing kept) for a sample no newer than the newest: a late or doubled packet.
     bool push(const S& s) {

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "gamefs.h"
+#include "music_out.h"
 #include "sound.h"
 #include "soundmix.h"
 #include "soundscape.h"
@@ -55,6 +56,12 @@ Fixture& fixture() {
     return f;
 }
 
+snd::PlayParams music_voice() {
+    snd::PlayParams p;
+    p.music = true;
+    return p;
+}
+
 // Mixes `frames` stereo frames, servicing the loader before each block; returns the peak of
 // each side.
 void run(snd::Sounds& s, int frames, float* peak_l = nullptr, float* peak_r = nullptr) {
@@ -77,10 +84,74 @@ void run(snd::Sounds& s, int frames, float* peak_l = nullptr, float* peak_r = nu
 
 TEST(attenuation_follows_the_sound_level) {
     CHECK(snd::distance_gain(0, 100000) == 1.f);          // everywhere
-    CHECK(snd::distance_gain(75, 10) == 1.f);             // close: full
+    // v0.65.0 [Bin engine.dll] compressed near full volume, an extra 4 dB lost per 1200 units,
+    // never under 0.001. 75 dB: 1 / (dist x 0.0049397 x 10^(dist / 6000)) under 0.5.
+    CHECK(snd::distance_gain(75, 10) > 0.999f && snd::distance_gain(75, 10) < 1.f);
     const float a = snd::distance_gain(75, 1000), b = snd::distance_gain(75, 2000);
-    CHECK(a < 1.f && std::fabs(a / b - 2.f) < 1e-3f);     // inverse distance
+    CHECK_NEAR(a, 1.0 / (1000 * 0.0049397 * std::pow(10.0, 1.0 / 6)), 1e-4);
+    CHECK_NEAR(b, 1.0 / (2000 * 0.0049397 * std::pow(10.0, 2.0 / 6)), 1e-4);
+    // Compressed: at 1 / distance 0.8, 1 - 1 / (y 0.8^2.5), y = 1 / (0.5^2.5 x 0.5).
+    float d = 0;
+    for (d = 1; d < 5000; d += 0.5f)
+        if (1.f / (d * 0.0049397f * std::pow(10.f, d / 6000.f)) <= 0.8f) break;
+    CHECK_NEAR(snd::distance_gain(75, d), 1.0 - 1.0 / (std::pow(0.8, 2.5) / (std::pow(0.5, 2.5) * 0.5)), 5e-3);
     CHECK(snd::distance_gain(90, 1000) > a);              // louder levels carry further
+    CHECK(snd::distance_gain(60, 100000) >= 0.001f);
+}
+
+// v0.65.0 [Bin engine.dll] the solo column, the layers and their triggers (soundmix.h).
+TEST(solo_layers_and_triggers_combine_as_the_engine) {
+    const char text[] =
+        "\"MixGroups\" {\n"
+        "\"VO\" \"vo/\" \"\" \"\" \"\" \"\"\n"
+        "\"Safe\" \"music/safe\" \"\" \"\" \"\" \"\"\n"
+        "\"Music\" \"music/\" \"\" \"\" \"\" \"\"\n"
+        "\"All\" \"\" \"\" \"\" \"\" \"\"\n}\n"
+        "\"SoundMixers\" { \"Default_Mix\" {\n"
+        "\"VO\" \"1.2\" \"1.35\" \"0.45\" \"0.35\"\n"
+        "\"Safe\" \"1.0\"\n"
+        "\"Music\" \"0.5\"\n"
+        "\"All\" \"0.8\"\n } }\n"
+        "\"MixLayers\" { \"safeRoomLayer\" {\n"
+        "\"Safe\" \"1.0\" \"1.0\" \"1.0\" \"1.0\" \"0.0\"\n"
+        "\"VO\" \"1.0\" \"1.0\" \"1.0\" \"1.0\" \"0.0\"\n } }\n"
+        "\"LayerTriggers\" { \"safeRoomLayer\" \"Safe\" \"0.0\" \"1.0\" \"2.0\" \"0.0\" }\n";
+    snd::SoundMixers m;
+    CHECK(m.load(text, sizeof text - 1));
+    auto match = [&](const char* wave) {
+        snd::MixSource s;
+        s.wave = wave;
+        s.soundlevel = 75;
+        return m.match(s);
+    };
+    const snd::MixMatch vo = match("vo/x.wav"), safe = match("music/safe/a.wav"), music = match("music/b.wav"), other = match("npc/z.wav");
+    CHECK(safe.count == 3);  // Safe, Music and All
+    // Solo 0.35 on the voices: everything else at 65%.
+    CHECK_NEAR(m.factor(vo.mix), 1.2, 1e-5);
+    CHECK_NEAR(m.level(vo.mix), 1.35, 1e-5);
+    CHECK_NEAR(m.factor(music.mix), 0.5 * 0.65, 1e-5);
+    CHECK_NEAR(m.factor(other.mix), 0.8 * 0.65, 1e-5);
+    // The safe music plays: the layer comes in over 2 s (0.05 each 0.1 s), and then only the
+    // soloed groups are heard.
+    std::vector<float> on(m.group_count(), 0.f), off(m.group_count(), 0.f);
+    for (int k = 0; k < safe.count; ++k) on[size_t(safe.groups[k])] = 0.5f;
+    for (int k = 0; k < 10; ++k) m.update(on.data(), k * 0.11);  // (0.1 s apart exactly rounds under)
+    CHECK_NEAR(m.layer("safeRoomLayer"), 0.5, 1e-4);
+    CHECK_NEAR(m.factor(music.mix), 0.5 * 0.5, 1e-4);     // solo total 0.5
+    CHECK_NEAR(m.factor(vo.mix), 1.2, 1e-4);
+    for (int k = 10; k < 30; ++k) m.update(on.data(), k * 0.11);
+    CHECK_NEAR(m.layer("safeRoomLayer"), 1.0, 1e-5);
+    CHECK_NEAR(m.factor(music.mix), 0.0, 1e-5);
+    CHECK_NEAR(m.factor(safe.mix), 1.0, 1e-5);
+    CHECK_NEAR(m.factor(vo.mix), 1.2, 1e-5);
+    m.update(off.data(), 29 * 0.11 + 0.05);  // not 0.1 s on: nothing
+    CHECK_NEAR(m.layer("safeRoomLayer"), 1.0, 1e-5);
+    m.update(off.data(), 29 * 0.11 + 0.2);   // released at once (release 0)
+    CHECK_NEAR(m.layer("safeRoomLayer"), 0.0, 1e-5);
+    CHECK_NEAR(m.factor(music.mix), 0.5 * 0.65, 1e-5);
+    // A layer the game drives.
+    m.set_layer("saferoomlayer", 1.f);
+    CHECK_NEAR(m.factor(other.mix), 0.0, 1e-5);
 }
 
 TEST(bank_opens_and_finds_gender_scripts) {
@@ -168,6 +239,30 @@ TEST(a_channel_takes_one_sound_per_owner) {
     CHECK(s.playing(b));
 }
 
+// v0.65.0 [Bin engine.dll] at most 4 voices of one wave (3 on the weapon channel).
+TEST(a_wave_plays_on_a_few_voices_at_most) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    const int si = s.view().find("Pistol.Fire");
+    CHECK(si >= 0);
+    if (si < 0) return;
+    const vsnd::Script& sc = s.view().scripts[si];
+    const float at[3] = {100, 0, 0};
+    for (int k = 0; k < 40; ++k) {
+        snd::PlayParams p;
+        p.entity = 100 + k;
+        p.pos = at;
+        s.play("Pistol.Fire", p);
+    }
+    static int16_t buf[2 * 256];
+    s.mix(buf, 256);
+    const int limit = (sc.channel == vsnd::CHAN_WEAPON ? 3 : 4) * int(sc.wave_count);
+    std::printf("  40 shots of %u waves: %d voices\n", sc.wave_count, s.stats().voices);
+    CHECK(s.stats().voices <= limit && s.stats().voices >= 1);
+}
+
 TEST(looped_waves_keep_playing) {
     Fixture& f = fixture();
     if (!f.ok) return;
@@ -186,26 +281,88 @@ TEST(looped_waves_keep_playing) {
     CHECK(!s.playing(id));
 }
 
-TEST(music_streams_then_queues_its_loop) {
+// v0.66.0 a voice made ready ahead of its time: silent and at its start until it is let go.
+TEST(held_voices_wait_for_their_moment) {
     Fixture& f = fixture();
     if (!f.ok) return;
     snd::Sounds s;
     CHECK(s.open(f.path.c_str(), nullptr));
-    s.music("Event.MissionStart_Mall");
+    snd::PlayParams p;
+    p.held = p.music = true;
+    const int id = s.play("Event.MissionStart_Mall", p);
+    CHECK(id > 0);
     float l = 0;
-    run(s, 8192, &l);
-    snd::Stats st = s.stats();
-    CHECK(st.streams == 1);
+    run(s, snd::kRate, &l);
+    snd::Sounds::Clock c;
+    CHECK(l == 0.f);
+    CHECK(s.clock(id, &c));
+    CHECK(c.played < 0 && c.length > 100 && !c.loops);
+    s.go(id);
+    run(s, snd::kRate * 2, &l);
     CHECK(l > 0);
-    // The whole track (about two minutes), then the auto-queued base loop.
-    for (int sec = 0; sec < 125; ++sec) {
-        run(s, snd::kRate);
-        s.update();
+    CHECK(s.clock(id, &c));
+    CHECK_NEAR(c.played, 2.0, 1024.0 / snd::kRate + 1e-3);
+    // Its share of the volume it was played with, not of whatever it had last.
+    s.set_share(id, 0.5f);
+    float half = 0, whole = 0;
+    run(s, 4096);
+    run(s, 8192, &half);
+    s.set_share(id, 0.25f);
+    s.set_share(id, 0.f);
+    run(s, 8192);
+    run(s, 8192, &whole);
+    CHECK(half > 0 && whole == 0.f);
+    s.set_share(id, 1.f);
+    run(s, 4096);
+    run(s, 8192, &whole);
+    CHECK(whole > half);
+    s.stop(id, 0.f);
+    run(s, 8192);
+    CHECK(!s.playing(id) && !s.clock(id, &c));
+    // One that is never let go ends at once.
+    const int never = s.play("Event.MissionStart_Mall", p);
+    s.stop(never, 2.f);
+    run(s, 1024);
+    CHECK(!s.playing(never));
+}
+
+// v0.66.0 [Data] a mission start and the loop that follows it, on one track (game/music.h): the loop
+// comes in on the start's tag, and the start plays to its end beside it.
+TEST(the_music_plays_through_the_mixer) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    static const char kTable[] =
+        "Event.MissionStart_Mall\ttrack=checkpoint\tqueue=Event.MissionStart_BaseLoop_Mall\tpriority=MEDIUM\ttags=108.197\tis=to_end,after_death\n"
+        "Event.MissionStart_BaseLoop_Mall\ttrack=checkpoint\ttagtrack=checkpoint\tpriority=MEDIUM\tfade=5.0\n";
+    music::Table table;
+    CHECK(table.load(kTable, sizeof kTable - 1));
+    music::MixerOutput out;
+    out.open(&s);
+    music::Deck deck;
+    deck.open(&table, &out);
+    deck.update(0);
+    deck.play("Event.MissionStart_Mall");
+    double now = 0, both = -1;
+    float l = 0;
+    int most = 0;
+    const int step = 1024;
+    for (; now < 125.0; now += static_cast<double>(step) / snd::kRate) {
+        deck.update(now);
+        run(s, step, now > 1 && now < 2 ? &l : nullptr);
+        const int voices = s.stats().voices;
+        most = std::max(most, voices);
+        if (both < 0 && !std::strcmp(deck.playing("checkpoint"), "Event.MissionStart_BaseLoop_Mall")) both = now;
+        if (now < 1) CHECK(voices == 1);
     }
-    st = s.stats();
-    std::printf("  after the track: %d voices, %d streams, %u underruns\n", st.voices, st.streams, st.underruns);
-    CHECK(st.underruns == 0);
-    CHECK(st.voices == 1);  // the base loop
+    const snd::Stats st = s.stats();
+    std::printf("  the loop came in at %.2f s; %d voices at most, %d in the end, %d streams, %u underruns\n", both, most, st.voices, st.streams, st.underruns);
+    CHECK(l > 0);
+    CHECK_NEAR(both, 108.197, 0.1);
+    CHECK_EQ(most, 2);
+    CHECK_EQ(st.voices, 1);  // the base loop
+    CHECK_EQ(st.underruns, 0u);
     run(s, 8192, &l);
     CHECK(l > 0);
 }
@@ -230,15 +387,20 @@ TEST(mix_groups_set_the_volumes) {
         ms.soundlevel = lvl;
         return m.volume(ms);
     };
-    CHECK(std::fabs(vol("music/stmusic/southofhuman.wav") - 0.4f) < 1e-5f);      // stMusic
-    CHECK(std::fabs(vol("music/mob/mallgermm1a.wav") - 0.98f) < 1e-5f);          // mobMusic
-    CHECK(std::fabs(vol("music/cpmusic/prayfordeath.wav") - 0.35f) < 1e-5f);     // cpMusic
-    CHECK(std::fabs(vol("music/something_else.wav") - 0.7f) < 1e-5f);            // Music
-    CHECK(std::fabs(vol("ambient/ambience/tunnel_tone_loop.wav") - 0.55f) < 1e-5f);  // Ambient
-    CHECK(std::fabs(vol("weapons/pistol/gunfire/pistol_fire.wav", true, "player") - 0.6f) < 1e-5f);  // localSurvivorGunFire
-    CHECK(std::fabs(vol("npc/infected/action/rageat/rage_at_victim01.wav", false, "infected") - 0.98f) < 1e-5f);  // InfectedRageAt
-    CHECK(std::fabs(vol("doors/door_squeek1.wav") - 0.7f) < 1e-5f);              // Doors
-    CHECK(std::fabs(vol("nothing/known.wav") - 0.7f) < 1e-5f);                   // All
+    // v0.65.0: the voices' solo (0.35) leaves every other group at 65%.
+    CHECK_NEAR(m.solo_total(), 0.35, 1e-5);
+    CHECK_NEAR(vol("player/survivor/voice/gambler/reloading01.wav"), 1.2, 1e-5);        // globalSurvivorVO
+    CHECK_NEAR(vol("player/survivor/voice/gambler/reloading01.wav", true), 0.87 * 0.75, 1e-5);  // localSurvivorVO, solo 0.1
+    const float duck = 0.65f;
+    CHECK(std::fabs(vol("music/stmusic/southofhuman.wav") - 0.4f * duck) < 1e-5f);      // stMusic
+    CHECK(std::fabs(vol("music/mob/mallgermm1a.wav") - 0.98f * duck) < 1e-5f);          // mobMusic
+    CHECK(std::fabs(vol("music/cpmusic/prayfordeath.wav") - 0.35f * duck) < 1e-5f);     // cpMusic
+    CHECK(std::fabs(vol("music/something_else.wav") - 0.7f * duck) < 1e-5f);            // Music
+    CHECK(std::fabs(vol("ambient/ambience/tunnel_tone_loop.wav") - 0.55f * duck) < 1e-5f);  // Ambient
+    CHECK(std::fabs(vol("weapons/pistol/gunfire/pistol_fire.wav", true, "player") - 0.6f * duck) < 1e-5f);  // localSurvivorGunFire
+    CHECK(std::fabs(vol("npc/infected/action/rageat/rage_at_victim01.wav", false, "infected") - 0.98f * duck) < 1e-5f);  // InfectedRageAt
+    CHECK(std::fabs(vol("doors/door_squeek1.wav") - 0.7f * duck) < 1e-5f);              // Doors
+    CHECK(std::fabs(vol("nothing/known.wav") - 0.7f * duck) < 1e-5f);                   // All
     // [Bin engine.dll] the level column: a teammate's voice (globalSurvivorVO, 1.35) and the
     // player's own (localSurvivorVO, 1.7) carry farther; other groups keep their level (1.0).
     auto level = [&](const char* wave, bool local) {
@@ -261,14 +423,14 @@ TEST(mix_groups_set_the_volumes) {
     {
         snd::Sounds s;
         CHECK(s.open(f.path.c_str(), nullptr));
-        s.music("Event.MissionStart_Mall");
+        s.play("Event.MissionStart_Mall", music_voice());
         run(s, 48000, &full);
     }
     {
         snd::Sounds s;
         CHECK(s.open(f.path.c_str(), nullptr));
         s.set_mixers(&m);
-        s.music("Event.MissionStart_Mall");
+        s.play("Event.MissionStart_Mall", music_voice());
         run(s, 48000, &mixed);
     }
     std::printf("  music peak: %.0f at full volume, %.0f mixed\n", full, mixed);

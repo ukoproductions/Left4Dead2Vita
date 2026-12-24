@@ -25,18 +25,21 @@
 namespace snd {
 
 constexpr int kRate = 48000;
-constexpr int kMaxVoices = 32;
+constexpr int kMaxVoices = 64;  // [Bin engine.dll] its dynamic channels
 
 struct PlayParams {
     int entity = -1;               // the sound's owner: a new sound on its channel replaces the old one ([SDK])
     int channel = -1;              // -1: the script's
     const float* pos = nullptr;    // world position; nullptr: at the listener (no attenuation, centred)
-    const char* gender = nullptr;  // "male" / "female" for "$gender" scripts
+    const char* gender = nullptr;  // "male" / "female" for "$gender" scripts; v0.65.0 the survivor for "$survivor" ones
     float volume = 1.f;            // x the script's volume
+    bool exact_volume = false;     // v0.66.0 `volume` in place of the script's
     float soundlevel = -1.f;       // dB; < 0: the script's
     float pitch = -1.f;            // percent; < 0: the script's
     const char* classname = "";    // the owner's class, for the mix groups (soundmix.h)
     bool local_player = false;     // the owner is the local player
+    bool held = false;             // v0.66.0 made ready, but silent until go()
+    bool music = false;            // v0.66.0 its voice is never taken for another sound
 };
 
 struct Stats {
@@ -50,8 +53,8 @@ public:
     // Reads the bank's tables. The file stays open for the loader. Nothing is preloaded until
     // precache().
     bool open(const char* path, const char** err);
-    // v0.62.8 adds a second bank's scripts and waves (sound/sounds2.vsnd) to the open one; a
-    // name both have stays the first's. Before anything plays. False (and *err) changes nothing.
+    // v0.62.8 adds another bank's scripts and waves (sound/sounds2.vsnd; v0.65.0 also
+    // sound/footsteps.vsnd) to the open one; a name both have stays the first's. Before anything plays. False (and *err) changes nothing.
     bool add(const char* path, const char** err);
     // [SDK] per-map precache: the waves of the named scripts that are "preload_file" stay in
     // memory; every other preloaded wave nobody is playing is freed. Call it with no names before
@@ -63,19 +66,29 @@ public:
     int play(const char* name, const PlayParams& p);
     void move(int id, const float pos[3]);
     void set_volume(int id, float volume);
+    void set_share(int id, float share);  // v0.66.0 times the volume it was played with
     // Stops a voice; with fade > 0 it fades out over that many seconds.
     void stop(int id, float fade = 0.f);
     bool playing(int id) const;
+    // v0.66.0 starts a voice that was played with PlayParams::held.
+    void go(int id);
+    // v0.66.0 where a voice is: seconds since it began to sound (loops counted), -1 while it is held or
+    // its wave is not there yet; its wave's length; whether that loops. False: it has ended.
+    struct Clock {
+        double played = -1, length = 0;
+        bool loops = false;
+    };
+    bool clock(int id, Clock* out) const;
     // The listener (camera): position and right axis. Recomputes every placed voice's gains.
     void set_listener(const float pos[3], const float right[3]);
-    // Music ([Data] GameData): plays `name` on the music voice, fading the current track by its
-    // MusicFadeOut; at its end a track's MusicAutoQueue follows.
-    void music(const char* name);
     bool known(const char* name) const;  // v0.56.1: a sound script of that name exists
-    void update();                 // game thread, once a frame: music queue
-    // [Data] the mix groups' volumes (soundmix.h), applied to sounds started from now on. The
-    // object must outlive the calls; nullptr: none (every sound at its script volume).
-    void set_mixers(const SoundMixers* m) { mixers_ = m; }
+    // Game thread, once a frame: the mix layers ([Bin] at most every 0.1 s: `now` in seconds) and every
+    // voice's gains.
+    void update(double now = 0);
+    // [Data] the mix groups' volumes, layers and solo (soundmix.h). The object must outlive the
+    // calls; nullptr: none (every sound at its script volume).
+    void set_mixers(SoundMixers* m) { mixers_ = m; }
+    void set_layer(const char* name, float amount);  // a layer the game drives (soundmix.h)
     // Audio thread: `frames` stereo frames (interleaved) at kRate.
     void mix(int16_t* out, int frames);
     // Loader thread: loads waiting waves and refills streams. Returns true if it did work.
@@ -102,8 +115,9 @@ private:
         int script = -1, wave = -1, entity = -1, channel = 0;
         bool placed = false;
         float pos[3] = {0, 0, 0};
-        float volume = 1.f, soundlevel = 75.f;
-        float mix = 1.f;               // the mix group's volume
+        float volume = 1.f, own = 1.f, soundlevel = 75.f;  // own: as it was played (v0.66.0)
+        MixMatch match;                // its mix groups (v0.65.0)
+        float mult = 0, comp_p = 2.5f, comp_y = 0;  // distance_gain's constants for soundlevel
         double t = 0;                  // position: wave frames (clip) or stream frames
         double step = 1;
         float gl = 0, gr = 0;          // current gains
@@ -112,8 +126,11 @@ private:
         int stream = -1;               // into streams_, or -1 (a clip)
         bool music = false;
         bool done = false;
+        bool held = false, begun = false;  // v0.66.0
+        uint64_t turned = 0;               // v0.66.0 the frames its loops have gone back so far
     };
     void gains(Voice& v) const;
+    static void set_level(Voice& v, float soundlevel);
     void release(Voice& v);
     bool read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out);
     std::mutex fm_;                    // f_: the game thread (precache) and the loader both read
@@ -124,17 +141,21 @@ private:
     FILE* f_ = nullptr;
     int fd_ = -1;  // Vita: the same file for 64-bit positioned reads
     uint32_t samples_offset_ = 0;
-    FILE* f2_ = nullptr;  // v0.62.8 the second bank: waves from wave2_ on are read from it
-    int fd2_ = -1;
-    uint32_t samples2_offset_ = 0, wave2_ = 0xFFFFFFFFu;
+    // v0.62.8 / v0.65.0 the banks added after the first: waves from first_wave on are read from it.
+    struct Extra {
+        FILE* f = nullptr;
+        int fd = -1;
+        uint32_t samples_offset = 0, first_wave = 0;
+    };
+    std::vector<Extra> extra_;
     std::vector<Clip> clips_;          // per wave
     std::vector<Stream> streams_;
     Voice voices_[kMaxVoices];
     float lpos_[3] = {0, 0, 0}, lright_[3] = {0, 1, 0};
     int next_id_ = 1;
     uint32_t tick_ = 0, rng_ = 0x2545F491u;
-    int music_voice_ = 0, music_script_ = -1;
-    const SoundMixers* mixers_ = nullptr;
+    SoundMixers* mixers_ = nullptr;
+    std::vector<float> group_vol_;  // update()'s sums
     mutable std::mutex m_;
     Stats st_;
 };

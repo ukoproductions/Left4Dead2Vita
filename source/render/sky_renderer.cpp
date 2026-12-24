@@ -1,9 +1,11 @@
 #include "sky_renderer.h"
+#include "shader_cache.h"
 
 #include <stddef.h>
 #include <vitaGL.h>
 
 #include "../platform/log.h"
+#include "flashlight.h"
 #include "vmap_format.h"
 
 namespace render {
@@ -27,6 +29,16 @@ const char* kFs = R"(
 float4 main(float2 vTex : TEXCOORD0, uniform sampler2D uTex) : COLOR
 {
     return tex2D(uTex, vTex);
+}
+)";
+
+// v0.66.0 the sky while the scene is dimmed (flashlight.h g_scene; [SDK] sky_ps2x.fxc takes the
+// tonemap scale): its own program, so that the usual one stays a plain texture read.
+const char* kFsDim = R"(
+float4 main(float2 vTex : TEXCOORD0, uniform sampler2D uTex, uniform float uScene) : COLOR
+{
+    float4 t = tex2D(uTex, vTex);
+    return float4(t.rgb * uScene, t.a);
 }
 )";
 
@@ -57,24 +69,10 @@ void face_vertex(int f, float s, float t, V& v) {
     v.uv[1] = (1.f - t) * 0.5f * (f < 4 ? 2.f : 1.f);
 }
 
-GLuint compile(GLenum type, const char* src) {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        LOGI("sky shader compile failed");
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
-}
-
 }  // namespace
 
 bool SkyRenderer::init() {
-    const GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kVs), fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kFs);
+    const GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVs, "sky vertex"), fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFs, "sky fragment");
     if (!vs || !fs) return false;
     prog_ = glCreateProgram();
     glAttachShader(prog_, vs);
@@ -89,6 +87,23 @@ bool SkyRenderer::init() {
     if (!ok || mvp_ == -1) {
         LOGI("sky program link failed");
         return false;
+    }
+    if (const GLuint fd = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsDim, "dimmed sky fragment")) {
+        dim_ = glCreateProgram();
+        glAttachShader(dim_, vs);
+        glAttachShader(dim_, fd);
+        glBindAttribLocation(dim_, 0, "aPosition");
+        glBindAttribLocation(dim_, 1, "aTexCoord");
+        glLinkProgram(dim_);
+        glGetProgramiv(dim_, GL_LINK_STATUS, &ok);
+        dim_mvp_ = glGetUniformLocation(dim_, "uMVP");
+        dim_tex_ = glGetUniformLocation(dim_, "uTex");
+        dim_scene_ = glGetUniformLocation(dim_, "uScene");
+        if (!ok || dim_mvp_ == -1 || dim_scene_ == -1) {
+            LOGI("dimmed sky program link failed");
+            glDeleteProgram(dim_);
+            dim_ = 0;
+        }
     }
     V verts[36];
     const float corners[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
@@ -122,9 +137,11 @@ void SkyRenderer::draw(const rmath::Mat4& vp) const {
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
-    glUseProgram(prog_);
-    glUniformMatrix4fv(mvp_, 1, GL_FALSE, vp.m);
-    glUniform1i(tex_, 0);
+    const bool dim = g_scene < 1.f && dim_;
+    glUseProgram(dim ? dim_ : prog_);
+    glUniformMatrix4fv(dim ? dim_mvp_ : mvp_, 1, GL_FALSE, vp.m);
+    glUniform1i(dim ? dim_tex_ : tex_, 0);
+    if (dim) glUniform1f(dim_scene_, g_scene);
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glEnableVertexAttribArray(0);

@@ -19,6 +19,8 @@ namespace sbot {
 enum class Legs : uint8_t { StayClose, Wait, MoveOn, Regroup, Retreat, CoverFriendInCombat, BattleStations, CoverOrphan, kCount };
 const char* legs_name(Legs l);
 
+constexpr float kNoFlow = -9999.f;  // v0.66.0 [Bin] where the map's end cannot be reached from (navmesh.h)
+
 // What a bot knows this tick (filled by the caller from the world).
 struct LegsSense {
     float now = 0;           // seconds
@@ -38,15 +40,20 @@ struct LegsSense {
     bool move_on = false;
     float goal_pos[3] = {0, 0, 0};  // the end saferoom (MoveOn's destination)
     bool goal = false;
-    float flow_self = -1, flow_lead = -1;  // this bot's and the farthest human's flow
+    float flow_self = kNoFlow, flow_lead = kNoFlow;  // this bot's and the farthest human's flow
     // The bot's primary threat.
     bool threat = false;
     int threat_id = -1;
     float threat_pos[3] = {0, 0, 0};
     float threat_dist = 0;
     bool threat_visible = false;
-    bool threat_dangerous = false;  // its class's danger test (see danger_range)
+    float threat_unseen = 0;        // v0.65.0 seconds since it was last in view
+    bool threat_dangerous = false;  // dangerous right now (sbot::dangerous_now)
     float danger_range = 0;         // its class's retreat range, 0 when it never makes a bot retreat
+    // v0.65.0 a live pipe bomb.
+    bool bomb = false;
+    float bomb_pos[3] = {0, 0, 0};
+    float bomb_dist = 0;
     // v0.48 battle stations: the bot or the human stands in a FINALE or BATTLEFIELD nav area;
     // the station the caller picked for this bot (see SPEC_survivor_bots.md), if any.
     bool in_battlefield = false, human_in_battlefield = false;
@@ -65,6 +72,7 @@ struct LegsOut {
     enum Move : uint8_t { Stand, To, Away };
     Move move = Stand;
     float to[3] = {0, 0, 0};  // To: the destination; Away: the threat's position
+    float range = 0;          // v0.65.0 Away: the threat's danger range
     const char* speak = nullptr;  // a response-rule concept to speak, or null
     const char* reason = nullptr; // why the last transition happened (for the log)
 };

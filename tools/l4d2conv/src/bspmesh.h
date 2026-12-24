@@ -16,6 +16,7 @@
 #include <string>
 
 #include "bsp.h"
+#include "geom.h"
 #include "mesh.h"
 #include "vmf_stats.h"
 
@@ -35,7 +36,38 @@ struct BrushEntity {
     // collision rules; see static_solid in bspmesh.cpp). Merged entities get static collision
     // from this; separate ones are switched at run time.
     bool solid = false;
+    // v0.66.0 the entity's "angles" turn its model about its origin (vbsp keeps the brushes of a turned
+    // instance as they were drawn: the mall's 240 balcony panes, c5m3's canopies, c3m2's cabin door).
+    // [Bin] every class's Spawn leaves them alone but CFuncWall's and CFuncWallToggle's (server.dll
+    // 0x10083140, 0x10084160), which set them to 0.
+    bool turned = false;
+    double axes[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // columns: the model's x, y and z in the world
+
+    vmf::Vec3 turn(const vmf::Vec3& v) const {  // a direction
+        return turned ? vmf::Vec3{axes[0][0] * v.x + axes[0][1] * v.y + axes[0][2] * v.z, axes[1][0] * v.x + axes[1][1] * v.y + axes[1][2] * v.z,
+                                  axes[2][0] * v.x + axes[2][1] * v.y + axes[2][2] * v.z}
+                      : v;
+    }
+    vmf::Vec3 place(const vmf::Vec3& p) const { return turn(p) + origin; }  // a point
+    // A plane or texture projection made for the model's own space.
+    void place(vmf::TexAxis* t) const {
+        t->axis = turn(t->axis);
+        t->offset -= geom::dot(t->axis, origin);
+    }
 };
+// v0.66.0 where an entity's "angles" and "origin" put its brush model.
+void set_placement(BrushEntity* b, const vmf::Entity& e);
+
+// v0.66.0 one of a brush entity's brushes where the entity stands: its planes, each one's texinfo (-1:
+// added here) and the box around it. A turned one gets the six planes of that box, as every
+// compiled brush has. False: no closed brush.
+struct PlacedBrush {
+    vmf::Bounds box;
+    std::vector<geom::Plane> planes;
+    std::vector<int> texinfo;
+};
+bool place_brush(const bsp::Map& bm, int brush, const BrushEntity& be, PlacedBrush* out);
+
 // docs/DESIGN_entity_io.md section 3.
 std::vector<BrushEntity> brush_entities(const bsp::Map& bm);
 

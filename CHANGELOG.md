@@ -4038,3 +4038,264 @@ Converters: needed for all of the above.
 
 Tests: 41 of 41 suites pass on the host. New ones: the guns' rates, heat and arc; a car's alarm; a real door of c5m2_park taken through its 7 damaged models (holes open in it) to breaking on the 17th blow of 60.
 - Windows converter: rebuilt with all of this. Its steps count as not done for this version, so it redoes them without the "Convert finished steps again" tick. Before, a map whose .vmap was newer than 2026-12-09 was skipped whatever had changed.
+
+## 0.62.9 — bots leave the saferoom, infected keep up, shots go through walls, props lie down
+
+Not run on hardware yet. Protocol 7: both Vitas need this version.
+
+Survivors and infected
+- The bots leave the opening saferoom. The files mark both saferooms the same way, so 0.62.8's "stay inside the end saferoom" rule also held them in the first. The opening room is now told apart (NavMesh::mark_start_room).
+- Infected catch a running survivor. They run at the game's speeds (250 against 210), but lost ground by turning before moving, aiming at where you were, and giving up after 3 s. They now head for where you will be ([SDK] DirectChasePath), also for the other players. In the test: the first hit on a survivor running with a 250-unit start comes after 4.9 s; before, none in 30 s.
+- Tank and Witch: a head hit did 4 times the damage on every special, the Tank and the Witch included [Ours, wrong]. [Bin] the Witch takes the plain damage in the head, a Tank takes the same everywhere; the other specials take 4 times in the head (1.25 with a shotgun), 1.25 in the stomach, 0.75 in the legs.
+
+Shooting
+- Bullets go through walls, doors and props ([Bin]; game/penetration.h): as many layers as the weapon's script says, through what is thinner than its power times the material's factor. The bots' shots too. A Tank stops a bullet.
+
+Dead Center 2
+- The tanker: the rocket starts at the gun store's window, and the fireball, fire and smoke show. They come from its models' animation events, which were not played, and whose effects pcfconv did not convert.
+- The shockwave follows the tanker's parts (SetParent on a particle system and its control points), not the ground.
+- The store's slot: lit from its "lightingorigin" (its own origin is in the wall). trigger_active_weapon_detect takes the cola from whoever carries it in.
+- Any survivor sets off a trigger, not only the host.
+
+Loading screen
+- The other players' names show with their survivor ("<name> as Ellis").
+
+Maps
+- Physics props fall, tip over and lie down in the converter (settle.h); before, they were only dropped, still tilted. No Mercy 1's cinder blocks come down 11 to 42 units and lie flat.
+- Props with SF_PHYSPROP_DEBRIS never block anyone ([SDK] COLLISION_GROUP_DEBRIS): 180 in No Mercy 1. Props asleep, or held by a damage or force threshold, stay put.
+- Nav meshes: every area and connection of all 60 maps was compared with the game's file: no difference. Added what was missing: the files' own ladders, and the lifts ([SDK] CNavArea::ConnectElevators). The way from the start now reaches the end saferoom on every campaign map that has one.
+
+Converters to run again: mapconv (every map) and pcfconv.
+
+Tests: 41 of 41 suites pass on the host. New: a running survivor is caught, damage by hit group, shots through walls by material and thickness, props lying down.
+
+## 0.63.0 — the game's hints, survivors take turns to talk, faces move with the lines
+
+Not run on hardware yet. Protocol 8: both Vitas need this version.
+
+Hints ([Data] scripts/instructor_lessons.txt, [SDK] C_GameInstructor; game/instructor.*, game/locator.*)
+- The game's own lessons, with their priorities, limits and counts, opened and closed by the game's events. They are drawn over what they point at, or at the edge of the screen with an arrow. How often each has been shown is kept between runs.
+
+Dialogue ([SDK] CAI_Expresser and the response system, [Bin] server.dll; game/expresser.*, app/talk_feed.*)
+- A survivor says one line at a time. Less important lines are refused while they talk; a more important one cuts the old line off, sound included. Replies wait for the line they answer, and the best-matching survivor answers, not everyone.
+- The lines come from the game's events with the facts its rules ask for: special infected seen, "also" seen, killed and grabbing; pain by how bad the blow was; downs and deaths; healing, reviving, giving; pickups, throws, car alarms; leaving and nearing a saferoom; the finale; remarks on places (info_remarkable) and idle talk every 8 to 12 s, one survivor at a time.
+- Scenes play each of their sounds at its own time and from its own speaker. A voice follows its speaker.
+- Multiplayer: the host picks every survivor's lines; both Vitas hear the same.
+
+Faces ([SDK] C_BaseFlex; game/face.*, shared/vface_format.h)
+- Survivors' mouths move with the words (the phonemes stored in each voice file), their faces take each scene's expressions, and they blink every 1.5 to 4 s ([Bin]). The models' own flex controllers, rules and vertex moves.
+- The scenes' head and hand gestures play over the body animation.
+- Moved on the bots' job workers; only the face's vertices are sent again, and only while it moves.
+
+Converters: sndconv writes scenes/lines.txt and scenes/faces.vfsc (`--talk-only` makes just these), chrconv writes faces/<survivor>.vface and keeps the gestures the scenes use. Without the new files survivors speak with still faces.
+
+Tests: 43 of 43 suites pass on the host. New: the hints on the real lessons, turn taking, and Coach's face on one of his real lines.
+
+## 0.63.1 — crash when the first hint appears
+
+- The game crashed at the first hint after the intro (three dumps from a Vita, all the same). The hint panel keeps the frame's view to place new hints on the next update, and that view pointed at a matrix on the stack of the drawing code. It now has its own copy.
+
+## 0.63.2 — cola and gas cans can be delivered, the flashlight lights characters
+
+- Delivering the cola (c1m2) and pouring gas (c1m4) no longer start over. Since 0.62.8 both show your survivor from behind, and the range to the target was measured from that camera, 150 units back: too far, so it cancelled, went back to first person and began again. The frame now starts from the survivor's eye, so uses, pickups and hints are right there too. In Vita3K, c1m2's cola: 48 restarts before, delivered at the first try now. Gas uses the same code; not tried on c1m4.
+- The flashlight lights survivors and infected. Its shader for them had never compiled on the Vita ("ambiguous call to 'lerp'"; the log had no message). Seen in Vita3K; its cost on hardware is not measured.
+- The others see you revive again (broken in 0.63.0).
+
+## 0.63.3 — towards 60 fps: sight lines, dialogue, prop culling, entities and posing cost less
+
+None of this is measured on a Vita yet. The numbers are from the PC (host tests and benchmarks on the converted maps) and from Vita3K, which shows that it runs but not how fast. The log now has what is needed to measure it on hardware.
+
+- **Line traces** (sight lines: pickup glows, hint "look at" and "use" checks, occlusion, bots, infected, bullets) visit only the grid cells the line passes through, not every cell of the box around it. They come out the same: 3.72 million traces on all 62 maps, bit for bit. On the PC a long trace is 4.5 times faster (13.7 to 3.1 µs) and a mid-length one twice as fast. Box traces (movement) are unchanged.
+- **Dialogue rules.** Choosing a line looked at all 8,922 rules for every question (up to four survivors per turn). Rules are now filed by their concept, so a question only looks at those that can match. The same lines are chosen (20,000 questions compared). About 35 times faster on the PC (270 to 7.7 µs).
+- **Prop culling.** Before the full per-prop test, a quick NEON test drops props wholly outside the view, four at a time; props that move or break always go to the full test. A host test of 320,000 boxes dropped none that the full test keeps. In game the first 12 checks (one every 30 frames) compare it with the full test, and a single difference turns it off for the map. The log says which.
+- **Entities.** Each tick, every entity's position and every brush model's and prop's state was worked out again: 1,894 entities on c1m1_hotel, about 860 KB walked three times. Now, as the engine does it (it marks a moved entity "dirty"), only entities that changed are redone: moved, given an input, killed, damaged, glowing, spawned, or children of those. On the PC the entity update on c1m1_hotel goes from 51 to 9 µs, and the other maps the same way. Breaking a prop or a door, which redid every entity at once, now redoes only that one. Checks:
+  - A host test runs two copies of each map, one doing every entity each tick (as before), under random inputs, damage, kills and a moving player. It compared every value every tick: c5m2_park for 3,000 ticks and all 62 converted maps for 1,500 ticks each, the same bits throughout.
+  - In game, 32 entities a tick are checked against the full sums. One that changed without being marked turns this off for the map and logs the entity.
+  - The logic_timers are also kept in their own list instead of being looked for among all the entities.
+- **Posing.** Blending bone rotations and positions, and the bone matrix products, use NEON: one bone (or one column) per lane, the same sums in the same order. Square roots and divisions stay scalar. At start-up the log reports that the NEON and scalar results match bit for bit; if they don't, the scalar code is used. The Vita runs with flush-to-zero, which the check covers. At the first map, 32 running commons are posed both ways: the log gives both times and checks every skinning matrix is the same. In Vita3K all matched.
+- **Fixed:** an areaportal window's tables from one map could be used on the next if both had the same number of brush models (since 0.62.8).
+- **Log:**
+  - "frames:" adds the median, p95, p99 and worst frame time over the 5 seconds between reports (the perf line covers only the last half second), and how many frames took over 16.7 ms and 33.3 ms.
+  - New timers in "cpu sections": the hint system (events, watch, use, look, lessons), the map's particles and sounds, and the parts of the entity update. They continue on "cpu sections (more):" lines when they don't fit on one.
+  - "anim:" lines report the NEON check and the posing comparison.
+
+## 0.63.4 — survivors keep their textures on the second map, the menu video's memory, cheaper ragdolls and prop culling
+
+Not run on a Vita yet. The checks below are host tests and PC benchmarks.
+
+- **White survivors on c1m2 (fixed).** Since 0.61.0 the menu's background video player kept about 15 MB of the Vita's contiguous ("phycont") memory after it closed: it took 19,185 KB at the first map and gave back 3,825 KB. Every older log has 26,623 KB of it free at the first map. On the second map, video memory and main memory were both full, and textures were only ever put in those two, so the survivors' textures failed while 11 MB of contiguous memory sat unused. Three changes:
+  - Textures now go to video memory, then main memory, then contiguous memory, then the system dialog memory. If all are full, the game waits for the GPU to finish, frees what vitaGL has queued for freeing, and tries once more. The log line for each texture says where it went, or "FAILED".
+  - vitaGL's contiguous-memory pool is made when the first map loads (the log says "vitagl: phycont pool of N KB made for the game"), after the menu video has closed, instead of at start-up.
+  - Two start-up benchmarks' buffers (589 KB) now come from the heap and are freed after use, instead of being static. Static memory comes straight out of vitaGL's main pool.
+- **Menu video.** The player was given memory from vitaGL's contiguous pool. It took that memory but never showed a frame. It now gets its own 1 MB-aligned contiguous blocks, mapped for the GPU, as vitaGL's own video sample does. Every block is freed when the player closes. The log reports the player's events, when it starts and stops, the first frame's size and time, "no frame 5 s after it opened" if none comes, and any blocks it kept. The video can play only before the first map (KNOWN_ISSUES). Vita3K's video player is emulated at a high level, so it can't confirm this; it needs hardware.
+- **Ragdolls.** A ragdoll's maths was spread across small functions that passed every number through memory: about 4,000 quaternion rotations and 2,300 products per ragdoll per frame. These functions are now always inlined. It is the same arithmetic in the same order, and neither the Vita (VFPv3) nor the host build fuses multiplies and adds, so nothing rounds differently. A PC benchmark drops a dead common's ragdoll at 24 places on c1m1_hotel and runs each until it sleeps (2,951 frames). A fingerprint of every body's position, rotation, velocities and contacts after every frame is the same before and after. It runs 11% faster on the PC (0.148 to 0.132 ms a ragdoll frame); the Vita's gain is not measured. The 0.63.3 log puts an awake ragdoll at about 5 ms a frame on the Vita: 10 awake made the horde's slowest frame 46.6 ms of work. In the benchmark, joints are 67% of a ragdoll's time, collision traces 16% and contacts 15%.
+- **Prop culling.** c1m1 has 3,381 prop instances. 1,633 of them belong to entities or are break pieces (1,217 of those are hidden pieces), and all 1,633 went through the full test every frame. The entities now keep two bits for each prop instance, shown and moved, updated wherever a prop's state changes. A hidden one is no longer looked at. One that hasn't moved stands where it spawned, so the quick NEON test now applies to it as it does to a static prop. Moved ones still take the full test. The glow pass used to look at all 3,381 states every frame to find out whether anything glows; the entities now count the glowing props, so it doesn't look when there are none. Checks:
+  - Host tests compare the bits with the states after a window breaks, while its pieces fall and after they fade, at every blow to a door, and every tick of the random-input test (c5m2_park for 3,000 ticks, and all 63 converted maps for 1,500 ticks each). No difference.
+  - In game, the bits are compared with every state on a map's first frame and every 300th frame after. A difference stops their use for that map and is logged.
+  - The quick test's own check (its first 12 frames) now accepts a dropped prop if the full loop would drop it too: hidden, or outside the view where it stands.
+- **GPU breakdown (SELECT+R).** New variants: no flashlight (the world's extra pass and the characters' flashlight term), no survivors, no particles, and the 3D scene plus the view model, or plus the HUD. The other variants leave out the view model and HUD, so "full" is the 3D scene alone. A new log line gives each one's cost. In 0.63.3 the flashlight's extra pass redrew 200 to 350 of the world's draws every frame. Its GPU cost is not known yet.
+- **Log:** the world-parts line now gives how many prop instances took the full test each frame. Before, it gave the map's total every time.
+
+
+## 0.63.5 — ragdolls drop as in the game, walking stays on the ground
+
+Not run on a Vita yet. The numbers are from PC benchmarks on the converted maps and from host tests.
+
+- **Ragdolls no longer fly.** A dead common's ragdoll was thrown up and across. A benchmark drops one at 24 places on each of 8 maps: in its first second the pelvis rose by up to 179 units (10 to 18 on average per map), and bodies reached 1,500 units/s. Four causes:
+  - The start motion was the bones' over the last frame. [SDK] C_BaseAnimating::BecomeRagdollOnClient takes it over the last 0.1 s, the entity's own movement included. That is used now: the animation 0.1 s back, where the infected stood and faced then (each infected keeps where it was over its last 8 frames).
+  - The death clips end outside the ragdoll's joint limits (a knee bent 134 degrees against a 120 limit, a foot 72 degrees out). The solver put that right within one substep, and the move became speed: a 70 degree error is about 300 rad/s. The first step now moves the bodies into their limits and out of the world without giving them speed [Ours: 32 passes]. A hull point found over half a unit inside the world at the start of a frame is taken out the same way [Ours: 4 passes].
+  - At a step's edge, a hull point standing over the tread was pushed off the riser: its contact surface was looked for along the line from its body's centre. Each point now looks along its own motion this frame, from 1 unit inside it [Ours].
+  - A hull point pushed out of the world kept the speed of the push. The method's velocity pass now takes it away (Müller et al. 2020, sec. 3.6, with no bounce).
+- **Ragdolls settle** as [SDK] CRagdoll::CheckSettleStationaryRagdoll does: when the root body moves no more than RAGDOLL_SLEEP_TOLERANCE (1 unit) on any axis per update for [Bin] ragdoll_sleepaftertime (5 s), it sleeps.
+- The joint limits are measured from the bind pose, as [SDK] RagdollAddConstraint does. The commons' "ragdoll" sequence, used before, is the same pose (0.04 degrees apart at most).
+- Benchmark, 24 places on each of c1m1, c2m1, c3m1, c4m2, c5m1, c8m1, c10m1 and c11m1, before and after:
+  - worst pelvis rise per map: 40 to 179 units before, 5 to 15 after; average 9.6 to 17.9 before, 0.8 to 1.8 after;
+  - worst body speed: 771 to 1,523 units/s before, 300 to 428 after;
+  - frames awake: 7 to 31% fewer;
+  - cost: an awake ragdoll frame costs 8 to 15% more on the PC (c1m1: 0.131 to 0.141 ms), and with fewer frames awake a ragdoll's whole life costs 7 to 23% less. Not measured on the Vita.
+- **Walking stays on the ground.** Walking downhill or down stairs dropped more in a frame than the 2 units the ground check pulled the player down, so the player left the ground, fell and landed again every few frames, and the view jumped. The ground walk now follows the SDK ([SDK] CGameMovement::WalkMove, StepMove, StayOnGround):
+  - the straight move when nothing is in the way, the step only when blocked (a tie keeps the step);
+  - after either, the feet put on ground found up to 18 units below (from 2 units above);
+  - the ground check (CategorizePosition) no longer moves the player. It also tries the hull's four quarter boxes (TryTouchGroundInQuadrants), and standing on ground means no vertical speed (SetGroundEntity).
+  A walking benchmark makes 96 walks of 3 s on each of 6 maps. Short hops while walking freely went from 3 to 33 per map to 1 to 12; on c1m2, c5m1 and c8m1 from 19, 14 and 8 to 1 each. The hops left are where the player walks into or along a slope too steep to stand on, which the SDK's code does too (KNOWN_ISSUES).
+- **The view eases over steps.** [SDK] SmoothViewOnStairs (smoothstairs 1): standing on the world with the eye height unchanged, the eye follows a change of the feet's height at 150 units a second, never more than 18 units behind.
+- Tests: 43 of 43 suites pass on the host. The ragdoll test now starts it with the 0.1 s motion and checks that it drops: the pelvis rises 4.0 units at most, and no body is faster than 300 units/s after the first frame.
+
+## 0.64.0 — the flashlight in the surfaces' own pass
+
+- The world's flashlight was a second, added pass over every lit surface in its frustum (13.5-15.8 ms of GPU time on PS Vita 1000 in the 0.63.4 GPU breakdown). Lightmapped, two-layer blend, reflecting and vertex-lit surfaces (world draws and props) now add the same term in their own pass (`kFlLit`, `kFlLitBlend`, `kFlLitEnv`, `kFlVcol`); anything else (alpha-tested, unlit, faded, tinted, Black) still takes the added pass. Same numbers as the added pass; the cookie becomes a projected read. A channel can differ by 1 of 255 (no 8-bit rounding before the add). Four more programs to link at start-up.
+- GPU breakdown (SELECT+R): new row "flashlight as two passes" and a line with the saving. SELECT+TRIANGLE with the flashlight on: before/after capture (two passes, same pass, two passes again) to ux0:data/l4d2vita/captures/flashlight_*.ppm, with the differences logged.
+- Not run on hardware yet: the shaders compile only on the Vita (a failed one falls back to the added pass and says so in the log).
+
+## 0.64.1 — characters lit by the flashlight in their own pass, character shaders linked once
+
+Not run on a Vita yet.
+
+- **Characters lit by the flashlight in their own pass.** Since 0.51.2 every character in the flashlight's frustum was drawn a second time, added on top (in the 0.63.4 GPU breakdown about 0.29 ms of GPU time per lit infected). Each character program (plain, tinted infected, and the two that cut wounds) now has a twin that adds the flashlight's light to the model's own light in the same draw, as the world's surfaces do since 0.64.0. The flashlight terms are unchanged: the cookie, N·L, the 0/100/0 attenuation, the fade from 0.6 × far, the ×2 scale, fogged to black. The added pass stays for the comparisons: the GPU breakdown's "flashlight as two passes" row and the SELECT+TRIANGLE capture now switch both the world and the characters. If a twin fails to compile, the added pass is used and the log says so. The perf report adds a line with how many character draws were lit this way.
+- **Character shaders are linked once.** Each of the six character renderers (infected, survivor bots, item pickups, animated props, the first-person arms, …) linked its own copy of the same five programs. On the PS Vita 1000 that took about 3.4 s each: 17.6 s at launch in the 0.64.0 log, and 3.4 s more while the first map loaded. They are now linked once and shared, and programs that use the same vertex shader share its compile.
+- **The flashlight on two-layer blends** (WorldVertexTransition): its albedo is now both layers blended by the vertex's blend weight, as the surface's own pass blends them ([SDK] flashlight_ps2x.fxc WORLDVERTEXTRANSITION; it was the first layer only). This applies to both the same pass and the added pass.
+- **Prop culling without compare stalls.** The 0.64.0 log has the props' cull at 2.2-3.5 ms of CPU every frame on c1m1 (3,381 instances), even in calm areas. The disassembly shows why: the quick NEON look compared each plane's three coefficients again for every block of four boxes, and GCC 15 (without fast-math) turned the NEON "below zero" compare into four VFP compares. Each of those moves its flags to the ARM side, and on the Cortex-A9 that waits until all NEON work in flight is done: about 42 such waits a block, 846 blocks a frame. Now the planes' signs are worked out once a frame, "below zero" is tested on the bits in NEON (the same answer for every number), and a word of 32 boxes reaches the ARM side once. The exact test that follows (props and world chunks) picks the box corner from the same signs: the same sums, one compare a plane instead of four. The quick look's answers are unchanged, and the game still checks them against the exact test on a map's first frames. Host tests cover both forms.
+- **Bone blending without compare stalls.** The NEON blend of bone rotations (0.63.3) had the same compare, plus a zero test per lane before each square root: 8 waits per 4 bones. Both are now bit tests in NEON. The results are bit-identical to the scalar code (the start-up check that compares them runs on hardware and logs the result).
+- **The previous launch's log is kept** as `ux0:data/l4d2vita/log_prev.txt`, so starting the game again no longer loses the last run's log.
+- **No flashlight on UnlitGeneric surfaces.** [SDK] vertexlitgeneric_dx9_helper.cpp: bReceiveFlashlight = bVertexLitGeneric, so the PC never lights an UnlitGeneric material with the flashlight. mapconv marks those materials now (MAT_UNLIT); maps need converting again to have the mark.
+- KNOWN_ISSUES.md: removed entries the code has since fixed (bevel planes, texture upload, alpha-test and translucent paths, teammate panels, survivor dialogue, glass and hitbox reconversion notes, ladders and crouching, region-cut maps, player clips off by default, animated props in bind pose, the director). Entries that were only partly fixed (music, gun sounds and decals, fog and exposure per map, map scripting) now say what is still missing.
+- Not run on a Vita yet: none of 0.64.1 has been measured on hardware. Tests: 43 of 43 suites pass on the host (the NEON forms build for the Vita only; the host runs the plain-float forms).
+
+## 0.65.0 — ledges, doors and windows that break, how the bots think, the sound mix, footsteps, water and fog
+
+Not run on a Vita yet. Checked with the 44 host test suites and in Vita3K; "Checks" at the end says what was seen where.
+
+**To use it:** put the same build on every Vita that plays together (the multiplayer protocol is 9 now), and convert again: open the new converter, keep the same output folder and maps, and press Convert. It redoes every map, the survivors and the footstep sounds, and skips the rest (about 15 minutes for all 62 maps).
+
+### Falling and ledges (docs/SPEC_ledges.md)
+
+- **Survivors catch the edge** ([Bin]). The player, the bots and the other players hang from a ledge when the fall would cost 95 health or more (a drop of about 320 units). The exceptions are the game's: the last survivor on their feet, jump held, thrown too far from the wall or too fast, a Charger's grip, and the places where a map switches it off. Before, everyone fell.
+- **Hanging:** 300 health of its own that drains 3 a second (12 when nobody is left standing), calls for help, the grip weakening at two thirds and one third, and a fall at 0. A floor close below lets a survivor step down.
+- **Being pulled up** takes 5 seconds, half with adrenaline, by the player, a bot or another player. The health from before comes back less the share lost, it does not count as having been down, and for 2 seconds nothing but a fall hurts.
+- **Fall damage is the game's:** ((speed − 560) / 160)² × 100. 200 or more kills outright.
+- With it come the game's clips, the camera 64 units behind, the progress bar for the helper and the one helped, the hints "Notify Ledge" and "Help Ledge", the survivors' lines, the music by how much health is left, and the scream of a long fall.
+- **Speeds are the game's** ([Bin]): 220 running, 150 below 40 health, 85 at the last health point, 260 with adrenaline, 115 in water. An infected's hit cuts the speed to a quarter, and it comes back over about 2 seconds (it was a fixed half second).
+
+### Doors, windows, fire and blasts (docs/SPEC_breakables.md)
+
+- **The infected break what is in their way** ([Bin]). Commons beat on closed doors, run straight through glass, and smash boards, crates and huts' walls; specials claw at them; the Tank and the Witch take one blow; a Charger's charge goes through a door and a Hunter's pounce damages one. An ordinary door takes 14 blows of a common, 3 claws, 2 pounces, or one hit of a Tank, a Witch or a charge. Before, only some doors could be broken and nothing broke a window.
+- **Fire burns doors and props** ([Bin]): 40 health a second, so a door lasts 25 seconds in it. One molotov (about 15 seconds of flames) chars a fresh door and does not bring it down alone; two do.
+- **Blasts are the game's** ([Bin]). A pipe bomb does 25 damage within 400 units, falling off with distance and with what is in between. It kills every common that takes more than a quarter of that (within 300 units in the open), and any door it reaches breaks. It was 100 within 180, killing everything there, a Tank too. A grenade does 400 within 180.
+- **Gas cans, propane and oxygen tanks** have 20 health, go off as the game's do (a tank is a pipe bomb, a can a molotov's fire) and set each other off.
+- **The huts' walls are there.** The converter left out `prop_wall_breakable`: 108 walls in five maps, 84 of them in c3m3. They are placed now, with their four stages of damage and their pieces.
+- **Doors stop for everyone.** A prop door swung through the bots and the infected, and could shut a bot into its own frame for good.
+
+### Survivor bots (docs/SPEC_survivor_bots.md)
+
+- **A new mind, after the game's** ([Bin]): what a bot sees, hears and remembers; which infected is dangerous now and to whom; when it shoots, shoves, reloads and changes weapons; whom it saves first; when it heals, gives pills and picks things up; how it gets out of fire and spit; what it does in the saferooms.
+- **They reach a survivor who is down.** A bot stopped just out of reach: a window pane stood between them. It now looks at what it runs into and shoves it, opens doors by hand, and reaches a hanging friend from the edge.
+- **They stand and move like the game's:** the stance by weapon, health and calm, feet that follow the body, steps sideways and back, reload times by weapon, flinching. The jitter while walking is gone.
+- A shove cuts a Smoker's tongue. Bots shut the door behind the team.
+
+### Sound, footsteps, water and fog
+
+- **The sound mix is the game's** ([Bin] engine.dll, read from its code). Dialogue was drowned out by the horde and the music because two parts of `soundmixers.txt` were ignored:
+  - *Solo.* The survivors' voices have a solo of 0.35 (the player's own 0.1): every other sound plays at 1 − 0.35 = 65% of its volume, the voices at theirs.
+  - *Mix layers and their triggers.* While the safe room's, a special's or the finale's music plays, its layer comes in over its attack time and leaves over its release time, and only the soloed groups (the music and the voices) stay at full volume. The mob and horde-music layers are driven by the game's dynamic music, which is not done yet; they can be set.
+  - A missing solo or mute column counts as 0 (an earlier note here said 1).
+  - *Distance.* The engine's curve: compressed near full volume, 4 dB more lost for every 1,200 units, never below −60 dB. It was 1 / distance alone.
+  - *Limits.* At most 4 voices play the same wave (3 on the weapon channel); one more takes the quietest one's place. 64 voices, as the engine's dynamic channels (it was 32).
+- **Footsteps** for the player, the survivor bots, other players and every infected ([Bin] client.dll's step function, read from its code): from the animations' own footstep events, at most one in 0.22 s, the run sounds from 110 units/s, "water" and "wade" in water, one more on landing, and each class's own sounds (`Survivor.concrete.RunLeft`, `Tank.…`, the Charger's …). A map's surfaces now carry their walk and run sounds (`.vsurf` version 2; version 1 files still give the bullet holes), props included, and the sounds are a third bank, `sound/footsteps.vsnd`.
+- **Water** is drawn as water ([Bin] the game's compiled water shader, read from its bytecode; [Data] the maps' materials): the normal map carried along the flow map in two phases, the Fresnel, the reflection of the sky, the refraction tint and the water's own fog colour, lit by the lightmap where the material asks for it. It was a flat placeholder colour. The depth of the water is baked from the map's collision, so shallow shores are clear and deep water is not. `[Ours]` characters are not reflected; what is under water is not shifted by the waves, and things standing in it look as deep as the ground below them.
+- **Fog is the game's** ([Bin] its compiled lightmapped and water shaders): the distance is horizontal, from the eye, and the colour goes to the fog's by the *square* of the ramp, which stops at the map's max density. It was the view depth, not squared, so everything was hazier: halfway through the fog 50% where the game has 25%. In every renderer: world, props, characters, decals, particles, the flashlight's added pass.
+
+### Fixed
+
+- **No flashlight in 0.64.1.** Its change to two-layer blends made the added pass's programs fail to compile on the Vita, and the same-pass programs need them. Found running it in Vita3K.
+- A finished heal or lift also counted as interrupted. After a rescue the hint to help the survivor came up again and stayed.
+- A shove made gas cans and tanks vanish.
+
+### Converter
+
+- The survivors keep all their animations (they were cut down to what the bots used). The eight take more room on the memory card; the game reads each one when it is first used.
+- Maps carry how each prop takes bullets, blows, blasts and fire ("_dmg"), and what the infected may not climb over ("_nowalk").
+- Reading the game's files over a Windows drive is faster.
+- Only what changed is converted again: the infected, weapons, particles, voices and HUD stay as they are.
+
+### Diagnostics
+
+- The benchmark (`bench.txt`) can save each view as a picture (`shot=1`).
+- The help on the SELECT overlay lists the present controls. It still described the first map viewer.
+- `bench.txt` can also play a round by itself (`play <map> <seconds>`): the player walks the map's way, survivors can be put at an edge, and the log follows the bots.
+
+### Checks
+
+- **Host:** 44 of 44 suites. New: ledges and falls, speeds, being lifted, doors, windows, walls and gates against each kind of infected, fire and blasts on doors, doors held by bots and infected. Also footsteps, the sound mix's solo, layers and triggers, the distance curve, the same-wave limit, the fog's amount and its distance from the clip position.
+- **On converted maps:** all 43 ordinary doors of c1m1 and c3m3 and the 101 hut walls of four maps take the game's number of blows from a common, a claw, a Tank and a Witch.
+- **Seen in Vita3K** (c1m1, three rounds of 75 seconds): the player and a bot caught the edge, hung and were pulled up in 5 seconds; a bot smashed the window pane that used to stop it; infected ran through several panes; the hint to help closed with the rescue.
+- **Not seen in play yet:** infected beating down doors, fire and blasts on doors, chains of cans, slipping off a ledge, the music and cries (the test data has no sound), the bars and cameras, and any of it in co-op.
+- **Not measured:** the frame rate on a Vita. Nothing since 0.64.0 has been run on hardware.
+
+## 0.66.0 — the game's own music, map scenes, trains and timed buttons, the director's exact rules
+
+Not run on a Vita yet. Checked with the 56 host test suites and in Vita3K; "Checks" at the end says what was seen where.
+
+**To use it:** put the same build on every Vita that plays together (the multiplayer protocol is 10 now), and convert again: open the new converter, keep the same output folder and maps, and press Convert. It redoes every map, the HUD, the particles and the animated props, and adds the step "Dialogue and music". The big sound file, the survivors, the infected and the weapons stay as they are. "Quiet background music" is a step of its own (about 1 GB); untick it to save the space.
+
+### Music and voices (docs/SPEC_sound.md)
+
+- **The music is the game's** ([Bin], [Data]): its own tracks with their priorities, fades and silences. That is the horde's music in layers that grow with the horde and with how close it is, each Special's warning, the Tank and the Witch, being held, down, hanging, on the last life or dead, the chapter's start, leaving the saferoom, new areas, the danger and the calm between, and the end. Every Vita plays what its own survivor hears.
+- **The maps' own songs** (`ambient_music`) play, and the mega mob is announced as in the game.
+- **The commons' voices** follow the game's rules by what each one is doing. Before, all of them could scream at once, over the survivors.
+- **The map's scenes play:** the conversations at a chapter's start, the 241 radio lines, the pilot, the boatman and the soldiers. Voices the big sound file lacks are in a small extra one.
+- A sound of something that moves goes along with it.
+
+### Maps
+
+- **Trains, lifts on tracks and turning brushes move** and carry whoever stands on them: the ferry of c3m1, the crane of c11m2, the train car of c7m1.
+- **Timed buttons** (`func_button_timed`) work: hold USE, with the bar and the hint. The Sacrifice's finale and four other maps need them. Ordinary buttons follow the game's rules.
+- **Things that ride an animated vehicle** (22 maps) move with it, and what a map removes takes its children along.
+- **Turned brush entities** (488) stand as the map has them; the converter had put them straight.
+- **Triggers** hurt, push and count bots and infected as well as the player. The pushing ones (143) follow the public rule and no longer an invented one. Areas where a map makes you walk or crouch, or keeps you from jumping, work, and so do the barriers for the Special Infected alone.
+- **Falls** cost nothing where the map says so.
+- **Ladders made of plain brushes** can be climbed by those the map allows, and a wide ladder is climbed where you stand.
+- **Bodies, health cabinets, fuel barrels and radios** are in their places. A cabinet opens with USE; a barrel blows up from a shot, a blast or fire.
+- **Fades:** the opening of c7m1 no longer stays black, and thirteen escapes no longer stop after their first cut.
+
+### The director and the infected (docs/SPEC_director.md, docs/SPEC_infected_behaviour.md)
+
+- **The director's pacing is the game's** ([Bin]): what wears a survivor down, the build-up, peak and rest, the size of a mob, where infected appear and which nav area sees which (new `.vvis` files), Tanks and Witches by the map's threat areas, panic events and finale stages. The mutations' own options are read.
+- **Infected and Tanks a map calls for** (`info_zombie_spawn`) appear.
+- **Burning commons** run on for 5 to 8 seconds. Shotguns shove, incendiary rounds set alight, and hazmat infected don't burn.
+
+### Survivors
+
+- **Blasts** hurt survivors, make them stumble when close, and are complained about. **Friendly fire** has the game's numbers on every difficulty.
+- **USE picks what the game would pick,** and only that thing is outlined.
+- **The red spotlight** shines on you when you are held, hang or heal yourself, and the picture changes with being down, bile, a tongue and the last life ([Bin]).
+
+### Speed
+
+- **Shaders are compiled once** and kept on the card. The first start after an update takes as long as before; the next ones load them.
+
+### Checks
+
+- **Host:** 56 of 56 suites. On converted maps: the ferry's way there and back, the bunker's door, the train car, all 240 panes of the mall, the ways over ladders and round obstacles.
+- **Seen in Vita3K:** the ferry arriving and a player put on its deck, timed buttons held down, the red light, bile, the last life, a cabinet opening, a barrel, a body, and a 75-second round of c1m2 with the music running and no gap in the sound.
+- **Not seen in play yet:** horde and mega mob music, blasts and friendly fire on survivors, the maps' scenes, the barriers and movement areas, plain-brush ladders, the crane, and any of it in co-op.
+- **Not measured:** the frame rate on a Vita. Nothing since 0.64.0 has been run on hardware.

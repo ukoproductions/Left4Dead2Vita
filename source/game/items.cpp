@@ -1,5 +1,6 @@
 #include "items.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -8,15 +9,105 @@
 
 namespace items {
 
-const char* Kind::survivor_suffix(bool dual) const {
-    const std::string& e = anim_ext;
-    if (e == "pistol") return dual ? "ELITES" : "PISTOL";
-    if (e == "mp5") return "SMG";
-    if (e == "m4" || e == "sg552") return "RIFLE";
-    if (e == "xm1014") return "SHOTGUN";
-    if (e == "m3s90") return "PUMPSHOTGUN";
-    if (e == "sg550" || e == "awp" || e == "scout") return "SNIPER";
-    return "PISTOL";
+namespace {
+// [Bin] the sets the weapon classes' activity tables name, and where they leave their own name.
+struct StanceSet {
+    const char* name;     // ACT_IDLE_<name> and so on
+    const char* injured;  // ACT_*_INJURED_<name>
+    const char* calm_idle, *calm_move;  // ACT_IDLE_CALM_, ACT_WALK_CALM_ / ACT_RUN_CALM_; "" the plain one
+    const char* jump;     // ACT_JUMP_<name>
+    bool walk_injured;    // false: the injured walk is the plain one
+};
+constexpr StanceSet kRifle = {"RIFLE", "RIFLE", "RIFLE", "RIFLE", "RIFLE", true};
+constexpr StanceSet kSmg = {"SMG", "SMG", "SMG", "SMG", "SMG", true};
+constexpr StanceSet kPump = {"PUMPSHOTGUN", "PUMPSHOTGUN", "PUMPSHOTGUN", "PUMPSHOTGUN", "SHOTGUN", true};
+constexpr StanceSet kAuto = {"SHOTGUN", "PUMPSHOTGUN", "SHOTGUN", "PUMPSHOTGUN", "SHOTGUN", true};
+constexpr StanceSet kSniper = {"SNIPER", "SNIPER", "SNIPER", "SNIPER", "RIFLE", true};
+constexpr StanceSet kMilitary = {"SNIPER_MILITARY", "SNIPER_MILITARY", "SNIPER_MILITARY", "SNIPER_MILITARY", "RIFLE", true};
+constexpr StanceSet kPistol = {"PISTOL", "PISTOL", "PISTOL", "PISTOL", "PISTOL", true};
+constexpr StanceSet kElites = {"ELITES", "ELITES", "ELITES", "ELITES", "DUAL_PISTOL", true};
+constexpr StanceSet kPaddles = {"ELITES", "ELITES", "ELITES", "ELITES", "ITEM", true};
+constexpr StanceSet kChainsaw = {"CHAINSAW", "CHAINSAW", "", "", "CHAINSAW", true};
+constexpr StanceSet kGrenade = {"GREN", "GREN", "", "", "ITEM", true};
+constexpr StanceSet kKitSet = {"FIRSTAIDKIT", "FIRSTAIDKIT", "", "", "ITEM", true};
+constexpr StanceSet kGasCan = {"GASCAN", "GASCAN", "GASCAN", "", "GASCAN", false};
+constexpr StanceSet kOxygen = {"O2", "O2", "O2", "", "O2", false};
+constexpr StanceSet kGnome = {"GNOME", "GNOME", "GNOME", "GNOME", "GNOME", true};
+
+const StanceSet& set_of(const std::string& cls, bool dual) {
+    static const struct { const char* cls; const StanceSet* set; } kSets[] = {
+        {"weapon_rifle", &kRifle}, {"weapon_rifle_ak47", &kRifle}, {"weapon_rifle_desert", &kRifle}, {"weapon_rifle_sg552", &kRifle}, {"weapon_smg_mp5", &kRifle},
+        {"weapon_smg", &kSmg}, {"weapon_smg_silenced", &kSmg},
+        {"weapon_pumpshotgun", &kPump}, {"weapon_shotgun_chrome", &kPump}, {"weapon_grenade_launcher", &kPump},
+        {"weapon_autoshotgun", &kAuto}, {"weapon_shotgun_spas", &kAuto},
+        {"weapon_hunting_rifle", &kSniper}, {"weapon_sniper_awp", &kSniper}, {"weapon_sniper_scout", &kSniper},
+        {"weapon_sniper_military", &kMilitary}, {"weapon_rifle_m60", &kMilitary},
+        {"weapon_chainsaw", &kChainsaw}, {"weapon_defibrillator", &kPaddles},
+        {"weapon_molotov", &kGrenade}, {"weapon_pipe_bomb", &kGrenade}, {"weapon_vomitjar", &kGrenade}, {"weapon_pain_pills", &kGrenade}, {"weapon_adrenaline", &kGrenade},
+        {"weapon_first_aid_kit", &kKitSet}, {"weapon_cola_bottles", &kKitSet}, {"weapon_upgradepack_incendiary", &kKitSet}, {"weapon_upgradepack_explosive", &kKitSet},
+        {"weapon_gascan", &kGasCan}, {"weapon_propanetank", &kGasCan}, {"weapon_fireworkcrate", &kGasCan}, {"weapon_oxygentank", &kOxygen}, {"weapon_gnome", &kGnome},
+    };
+    for (const auto& s : kSets)
+        if (cls == s.cls) return *s.set;
+    return cls == "weapon_pistol" && dual ? kElites : kPistol;
+}
+}  // namespace
+
+void Kind::stance(Stance s, bool dual, char* out, size_t n) const {
+    if (!melee_stance[static_cast<int>(s)].empty()) {
+        snprintf(out, n, "%s", melee_stance[static_cast<int>(s)].c_str());
+        return;
+    }
+    const StanceSet& t = set_of(cls, dual);
+    const char* act = "IDLE";
+    const char* set = t.name;
+    switch (s) {
+        case Stance::Idle: break;
+        case Stance::CrouchIdle: act = "CROUCHIDLE"; break;
+        case Stance::RunCrouch: act = "RUN_CROUCH"; break;
+        case Stance::Walk: act = "WALK"; break;
+        case Stance::Run: act = "RUN"; break;
+        case Stance::IdleInjured: act = "IDLE_INJURED", set = t.injured; break;
+        case Stance::WalkInjured: act = t.walk_injured ? "WALK_INJURED" : "WALK", set = t.injured; break;
+        case Stance::RunInjured: act = "RUN_INJURED", set = t.injured; break;
+        case Stance::IdleCalm:
+            if (t.calm_idle[0]) act = "IDLE_CALM", set = t.calm_idle;
+            break;
+        case Stance::WalkCalm:
+            act = t.calm_move[0] ? "WALK_CALM" : "WALK";
+            if (t.calm_move[0]) set = t.calm_move;
+            break;
+        case Stance::RunCalm:
+            act = t.calm_move[0] ? "RUN_CALM" : "RUN";
+            if (t.calm_move[0]) set = t.calm_move;
+            break;
+        case Stance::Jump: act = "JUMP", set = t.jump; break;
+    }
+    snprintf(out, n, "ACT_%s_%s", act, set);
+}
+
+const char* Kind::stance_set(bool dual) const { return set_of(cls, dual).name; }
+
+const char* Kind::fire_act(bool dual, bool left) const {
+    const StanceSet* s = &set_of(cls, dual);
+    if (s == &kElites) return left ? "ACT_PRIMARYATTACK_ELITES_L" : "ACT_PRIMARYATTACK_ELITES_R";
+    if (s == &kSmg || cls == "weapon_smg_mp5") return "ACT_PRIMARYATTACK_SMG";
+    if (s == &kAuto || cls == "weapon_grenade_launcher") return "ACT_PRIMARYATTACK_XM1014";
+    if (s == &kPump) return "ACT_PRIMARYATTACK_PUMPSHOTGUN";
+    if (s == &kRifle || s == &kSniper || s == &kMilitary) return "ACT_PRIMARYATTACK_RIFLE";
+    return "ACT_PRIMARYATTACK_PISTOL";
+}
+
+const char* Kind::reload_act(bool dual) const {
+    const StanceSet* s = &set_of(cls, dual);
+    if (s == &kElites) return "ACT_RELOAD_ELITES";
+    if (s == &kSmg) return "ACT_RELOAD_SMG";
+    if (cls == "weapon_grenade_launcher") return "ACT_RELOAD_GRENADE_LAUNCHER";
+    if (s == &kAuto) return "ACT_RELOAD_SHOTGUN";
+    if (s == &kPump) return "ACT_RELOAD_PUMPSHOTGUN";
+    if (s == &kSniper || cls == "weapon_sniper_military" || cls == "weapon_rifle_sg552" || cls == "weapon_smg_mp5") return "ACT_RELOAD_RIFLE";
+    if (s == &kRifle || cls == "weapon_rifle_m60") return "ACT_RELOAD_M4";
+    return "ACT_RELOAD_PISTOL";
 }
 
 namespace {
@@ -147,13 +238,12 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
         else if (!strcasecmp(key, "PlayerAnimationExtension")) k.anim_ext = lower(n.value);
         else if (!strcasecmp(key, "Tier")) k.tier = atoi(n.value.c_str());
         else if (!strcasecmp(key, "weight")) k.weight = atoi(n.value.c_str());
-        else if (melee && !strcasecmp(key, "activity_idle")) k.melee_acts.idle = n.value;
-        else if (melee && !strcasecmp(key, "activity_run")) k.melee_acts.run = n.value;
-        else if (melee && !strcasecmp(key, "activity_crouchidle")) k.melee_acts.crouchidle = n.value;
-        else if (melee && !strcasecmp(key, "activity_crouchrun")) k.melee_acts.crouchrun = n.value;
-        else if (melee && !strcasecmp(key, "activity_idleinjured")) k.melee_acts.idleinjured = n.value;
-        else if (melee && !strcasecmp(key, "activity_runinjured")) k.melee_acts.runinjured = n.value;
-        else if (melee && !strcasecmp(key, "activity_jump")) k.melee_acts.jump = n.value;
+        else if (melee && !strncasecmp(key, "activity_", 9)) {
+            static const char* const kNames[Kind::kStances] = {"idle", "crouchidle", "crouchrun", "walk", "run", "idleinjured",
+                                                               "walkinjured", "runinjured", "idlecalm", "walkcalm", "runcalm", "jump"};
+            for (int a = 0; a < Kind::kStances; ++a)
+                if (!strcasecmp(key + 9, kNames[a])) k.melee_stance[a] = n.value;
+        }
     }
     if (k.slot < 0 || k.slot >= kSlots) return false;
     if (melee && k.print.empty()) k.print = k.melee;

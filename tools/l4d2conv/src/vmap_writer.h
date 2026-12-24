@@ -47,7 +47,7 @@ struct Input {
     // v0.50.1: per BSP texinfo, its material's game material ([Data] the VMT's $surfaceprop's
     // "gamematerial" in surfaceproperties, a letter such as 'C' concrete; 0 unknown). Fills
     // Stats::plane_materials, one per collision plane.
-    const std::vector<uint8_t>* texinfo_gamematerial = nullptr;
+    const std::vector<uint8_t>* texinfo_gamematerial = nullptr;  // v0.65.0: a breakmodels::SurfaceTable number
 };
 
 struct Options {

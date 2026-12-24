@@ -2,9 +2,13 @@
 
 A native PlayStation Vita port for Left 4 Dead 2.
 
-It is built with VitaSDK and vitaGL. It plays the game's maps with the pistol, shoving, the
-common infected and the Hunter, sound, music and particle effects. `CHANGELOG.md` and
-`KNOWN_ISSUES.md` give the current state.
+It is built with VitaSDK and vitaGL, in its own code, and reads the data of your own copy of the game:
+- the campaigns from the main menu, chapter by chapter, with the game's director, scripts and finales;
+- the survivors, played alone with bots or together over the network (made for 2 to 4 Vitas, played with two);
+- the common infected and all eight special infected, weapons, items, hints, speech, sound and music;
+- the other modes start as well; in Versus and Scavenge the infected stay computer-controlled.
+
+`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. Version 0.66.0 has not been run on a Vita yet.
 
 Game assets are **not** included and must never be committed. The converter reads them from
 your own L4D2 install.
@@ -17,8 +21,13 @@ your own L4D2 install.
 1. The **Left 4 Dead 2 folder** is found through Steam when it can be. Otherwise click Browse,
    or drag the folder that holds `left4dead2.exe` onto the window or onto the program's icon.
 2. Choose an **output folder** the same way.
-3. Tick the maps. `c1m1_hotel` is the one the Vita build is tested with.
-4. Click **Convert**, then copy the `l4d2vita` folder it writes to `ux0:data/` on the Vita.
+3. Tick the maps you want.
+4. Click **Convert** (about 15 minutes for all 62 maps on the development PC), then copy the `l4d2vita`
+   folder it writes to `ux0:data/` on the Vita.
+5. Install `l4d2vita.vpk` with VitaShell. The Vita needs `libshacccg.suprx` in `ur0:data/` (see below).
+
+**After an update,** use the same output folder and press Convert again. Only what the new version changed is
+converted; copy the folder to the Vita again. Every Vita that plays together needs the same version.
 
 The same steps from WSL or Linux are the tools in `build/host` (see Host tools below).
 
@@ -31,9 +40,9 @@ The same steps from WSL or Linux are the tools in `build/host` (see Host tools b
 | `tools/vita-deps/` | Script that builds vitaGL and its dependencies into a project-local prefix |
 | `tests/host/`, `tests/data/` | Host unit tests and hand-written fixtures |
 | `source/` | Vita runtime |
-| `third_party/` | Git submodules: decompiled VMFs, vitaGL, vitaShaRK, math-neon, SceShaccCgExt, taiHEN |
+| `third_party/` | Git submodules: vitaGL, vitaShaRK, math-neon, SceShaccCgExt, taiHEN; the Squirrel script language |
 | `third_party/vita-prefix/` | Built Vita libraries and headers (generated, git-ignored) |
-| `docs/` | Audits and design notes |
+| `docs/` | `SPEC_*`: how the game works, in our own words; `PLAN_*`, `DESIGN_*` and `AUDIT_*`: plans, designs, measurements |
 
 ## Setup
 
@@ -85,7 +94,7 @@ To build the Windows converter, install `g++-mingw-w64-x86-64-posix` and run
 `vmfinfo` and `vmf2obj` still read Hammer `.vmf` sources (for example a mod's own), and
 `vmf2obj` renders PNG previews.
 
-### Vita viewer
+### The Vita app
 
 ```bash
 cmake -S source -B build/vita && cmake --build build/vita -j
@@ -107,23 +116,35 @@ After that:
 - `VITA_IP=<ip> tools/deploy_vita.sh --eboot` replaces only the installed `eboot.bin`.
 - `VITA_IP=<ip> tools/deploy_vita.sh --log` fetches the app log.
 
-Controls (task 7 viewer):
+## Controls
 
 | Input | Action |
 |---|---|
-| Left stick | Move (along the view) / strafe |
-| Right stick | Look |
-| R / L | Up / down |
-| Square (hold) | 3× speed |
-| Cross | Shading mode (textured / material / normals / chunks) |
-| Circle | Back to the map spawn |
-| D-pad left / right | Previous / next map |
-| D-pad up | Vsync on/off |
-| D-pad down | Texture filtering (trilinear / bilinear / nearest) |
-| Triangle | Full / compact overlay |
-| Square (walk mode) | Spawn 4 infected ahead (task 14c) |
-| R (walk mode) | Remove all infected |
+| Left stick / right stick | Move / look |
+| R | Fire |
+| L | Shove; with a first aid kit in hand, heal the survivor in front of you |
+| Cross | Jump; hold it while falling to not catch a ledge |
+| D-pad down (hold) | Crouch |
+| Square | Reload |
+| Circle | Use, pick up, open; hold to help a survivor up. When dead: start again |
+| D-pad left / right | Previous / next weapon or item |
+| D-pad up | Flashlight |
+| START | Pause menu |
 | START + SELECT | Exit |
+
+For testing:
+
+| Input | Action |
+|---|---|
+| SELECT | Full / compact overlay |
+| Triangle | Walk or fly (flying: R / L up and down, Square 3× speed) |
+| SELECT + Circle | Start the round again |
+| SELECT + Square / Cross | Four infected ahead / remove all infected |
+| SELECT + D-pad left | The director, or a basic spawner |
+| SELECT + D-pad right / up / down | Shading and fog / vsync / visibility culling |
+| SELECT + L | Player clips on or off |
+| SELECT + R | Measure where the GPU time goes |
+| SELECT + Triangle | Before/after picture (particles, or the flashlight when it is on) |
 
 Vita3K keyboard defaults on this PC: Enter = START, Right Shift = SELECT, X/C/V = Cross/Circle/
 Triangle, WASD = left stick.
@@ -134,4 +155,4 @@ Triangle, WASD = left stick.
 - Vita3K: `K:\Emulators\vita 3k` (`/mnt/k/Emulators/vita 3k`)
 - Hardware: PS Vita 1000 with HENkaku/Enso
 
-See `docs/AUDIT_001_environment.md` for the full audit and plan.
+See `docs/AUDIT_001_environment.md` for the first audit of the machine, and `docs/PLAN_faithful_port.md` for the plan.

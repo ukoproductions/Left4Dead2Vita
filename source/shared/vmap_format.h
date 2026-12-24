@@ -64,7 +64,7 @@ struct VmapHeader {
     char     magic[4];        // "VMAP"
     uint32_t version;         // kVmapVersion
     uint32_t file_size;       // total bytes, for validation
-    uint32_t flags;           // reserved, 0
+    uint32_t flags;           // VmapFlags (0 before v0.66.0)
     float    bounds_min[3];   // render geometry bounds
     float    bounds_max[3];
     float    spawn_origin[3]; // suggested camera start (eye position)
@@ -84,7 +84,10 @@ struct VmapHeader {
     // half of the cube side ($basetexturetransform scale 1 2); the lower half repeats their
     // bottom row.
     uint32_t sky_texture;
-    uint32_t reserved[2];
+    // v0.66.0 (with VMAP_LADDER_SIDES; the place was reserved before): the sides of climbable brushes that
+    // only the infected climb ([Data] textured TOOLS/CLIMB_VERSUS or noclimb), as numbers into coll_planes.
+    // The func_simpleladders, which say themselves who may climb them, are not in it.
+    Section  ladder_sides;    // uint32_t[]
     Fog      fog;  // v7
     // v8: visibility, all empty when the map has none (every chunk is then drawn). [SDK]
     // public/bspfile.h: the engine finds the camera's leaf by walking the nodes, takes its
@@ -113,6 +116,10 @@ struct VmapHeader {
     Section  entities;        // char[]
     Section  brush_models;    // BrushModel[]
     Section  prop_breaks;     // v11: PropBreak[]
+};
+
+enum VmapFlags : uint32_t {
+    VMAP_LADDER_SIDES = 1u << 0,  // v0.66.0 `ladder_sides` was written (it may be empty)
 };
 
 enum BrushModelFlags : uint32_t {
@@ -205,6 +212,10 @@ struct PropInstance {
 // `burst` units/s, and fades out (over about a second) `fade_time` seconds after the break.
 enum PropBreakFlags : uint32_t {
     BREAK_MOTION_DISABLED = 1u << 0,  // "motiondisabled": stays where it is (the window frame)
+    // v0.66.0 prop_fuel_barrel's own ([Bin] server.dll 0x102c0a40): its base, thrown against its axis; and
+    // one of the four pieces that fly up and are gone where they come down.
+    BREAK_FUEL_BASE = 1u << 1,
+    BREAK_FUEL_PIECE = 1u << 2,
 };
 struct PropBreak {
     uint32_t parent;      // PropInstance that breaks
@@ -269,6 +280,10 @@ enum MaterialFlags : uint32_t {
     // leave it out of the output alpha ($selfillum, $blendtintbybasealpha, $basealphaenvmapmask
     // without a bump map, or phong's $basemapalphaphongmask). A faded prop is then the fade alone.
     MAT_ALPHA_MASK  = 1u << 6,
+    // v0.64.1 an UnlitGeneric material: [SDK] vertexlitgeneric_dx9_helper.cpp takes
+    // bReceiveFlashlight = bVertexLitGeneric, so on the PC an unlit surface is never lit by the
+    // flashlight. Maps converted before 0.64.1 don't set it.
+    MAT_UNLIT       = 1u << 7,
 };
 
 struct Material {
@@ -291,6 +306,7 @@ enum ContentsFlags : uint32_t {
     CONTENTS_WINDOW      = 0x2,
     CONTENTS_GRATE       = 0x8,
     CONTENTS_WATER       = 0x20,
+    CONTENTS_TEAM2       = 0x1000,  // v0.66.0 no brush of a map: a box that stops the special infected alone
     CONTENTS_MOVEABLE    = 0x4000,
     CONTENTS_PLAYERCLIP  = 0x10000,
     CONTENTS_MONSTERCLIP = 0x20000,
@@ -299,6 +315,8 @@ enum ContentsFlags : uint32_t {
 };
 // What blocks a player (Source MASK_PLAYERSOLID without the runtime-only MONSTER bit).
 constexpr uint32_t MASK_PLAYERSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_PLAYERCLIP | CONTENTS_MOVEABLE;
+// What blocks an infected (Source MASK_NPCSOLID without the runtime-only MONSTER bit).
+constexpr uint32_t MASK_NPCSOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_MONSTERCLIP | CONTENTS_MOVEABLE;
 // What a ragdoll collides with (Source MASK_SOLID without the runtime-only MONSTER bit).
 constexpr uint32_t MASK_SOLID = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_MOVEABLE;
 // What stops a bullet (Source MASK_SHOT without the runtime-only MONSTER / HITBOX bits;

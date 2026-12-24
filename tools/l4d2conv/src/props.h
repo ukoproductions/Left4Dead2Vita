@@ -13,10 +13,12 @@
 #include <string>
 #include <vector>
 
+#include "breakmodels.h"
 #include "gamefs.h"
 #include "mdl.h"
 #include "mesh.h"
 #include "phy.h"
+#include "settle.h"
 #include "proplight.h"
 #include "vmf.h"
 
@@ -31,21 +33,25 @@ struct Options {
     std::set<std::string> classes = {"prop_static", "prop_dynamic", "prop_dynamic_override", "prop_physics",
                                      "prop_physics_override", "prop_physics_multiplayer", "prop_door_rotating",
                                      "prop_door_rotating_checkpoint", "trigger_finale", "prop_car_alarm", "prop_car_glass",
-                                     "prop_mounted_machine_gun", "prop_minigun", "prop_minigun_l4d1"};
+                                     "prop_mounted_machine_gun", "prop_minigun", "prop_minigun_l4d1",
+                                     "prop_wall_breakable",  // v0.65.0 the huts' walls (108 in five maps)
+                                     // v0.66.0 the medicine cabinets (32), the docks' and the barge's fuel
+                                     // barrels (39), and what speaks: a dead man's radio, a console (18 seen)
+                                     "prop_health_cabinet", "prop_fuel_barrel", "func_orator"};
     // Collect collision hulls from each placed prop's .phy (see add_props).
     bool collision = true;
-    // Physics props are placed where the mapper left them, often hovering a little; in the game
-    // physics settles them. With settle_physics they are dropped straight down (at most
-    // max_settle units) onto the highest surface below: world brushes via ground_below
-    // (returns the top z of solid world geometry at (x, y) not above z, or -inf) and the
-    // collision hulls of props placed before them (physics props are placed last).
-    bool settle_physics = true;
-    double max_settle = 24.0;
+    // Physics props are placed where the mapper left them, often hovering or on edge; in the game
+    // physics settles the awake ones. v0.62.9: given `solids` (the world's brushes and terrain),
+    // they fall, tip over and come to rest (settle.h), from the lowest up, on those, on the
+    // solid props, and on each other. [SDK] asleep (spawnflag 1), motion disabled (8, or a
+    // damage/force needed to enable motion), parented and constrained props stay.
+    settle::World* solids = nullptr;
     // Physics props lower than this (cans, bottles, bags, luggage) get no collision: in the game
     // the player pushes them or steps over them, and as fixed solids they trapped the player
     // (task 11c hardware report: stuck on rooftop debris). Taller ones (crates, carts) stay solid.
     double min_physics_collision_height = 24.0;
-    std::function<double(double x, double y, double z)> ground_below;
+    // v0.65.0: numbers each hull's surface (footsteps on props); null: left 0.
+    breakmodels::SurfaceTable* surfaces = nullptr;
     // Baked lighting (task 12c): if set, props get per-vertex colours (FaceKind::Prop faces
     // with lightmap = kVertexLit), scaled by `exposure` and tone-mapped like the lightmaps.
     proplight::Lighting* lighting = nullptr;
@@ -94,6 +100,7 @@ struct Break {
     uint32_t parent = 0, piece = 0;
     float fade_time = 20.f, burst = 100.f, elasticity = 0.25f, friction = 0.8f;
     bool motion_disabled = false;
+    int fuel = 0;  // v0.66.0 a fuel barrel's: 1 its base, 2 one that flies up (BREAK_FUEL_*)
     std::string break_sound;
 };
 struct Instances {
@@ -110,6 +117,7 @@ struct Instances {
 // One convex collision piece of a placed prop, in world space: outward planes (faces plus
 // axial bevels) and bounds.
 struct CollisionHull {
+    uint8_t surface = 0;  // v0.65.0 breakmodels::SurfaceTable: the .phy's surfaceprop (its planes' surface)
     std::vector<phy::Plane> planes;
     vmf::Bounds bounds;
     // Task 24b: the prop's entity index in the lump (-1 = static prop) and its origin. Entity
@@ -137,8 +145,11 @@ struct Stats {
     size_t coll_not_solid = 0;    // doors (cannot be opened here), solid 0, ragdoll models
     size_t coll_bad_hulls = 0;    // convex pieces rejected as degenerate
     size_t coll_debris = 0;       // small physics props left without collision
-    size_t settled = 0;           // physics props dropped onto a surface
-    double settled_max = 0;       // largest drop
+    size_t settled = 0;           // physics props that came to rest (v0.62.9 settle.h)
+    size_t settled_moved = 0;     // of them, more than a unit or 5 degrees from the map's place
+    size_t settle_left = 0;       // awake props left alone: nothing below, or inside something
+    size_t settle_restless = 0;   // still moving at the time limit
+    size_t coll_debris_flag = 0;  // SF_PHYSPROP_DEBRIS: no collision with players
     std::map<std::string, size_t> by_class;
     std::map<std::string, size_t> tris_by_model;  // triangles contributed per model
     std::vector<std::string> failures;  // "model: reason", capped

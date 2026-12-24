@@ -31,7 +31,7 @@ tuning variable or file format. It is tagged with how we know it:
 | **[Obs]** | Observed gameplay. | Only where nothing above says. |
 | **[Ours]** | Our own choice. | **Technical debt**: each one is listed, and the goal is to replace it with one of the above. |
 
-The infected spec currently has 23 [Ours] rules (avoidance, alert idle timing, field of view,
+The infected spec had 23 [Ours] rules when this was written (avoidance, alert idle timing, field of view,
 climb trigger, ...). Each gets checked against [Bin]/[SDK] and replaced, or kept with a reason
 (for example the Vita's 32-agent limit).
 
@@ -146,7 +146,12 @@ Order is a proposal; each line is one or more tasks, each needs approval as befo
     Vita budget decides how many of the game's entities can be active, which is the main place
     an [Ours] limit stays.
 
-## 4. What changes first
+**Where it stands (0.65.0):** 1 (in the converter), 2, 4, 6 to 9, 11 and 12 are built and in use; 3 lacks a few shader options; 5 is
+our own path following with the game's numbers; 10 has the game's mix and falloff but no room effects or
+occlusion yet; 13 goes on (`docs/AUDIT_perf_baseline.md`). What differs from the game in each is listed in
+`KNOWN_ISSUES.md`.
+
+## 4. What changes first (written 2026-12-02; all four are done)
 
 1. Remove the dependence on the decompiled maps: a `.bsp` reader in the converter, the region
    box kept as a debugging option only.

@@ -19,8 +19,10 @@ namespace net {
 constexpr uint32_t kMagic = 0x564E344Cu;  // "L4NV" on the wire
 // v0.59.2: Info carries its network; v0.61.0 in-game messages; v0.62.0 items, spawns, help,
 // speech (4); v0.62.5 timestamped snapshots and commands (5); v0.62.8 body actions, melee
-// weapons by their own names (6).
-constexpr uint16_t kProtocolVersion = 6;
+// weapons by their own names (6); v0.63.0 the host has every survivor's lines, clients ask (8);
+// v0.65.0 survivors hanging from ledges, and being lifted (9); v0.66.0 buttons held down, gas cans
+// that glow (10).
+constexpr uint16_t kProtocolVersion = 10;
 // [SDK] Source's default game port (hostport 27015). Ours listens there too, so a LAN search
 // can find hosts by broadcasting to one port.
 constexpr uint16_t kDefaultPort = 27015;

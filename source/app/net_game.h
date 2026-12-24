@@ -79,6 +79,9 @@ public:
         std::function<void(const net::NetItem& got, const items::Kind* kind)> took;
         std::function<void(const char* character, const char* sound)> speak;
         std::function<void(int cls, const char* by)> feed;
+        std::function<void(const net::MusicMsg& m)> music;  // v0.66.0
+        // v0.63.0 the host: a client's survivor has something to say (a concept of its rules).
+        std::function<void(const char* character, const char* concept)> ask;
         // Both: another survivor fired (its gun's sound at its place).
         std::function<void(const char* character, const items::Kind* weapon, const float pos[3])> gunfire;
     };
@@ -119,7 +122,18 @@ public:
     void note_shot(const char* character);
     // The host: a line a survivor speaks, a kill feed line, an explosive gone off (to everyone).
     void speak(const char* character, const char* sound);
+    // v0.63.0 a client: its own survivor has something to say about `concept` (the host decides).
+    void client_ask(const char* concept);
     void feed(int cls, const char* by);
+    // v0.66.0 the host: what everybody's music answers to (app/game_music.h).
+    void music(const net::MusicMsg& m);
+    // A client: what the host's last snapshot says holds a survivor, and whether it is covered in bile, stands
+    // in spit or falls from an edge. False: nothing yet.
+    struct Plight {
+        uint8_t held = 0;  // music::Fate::Hold
+        bool biled = false, burned = false, falling = false;
+    };
+    bool plight(const char* character, Plight* out) const;
     void go_off(const items::Kind* kind, const float pos[3]);
     // The outro's vote ([Bin] COuttroStats: it ends when the skips reach the players). This
     // Vita's own vote; true once everyone has voted (the host's word on a client).
@@ -178,6 +192,7 @@ private:
     uint32_t cmd_seq_ = 0;
     bool loaded_ = false;
     bool self_held_ = false;
+    Plight plight_[4];  // v0.66.0 by character
     bool self_placed_ = false;
     // v0.62.5 the senders' clocks (net/interp.h): the host's, here on a client; each player's on
     // the host. now_ the time this update began.

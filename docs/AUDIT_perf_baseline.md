@@ -2,6 +2,10 @@
 
 Phase 1 of the hardware optimisation brief. These are measurements only; nothing was changed to get them.
 
+**Since then:** the numbers below are 0.54.0's to 0.55.7's. Later steps are in the changelog (0.62.6, 0.63.3 to
+0.64.1). The last log from a Vita is 0.64.0's: about 60 fps in calm places, 26 to 40 ms a frame in hordes with
+the flashlight on. 0.64.1, 0.65.0 and 0.66.0 have not been measured on hardware.
+
 - **Restore point:** git tag `opt-baseline-0.53.6` (commit ac955d4). The VPK built from it is `dist/l4d2vita-baseline-0.53.6.vpk`.
 - **Source log:** `build/hwlog/log-0.54.0-baseline-c1m1-c1m3.txt`. It covers 2026-12-15, PS Vita 1000, clocks 500/222/222/166 MHz, c1m1_hotel, then c1m2_streets, then the start of c1m3_mall, about 24 minutes.
 - **Labels:** [Vita log] marks a measured value. [Est] marks an estimate. [vitaGL source] marks something read from third_party/vitaGL.

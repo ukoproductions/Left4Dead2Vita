@@ -32,12 +32,15 @@ struct Pick {
 
 // The map before `map_name` in its campaign ([Data] missions/*.txt, coop), or "".
 std::string previous_map(const gamefs::GameFS& fs, const std::string& map_name);
-// The "landmark" names of a map's info_changelevel entities.
-std::vector<std::string> changelevel_landmarks(const vmf::Map& map);
+// The "landmark" names of a map's level changes that lead on (info_changelevel, or
+// trigger_changelevel: c3m2, c3m3, c4m2, c4m4 and c10m2 end with one). v0.66.0 the ones the game
+// removes at the start (docs/SPEC_maps.md) are left out: c3m3 opened in its END saferoom because the
+// leftover one names the landmark of its start.
+std::vector<std::string> changelevel_landmarks(const vmf::Map& map, const std::string& map_name);
 
 // arrival: landmark names the previous map's info_changelevel uses (empty for a first map, or
 // when unknown: then a landmark this map's own info_changelevel does not name). nav may be null
 // (then only the entities are used).
-Pick pick_start(const vmf::Map& map, const std::vector<std::string>& arrival, const nav::Mesh* nav);
+Pick pick_start(const vmf::Map& map, const std::string& map_name, const std::vector<std::string>& arrival, const nav::Mesh* nav);
 
 }  // namespace spawnpick

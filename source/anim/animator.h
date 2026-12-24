@@ -105,6 +105,23 @@ public:
     // ACT_TERROR_ATTACK: commons' Melee_Moving*, the hunter's Melee_0*).
     void play_gesture(SeqRef s);
     void stop_gesture() { gest_ = Slot(); }
+    // v0.65.0 a second one under it (a fidget, a landing): [SDK] each kind of gesture has a slot of
+    // its own, so a reload goes on through a landing.
+    void play_aside(SeqRef s) {
+        if (!rig_ || !s.valid()) return;
+        aside_.ref = s;
+        aside_.cycle = 0;
+    }
+    void stop_aside() { aside_ = Slot(); }
+    bool aside_active() const { return aside_.ref.valid(); }
+    float aside_cycle() const { return aside_.cycle; }
+    // v0.63.0 a spoken scene's gesture, on top of all that: its cycle and weight are the scene's
+    // ([SDK] CBaseFlex::ProcessGestureSceneEvent). Invalid: none. It does not fire events.
+    void set_scene_gesture(SeqRef s, float cycle, float weight) {
+        scene_.ref = s;
+        scene_.cycle = cycle;
+        scene_weight_ = weight;
+    }
     // Playback-rate multiplier for the main sequence (the engine's m_flPlaybackRate), e.g. to
     // match a run cycle to a movement speed. 1 by default; reset() restores it.
     void set_rate(float r) { rate_ = r; }
@@ -125,6 +142,7 @@ public:
     void set_gesture_cycle(float c) { gest_.cycle = c < 0 ? 0 : c > 1 ? 1 : c; }
     float fade() const { return fade_len_ > 0 ? fade_t_ / fade_len_ : 1.f; }  // 0..1 (1 = done)
     float ground_speed() const;  // of the current sequence
+    float cycle_rate() const;    // v0.63.5 cycles a second of the current sequence (with the rate)
 
 private:
     struct Slot {
@@ -135,7 +153,8 @@ private:
     void fire(const Slot& s, float old, EventSink* sink) const;
     bool slot_looping(const Slot& s) const;
     const Rig* rig_ = nullptr;
-    Slot cur_, prev_, gest_;
+    Slot cur_, prev_, gest_, aside_, scene_;
+    float scene_weight_ = 0;
     float fade_t_ = 0, fade_len_ = 0, rate_ = 1.f;
     float params_[kMaxRigLibs][kMaxPoseParams] = {};
 };

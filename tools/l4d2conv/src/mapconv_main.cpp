@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "bodies.h"
 #include "assets.h"
 #include "envmap.h"
 #include "bsp.h"
@@ -39,6 +40,7 @@
 #include "vmap_reader.h"
 #include "vlgt_format.h"
 #include "vsurf_format.h"
+#include "water.h"
 #include "breakmodels.h"
 #include "fog.h"
 #include "nav.h"
@@ -66,7 +68,8 @@ void usage() {
                  "usage: mapconv <map name | path/to/map.bsp> [options]\n"
                  "  --bbox x0,y0,z0,x1,y1,z1  only this region (debugging; default: whole map)\n"
                  "  --light-only              only the model lighting file (maps/NAME.vlgt) for a map converted before\n"
-                 "  --surf-only               only the surface materials file (maps/NAME.vsurf, impact decals)\n"
+                 "  --surf-only               only the surface and water files (maps/NAME.vsurf: impact decals and footsteps;\n"
+                 "                            maps/NAME.vwtr and the water's textures); quick, the .vmap is not written\n"
                  "  --name NAME               output name (default: the map name)\n"
                  "  -o OUTDIR                 output root (default " L4D2CONV_DEFAULT_OUT_DIR ")\n"
                  "  --game-dir DIR            game root (default $L4D2_GAME_DIR or the build default)\n"
@@ -344,7 +347,7 @@ int main(int argc, char** argv) {
         if (gfs_ok && !gfs.add_pakfile(bmap.pakfile, base + ".bsp pakfile", &perr)) std::printf("pakfile         %s\n", perr.c_str());
         bspmesh::Options lo;
         lo.bbox = bopt.bbox;
-        lo.lightmaps = lightmaps;
+        lo.lightmaps = lightmaps;  // (surf_only too: the water is lit by them)
         // 0.55.13: faces are left out only when their material is never seen by a survivor
         // ([Bin] L4D2's teams: 2 survivors, 3 infected; the proxies' PlayerTeam compares with it).
         std::map<std::string, bool> hidden_cache;
@@ -366,7 +369,7 @@ int main(int argc, char** argv) {
                     ls.no_cluster_world, ls.no_cluster_entity, ls.no_cluster_disp);
         if (lightmaps) std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
         lm_exposure = ls.exposure;
-        if (lightmaps && textures && gfs_ok) prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
+        if (lightmaps && textures && gfs_ok && !surf_only) prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
     }
     // v0.50: model lighting (maps/<name>.vlgt): every leaf ambient sample with the world lights
     // folded in, at the map's exposure, for characters and animated props.
@@ -435,8 +438,14 @@ int main(int argc, char** argv) {
     if (light_only) return write_vlgt();
     std::vector<props::CollisionHull> prop_hulls;
     props::Instances prop_instances;
+    // v0.65.0 the surfaces the map's collision planes are made of (maps/<name>.vsurf).
+    breakmodels::Surfaces surfs;
+    const bool surfs_ok = gfs_ok && surfs.load(gfs);
+    breakmodels::SurfaceTable surf_table(surfs);
+    for (const char* n : {"default", "water", "wade", "ladder"}) surf_table.id(n);  // the footsteps use these by name
     if (with_props && textures && gfs_ok) {
         props::Options po;
+        po.surfaces = surfs_ok ? &surf_table : nullptr;
         po.bbox = bopt.bbox;
         po.lighting = prop_lighting.get();
         po.exposure = lm_exposure;
@@ -458,49 +467,38 @@ int main(int argc, char** argv) {
                 }
             return wb.valid() ? bsp::leaf_clusters(bmap, bsp::leaves_in_box(bmap, wb)) : std::vector<uint16_t>{};
         };
-        // Settling physics props needs the world's solid surfaces: compiled brushes (exact).
-        struct GroundBrush { vmf::Bounds bb; std::vector<phy::Plane> planes; };
-        std::vector<GroundBrush> ground;
-        for (int bi : bmap.world_brushes()) {
+        // Settling physics props needs the world's solid surfaces: the compiled brushes of the
+        // world and of the solid brush entities, and the displacements' triangles.
+        settle::World solids;
+        auto add_brushes = [&](const std::vector<int>& list, const bspmesh::BrushEntity& at) {
+            for (int bi : list) {
                 const bsp::Brush& br = bmap.brushes[static_cast<size_t>(bi)];
                 if (!(br.contents & (bsp::CONTENTS_SOLID | bsp::CONTENTS_WINDOW | bsp::CONTENTS_GRATE))) continue;
-                GroundBrush g;
+                std::vector<phy::Plane> planes;
                 for (int k2 = 0; k2 < br.num_sides; ++k2) {
                     const bsp::Plane& pl = bmap.planes[bmap.sides[static_cast<size_t>(br.first_side + k2)].plane];
-                    g.planes.push_back({pl.n, pl.d});
-                    // axial planes give the bounds
-                    if (pl.n.x == 1) g.bb.hi.x = pl.d;
-                    if (pl.n.x == -1) g.bb.lo.x = -pl.d;
-                    if (pl.n.y == 1) g.bb.hi.y = pl.d;
-                    if (pl.n.y == -1) g.bb.lo.y = -pl.d;
+                    const vmf::Vec3 pn = at.turn(pl.n);
+                    planes.push_back({pn, pl.d + geom::dot(pn, at.origin)});
                 }
-                ground.push_back(std::move(g));
+                solids.add(std::move(planes));
             }
-        // Displacement surfaces (terrain, the rooftop's blended roof) as triangles.
-        struct GroundTri { vmf::Vec3 a, b, c; };
-        std::vector<GroundTri> disp_tris;
+        };
+        add_brushes(bmap.world_brushes(), {});
+        for (const vmf::Entity& e : map.entities) {
+            static const std::set<std::string> kSolid = {"func_brush", "func_breakable", "func_breakable_surf", "func_wall", "func_wall_toggle",
+                                                         "func_door", "func_door_rotating", "func_movelinear", "func_elevator", "func_button", "func_button_timed", "func_platrot",
+                                                         "func_tracktrain", "func_tanktrain", "func_lod", "func_physbox"};
+            const std::string mdl(e.get("model"));
+            if (!kSolid.count(e.classname) || mdl.size() < 2 || mdl[0] != '*') continue;
+            if (e.classname == "func_brush" && (e.get("Solidity") == "1" || (e.get("StartDisabled") == "1" && e.get("Solidity") != "2"))) continue;
+            bspmesh::BrushEntity at;
+            bspmesh::set_placement(&at, e);
+            add_brushes(bmap.model_brushes(std::atoi(mdl.c_str() + 1)), at);
+        }
         for (const mesh::Face& f : m.faces)
             if (f.kind == mesh::FaceKind::Displacement && f.idx.size() == 3)
-                disp_tris.push_back({m.verts[f.idx[0]], m.verts[f.idx[1]], m.verts[f.idx[2]]});
-        po.ground_below = [&ground, &disp_tris](double x, double y, double z) {
-            double best = -1e300;
-            for (const GroundTri& t : disp_tris) {  // vertical line vs triangle (barycentric in XY)
-                const double d = (t.b.y - t.c.y) * (t.a.x - t.c.x) + (t.c.x - t.b.x) * (t.a.y - t.c.y);
-                if (std::fabs(d) < 1e-9) continue;
-                const double l1 = ((t.b.y - t.c.y) * (x - t.c.x) + (t.c.x - t.b.x) * (y - t.c.y)) / d;
-                const double l2 = ((t.c.y - t.a.y) * (x - t.c.x) + (t.a.x - t.c.x) * (y - t.c.y)) / d;
-                const double l3 = 1 - l1 - l2;
-                if (l1 < 0 || l2 < 0 || l3 < 0) continue;
-                const double tz = l1 * t.a.z + l2 * t.b.z + l3 * t.c.z;
-                if (tz <= z && tz > best) best = tz;
-            }
-            for (const GroundBrush& g : ground) {
-                if (x < g.bb.lo.x || x > g.bb.hi.x || y < g.bb.lo.y || y > g.bb.hi.y) continue;
-                const double top = props::vertical_top(g.planes, x, y);
-                if (top <= z && top > best) best = top;
-            }
-            return best;
-        };
+                solids.tris.push_back({{m.verts[f.idx[0]], m.verts[f.idx[1]], m.verts[f.idx[2]]}});
+        po.solids = &solids;
         props::Stats pst;
         const size_t faces_before = m.faces.size();
         if (!baked_props) po.instances = &prop_instances;
@@ -516,8 +514,8 @@ int main(int argc, char** argv) {
         for (const auto& [mdl_name, n] : pst.tris_by_model) heavy.push_back({n, mdl_name});
         std::sort(heavy.rbegin(), heavy.rend());
         for (size_t i = 0; i < heavy.size() && i < 6; ++i) std::printf("                %7zu tris  %s\n", heavy[i].first, heavy[i].second.c_str());
-        std::printf("                %zu physics props settled onto the surface below (largest drop %.1f units)\n", pst.settled,
-                    pst.settled_max);
+        std::printf("                %zu awake physics props came to rest (%zu moved, %zu still moving), %zu left alone; %zu debris props without collision\n",
+                    pst.settled, pst.settled_moved, pst.settle_restless, pst.settle_left, pst.coll_debris_flag);
         if (prop_lighting) {
             std::printf("prop lighting   %zu baked (.vhv, scale %.2fx from %zu props), %zu engine-lit (ambient cube + world lights), %zu unlit\n",
                         prop_lighting->baked, prop_lighting->baked_scale(), prop_lighting->baked_calibration_props(), prop_lighting->ambient,
@@ -532,7 +530,7 @@ int main(int argc, char** argv) {
         (void)faces_before;
     }
     assets::Library lib;
-    if (textures) {
+    if (textures && !surf_only) {
         if (!gfs_ok) {
             std::fprintf(stderr, "game filesystem: %s (use --game-dir, or --no-textures)\n", gfs_err.empty() ? "no game dir" : gfs_err.c_str());
             return 2;
@@ -560,7 +558,7 @@ int main(int argc, char** argv) {
     // rgb * alpha * 16 (Source's compressed-HDR scale) and clamped to 8 bits.
     struct SkyTex { vtf::Texture vtf; float hdr_scale = 0; std::string name; };
     std::vector<SkyTex> sky_tex;
-    if (textures && sky) {
+    if (textures && sky) {  // (surf_only: the water reflects it)
         const std::string skyname = vmt::normalize_texture(map.world_get("skyname"));
         if (skyname.empty()) {
             std::printf("sky             none (no worldspawn skyname)\n");
@@ -620,12 +618,12 @@ int main(int argc, char** argv) {
                 }
                 try {
                     const bsp::Map pm = bsp::load_memory(pb, psrc, &pp);
-                    arrival = spawnpick::changelevel_landmarks(bsp::entity_map(pm));
+                    arrival = spawnpick::changelevel_landmarks(bsp::entity_map(pm), prev);
                 } catch (...) {
                 }
             }
         }
-        const spawnpick::Pick pk = spawnpick::pick_start(map, arrival, have_nav ? &snm : nullptr);
+        const spawnpick::Pick pk = spawnpick::pick_start(map, base, arrival, have_nav ? &snm : nullptr);
         if (!prev.empty()) std::printf("previous map    %s (%zu changelevel landmarks)\n", prev.c_str(), arrival.size());
         if (pk.ok && (!bopt.bbox || bopt.bbox->contains(pk.feet))) {
             vin.spawn = vmapw::Spawn{pk.feet + vmf::Vec3{0, 0, 64}, pk.yaw};
@@ -651,31 +649,29 @@ int main(int argc, char** argv) {
     }
     vopt.include_entities = bopt.include_entities;
     vopt.clip_overlapping = bopt.clip_overlapping;
-    // v0.50.1: each brush side's game material, for the impact decals (maps/<name>.vsurf).
+    // v0.50.1: each brush side's game material, for the impact decals (maps/<name>.vsurf);
+    // v0.65.0: its surface (game material and footsteps), numbered by `surf_table`.
     std::vector<uint8_t> texinfo_gm;
-    if (gfs_ok) {
-        breakmodels::Surfaces surfs;
-        if (surfs.load(gfs)) {
-            vmt::Loader vl;
-            vl.fs = &gfs;
-            std::map<std::string, uint8_t> cache;
-            texinfo_gm.resize(bmap.texinfo_material.size(), 0);
-            for (size_t i = 0; i < bmap.texinfo_material.size(); ++i) {
-                const std::string& mn = bmap.texinfo_material[i];
-                auto it = cache.find(mn);
-                if (it == cache.end()) {
-                    const vmt::Material mt = vl.load(mn);
-                    uint8_t g = 0;
-                    if (mt.found) {
-                        auto sp = mt.params.find("$surfaceprop");
-                        g = static_cast<uint8_t>(surfs.get(sp == mt.params.end() ? std::string("default") : sp->second).game_material);
-                    }
-                    it = cache.emplace(mn, g).first;
+    if (gfs_ok && surfs_ok) {
+        vmt::Loader vl;
+        vl.fs = &gfs;
+        std::map<std::string, uint8_t> cache;
+        texinfo_gm.resize(bmap.texinfo_material.size(), 0);
+        for (size_t i = 0; i < bmap.texinfo_material.size(); ++i) {
+            const std::string& mn = bmap.texinfo_material[i];
+            auto it = cache.find(mn);
+            if (it == cache.end()) {
+                const vmt::Material mt = vl.load(mn);
+                uint8_t g = 0;
+                if (mt.found) {
+                    auto sp = mt.params.find("$surfaceprop");
+                    g = surf_table.id(sp == mt.params.end() ? std::string() : sp->second);
                 }
-                texinfo_gm[i] = it->second;
+                it = cache.emplace(mn, g).first;
             }
-            vin.texinfo_gamematerial = &texinfo_gm;
+            texinfo_gm[i] = it->second;
         }
+        vin.texinfo_gamematerial = &texinfo_gm;
     }
     std::vector<uint8_t> bytes;
     vmapw::Stats vst;
@@ -683,18 +679,11 @@ int main(int argc, char** argv) {
     if (!vmapw::build_vmap(vin, vopt, bytes, &vst, &err)) { std::fprintf(stderr, "build: %s\n", err.c_str()); return 3; }
     {
         const fs::path vs_path = fs::path(out_dir) / "maps" / (name + ".vsurf");
-        std::vector<uint8_t> vb(sizeof(vsurffmt::Header) + vst.plane_materials.size());
-        vsurffmt::Header hd{};
-        std::memcpy(hd.magic, vsurffmt::kMagic, 4);
-        hd.version = vsurffmt::kVersion;
-        hd.plane_count = static_cast<uint32_t>(vst.plane_materials.size());
-        std::memcpy(vb.data(), &hd, sizeof hd);
-        if (!vst.plane_materials.empty()) std::memcpy(vb.data() + sizeof hd, vst.plane_materials.data(), vst.plane_materials.size());
+        const std::vector<uint8_t> vb = surf_table.write(vst.plane_materials);
         size_t known = 0;
         for (uint8_t g : vst.plane_materials) known += g != 0;
         if (!write_file(vs_path, vb, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
-        std::printf("surfaces        %zu of %zu collision planes with a game material, %zu bytes\n", known, vst.plane_materials.size(), vb.size());
-        if (surf_only) return 0;
+        std::printf("surfaces        %zu surfaces; %zu of %zu collision planes with one, %zu bytes\n", surf_table.size(), known, vst.plane_materials.size(), vb.size());
     }
 
     // Self-check with the same reader the Vita uses.
@@ -704,8 +693,61 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "internal error: written .vmap fails validation: %s\n", perr);
         return 3;
     }
+    // v0.65.0: the water (maps/<name>.vwtr) and its textures.
+    if (textures && gfs_ok) {
+        std::vector<water::SkySide> sides;
+        for (const SkyTex& t : sky_tex) sides.push_back({&t.vtf, t.hdr_scale});
+        std::vector<water::LightPage> pages;
+        for (const vmapw::Stats::LightmapPage& pg : vst.lightmap_pages) pages.push_back({pg.texture, pg.size, pg.rgba.data()});
+        std::vector<uint8_t> wb;
+        water::Stats ws;
+        const fs::path wp = fs::path(out_dir) / "maps" / (name + ".vwtr");
+        if (water::build(gfs, view, sides, pages, wb, &ws, &err)) {
+            if (!write_file(wp, wb, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+            size_t made = 0;
+            for (const std::string& tn : ws.textures) {
+                std::vector<uint8_t> tb, vt;
+                vtf::Texture tex;
+                std::string e;
+                if (!gfs.read("materials/" + tn + ".vtf", tb) || !vtf::parse(std::move(tb), tex, &e) || !vmapw::build_vtex(tex, tex_max, vt, &e) ||
+                    !write_file(fs::path(out_dir) / "textures" / (tn + ".vtex"), vt, &e)) {
+                    std::printf("warning         water texture %s: %s\n", tn.c_str(), e.c_str());
+                    continue;
+                }
+                ++made;
+            }
+            std::printf("water           %zu surfaces, %zu triangles, %zu textures, %zu bytes of depth maps, %zu bytes\n", ws.bodies, ws.triangles,
+                        made, ws.depth_bytes, wb.size());
+            for (const std::string& w : ws.warnings) std::printf("warning         water: %s\n", w.c_str());
+        } else {
+            std::error_code ec;
+            fs::remove(wp, ec);  // an old one from before the map's water changed
+            if (!err.empty()) std::printf("warning         water: %s\n", err.c_str());
+        }
+    }
+    if (surf_only) return 0;
     const fs::path vmap_path = fs::path(out_dir) / "maps" / (name + ".vmap");
     if (!write_file(vmap_path, bytes, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+
+    // v0.66.0 the dead bodies the map lays out, as they come to rest: maps/<name>.vrag.
+    if (gfs_ok) {
+        std::vector<uint32_t> aligned((bytes.size() + 3) / 4);
+        std::memcpy(aligned.data(), bytes.data(), bytes.size());
+        std::vector<uint8_t> rb;
+        bodies::Stats bs;
+        const fs::path rag_path = fs::path(out_dir) / "maps" / (name + ".vrag");
+        if (bodies::build(gfs, aligned.data(), bytes.size(), rb, &bs)) {
+            if (!write_file(rag_path, rb, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+            size_t posed = 0, restless = 0, hanging = 0;
+            for (const bodies::Laid& l : bs.laid) posed += l.own_angles, restless += !l.asleep, hanging += !l.ground;
+            std::printf("dead bodies     %zu (%zu with the map's own pose), %zu still moving after 15 s, %zu with nothing under them, %zu bytes\n", bs.laid.size(), posed,
+                        restless, hanging, rb.size());
+        } else {
+            std::error_code ec;
+            fs::remove(rag_path, ec);
+        }
+        for (const std::string& w : bs.warnings) std::printf("warning         %s\n", w.c_str());
+    }
 
     // v0.49: environment reflections (cubemaps from the pakfile), maps/<name>.venv.
     if (textures) {
@@ -761,6 +803,15 @@ int main(int argc, char** argv) {
             if (!write_file(fs::path(out_dir) / "maps" / (name + ".vnav"), vn, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
             std::printf("navigation      %s: %zu of %zu areas, %zu connections (%zu leave the region), %zu bytes\n", nav_path.c_str(),
                         ns.areas_kept, ns.areas_in, ns.connections_kept, ns.connections_dropped, vn.size());
+            // v0.66.0 what the director knows of who sees what.
+            nav::VvisStats vs;
+            std::vector<uint8_t> vv;
+            if (!nav::build_vvis(nm, bopt.bbox, 64.f, static_cast<uint32_t>(vn.size()), vv, &vs, &nerr)) {
+                std::printf("visibility      %s (skipped)\n", nerr.c_str());
+            } else {
+                if (!write_file(fs::path(out_dir) / "maps" / (name + ".vvis"), vv, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+                std::printf("visibility      %zu area pairs, longest list %zu bytes, %zu bytes\n", vs.entries, vs.longest, vv.size());
+            }
         }
     }
 

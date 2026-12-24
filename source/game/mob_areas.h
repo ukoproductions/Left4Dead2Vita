@@ -1,106 +1,118 @@
-// v0.59.1: where a mob comes from. A clean-room version of server.dll's ZombieManager mob spawn
-// areas (CollectSpawnAreas, its area filter, ChooseMobSpawnAreas, ChooseAdjacentMobSpawnArea and
-// the mob part of StartFrame). [Bin] unless marked:
+// v0.66.0 where the director's infected come from: mobs, special infected and event Tanks. A
+// clean-room version of server.dll's ZombieManager (CollectSpawnAreas 0x1035d590 and its filter
+// 0x1035cd40, ChooseMobSpawnAreas 0x1035ddf0, ChooseAdjacentMobSpawnArea 0x1035dc50, the mob part of
+// StartFrame 0x1035ee80, GetRandomPZSpawnPosition 0x1035ebf0, CanZombieSpawnHere 0x1035a290).
+// [Bin] unless marked:
 //
-// - Candidates. In a finale, the map's FINALE areas (nav spawn attribute 0x40) wherever they are;
-//   in a survival round the same, else the areas around the survivors; otherwise the areas around
-//   the survivors. RESCUE_VEHICLE / RESCUE_CLOSET areas are never candidates.
-// - The filter: no CROUCH or JUMP areas (nav attributes 0x3) nor 0x30000; no PLAYER_START,
-//   CHECKPOINT (the "clear state" test) or NO_MOBS area; with EnforceFinaleNavSpawnRules a
-//   FINALE area is required in a finale, a gauntlet and a survival round and refused otherwise;
-//   and not potentially visible to the survivors.
-// - Two areas are chosen at random, weighted by their floor area; each holds
-//   z_mob_population_density (0.0064 a square unit: 4 on a 25 x 25 area) of its area in
-//   infected. Infected go to random points of the chosen areas in turn; a point is used only if
-//   neither it nor the point 68 units above is in a survivor's sight. A full area is replaced
-//   by the candidate nearest to it, not among the last 10 so chosen. The areas are chosen again
-//   every 5..15 s.
-// - [Est] "Around the survivors": the game takes each survivor's own set of nearby areas; here,
-//   for each survivor, the areas reachable on the nav mesh within ZombieSpawnRange of it, on the
-//   director's side of it (behind or ahead), then the other side, then any side ([Ours] the
-//   fallback order); v0.62.4 the union over the survivors, and no area within
-//   z_spawn_safety_range of any of them. Visibility is a line test from the survivors' eyes
-//   ([Ours]; the game reads precomputed visibility).
-// - [Ours] the game spreads a mob over frames, a few infected each; here they are placed at once.
+// - Candidates, kept for 2 s. In normal play the survivors' active areas (area_state.h); in a finale
+//   the map's FINALE areas wherever they are; in a panic event that began in an arena its BATTLEFIELD
+//   areas; in a survival round the FINALE areas, or the BATTLEFIELD ones of a map without any, and
+//   the survivors' active areas when none of those fits.
+// - None of these: CROUCH, JUMP, TANK_ONLY and MOB_ONLY parts of the mesh, the start, the rescue's
+//   place and closets, blocked areas, those beyond a zombie border, a saferoom that something lies
+//   beyond, NO_MOBS areas (but for special infected), what a survivor sees all of. A FINALE area only
+//   in the events that are fought there. A cleared one (area_state.h) never for special infected, and
+//   for mobs only outside the events.
+// - Which side (the game's SPAWN_* directions): behind the last survivor, in front of the first,
+//   around the one covered in bile, above them all, on open ground near them, or anywhere.
+// - A mob comes from two areas (four on open ground), drawn by their floor area, chosen again every
+//   5..15 s. Each holds 0.0064 infected a square unit (4 on 25 x 25); when it has given them the
+//   nearest area not among the last ten takes its place. A few infected a frame are put at random
+//   points of the areas in turn; not where a survivor would see one appear, and each point seen brings
+//   the next choice 5 s nearer. With no fitting area the mob waits.
+//
+// Platform-independent and host-tested.
 #pragma once
 
 #include <stdint.h>
 
 #include <vector>
 
+#include "area_state.h"
 #include "navmesh.h"
+#include "special_class.h"
 
 namespace mobarea {
 
 // The same order as director::MobAreas.
-enum class Rule : uint8_t { Normal, NearFinale, FinaleList, FinaleListOrNormal, Any };
+enum class Rule : uint8_t { Normal, NearFinale, FinaleList, FinaleListOrNormal, Any, Battlefield };
 
-constexpr float kPopulationDensity = 0.0064f;  // z_mob_population_density
-constexpr float kHeadHeight = 68.f;            // the second point tested above a spawn point
-constexpr int kChosen = 2;                     // areas chosen at a time
-constexpr int kRecent = 10;                    // adjacent areas remembered
-constexpr float kRechooseMin = 5.f, kRechooseMax = 15.f;
-
-// Nav spawn attributes (the area's L4D2 flags) and base attributes this module tests.
-constexpr uint32_t kFinale = 0x40, kPlayerStart = 0x80, kCheckpoint = 0x800, kNoMobs = 0x2000,
-                   kRescue = 0x8000 | 0x10000;
-constexpr uint32_t kBaseCrouchJump = 0x3, kBaseOther = 0x30000;
-
-// Callbacks from the game: whether a point is in a survivor's sight; place one infected there
-// (false if it could not be).
-struct Host {
-    bool (*in_sight)(void* ctx, const float p[3]) = nullptr;
-    bool (*place)(void* ctx, const float p[3], int area) = nullptr;
-    void* ctx = nullptr;
+// The game's SPAWN_* numbers (dscript::MobDirection).
+enum Direction : int {
+    kAnywhere = 0, kBehind = 1, kNearItVictim = 2, kSpecialsInFront = 3, kSpecialsAnywhere = 4, kFarAway = 5,
+    kAbove = 6, kInFront = 7, kVersusFinale = 8, kLargeVolume = 9, kNearPosition = 10, kDirections = 11,
 };
 
-class Spawner {
+constexpr float kPopulationDensity = 0.0064f;                 // z_mob_population_density
+constexpr float kHeadHeight = 68.f;                           // the second point tested above a spawn point
+constexpr int kMostChosen = 4, kRecent = 10;
+constexpr float kRechooseMin = 5.f, kRechooseMax = 15.f, kRechooseMaxOpen = 7.5f, kSeenPenalty = 5.f;
+constexpr float kListTime = 2.f;
+constexpr float kOpenFarXY = 1600.f, kOpenFarZ = 128.f;       // z_large_volume_mob_too_far_xy, _z
+constexpr float kSpecialSafety = 550.f;                       // z_spawn_safety_range
+
+// How things stand (the director's Orders).
+struct Ask {
+    Rule rule = Rule::Normal;
+    int direction = kAnywhere;        // of the mob
+    int special_direction = -1;       // PreferredSpecialDirection; -1 none
+    bool event = false;               // an event, a survival round or an arena panic is on
+    bool gauntlet = false, gauntlet_escape = false;
+    bool ignore_clear = false;        // ShouldIgnoreClearStateForSpawn
+    bool constrain_large = true;      // ShouldConstrainLargeVolumeSpawn
+    bool in_fog = false;              // ZombieSpawnInFog: in plain sight, but beyond the fog
+    float behind = 0;                 // SpawnBehindSurvivorsDistance
+    bool left_start = true;           // a survivor has left the starting safe area
+};
+
+class Places {
 public:
     void reset();
-    // Places up to `n` infected; returns how many. `now` in seconds; `rng` xorshift32 state.
-    // v0.62.4 `feet` holds `team` survivors (at least one).
-    int spawn(const navm::NavMesh& nav, Rule rule, const float (*feet)[3], int team, bool behind, float min_dist, float max_dist,
-              int n, float now, uint32_t* rng, const Host& host);
-    int spawn(const navm::NavMesh& nav, Rule rule, const float feet[3], bool behind, float min_dist, float max_dist, int n,
-              float now, uint32_t* rng, const Host& host) {
-        const float one[1][3] = {{feet[0], feet[1], feet[2]}};
-        return spawn(nav, rule, one, 1, behind, min_dist, max_dist, n, now, rng, host);
-    }
+    // The areas that fit a direction now.
+    const std::vector<int>& list(const navm::NavMesh& nav, const areas::State& st, const areas::Team& team, const Ask& ask, int direction,
+                                 float now);
+    // A frame of a mob: of `pending` infected puts down a few, never more than `room`; returns how
+    // many. `now` in seconds; `rng` xorshift32 state.
+    int mob(const navm::NavMesh& nav, const areas::State& st, const areas::Team& team, const Ask& ask, int pending, int room, float now,
+            uint32_t* rng, const areas::Host& host);
+    void choose_again() { count_ = 0; }  // a new mob
+    // A place for a special infected or an event's Tank: `tries` random points (an ordinary one 5,
+    // a Tank 10). False: none was good.
+    bool special(const navm::NavMesh& nav, areas::State* st, const areas::Team& team, const Ask& ask, special::Class c, int tries, float now,
+                 uint32_t* rng, const areas::Host& host, float at[3], int* area);
 
-    // For tests and the log: the candidate areas for a rule (before the visibility test).
-    void collect(const navm::NavMesh& nav, Rule rule, const float (*feet)[3], int team, bool behind, float min_dist,
-                 float max_dist, std::vector<int>* out);
-    void collect(const navm::NavMesh& nav, Rule rule, const float feet[3], bool behind, float min_dist, float max_dist,
-                 std::vector<int>* out) {
-        const float one[1][3] = {{feet[0], feet[1], feet[2]}};
-        collect(nav, rule, one, 1, behind, min_dist, max_dist, out);
-    }
     int chosen(int i) const { return i < count_ ? areas_[i].area : -1; }
     int chosen_count() const { return count_; }
 
 private:
+    struct List {
+        std::vector<int> areas;
+        float until = -1;
+        Rule rule = Rule::Normal;
+    };
     struct Chosen {
-        int area;
+        int area;  // -1: used up, and nothing near takes its place
         int population;
     };
-    bool area_ok(const navm::NavMesh& nav, int a, Rule rule) const;
-    void collect_near(const navm::NavMesh& nav, Rule rule, const float (*feet)[3], int team, bool behind, float min_dist,
-                      float max_dist, std::vector<int>* out);
-    bool area_hidden(const navm::NavMesh& nav, int a, const Host& host);
-    void choose(const navm::NavMesh& nav, const std::vector<int>& cand, uint32_t* rng, const Host& host);
-    int adjacent(const navm::NavMesh& nav, int full, const std::vector<int>& cand, const Host& host);
-
-    Chosen areas_[kChosen] = {};
+    void collect(const navm::NavMesh& nav, const areas::State& st, const areas::Team& team, const Ask& ask, int direction, std::vector<int>* out);
+    void choose(const navm::NavMesh& nav, const areas::Team& team, const std::vector<int>& cand, int direction, float now, uint32_t* rng);
+    int adjacent(const navm::NavMesh& nav, int full, const std::vector<int>& cand);
+    void used(int area);
+    List lists_[kDirections];
+    Chosen areas_[kMostChosen] = {};
     int count_ = 0;
     int recent_[kRecent] = {};
     int recent_n_ = 0;
     float rechoose_at_ = -1.f;
-    Rule rule_ = Rule::Normal;
-    std::vector<int> cand_, queue_;
-    std::vector<std::vector<int>> reach_;  // v0.62.4 by survivor: the areas within the spawn range
     std::vector<uint8_t> taken_;
-    std::vector<float> dist_;
-    std::vector<uint8_t> hidden_;  // per candidate index: 0 untested, 1 hidden, 2 in sight
+    std::vector<float> weight_;
 };
+
+// [Bin] CanZombieSpawnHere for a special infected or a boss: room for its hull, a place it may come
+// from, out of every survivor's sight and not near one. An area it was seen in counts as cleared.
+bool special_fits(const navm::NavMesh& nav, areas::State* st, const areas::Team& team, const Ask& ask, special::Class c, const float p[3],
+                  int area, const areas::Host& host);
+// Half the width and the height of a class's hull.
+void hull_of(special::Class c, float* half, float* height);
 
 }  // namespace mobarea

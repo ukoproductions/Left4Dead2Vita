@@ -42,6 +42,21 @@ TEST(views_without_configs_get_a_default) {
     CHECK_EQ(s.warmup, 45);
 }
 
+TEST(parses_rounds_to_play) {
+    const char* txt = "play c1m2_streets 45 shots=5 stand=2\nplay short\nplay m 0\n";
+    bench::Script s;
+    CHECK_EQ(bench::parse(txt, std::strlen(txt), &s), 1);
+    CHECK_EQ(s.play_count, 1);
+    CHECK_EQ(s.view_count, 0);
+    CHECK(std::strcmp(s.plays[0].map, "c1m2_streets") == 0);
+    CHECK(s.plays[0].seconds == 45.f && s.plays[0].shots == 5.f && s.plays[0].walk == 8.f && s.plays[0].stand == 2.f);
+    const char* over = "play m 9 drop=0,3,904,6268,2695,90 drop=2,8.5,-1,2,3,-45 drop=1,2\n";
+    CHECK_EQ(bench::parse(over, std::strlen(over), &s), 1);
+    CHECK_EQ(s.plays[0].drop_count, 2);
+    CHECK(s.plays[0].drops[0].who == 0 && s.plays[0].drops[0].pos[1] == 6268.f && s.plays[0].drops[0].yaw == 90.f);
+    CHECK(s.plays[0].drops[1].who == 2 && s.plays[0].drops[1].at == 8.5f && s.plays[0].drops[1].yaw == -45.f);
+}
+
 TEST(empty_script_has_nothing_to_run) {
     bench::Script s;
     CHECK_EQ(bench::parse("", 0, &s), 0);

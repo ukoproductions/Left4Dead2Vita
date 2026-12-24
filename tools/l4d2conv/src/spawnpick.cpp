@@ -107,10 +107,15 @@ bool ieq(const std::string& a, const std::string& b) {
 
 }  // namespace
 
-std::vector<std::string> changelevel_landmarks(const vmf::Map& map) {
+std::vector<std::string> changelevel_landmarks(const vmf::Map& map, const std::string& map_name) {
     std::vector<std::string> out;
-    for (const vmf::Entity& e : map.entities)
-        if (e.classname == "info_changelevel" && !e.get("landmark").empty()) out.emplace_back(e.get("landmark"));
+    for (const vmf::Entity& e : map.entities) {
+        if (e.classname != "info_changelevel" && e.classname != "trigger_changelevel") continue;
+        // v0.66.0 [Bin] CChangeLevel::Spawn (server.dll 0x10256e40): these remove themselves.
+        const std::string to(e.get("map"));
+        if (to.empty() || e.get("landmark").empty() || ieq(to, map_name) || (std::atoi(std::string(e.get("spawnflags")).c_str()) & 2)) continue;
+        out.emplace_back(e.get("landmark"));
+    }
     return out;
 }
 
@@ -140,7 +145,7 @@ std::string previous_map(const gamefs::GameFS& fs, const std::string& map_name) 
     return {};
 }
 
-Pick pick_start(const vmf::Map& map, const std::vector<std::string>& arrival, const nav::Mesh* nav) {
+Pick pick_start(const vmf::Map& map, const std::string& map_name, const std::vector<std::string>& arrival, const nav::Mesh* nav) {
     if (nav && !nav->areas.empty()) {
         // 1. A first map: its PLAYER_START areas, at an intro survivor position on them if any.
         std::vector<size_t> start;
@@ -165,7 +170,7 @@ Pick pick_start(const vmf::Map& map, const std::vector<std::string>& arrival, co
             return middle_of(*nav, start, "nav PLAYER_START areas");
         }
         // 2. A later map: the safe room at the landmark its own info_changelevel does not name.
-        const std::vector<std::string> own = changelevel_landmarks(map);
+        const std::vector<std::string> own = changelevel_landmarks(map, map_name);
         const vmf::Vec3* landmark = nullptr;
         const vmf::Vec3* other = nullptr;
         for (const vmf::Entity& e : map.entities) {

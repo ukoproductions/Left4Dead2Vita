@@ -14,11 +14,7 @@
 
 namespace {
 
-constexpr float kUseRadius = 96.f;     // [Bin] player_use_radius
-constexpr float kUseTolerance = 0.82f; // [Bin] z_use_tolerance (cosine)
 constexpr float kDrawRange = 2000.f;   // [Ours] beyond this a lying item is not drawn
-constexpr float kGlowNear = 100.f;     // [Bin] cl_glow_range_start
-constexpr float kGlowFar = 1500.f;     // [Bin] cl_glow_range_end
 
 uint32_t next(uint32_t* s) {
     uint32_t x = *s;
@@ -131,18 +127,30 @@ int Pickups::model_index(const std::string& stem, const char* data_dir, render::
         }
         lib.unload();
         m.radius = rest_radius(*m.body.view.header, m.rest);  // v0.54.3
+        const float level[3] = {0, 0, 0};
+        float lo[3], hi[3];
+        if (extent(model_count_ - 1, level, lo, hi)) {  // v0.66.0
+            memcpy(m.lo, lo, sizeof m.lo);
+            memcpy(m.hi, hi, sizeof m.hi);
+        }
     }
     return m.ok ? model_count_ - 1 : -1;
 }
 
-float Pickups::lowest(int model, const float ang[3]) const {
-    if (model < 0 || model >= model_count_ || !models_[model].ok) return 0.f;
+namespace {
+bool explosive(const items::Kind* k) {
+    return k && (k->cls == "weapon_gascan" || k->cls == "weapon_propanetank" || k->cls == "weapon_oxygentank" || k->cls == "weapon_fireworkcrate");
+}
+}  // namespace
+
+bool Pickups::extent(int model, const float ang[3], float mins[3], float maxs[3]) const {
+    if (model < 0 || model >= model_count_ || !models_[model].ok) return false;
     const Model& m = models_[model];
     const float zero[3] = {0, 0, 0};
     float world[12];
     angle_matrix(ang, zero, world);
     const vchrfmt::VchrView& v = m.body.view;
-    float low = 1e30f;
+    for (int a = 0; a < 3; ++a) mins[a] = 1e30f, maxs[a] = -1e30f;
     for (uint32_t i = 0; i < v.header->vertices.count; ++i) {
         const vchrfmt::VchrVertex& x = v.vertices[i];
         float q[3] = {x.pos[0], x.pos[1], x.pos[2]};
@@ -155,9 +163,18 @@ float Pickups::lowest(int model, const float ang[3]) const {
                 for (int j = 0; j < 3; ++j) q[j] += w * (r[j * 4] * x.pos[0] + r[j * 4 + 1] * x.pos[1] + r[j * 4 + 2] * x.pos[2] + r[j * 4 + 3]);
             }
         }
-        low = fminf(low, world[8] * q[0] + world[9] * q[1] + world[10] * q[2]);
+        for (int a = 0; a < 3; ++a) {
+            const float at = world[a * 4] * q[0] + world[a * 4 + 1] * q[1] + world[a * 4 + 2] * q[2];
+            mins[a] = fminf(mins[a], at);
+            maxs[a] = fmaxf(maxs[a], at);
+        }
     }
-    return low < 1e29f ? low : 0.f;
+    return mins[2] < 1e29f;
+}
+
+float Pickups::lowest(int model, const float ang[3]) const {
+    float mn[3], mx[3];
+    return extent(model, ang, mn, mx) ? mn[2] : 0.f;
 }
 
 bool Pickups::settle(Item* it, const coll::World& world, const float from[3], float down) const {
@@ -285,6 +302,7 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
             it.kind = melee_kind(ents.value(ei, "melee_weapon"));
         } else if (c == "weapon_scavenge_item_spawn") {
             it.kind = cat.find("weapon_gascan");
+            it.scavenge = true;
         } else if (c.size() > 6 && c.compare(c.size() - 6, 6, "_spawn") == 0) {
             it.kind = cat.find(c.substr(0, c.size() - 6));
         } else if (const items::Kind* k = cat.find(c)) {
@@ -349,6 +367,7 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
             else if (it.rests) it.placed = true;  // where the map has it
             else ++no_floor;
         }
+        if (it.carry_prop && explosive(it.kind)) ents.not_breakable(it.entity);  // v0.65.0 its health is ours (hurt_explosive)
         if (it.carry_prop) ++carried;
         else if (it.ammo) ++piles;
         else ++hurt;
@@ -370,7 +389,8 @@ void Pickups::add_runtime(ent::System& ents, const items::Catalog& cat, int e, c
     const std::string cnt = ents.value(e, "count");
     it.count = cnt.empty() ? 1 : atoi(cnt.c_str());
     if (it.count <= 0) it.count = 1;
-    if (c == "weapon_scavenge_item_spawn") it.kind = cat.find("weapon_gascan");
+    it.scavenge = c == "weapon_scavenge_item_spawn";
+    if (it.scavenge) it.kind = cat.find("weapon_gascan");
     else if (c.size() > 6 && c.compare(c.size() - 6, 6, "_spawn") == 0) it.kind = cat.find(c.substr(0, c.size() - 6));
     else it.kind = cat.find(c);
     if (!it.kind) {
@@ -391,39 +411,96 @@ void Pickups::add_runtime(ent::System& ents, const items::Catalog& cat, int e, c
     }
 }
 
-bool Pickups::present(const Item& it, ent::System& ents) const {
+void Pickups::fill_cabinet(ent::System& ents, const items::Catalog& cat, int e, bool kits, const float pos[4][3], const float ang[4][3], unsigned ok,
+                           uint32_t seed, const char* data_dir, render::TexFilter filter) {
+    const items::Kind* k = cat.find(kits ? "weapon_first_aid_kit" : "weapon_pain_pills");
+    if (!k) return;
+    uint32_t rng = (seed ^ (static_cast<uint32_t>(e) * 0x9E3779B9u)) | 1u;
+    int shelf[4] = {0, 1, 2, 3};
+    for (int i = 0; i < 4; ++i) std::swap(shelf[i], shelf[next(&rng) % 4]);
+    int n = atoi(ents.value(e, "HealthCount").c_str());
+    n = n < 1 ? 1 : n > 4 ? 4 : n;
+    float cab[2] = {0, 0}, out[2] = {0, 0};
+    sscanf(ents.value(e, "angles").c_str(), "%f %f", &cab[0], &cab[1]);
+    // [Data] medicalcabinet02 stands with its back to the wall and its doors forward (11 units deep).
+    out[0] = cosf(cab[1] * 3.14159265f / 180.f);
+    out[1] = sinf(cab[1] * 3.14159265f / 180.f);
+    for (int i = 0; i < n; ++i) {
+        const int s = shelf[i];
+        if (!(ok & (1u << s))) continue;
+        Item it;
+        it.kind = k;
+        it.model = model_index(k->world, data_dir, filter);
+        it.flags = 2 | 0x8000;
+        it.full = it.count = 1;
+        it.placed = true;
+        it.cabinet = e;
+        memcpy(it.pos, pos[s], sizeof it.pos);
+        memcpy(it.ang, ang[s], sizeof it.ang);
+        it.front[0] = it.pos[0] + out[0] * 14.f;
+        it.front[1] = it.pos[1] + out[1] * 14.f;
+        it.front[2] = it.pos[2] + 4.f;
+        items_.push_back(it);
+    }
+}
+
+bool Pickups::present(const Item& it, const ent::System& ents) const {
     if (it.gone) return false;
+    if (it.cabinet >= 0) return ents.cabinet_open(it.cabinet);  // v0.66.0
     if (it.entity < 0) return true;
     return it.carry_prop ? ents.drawn(it.entity) : ents.alive(it.entity);
 }
 
-void Pickups::where(const Item& it, ent::System& ents, float pos[3]) const {
+void Pickups::where(const Item& it, const ent::System& ents, float pos[3]) const {
     if (it.entity >= 0 && !it.placed) ents.position(it.entity, pos);
     else memcpy(pos, it.pos, sizeof it.pos);
 }
 
-int Pickups::target(const coll::World& world, ent::System& ents, const float eye[3], const float fwd[3]) const {
-    int best = -1;
-    float best_dot = kUseTolerance;
+void Pickups::list_usable(const ent::System& ents, std::vector<use::Thing>* out, const float about[3], float within) const {
+    const float far = within + 48.f;  // [Ours] no item reaches farther from its middle
     for (size_t i = 0; i < items_.size(); ++i) {
         const Item& it = items_[i];
-        if (!present(it, ents) || it.flying || it.live) continue;
-        float p[3];
-        where(it, ents, p);
-        if (!it.carry_prop) p[2] += 4.f;  // [Ours] aim at the item, not the floor under its origin
-        const float d[3] = {p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]};
-        const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        if (len > kUseRadius || len < 1e-3f) continue;
-        const float dot = (d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) / len;
-        if (dot < best_dot) continue;
-        const float zero[3] = {0, 0, 0};
-        coll::Trace t;
-        world.trace(eye, p, zero, zero, vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP, &t);
-        if (t.fraction < 0.98f && t.fraction * len < len - 12.f) continue;  // hidden (its own prop hull may be in the way)
-        best = static_cast<int>(i);
-        best_dot = dot;
+        if (it.gone || it.flying || it.live) continue;
+        float where_[3];
+        where(it, ents, where_);
+        if (use::distance2(where_, about) > far * far || !present(it, ents)) continue;
+        use::Thing t;
+        if (it.carry_prop && !it.placed) {
+            if (!ents.thing(it.entity, &t)) continue;
+        } else {
+            if (it.model >= 0) {
+                memcpy(t.lo, models_[it.model].lo, sizeof t.lo);
+                memcpy(t.hi, models_[it.model].hi, sizeof t.hi);
+            } else {  // [Ours] not converted: a small box
+                t.lo[0] = t.lo[1] = -8.f;
+                t.hi[0] = t.hi[1] = t.hi[2] = 8.f;
+            }
+            angle_matrix(it.ang, where_, t.at);
+        }
+        t.kind = use::Kind::Item;
+        t.id = static_cast<int>(i);
+        // [Bin] a real gas can (one a scavenge spawn made, or one put down) goes before everything else;
+        // a spawn's box counts for 1 unit more all round, a weapon's own for none.
+        const bool can = it.kind && it.kind->cls == "weapon_gascan" && !it.carry_prop;
+        t.priority = can && (it.has_held || it.scavenge) ? use::kOver : 1;
+        t.wider = it.has_held || it.scavenge || it.carry_prop ? 0.f : 1.f;
+        // [Bin] client.dll 0x100867c0: a physics prop is outlined only with its spawnflag 0x8000 (or with
+        // cl_glow_physics_props, which is 0).
+        t.glows = !it.carry_prop || (it.flags & 0x8000);
+        if (it.cabinet >= 0) t.shell = ents.model_of(it.cabinet);
+        out->push_back(t);
     }
-    return best;
+}
+
+bool Pickups::own_glow(const Item& it, const ent::System& ents, float rgb[3]) const {
+    if (it.has_held) {
+        if (!it.held.glows) return false;
+        rgb[0] = 1.f, rgb[1] = 128.f / 255.f, rgb[2] = 0.f;  // [Bin] CGasCan's own colour, 0x0080FF
+        return true;
+    }
+    if (!it.scavenge || !ents.spawn_glows(it.entity)) return false;
+    rgb[0] = rgb[1] = rgb[2] = 1.f;  // [Bin] 0x1029e670
+    return true;
 }
 
 namespace {
@@ -461,8 +538,11 @@ bool Pickups::take(int i, items::Inventory& inv, ent::System& ents, const char* 
         const items::Held before = h;
         if (!inv.take(it.kind, &dropped)) return false;
         if (before.kind != it.kind || it.kind->slot != items::kSecondary) h.state = it.held.state;
+        h.glows = it.held.glows;
     } else if (!inv.take(it.kind, &dropped)) {
         return false;
+    } else if (it.scavenge) {
+        inv.slot(it.kind->slot).glows = ents.spawn_glows(it.entity);  // v0.66.0
     }
     // v0.51.5 [SDK] a weapon spawn fires OnItemPickedUp when taken from ([Data] c1m4's gas
     // can spawns call the finale's GasCanTouched()). A can put down again has no spawn.
@@ -521,6 +601,7 @@ bool Pickups::take_for(int i, const items::Held& give_back, bool same_gun, ent::
         return true;
     }
     if (it.has_held) got->state = it.held.state;
+    got->glows = it.has_held ? it.held.glows : it.scavenge && ents.spawn_glows(it.entity);  // v0.66.0
     if (it.entity >= 0 && !it.has_held && !it.carry_prop) ents.fire_output(it.entity, "OnItemPickedUp");
     float at[3];
     where(it, ents, at);
@@ -646,7 +727,9 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
         float p[3];
         where(it, ents, p);
         const float dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
-        if (dx * dx + dy * dy + dz * dz > kDrawRange * kDrawRange) continue;
+        float rgb[3];
+        const bool far = dx * dx + dy * dy + dz * dz > kDrawRange * kDrawRange;
+        if (far && !own_glow(it, ents, rgb)) continue;  // v0.66.0 its ring shows at any distance
         const Model& m = models_[it.model];
         if (it.skin.empty() || memcmp(it.skin_at, p, sizeof p) != 0) {
             float world[12];
@@ -671,6 +754,7 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
         // the camera's PVS ([SDK] the engine draws only entities in visible leaves). The sphere
         // holds the whole mesh ([Ours] a 4-unit margin), so nothing on screen is dropped. The
         // skin above is still kept current: the glow outlines below use it.
+        if (far) continue;
         ++in_range;
         const float rad = m.radius + 4.f;
         if (!sphere_in_view(vp, p, rad)) continue;
@@ -686,26 +770,18 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
         renderer_.light_at(p);  // v0.50
         renderer_.draw(m.body, it.skin.data(), 0, stats);
     }
-    // v0.50: the glow rings, after every item so none draws over another's ring.
+    // v0.50: the outlines, after every item so none draws over another's. v0.66.0 [Bin] The one looked at,
+    // and those that glow by themselves (their own colour goes before the looked-at one's).
     bool outlining = false;
-    for (Item& it : items_) {
-        if (it.glow <= 0.f || it.model < 0 || it.carry_prop || it.skin.empty() || !present(it, ents)) continue;
-        float p[3];
-        where(it, ents, p);
-        const float dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
-        const float d = sqrtf(dx * dx + dy * dy + dz * dz);
-        // [Bin] cl_glow_item_r/g/b 0.7 0.7 1.0 near, cl_glow_item_far_r/g/b 0.3 0.4 1.0 far,
-        // between cl_glow_range_start 100 and cl_glow_range_end 1500 (cl_glow_range_exp 1).
-        float t = (d - kGlowNear) / (kGlowFar - kGlowNear);
-        t = t < 0 ? 0 : t > 1 ? 1 : t;
-        float rgb[3] = {(0.7f + (0.3f - 0.7f) * t) * it.glow, (0.7f + (0.4f - 0.7f) * t) * it.glow, it.glow};
-        // v0.51.6 [Bin] server.dll's CGasCan sets its glow colour override to 0x0080FF
-        // (red 255, green 128, blue 0): gas cans glow orange-gold, not in the item colour.
-        if (it.kind && it.kind->cls == "weapon_gascan") {
-            rgb[0] = 1.f * it.glow;
-            rgb[1] = (128.f / 255.f) * it.glow;
-            rgb[2] = 0.f;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const Item& it = items_[i];
+        if (it.model < 0 || it.carry_prop || it.skin.empty() || !present(it, ents)) continue;
+        float rgb[3];
+        if (!own_glow(it, ents, rgb)) {
+            if (static_cast<int>(i) != looked_) continue;
+            memcpy(rgb, looked_rgb_, sizeof rgb);
         }
+        if (!sphere_in_view(vp, it.skin_at, models_[it.model].radius + 4.f)) continue;
         if (!outlining) {
             if (!begun) {
                 renderer_.begin(vp, fog, fog_color);
@@ -720,41 +796,6 @@ void Pickups::draw(const rmath::Mat4& vp, const float fog[3], const float fog_co
     if (begun) renderer_.end();
     last_in_range_ = in_range;
     last_drawn_ = drawn;
-}
-
-void Pickups::glow_update(float dt, const float eye[3], const float fwd[3], const coll::World& world, ent::System& ents) {
-    if (items_.empty()) return;
-    if (!far_glows_) {  // v0.56.0: only the use target glows
-        const int only = target(world, ents, eye, fwd);
-        for (size_t i = 0; i < items_.size(); ++i) items_[i].in_sight = static_cast<int>(i) == only;
-    } else {
-        // [Ours] 8 sight lines a frame, round the list.
-        for (int k = 0; k < 8 && k < static_cast<int>(items_.size()); ++k) {
-            if (glow_next_ >= items_.size()) glow_next_ = 0;
-            Item& it = items_[glow_next_++];
-            if (it.gone || it.model < 0 || it.carry_prop || it.flying || !present(it, ents)) {
-                it.in_sight = false;
-                continue;
-            }
-            float p[3];
-            where(it, ents, p);
-            const float dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
-            if (dx * dx + dy * dy + dz * dz > kGlowFar * kGlowFar) {
-                it.in_sight = false;
-                continue;
-            }
-            const float at[3] = {p[0], p[1], p[2] + 4.f};  // [Ours] a little above where it lies
-            coll::Trace t;
-            const float zero[3] = {0, 0, 0};
-            world.trace(eye, at, zero, zero, vmapfmt::MASK_SOLID, &t);  // [Ours] solid geometry blocks the sight line
-            it.in_sight = t.fraction >= 0.99f;
-        }
-    }
-    for (Item& it : items_) {
-        // [Bin] cl_glow_los_fade_in_time / cl_glow_los_fade_out_time 0.5 s.
-        if (it.in_sight && !it.gone) it.glow = it.glow + dt / 0.5f > 1.f ? 1.f : it.glow + dt / 0.5f;
-        else it.glow = it.glow - dt / 0.5f < 0.f ? 0.f : it.glow - dt / 0.5f;
-    }
 }
 
 int Pickups::throw_item(const items::Held& h, const float from[3], const float vel[3], bool live, const char* data_dir,
@@ -812,7 +853,7 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
                 it.beep_iv = it.beep_iv - 0.025f < 0.1f ? 0.1f : it.beep_iv - 0.025f;
             }
             if (it.fuse <= 0) {
-                events->push_back({Event::Explode, it.kind, {it.pos[0], it.pos[1], it.pos[2]}});
+                events->push_back({Event::Explode, it.kind, {it.pos[0], it.pos[1], it.pos[2]}, 0, it.by});
                 it.gone = true;
                 continue;
             }
@@ -829,7 +870,7 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
             const float bf = body_hit ? body_hit(body_ctx, it.pos, to) : 2.f;
             if (t.start_solid || t.fraction < 1.f || bf <= 1.f) {
                 const float f = t.start_solid ? 0.f : bf < t.fraction ? bf : t.fraction;
-                Event e{Event::Burst, it.kind, {}, it.held.state.upgrade};
+                Event e{Event::Burst, it.kind, {}, it.held.state.upgrade, it.by};
                 for (int k = 0; k < 3; ++k) e.pos[k] = it.pos[k] + (to[k] - it.pos[k]) * f;
                 events->push_back(e);
                 it.gone = true;
@@ -846,7 +887,7 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
         if (t.fraction >= 1.f) continue;
         const bool breaks = it.live && (it.kind->cls == "weapon_molotov" || it.kind->cls == "weapon_vomitjar");
         if (breaks) {
-            events->push_back({Event::Burst, it.kind, {it.pos[0], it.pos[1], it.pos[2]}});
+            events->push_back({Event::Burst, it.kind, {it.pos[0], it.pos[1], it.pos[2]}, 0, it.by});
             it.gone = true;
             continue;
         }
@@ -873,6 +914,33 @@ bool Pickups::live_pipe_bomb(float pos[3]) const {
     return false;
 }
 
+bool Pickups::hurt_explosive(int i, float amount, int by) {
+    if (i < 0 || static_cast<size_t>(i) >= items_.size() || amount <= 0) return false;
+    Item& it = items_[static_cast<size_t>(i)];
+    if (it.gone || it.health <= 0 || !explosive(it.kind)) return false;
+    it.health -= amount;
+    if (by != kNobody) it.by = by;
+    return it.health <= 0;
+}
+
+int Pickups::explosives(ent::System& ents, int* out, int max) const {
+    int n = 0;
+    for (size_t i = 0; i < items_.size() && n < max; ++i)
+        if (explosive(items_[i].kind) && !items_[i].live && items_[i].health > 0 && present(items_[i], ents)) out[n++] = static_cast<int>(i);
+    return n;
+}
+
+bool Pickups::box(int i, ent::System& ents, float mins[3], float maxs[3]) const {
+    if (i < 0 || static_cast<size_t>(i) >= items_.size()) return false;
+    const Item& it = items_[static_cast<size_t>(i)];
+    if (it.carry_prop && !it.placed) return ents.bounds(it.entity, mins, maxs);
+    float at[3];
+    if (!extent(it.model, it.ang, mins, maxs)) return false;
+    where(it, ents, at);
+    for (int k = 0; k < 3; ++k) mins[k] += at[k], maxs[k] += at[k];
+    return true;
+}
+
 int Pickups::trace_explosive(ent::System& ents, const float a[3], const float b[3], float* frac) const {
     const float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
     const float len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -882,8 +950,7 @@ int Pickups::trace_explosive(ent::System& ents, const float a[3], const float b[
     for (size_t i = 0; i < items_.size(); ++i) {
         const Item& it = items_[i];
         if (!it.kind || !present(it, ents) || it.live) continue;
-        const std::string& c = it.kind->cls;
-        if (c != "weapon_gascan" && c != "weapon_propanetank" && c != "weapon_oxygentank" && c != "weapon_fireworkcrate") continue;
+        if (!explosive(it.kind)) continue;
         float p[3];
         where(it, ents, p);
         if (!it.carry_prop) p[2] += 10.f;  // [Ours] the can's middle

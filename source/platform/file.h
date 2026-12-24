@@ -25,8 +25,21 @@ struct FileWindow {
     void close();  // also frees the window
 };
 
+// v0.66.0: short reads from anywhere in an open file, straight into the caller's memory.
+struct FileAt {
+    int fd = -1;
+    size_t size = 0;
+    bool open(const char* path);
+    bool read(uint32_t offset, void* out, size_t bytes) const;  // all of them, or false
+    void close();
+};
+
 // Returns false (and an SCE error code in *err_code, if given) on failure.
 bool read_file(const char* path, FileData* out, int* err_code = nullptr);
+// v0.63.0: `size` bytes from `offset` on; false unless all of them were read.
+bool read_range(const char* path, uint32_t offset, void* out, size_t size);
+// v0.63.0: writes a small file whole.
+bool write_file(const char* path, const void* data, size_t size);
 
 
 }  // namespace plat

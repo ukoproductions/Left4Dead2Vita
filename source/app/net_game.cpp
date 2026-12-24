@@ -11,6 +11,7 @@
 #include "../game/items.h"
 #include "../game/player.h"
 #include "../platform/log.h"
+#include "game_music.h"
 #include "infected_crowd.h"
 #include "pickups.h"
 #include "survivor_bots.h"
@@ -24,6 +25,8 @@ namespace {
 // v0.62.5 [SDK, from memory] 30 a second each way, as Source's cl_updaterate / cl_cmdrate
 // defaults; kept on a steady beat (the next one due a fixed step after the last, not after
 // the frame that sent it, which at 30-40 frames a second sent about one frame in two).
+// v0.63.0 the news only the Vita it happened on knows of, which its survivor may speak up about.
+const char* const kAsks[] = {"PlayerReloading", "PlayerPourStarted", "PlayerPourFinished", "PlayerPourCancelled", "EatPills", "UseAdrenaline"};
 constexpr double kSnapEvery = 1.0 / 30.0;
 constexpr double kCmdEvery = 1.0 / 30.0;
 // The next due time on a steady beat: a step on from the last, or now if that fell behind.
@@ -83,6 +86,7 @@ void held_out(const items::Held& h, net::NetItem* o) {
     o->reserve = clamp16(h.state.reserve, -2, 2000);
     if (h.state.dual) o->flags |= net::NetItem::kDual;
     if (h.state.laser) o->flags |= net::NetItem::kLaser;
+    if (h.glows) o->flags |= net::NetItem::kGlows;  // v0.66.0
     o->upgrade = static_cast<uint8_t>(h.state.upgrade < 0 ? 0 : h.state.upgrade > 2 ? 2 : h.state.upgrade);
     o->upgrade_left = static_cast<uint16_t>(h.state.upgrade_left < 0 ? 0 : h.state.upgrade_left > 1000 ? 1000 : h.state.upgrade_left);
 }
@@ -98,6 +102,7 @@ items::Held held_in(const net::NetItem& it, const items::Catalog* cat) {
     h.state.reserve = it.reserve;
     h.state.dual = (it.flags & net::NetItem::kDual) != 0;
     h.state.laser = (it.flags & net::NetItem::kLaser) != 0;
+    h.glows = (it.flags & net::NetItem::kGlows) != 0;
     h.state.upgrade = it.upgrade;
     h.state.upgrade_left = it.upgrade_left;
     return h;
@@ -252,7 +257,7 @@ void NetGame::update(double now, float dt) {
             for (int i = 0; i < w_.bots->count(); ++i) w_.bots->set_control(i, SurvivorBots::Control::Puppet);
         if (w_.crowd && !w_.crowd->net_damage) {
             // This Vita's hits and shoves on the infected go to the host.
-            w_.crowd->net_damage = [this](uint32_t uid, float amount, bool headshot, const float from[3], int group) {
+            w_.crowd->net_damage = [this](uint32_t uid, float amount, bool headshot, const float from[3], int group, uint8_t round) {
                 if (role_ != Role::Client) return;
                 if (hits_.count == net::kNetMaxHits) {
                     send_client(client_, net::GameMsg::Hits, hits_, true);
@@ -262,6 +267,7 @@ void NetGame::update(double now, float dt) {
                 h.uid = uid;
                 h.amount = fminf(amount, net::kMaxDamage);
                 h.headshot = headshot;
+                h.round = round;
                 h.group = static_cast<uint8_t>(group < 0 ? 0 : group > 15 ? 15 : group);
                 for (int k = 0; k < 3; ++k) h.from[k] = fmaxf(-net::kMaxCoord, fminf(net::kMaxCoord, from[k]));
             };
@@ -346,8 +352,12 @@ void NetGame::host_receive(double now) {
                 // v0.62.0 the kills and hits are that survivor's (its bot's tally, as a bot's own).
                 const int was = w_.crowd->attacker();
                 w_.crowd->set_attacker(b);
-                for (int k = 0; k < m.count; ++k)
+                for (int k = 0; k < m.count; ++k) {
+                    w_.crowd->set_round(m.h[k].round);
                     w_.crowd->damage_uid(m.h[k].uid, m.h[k].amount, m.h[k].headshot, m.h[k].from, m.h[k].group);
+                    if (m.h[k].round & InfectedCrowd::kBlastRound) w_.crowd->burst_at(m.h[k].uid, m.h[k].from);
+                }
+                w_.crowd->set_round(0);
                 w_.crowd->set_attacker(was);
                 break;
             }
@@ -361,7 +371,9 @@ void NetGame::host_receive(double now) {
                 float eye[3];
                 w_.bots->eye(b, eye);
                 // [Bin] z_gun_range 70 (the shove's reach), cone cos(30 degrees): as the player's.
+                w_.crowd->set_attacker(b);
                 w_.crowd->shove(eye, m.fwd, 70.f, 0.866f);
+                w_.crowd->set_attacker(-2);
                 break;
             }
             case net::GameMsg::Use: {
@@ -376,7 +388,7 @@ void NetGame::host_receive(double now) {
                 // largest door's half width): a client cannot press what it isn't at.
                 const float dx = e[0] - bp.mv.pos[0], dy = e[1] - bp.mv.pos[1], dz = e[2] - bp.mv.pos[2];
                 if (dx * dx + dy * dy + dz * dz > 256.f * 256.f) break;
-                if (w_.ents->use_entity(m.entity, bp.mv.pos)) LOGI("net game: slot %d uses entity %d", s, m.entity);
+                if (w_.ents->use_entity(m.entity, bp.mv.pos, ent::mate_entity(b))) LOGI("net game: slot %d uses entity %d", s, m.entity);
                 break;
             }
             case net::GameMsg::Item: {
@@ -440,7 +452,8 @@ void NetGame::host_receive(double now) {
                         if (!h.kind || !near(it.pos)) break;
                         float v[3];
                         vec_clamp(it.vec, v, 2000.f);  // [Ours] well above any throw
-                        w_.pickups->throw_item(h, it.pos, v, (it.flags & net::NetItem::kLive) != 0, w_.data_dir, tf);
+                        const int thrown = w_.pickups->throw_item(h, it.pos, v, (it.flags & net::NetItem::kLive) != 0, w_.data_dir, tf);
+                        if (b >= 0) w_.pickups->set_owner(thrown, b);  // v0.66.0 its blast is that player's
                         if (hooks_.item_done) hooks_.item_done(who, it);
                         break;
                     }
@@ -455,6 +468,7 @@ void NetGame::host_receive(double now) {
                         // [Ours] a shot reaches further than a hand: 4096 units.
                         const float dx = at[0] - bp.mv.pos[0], dy = at[1] - bp.mv.pos[1], dz = at[2] - bp.mv.pos[2];
                         if (dx * dx + dy * dy + dz * dz > 4096.f * 4096.f) break;
+                        if (b >= 0) w_.pickups->set_owner(it.index, b);
                         if (hooks_.shoot_item) hooks_.shoot_item(it.index);  // as the host's own shot
                         break;
                     }
@@ -465,13 +479,15 @@ void NetGame::host_receive(double now) {
             case net::GameMsg::EntDamage: {
                 net::EntDamageMsg m;
                 if (!decode(g, &m) || !w_.ents || b < 0 || m.entity >= w_.ents->entity_count()) break;
+                w_.ents->set_attacker(ent::mate_entity(b));
                 w_.ents->damage(m.entity, m.amount, ent::System::kDmgAny);  // its filter was asked there
+                w_.ents->set_attacker(ent::kPlayerEntity);
                 break;
             }
             case net::GameMsg::EntOutput: {
                 net::EntOutputMsg m;
                 if (!decode(g, &m) || !w_.ents || b < 0 || m.entity >= w_.ents->entity_count()) break;
-                static const char* const kNames[] = {"OnUseStarted", "OnUseFinished", "OnUseCancelled", "OnTeamScored", "OnFireStart", "OnFireStop"};
+                static const char* const kNames[] = {"OnUseStarted", "OnUseFinished", "OnUseCancelled", "OnTeamScored", "OnFireStart", "OnFireStop", "OnTouchedActiveWeapon"};
                 w_.ents->fire_output(m.entity, kNames[static_cast<int>(m.output)]);
                 break;
             }
@@ -480,6 +496,13 @@ void NetGame::host_receive(double now) {
                 if (!decode(g, &m) || b < 0) break;
                 if (w_.bots->body(b).life != player::Life::Alive) break;
                 if (hooks_.help) hooks_.help(w_.bots->name(b), m.kind, m.target);
+                break;
+            }
+            case net::GameMsg::Speak: {  // v0.63.0 its survivor's news, by the names a client may send
+                net::SpeakMsg m;
+                if (!decode(g, &m) || b < 0) break;
+                for (const char* c : kAsks)
+                    if (strcmp(m.sound, c) == 0 && hooks_.ask) hooks_.ask(w_.bots->name(b), c);
                 break;
             }
             case net::GameMsg::Vote: {
@@ -676,6 +699,10 @@ void NetGame::host_send(double now) {
             o.gcycle = a.gcycle;
             o.dead = a.dead;
             o.burning = a.burning;
+            o.mood = static_cast<uint8_t>(a.mood);  // v0.66.0
+            o.sees = a.sees;
+            o.fallen = a.fallen;
+            o.head_shot = a.head_shot;
         }
         send_all(host_, net::GameMsg::Infected, im, false);
     }
@@ -685,7 +712,7 @@ void NetGame::host_send(double now) {
         net::SurvivorsMsg sm;
         sm.tick = tick_;
         sm.time_ms = stamp_ms(now);
-        auto fill = [&](const player::Player& p, const char* character, uint8_t owner, const items::Kind* weapon, bool held, net::BodyAction action, bool laser) {
+        auto fill = [&](int who, const player::Player& p, const char* character, uint8_t owner, const items::Kind* weapon, bool held, net::BodyAction action, bool laser) {
             net::NetSurvivor& o = sm.s[sm.count++];
             copy(o.character, sizeof o.character, character);
             o.owner = owner;
@@ -708,14 +735,28 @@ void NetGame::host_send(double now) {
             o.shots = static_cast<uint8_t>(ci >= 0 ? shots_[ci] : 0);
             o.action = action;
             o.laser = laser;
+            // v0.65.0 from an edge: the body faces the wall, whichever way it looks.
+            o.hanging = p.hang.on;
+            if (o.hanging) o.yaw = player::hang_yaw(p);
+            // v0.66.0 for the music on their Vitas.
+            static_assert(net::kMaxHeld + 1 == music::Fate::kHolds, "what holds a survivor");
+            if (w_.crowd) {
+                const music::Fate f = GameMusic::fate_of(*w_.crowd, who, p);
+                o.held = f.held;
+                o.biled = f.biled;
+                o.burned = f.burned;
+            }
+            o.falling = p.life == player::Life::Alive && p.hang.falling && !p.mv.on_ground;
         };
         const items::Kind* mine = w_.self_inv ? w_.self_inv->current().kind : nullptr;
-        fill(*w_.self, w_.self_name, 0, mine, false, w_.self_action, w_.self_laser);
+        fill(-1, *w_.self, w_.self_name, 0, mine, false, w_.self_action, w_.self_laser);
+        sm.s[sm.count - 1].helped = w_.bots->lifted(-1);
         for (int i = 0; i < w_.bots->count() && sm.count < net::kMaxPlayers; ++i) {
             uint8_t owner = 255;
             for (int s = 1; s < net::kMaxPlayers; ++s)
                 if (host_->connected(s) && bot_of_slot(s) == i) owner = static_cast<uint8_t>(s);
-            fill(w_.bots->body(i), w_.bots->name(i), owner, w_.bots->weapon(i), w_.bots->held(i), w_.bots->action(i), w_.bots->has_laser(i));
+            fill(i, w_.bots->body(i), w_.bots->name(i), owner, w_.bots->weapon(i), w_.bots->held(i), w_.bots->action(i), w_.bots->has_laser(i));
+            sm.s[sm.count - 1].helped = w_.bots->lifted(i);
         }
         send_all(host_, net::GameMsg::Survivors, sm, false);
     }
@@ -829,6 +870,11 @@ bool NetGame::client_handle(net::GameMessage& g) {
                 o.gcycle = a.gcycle;
                 o.dead = a.dead;
                 o.burning = a.burning;
+                static_assert(net::kMaxMood + 1 == static_cast<int>(infected::Mood::kCount), "the moods' numbers");
+                o.mood = static_cast<infected::Mood>(a.mood);  // v0.66.0
+                o.sees = a.sees;
+                o.fallen = a.fallen;
+                o.head_shot = a.head_shot;
             }
             // v0.62.5 kept, and shown when its time comes (update_puppets).
             const double t = host_clock_.unwrap(m.time_ms);
@@ -846,6 +892,7 @@ bool NetGame::client_handle(net::GameMessage& g) {
             for (int k = 0; k < m.count; ++k) {
                 const net::NetSurvivor& s = m.s[k];
                 const player::Life life = static_cast<player::Life>(s.life);
+                if (const int ci = character_index(s.character); ci >= 0) plight_[ci] = {s.held, s.biled, s.burned, s.falling};  // v0.66.0
                 if (strcasecmp(s.character, w_.self_name) == 0) {
                     // This Vita's own survivor: the host has its health and life; where it
                     // is, only while it isn't the one moving it (down, dead, pinned).
@@ -857,6 +904,16 @@ bool NetGame::client_handle(net::GameMessage& g) {
                     p.incap_health = s.incap_health;
                     p.incap_count = s.incap_count;
                     self_held_ = s.pinned && life == player::Life::Alive;
+                    // v0.65.0 the host finds the edges and says who lifts whom; where it stands after one
+                    // is the host's place too.
+                    const bool hung = p.hang.on;
+                    SurvivorBots::hang_as_told(p, s.hanging, s.pos, s.yaw);
+                    w_.bots->set_net_lifted(-1, s.helped);
+                    if (hung && !s.hanging) {
+                        memcpy(p.mv.pos, s.pos, sizeof p.mv.pos);
+                        memcpy(p.mv.vel, s.vel, sizeof p.mv.vel);
+                        p.mv.ducked = s.ducked;
+                    }
                     // v0.62.1 where the host has it at the start of a map (both Vitas
                     // placed it on their own), and whenever the two are more than 256
                     // units apart: the host's place counts.
@@ -895,6 +952,8 @@ bool NetGame::client_handle(net::GameMessage& g) {
                     n.temp_health = s.temp_health;
                     n.incap_health = s.incap_health;
                     n.incap_count = s.incap_count;
+                    n.hanging = s.hanging;  // v0.65.0
+                    n.helped = s.helped;
                     w_.bots->set_net_state(i, n);
                     const float at[3] = {s.pos[0], s.pos[1], s.pos[2] + 56.f};
                     hear_shots(s.character, s.shots, at, n.weapon);
@@ -966,7 +1025,6 @@ bool NetGame::client_handle(net::GameMessage& g) {
         case net::GameMsg::Speak: {
             net::SpeakMsg m;
             if (!decode(g, &m) || !loaded_) break;
-            if (strcasecmp(m.character, w_.self_name) == 0) break;  // this Vita's own lines are its own
             if (hooks_.speak) hooks_.speak(m.character, m.sound);
             break;
         }
@@ -974,6 +1032,12 @@ bool NetGame::client_handle(net::GameMessage& g) {
             net::FeedMsg m;
             if (!decode(g, &m) || !loaded_) break;
             if (hooks_.feed) hooks_.feed(m.cls, m.by);
+            break;
+        }
+        case net::GameMsg::Music: {  // v0.66.0
+            net::MusicMsg m;
+            if (!decode(g, &m) || !loaded_) break;
+            if (hooks_.music) hooks_.music(m);
             break;
         }
         case net::GameMsg::Skip: {
@@ -1054,7 +1118,7 @@ void NetGame::client_send() {
             send_client(client_, net::GameMsg::EntDamage, m, true);
         }
         w_.ents->follower_damage().clear();
-        static const char* const kNames[] = {"OnUseStarted", "OnUseFinished", "OnUseCancelled", "OnTeamScored", "OnFireStart", "OnFireStop"};
+        static const char* const kNames[] = {"OnUseStarted", "OnUseFinished", "OnUseCancelled", "OnTeamScored", "OnFireStart", "OnFireStop", "OnTouchedActiveWeapon"};
         for (const ent::System::NetOutput& o : w_.ents->follower_outputs()) {
             if (o.entity < 0 || o.entity > 0xFFFF) continue;
             for (int n = 0; n < static_cast<int>(net::EntOutputName::kCount); ++n)
@@ -1109,6 +1173,13 @@ void NetGame::log_traffic(double now) {
              static_cast<double>(client_->rtt() * 1000.f), static_cast<unsigned>(client_->reliable_queued()), loaded_ ? 1 : 0,
              synced_ ? 1 : 0, self_placed_ ? 1 : 0, w_.crowd ? w_.crowd->count() : -1, unapplied_, static_cast<unsigned>(held_.size()));
     }
+}
+
+bool NetGame::plight(const char* character, Plight* out) const {
+    const int ci = character_index(character);
+    if (ci < 0 || role_ != Role::Client || !synced_) return false;
+    *out = plight_[ci];
+    return true;
 }
 
 int NetGame::character_index(const char* name) const {
@@ -1171,6 +1242,21 @@ void NetGame::speak(const char* character, const char* sound) {
     copy(m.character, sizeof m.character, character);
     copy(m.sound, sizeof m.sound, sound);
     queue_all(net::GameMsg::Speak, m);
+}
+
+void NetGame::client_ask(const char* concept) {
+    if (role_ != Role::Client || !client_ || !concept) return;
+    for (const char* c : kAsks)
+        if (strcmp(concept, c) == 0) {
+            net::SpeakMsg m;
+            copy(m.character, sizeof m.character, w_.self_name);
+            copy(m.sound, sizeof m.sound, c);
+            send_client(client_, net::GameMsg::Speak, m, true);
+        }
+}
+
+void NetGame::music(const net::MusicMsg& m) {
+    if (role_ == Role::Host) queue_all(net::GameMsg::Music, m);
 }
 
 void NetGame::feed(int cls, const char* by) {

@@ -1,4 +1,8 @@
 #include "particle_renderer.h"
+#include "shader_cache.h"
+
+#include "flashlight.h"
+#include "fog_math.h"
 #include "pixel_vis.h"
 
 #include <math.h>
@@ -26,12 +30,12 @@ constexpr size_t kMaxQuads = 16384;  // 65,536 corners: the 16-bit index limit
 // mode, failed to compile on the Vita with no message). The fog amount rides in vMisc.y.
 const char* kVs =
     "void main(float3 aPosition, float2 aTexCoord, float2 aTexCoord2, float4 aColor, float aBlend,\n"
-    "    uniform float4x4 uVP, uniform float3 uFog,\n"
+    "    uniform float4x4 uVP, uniform float4 uFog[3],\n"
     "    float4 out gl_Position : POSITION, float4 out vColor : COLOR, float2 out vTex : TEXCOORD0,\n"
     "    float2 out vTex2 : TEXCOORD1, float2 out vMisc : TEXCOORD2)\n"
     "{\n"
     "    gl_Position = mul(float4(aPosition, 1.0), uVP);\n"
-    "    vMisc = float2(aBlend, saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z);\n"
+    "    vMisc = float2(aBlend, min(saturate((length(float2(dot(gl_Position, uFog[1]), dot(gl_Position, uFog[2]))) - uFog[0].x) * uFog[0].y), uFog[0].z));\n"
     "    vColor = aColor;\n"
     "    vTex = aTexCoord;\n"
     "    vTex2 = aTexCoord2;\n"
@@ -45,12 +49,12 @@ const char* kVs =
 // 22.26 -> 18.83 ms there (docs/AUDIT_perf_baseline.md 1i, 1j). The user judged the images.
 const char* kVsHalf =
     "void main(float3 aPosition, float2 aTexCoord, float2 aTexCoord2, float4 aColor, float aBlend,\n"
-    "    uniform float4x4 uVP, uniform float3 uFog,\n"
+    "    uniform float4x4 uVP, uniform float4 uFog[3],\n"
     "    float4 out gl_Position : POSITION, half4 out vColor : COLOR, float2 out vTex : TEXCOORD0,\n"
     "    float2 out vTex2 : TEXCOORD1, half2 out vMisc : TEXCOORD2)\n"
     "{\n"
     "    gl_Position = mul(float4(aPosition, 1.0), uVP);\n"
-    "    vMisc = half2(aBlend, saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z);\n"
+    "    vMisc = half2(aBlend, min(saturate((length(float2(dot(gl_Position, uFog[1]), dot(gl_Position, uFog[2]))) - uFog[0].x) * uFog[0].y), uFog[0].z));\n"
     "    vColor = half4(aColor);\n"
     "    vTex = aTexCoord;\n"
     "    vTex2 = aTexCoord2;\n"
@@ -78,9 +82,9 @@ const char* kVsHalf =
     "    float4 t = tex2D(uTex, vTex);\n"                                                               \
     "    float4 t2 = tex2D(uTex, vTex2);\n"                                                             \
     "    t = lerp(t, t2, vMisc.x);\n" PR_FS_TAIL
-#define PR_FS_ALPHA "    return float4(lerp(rgb, uFogColor, vMisc.y), c.a);\n}\n"
-#define PR_FS_ADD "    return float4(rgb * (1.0 - vMisc.y), c.a);\n}\n"
-#define PR_FS_ADDSELF "    return float4(rgb * (c.a * uParams.y * (1.0 - vMisc.y)), c.a);\n}\n"
+#define PR_FS_ALPHA "    return float4(lerp(rgb, uFogColor, vMisc.y * vMisc.y), c.a);\n}\n"
+#define PR_FS_ADD "    return float4(rgb * (1.0 - vMisc.y * vMisc.y), c.a);\n}\n"
+#define PR_FS_ADDSELF "    return float4(rgb * (c.a * uParams.y * (1.0 - vMisc.y * vMisc.y)), c.a);\n}\n"
 const char* kFs[2][3] = {
     {PR_FS_ONE PR_FS_ALPHA, PR_FS_ONE PR_FS_ADD, PR_FS_ONE PR_FS_ADDSELF},  // one frame
     {PR_FS_TWO PR_FS_ALPHA, PR_FS_TWO PR_FS_ADD, PR_FS_TWO PR_FS_ADDSELF},  // $blendframes
@@ -99,9 +103,9 @@ const char* kFs[2][3] = {
     "    half4 t = tex2D(uTex, vTex);\n"                                                                \
     "    half4 t2 = tex2D(uTex, vTex2);\n"                                                              \
     "    t = lerp(t, t2, vMisc.x);\n" PR_FH_TAIL
-#define PR_FH_ALPHA "    return half4(lerp(rgb, half3(uFogColor), vMisc.y), c.a);\n}\n"
-#define PR_FH_ADD "    return half4(rgb * (half(1.0) - vMisc.y), c.a);\n}\n"
-#define PR_FH_ADDSELF "    return half4(rgb * (c.a * half(uParams.y) * (half(1.0) - vMisc.y)), c.a);\n}\n"
+#define PR_FH_ALPHA "    return half4(lerp(rgb, half3(uFogColor), vMisc.y * vMisc.y), c.a);\n}\n"
+#define PR_FH_ADD "    return half4(rgb * (half(1.0) - vMisc.y * vMisc.y), c.a);\n}\n"
+#define PR_FH_ADDSELF "    return half4(rgb * (c.a * half(uParams.y) * (half(1.0) - vMisc.y * vMisc.y)), c.a);\n}\n"
 const char* kFsHalf[2][3] = {
     {PR_FH_ONE PR_FH_ALPHA, PR_FH_ONE PR_FH_ADD, PR_FH_ONE PR_FH_ADDSELF},
     {PR_FH_TWO PR_FH_ALPHA, PR_FH_TWO PR_FH_ADD, PR_FH_TWO PR_FH_ADDSELF},
@@ -120,22 +124,6 @@ const char* kFsHalf[2][3] = {
 #undef PR_FS_ALPHA
 #undef PR_FS_ADD
 #undef PR_FS_ADDSELF
-
-GLuint compile(GLenum type, const char* src, const char* what) {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char msg[512] = {};
-        glGetShaderInfoLog(s, sizeof msg, nullptr, msg);
-        LOGI("%s shader compile failed: %s", what, msg);
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
-}
 
 inline float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
@@ -178,12 +166,12 @@ bool ParticleRenderer::build_set(int h) {
     // 0.97 s for three). vitaGL counts a shader's programs, so one shader can serve several.
     char what[80];
     snprintf(what, sizeof what, "particle %s vertex", prec[h]);
-    const GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, h ? kVsHalf : kVs, what);
+    const GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, h ? kVsHalf : kVs, what);
     if (!vs) return false;
     for (int k = 0; k < 6; ++k) {
         const int b = k / 3, m = k % 3;
         snprintf(what, sizeof what, "particle %s %s %s fragment", prec[h], frames[b], names[m]);
-        GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, h ? kFsHalf[b][m] : kFs[b][m], what);
+        GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, h ? kFsHalf[b][m] : kFs[b][m], what);
         if (!fs) return false;
         Prog& p = progs_[h][b][m];
         p.id = glCreateProgram();
@@ -248,11 +236,13 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
     if (!any) return;
 
     const int hp = half_ok_ && (half_inputs_ || !float_ok_) ? 1 : 0;  // the program set in use
+    float fog_u[12];
+    rmath::fog_uniforms(pv.view_proj, pv.fog, fog_u);  // v0.65.0 the game's fog (fog_math.h)
     for (auto& row : progs_[hp])
         for (Prog& p : row) {
             glUseProgram(p.id);
             glUniformMatrix4fv(p.vp, 1, GL_FALSE, pv.view_proj.m);
-            glUniform3f(p.fog, pv.fog[0], pv.fog[1], pv.fog[2]);
+            glUniform4fv(p.fog, 3, fog_u);
             glUniform3f(p.fog_color, pv.fog_color[0], pv.fog_color[1], pv.fog_color[2]);
             glUniform1i(p.tex, 0);
         }
@@ -473,7 +463,8 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         }
         const Prog& pg = progs_[hp][m.blendframes ? 1 : 0][m.blend <= vpcf::BLEND_ADDSELF ? m.blend : 0];
         glUseProgram(pg.id);
-        glUniform4f(pg.params, m.overbright, m.addself, 0.f, 0.f);
+        // v0.66.0 [SDK] spritecard takes the scene's tonemap scale.
+        glUniform4f(pg.params, m.overbright * g_scene, m.addself, 0.f, 0.f);
         glBindTexture(GL_TEXTURE_2D, tex_[d.material]);
         const GLsizei stride = kFloats * sizeof(float);
         // 16-bit indices reach kMaxQuads quads; more go in further draws, in order.

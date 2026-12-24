@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+
 namespace talker {
 namespace {
 
@@ -97,7 +99,30 @@ bool System::load(const std::function<bool(const std::string&, std::string*)>& r
         any = true;
         parse(text, read, 0);
     }
+    index_rules();
     return any;
+}
+
+// v0.63.3: every query used to score all the rules (8,922 in the game's files, about 290 us a
+// query on a PC, milliseconds on the Vita, and a survivor's turn can ask four speakers). A rule
+// whose required criterion is "concept" equal to a word can only match a query of that concept
+// (test(): a word that is not a number compares case-blind), so it is filed under it.
+void System::index_rules() {
+    by_concept_.clear();
+    any_concept_.clear();
+    for (size_t ri = 0; ri < rules_.size(); ++ri) {
+        int gate = -1;
+        for (int c : rules_[ri].crit) {
+            const Criterion& cr = crit_[static_cast<size_t>(c)];
+            float v;
+            if (cr.required && cr.any_of.empty() && !cr.m.numeric && !cr.m.negate && ieq(cr.key, "concept") && !is_number(cr.m.text, &v)) {
+                gate = c;
+                break;
+            }
+        }
+        if (gate >= 0) by_concept_[lower(crit_[static_cast<size_t>(gate)].m.text)].push_back(static_cast<int>(ri));
+        else any_concept_.push_back(static_cast<int>(ri));
+    }
 }
 
 System::Matcher System::make_matcher(const std::string& raw) const {
@@ -440,6 +465,16 @@ int System::pick(Group& g) {
 }
 
 bool System::speak(const std::string& speaker, Facts f, Line* out) {
+    if (!find(speaker, std::move(f), out)) return false;
+    said(speaker, *out);
+    return true;
+}
+
+void System::said(const std::string& speaker, const Line& line) {
+    if (!line.apply.empty()) apply_contexts(speaker, line.apply, line.to_world);
+}
+
+bool System::find(const std::string& speaker, Facts f, Line* out) {
     // The speaker's contexts as they are, the world's with the "world" prefix. [SDK]
     auto add_ctx = [&](const std::string& who, const char* prefix) {
         const auto it = ctx_.find(lower(who));
@@ -456,19 +491,36 @@ bool System::speak(const std::string& speaker, Facts f, Line* out) {
     f.push_back({"randomnum", rn});
     std::vector<int> best;
     float best_score = -1;
-    for (size_t ri = 0; ri < rules_.size(); ++ri) {
+    auto score_rule = [&](size_t ri) {
         const Rule& r = rules_[ri];
-        if (r.disabled || r.crit.empty()) continue;
+        if (r.disabled || r.crit.empty()) return;
         float score = 0;
-        bool ok = true;
         for (int c : r.crit) {
             const Criterion& cr = crit_[static_cast<size_t>(c)];
             if (crit_matches(c, f, 0)) score += cr.weight;
-            else if (cr.required) { ok = false; break; }
+            else if (cr.required) return;
         }
-        if (!ok) continue;
         if (score > best_score) { best_score = score; best.clear(); }
         if (score == best_score) best.push_back(static_cast<int>(ri));
+    };
+    if (reference_) {
+        for (size_t ri = 0; ri < rules_.size(); ++ri) score_rule(ri);
+    } else {
+        // The query's concept as crit_matches reads it: the first fact of that name.
+        const std::string* cv = nullptr;
+        for (const Fact& x : f)
+            if (ieq(x.key, "concept")) { cv = &x.value; break; }
+        static const std::vector<int> kNone;
+        const auto it = by_concept_.find(lower(cv ? *cv : std::string()));
+        const std::vector<int>& a = it == by_concept_.end() ? kNone : it->second;
+        const std::vector<int>& b = any_concept_;
+        // Both lists in rule order, merged: the same rules scored in the same order as the
+        // full scan, so ties and the random picks after it come out the same.
+        size_t i = 0, j = 0;
+        while (i < a.size() || j < b.size()) {
+            if (j >= b.size() || (i < a.size() && a[i] < b[j])) score_rule(static_cast<size_t>(a[i++]));
+            else score_rule(static_cast<size_t>(b[j++]));
+        }
     }
     if (best.empty()) return false;
     // Ties at random; a rule whose groups are all spent gives way to the next one. [SDK]
@@ -491,7 +543,9 @@ bool System::speak(const std::string& speaker, Facts f, Line* out) {
                 for (const Response& x : g.r) all = all && x.used;
                 if (all) g.disabled = true;
             }
-            if (!r.apply.empty()) apply_contexts(speaker, r.apply, r.to_world);
+            out->apply = r.apply;
+            out->to_world = r.to_world;
+            out->score = best_score;
             if (r.matchonce) r.disabled = true;
             out->speaker = speaker;
             out->rule = r.name;
@@ -566,6 +620,7 @@ std::string normalize_scene(const std::string& file) {
 bool Scenes::load(const char* text, size_t size) {
     // Lines: "<scene>" <milliseconds> <sound> [<sound> ...]
     map_.clear();
+    of_maps_.clear();
     size_t i = 0;
     while (i < size) {
         size_t e = i;
@@ -576,6 +631,8 @@ bool Scenes::load(const char* text, size_t size) {
         const size_t q = line.find('"', 1);
         if (q == std::string::npos) continue;
         Scene sc;
+        mapscene::Info part;
+        bool of_map = false;
         const std::string name = normalize_scene(line.substr(1, q - 1));
         size_t p = q + 1;
         int field = 0;
@@ -585,14 +642,55 @@ bool Scenes::load(const char* text, size_t size) {
             while (w < line.size() && !isspace(static_cast<unsigned char>(line[w]))) ++w;
             if (w > p) {
                 const std::string tok = line.substr(p, w - p);
-                if (field++ == 0) sc.seconds = static_cast<float>(atof(tok.c_str())) / 1000.f;
-                else sc.sounds.push_back(tok);
+                if (field++ == 0) {  // "2561" or, from 0.63.0's sndconv, "2561/1613"; "-1" (0.66.0): no such scene
+                    of_map = part.missing = tok[0] == '-';
+                    sc.seconds = static_cast<float>(atof(tok.c_str())) / 1000.f;
+                    const size_t sl = tok.find('/');
+                    if (sl != std::string::npos) sc.speech = static_cast<float>(atof(tok.c_str() + sl + 1)) / 1000.f;
+                }
+                else if (tok[0] == '=') {
+                    of_map = true;
+                    part.cast.push_back(tok.substr(1));
+                }
+                else if (tok[0] == '!') {
+                    mapscene::Event ev;
+                    const size_t a = tok.find('@'), b = a == std::string::npos ? a : tok.find('@', a + 1);
+                    ev.output = atoi(tok.c_str() + 1);
+                    if (a != std::string::npos) ev.at = static_cast<float>(atof(tok.c_str() + a + 1)) / 1000.f;
+                    if (b != std::string::npos) ev.actor = tok.substr(b + 1);
+                    of_map = true;
+                    if (ev.output > 0) part.events.push_back(std::move(ev));
+                }
+                else {
+                    Sound x;
+                    const size_t a = tok.find('@'), b = a == std::string::npos ? a : tok.find('@', a + 1);
+                    x.name = tok.substr(0, a);
+                    if (a != std::string::npos) {
+                        x.timed = true;
+                        x.at = static_cast<float>(atof(tok.c_str() + a + 1)) / 1000.f;
+                        if (b != std::string::npos) x.actor = tok.substr(b + 1);
+                    }
+                    sc.sounds.push_back(std::move(x));
+                }
             }
             p = w;
         }
-        map_[name] = sc;
+        if (of_map) {
+            for (const Sound& x : sc.sounds) part.events.push_back({x.at, 0, x.actor, x.name});
+            std::stable_sort(part.events.begin(), part.events.end(), [](const mapscene::Event& a, const mapscene::Event& b) { return a.at < b.at; });
+            part.seconds = sc.seconds;
+            of_maps_[name] = part;
+        }
+        if (!part.missing) map_[name] = sc;
     }
     return !map_.empty();
+}
+
+bool Scenes::map_scene(const std::string& file, mapscene::Info* out) const {
+    const auto it = of_maps_.find(normalize_scene(file));
+    if (it == of_maps_.end()) return false;
+    *out = it->second;
+    return true;
 }
 
 const Scenes::Scene* Scenes::find(const std::string& file) const {

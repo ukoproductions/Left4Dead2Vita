@@ -3,14 +3,17 @@
 #include <ctype.h>
 #include <string.h>
 
+#include <utility>
+
 namespace director {
 
 const char* panic_stage_name(PanicStage s) {
     switch (s) {
-        case PanicStage::None: return "STAGE_NONE";
+        case PanicStage::InitialDelay: return "STAGE_INITIAL_DELAY";
         case PanicStage::MegaMob: return "STAGE_MEGA_MOB";
         case PanicStage::WaitForCombatToEnd: return "STAGE_WAIT_FOR_COMBAT_TO_END";
         case PanicStage::Pause: return "STAGE_PAUSE";
+        case PanicStage::Done: return "STAGE_DONE";
     }
     return "?";
 }
@@ -23,13 +26,17 @@ const char* finale_stage_name(FinaleStage s) {
         case FinaleStage::HordeAttack2: return "FINALE_HORDE_ATTACK_2";
         case FinaleStage::FinalBoss: return "FINALE_FINAL_BOSS";
         case FinaleStage::HordeEscape: return "FINALE_HORDE_ESCAPE";
-        case FinaleStage::Gauntlet: return "FINALE_GAUNTLET_HORDE";
-        case FinaleStage::Scavenge: return "FINALE_SCAVENGE";
-        case FinaleStage::Won: return "FINALE_WON";
         case FinaleStage::CustomPanic: return "FINALE_CUSTOM_PANIC";
         case FinaleStage::CustomTank: return "FINALE_CUSTOM_TANK";
-        case FinaleStage::CustomDelay: return "FINALE_CUSTOM_DELAY";
         case FinaleStage::CustomScripted: return "FINALE_CUSTOM_SCRIPTED";
+        case FinaleStage::CustomDelay: return "FINALE_CUSTOM_DELAY";
+        case FinaleStage::GauntletStart: return "FINALE_GAUNTLET_START";
+        case FinaleStage::GauntletHorde: return "FINALE_GAUNTLET_HORDE";
+        case FinaleStage::GauntletBonusTime: return "FINALE_GAUNTLET_HORDE_BONUSTIME";
+        case FinaleStage::GauntletBossIncoming: return "FINALE_GAUNTLET_BOSS_INCOMING";
+        case FinaleStage::GauntletBoss: return "FINALE_GAUNTLET_BOSS";
+        case FinaleStage::GauntletEscape: return "FINALE_GAUNTLET_ESCAPE";
+        case FinaleStage::Won: return "FINALE_WON";
     }
     return "?";
 }
@@ -55,43 +62,54 @@ void Director::start(int difficulty, uint32_t seed) {
     difficulty_ = difficulty < 0 ? 0 : difficulty > 3 ? 3 : difficulty;
     rng_ = seed ? seed : 0x9E3779B9u;
     for (int k = 0; k < kMaxTeam; ++k) {
-        intensity_[k] = 0;
-        since_threat_[k] = 1e9f;
+        stress_[k] = stress::Level();
+        alive_[k] = false;
     }
-    since_any_threat_ = 1e9f;
     sv_ = Survival();  // v0.57.1 (survival_mode_ stays: the app sets it per round)
     sv_started_now_ = false;
-    flow_ = relax_flow_ = -1;
-    mob_charge_ = 0;
+    flow_ = reached_ = -1;
+    in_combat_ = one_in_arena_ = all_in_arena_ = biled_ = false;
+    speed_avg_ = 0;
+    living_ = 0;
+    left_ = all_left_ = false;
+    carried_ = -1;
+    mob_timer_ = mob_speed_ = 0;
+    mob_size_ = static_cast<float>(tune.mob_min_size);
+    pending_ = mobs_called_ = mob_signal_ = 0;
+    direction_ = kSpawnAnywhere;
+    afresh_ = false;
+    panic_ = Panic();
+    arena_done_ = false;
+    event_ = Event::None;
+    state_ = FinaleStage::None;
+    won_ = false;
+    state_timer_ = tank_timer_ = bonus_timer_ = gauntlet_timer_ = Timer();
+    tank_wanted_ = tank_due_ = tank_came_ = false;
+    tank_tries_ = tank_due_for_ = 0;
+    stage_tanks_ = 0;
+    gauntlet_flow_ = bonus_ = kite_flow_ = 0;
     base_.clear();
     base_.apply(base_options());
     stage_opts_.clear();
     finale_opts_.clear();
     local_opts_.clear();
     local_ = finale_def_ = custom_ = nullptr;
-    custom_finale_ = false;
     gas_touched_ = gas_poured_ = delay_top_ = delay_poured_ = 0;
     stages_.clear();
-    stage_ = -1;
-    stage_t_ = stage_len_ = 0;
-    stage_end_asked_ = false;
+    stage_ = ends_asked_ = 0;
+    stage_t_ = 0;
     fires_.clear();
     out_ = 0;
-    panic_ = PanicStage::None;
-    waves_left_ = horde_left_ = mob_left_ = pending_horde_ = 0;
-    mob_retry_t_ = 0;
-    panic_t_ = pause_len_ = batch_t_ = 0;
-    finale_ = FinaleStage::None;
-    finale_delay_ = -1;
+    finale_changed_ = false;
     boss_on_[0] = boss_on_[1] = false;
-    tanks_left_ = tanks_alive_ = 0;
-    boss_stage_wait_ = false;
+    tanks_left_ = tanks_alive_ = tanks_awake_ = 0;
+    tank_woke_flow_ = 0;
     boss_retry_t_ = 0;
+    threat_tank_ = false;
+    shuffle_deck(Threat::Nothing);
     warning_ = false;
-    speed_avg_ = 0;
     gen_presses_ = 1;
     gen_queued_ = gen_last_vo_stage_ = 0;
-    gen_pending_ = true;
     special_rng_ = seed ^ 0x2545F491u;
     special_rng_ = special_rng_ * 1664525u + 1013904223u;
     class_started_ = false;
@@ -100,9 +118,10 @@ void Director::start(int difficulty, uint32_t seed) {
     for (float& t : since_death_) t = -1;
     for (float& t : slot_t_) t = 0;
     lost_t_ = 0;
-    // [Obs] a chapter opens calm: the survivors leave the saferoom into a relax period.
-    enter(Phase::Relax);
-    mob_timer_ = rand_range(tune.mob_min_interval[difficulty_], tune.mob_max_interval[difficulty_]);
+    // [Bin] (0x10265af0) a round opens with a coin's toss: a rest of up to half a minute, which
+    // runs while the survivors are still in the saferoom, or the build-up right away.
+    const float rest = rand_range(-30.f, 30.f);
+    enter(rest > 0 ? Phase::Relax : Phase::BuildUp, rest > 0 ? rest : 0.f);
 }
 
 // v0.59.1 special infected: a clean-room version of server.dll's special spawn update
@@ -120,15 +139,8 @@ void Director::start(int difficulty, uint32_t seed) {
 //   pinning classes are alive). A class not allowed now waits 20 s; one picked but not placed, 5 s.
 // - One is picked at random among those that may come; while there is room the next one is
 //   looked at in the same way (here, on the next update).
-int Director::event_kind() const {
-    if (finale_ == FinaleStage::Gauntlet) return 1;
-    if (finale_ != FinaleStage::None) return custom_finale_ ? 2 : 0;
-    if (custom_ && panic_ != PanicStage::None) return 3;
-    return 5;
-}
-
 int Director::max_specials() const {
-    if (sv_.on) return sv_.limit[6];
+    if (sv_.on && !mutation_.has(kMaxSpecials)) return sv_.limit[6];
     // [Bin] the default when no script sets MaxSpecials: by difficulty (z_difficulty) and the
     // chapter's progress (0 first chapter, 4 the last).
     static const int kTable[4][5] = {{1, 1, 1, 2, 2}, {1, 2, 2, 3, 3}, {1, 2, 3, 3, 3}, {3, 3, 3, 3, 3}};
@@ -136,9 +148,8 @@ int Director::max_specials() const {
 }
 
 float Director::special_respawn() const {
-    if (sv_.on) return sv_.special_interval;
-    const int k = event_kind();
-    const float def = k != 5 ? tune.special_battlefield_respawn : tune.special_respawn;
+    if (sv_.on && !mutation_.has(kSpecialRespawnInterval)) return sv_.special_interval;
+    const float def = event_ != Event::None ? tune.special_battlefield_respawn : tune.special_respawn;
     return option(kSpecialRespawnInterval, def);
 }
 
@@ -162,7 +173,7 @@ float Director::special_timer() const {
 }
 
 void Director::step_specials(float dt, const Events& ev, Orders* o) {
-    const float respawn = special_respawn();
+    const float respawn = special_respawn(), countdown = option(kSpecialSlotCountdown, respawn);
     int alive = 0, died = 0, dominators = 0;
     for (int c = 1; c < special::kSpecialEnd; ++c) {
         if (ev.specials_died[c] > 0) since_death_[c] = 0;
@@ -180,7 +191,7 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
     // default the respawn interval).
     for (int i = 0; i < slots && died > 0; ++i)
         if (slot_t_[i] >= kSlotHeld) {
-            slot_t_[i] = respawn;
+            slot_t_[i] = countdown;
             --died;
         }
     int held = 0;
@@ -193,7 +204,7 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
     lost_t_ = held > alive ? lost_t_ + dt : 0.f;
     for (int i = 0; i < slots && held > alive && lost_t_ > 1.f; ++i)
         if (slot_t_[i] >= kSlotHeld) {
-            slot_t_[i] = respawn;
+            slot_t_[i] = countdown;
             --held;
         }
     if (ev.in_start_area && !sv_.on) return;
@@ -216,6 +227,7 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
     // v0.57.1 survival's limits: smoker, boomer, hunter, charger, spitter, jockey.
     static const int kSurvivalSlot[special::kSpecialEnd] = {6, 0, 1, 2, 4, 5, 3};
     const int dom_limit = static_cast<int>(option(kDominatorLimit, static_cast<float>(tune.max_dominators)));
+    const float class_limit = option(kBaseSpecialLimit, static_cast<float>(tune.class_limit));
     special::Class pick[special::kClassCount];
     int n = 0;
     for (int c = 1; c < special::kSpecialEnd; ++c) {
@@ -223,7 +235,7 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
         const float since = since_death_[c] < 0 ? 99999.9f : since_death_[c];
         if (since <= respawn) continue;
         const special::Class cls = static_cast<special::Class>(c);
-        const int lim = sv_.on ? sv_.limit[kSurvivalSlot[c]] : static_cast<int>(option(limit_key[c], static_cast<float>(tune.class_limit)));
+        const int lim = sv_.on ? sv_.limit[kSurvivalSlot[c]] : static_cast<int>(option(limit_key[c], class_limit));
         bool allowed = lim > 0 && ev.specials_alive[c] < lim;
         if (allowed && special::dominator(cls) && dominators > dom_limit) allowed = false;
         if (!allowed) {
@@ -237,16 +249,6 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
     int k = static_cast<int>(static_cast<float>(special_rng_ >> 8) / 16777216.f * static_cast<float>(n));
     if (k >= n) k = n - 1;
     o->special = pick[k];
-}
-
-void Director::vomit_mob() {
-    int size = static_cast<int>(option(kMobMaxSize, static_cast<float>(tune.mob_max_size)));
-    if (size > tune.vita_common_cap) size = tune.vita_common_cap;
-    if (size <= 0) return;
-    mob_left_ += size;
-    special_rng_ = special_rng_ * 1664525u + 1013904223u;
-    mob_behind_ = (special_rng_ >> 31) != 0;
-    mob_retry_t_ = 0;
 }
 
 void Director::special_placed(special::Class c, bool ok) {
@@ -279,6 +281,7 @@ void Director::set_script_options(const Options* challenge, const Options* local
 }
 
 float Director::option(Key k, float def) const {
+    if (mutation_.has(k) && mutation_.get(k, -1.f) >= 0) return mutation_.get(k, def);
     if (vm_scripts_) {
         // v0.56.1 [Bin] only the game's scripts: ChallengeScript, LocalScript, MapScript,
         // DirectorScript (director_base), then the convar defaults.
@@ -303,195 +306,130 @@ float Director::option(Key k, float def) const {
     return base_.get(k, def);
 }
 
-int Director::common_limit() const {
-    int limit = static_cast<int>(option(kCommonLimit, static_cast<float>(tune.common_limit)));
-    if (finale_ == FinaleStage::HordeEscape) {
-        const float e = option(kHordeEscapeCommonLimit, -1.f);
-        if (e >= 0) limit = static_cast<int>(e);
-    }
-    return limit < tune.vita_common_cap ? limit : tune.vita_common_cap;
-}
-
-void Director::enter(Phase p) {
-    phase_ = p;
-    phase_t_ = 0;
-    phase_len_ = 0;
-    if (p == Phase::SustainPeak)
-        phase_len_ = rand_range(option(kSustainPeakMinTime, tune.sustain_peak_min), option(kSustainPeakMaxTime, tune.sustain_peak_max));
-    if (p == Phase::Relax) {
-        phase_len_ = rand_range(option(kRelaxMinInterval, tune.relax_min), option(kRelaxMaxInterval, tune.relax_max));
-        relax_flow_ = flow_;
-    }
-}
+// ---- numbers ---------------------------------------------------------------------------------
 
 float Director::intensity() const {
     float m = 0;
-    for (float v : intensity_) m = v > m ? v : m;
+    for (int s = 0; s < kMaxTeam; ++s)
+        if (alive_[s] && stress_[s].value > m) m = stress_[s].value;
     return m;
 }
+
+// [Bin] (0x10265d00) CommonLimit: a finale's escape can have its own; once a survivor is biled, a
+// gauntlet's own limit gives way to the usual one, and a scripted event's to BileMobSize.
+int Director::size_limit() const {
+    const float limit = option(kCommonLimit, static_cast<float>(tune.common_limit));
+    if (mutation_.has(kCommonLimit) && mutation_.get(kCommonLimit, -1.f) >= 0) {  // [Bin] a mutation's (0x10276560)
+        const float b = biled_ ? option(kBileMobSize, -1.f) : -1.f;
+        return static_cast<int>(b >= 0 ? b : limit);
+    }
+    if (state_ == FinaleStage::HordeEscape) {
+        const float e = option(kHordeEscapeCommonLimit, -1.f);
+        if (e != -1.f) return static_cast<int>(e);
+    }
+    if (biled_ && event_ == Event::Gauntlet) return tune.common_limit;
+    if (biled_ && (event_ == Event::Custom || event_ == Event::ScriptedPanic || event_ == Event::Scavenge))
+        return static_cast<int>(option(kBileMobSize, limit));
+    return static_cast<int>(limit);
+}
+
+int Director::common_limit() const {
+    const int limit = size_limit();
+    return limit < tune.vita_common_cap ? limit : tune.vita_common_cap;
+}
+
+int Director::mob_size() const { return static_cast<int>(option(kMobSpawnSize, mob_size_)); }
+
+// ---- one update ------------------------------------------------------------------------------
 
 Orders Director::update(float dt, const Events& ev, int living_commons) {
     Orders o;
     if (dt <= 0) return o;
+    for (int s = 0; s < kMaxTeam; ++s) {
+        alive_[s] = ev.team_n <= 0 ? s == 0 : s < ev.team_n && ev.team[s].alive;
+        if (!alive_[s]) {
+            stress_[s] = stress::Level();
+            continue;
+        }
+        if (ev.team_n > 0) stress_[s].feel(ev.team[s].felt);
+        stress_[s].pass(dt, tune.intensity_decay_time);
+    }
     if (ev.flow >= 0) flow_ = ev.flow;
-    if (phase_ == Phase::Relax && relax_flow_ < 0) relax_flow_ = flow_;  // the first known flow of this relax
+    if (flow_ > reached_) reached_ = flow_;
+    in_combat_ = ev.in_combat;
+    one_in_arena_ = ev.one_in_arena;
+    all_in_arena_ = ev.all_in_arena;
+    biled_ = ev.biled;
+    living_ = living_commons;
     // [Ours] "averaged survivor speed": about the last second.
     speed_avg_ += (ev.speed - speed_avg_) * (dt < 1.f ? dt : 1.f);
+    phase_t_ += dt;
+    phase_left_ -= dt;  // in the saferoom too
+    if (phase_ == Phase::Relax && phase_flow_ < 0) phase_flow_ = flow_;  // the first known flow of this relax
 
-    // Intensity, v0.62.4 each survivor's own. [Ours] increments: damage adds intensity_factor
-    // per 25 health lost; going down is the most there is; a kill adds a fifth of
-    // intensity_factor within the near range of that survivor, falling to nothing at the far
-    // range.
-    SurvivorEvents one;
-    const SurvivorEvents* team = ev.team;
-    int team_n = ev.team_n < kMaxTeam ? ev.team_n : kMaxTeam;
-    if (team_n <= 0) {
-        one.damage = ev.damage;
-        one.incapacitated = ev.incapacitated;
-        one.kills = ev.kills < 32 ? ev.kills : 32;
-        for (int i = 0; i < one.kills; ++i) one.kill_dist[i] = ev.kill_dist[i];
-        one.threat_near = ev.threat_near;
-        team = &one;
-        team_n = 1;
-    }
-    bool any_threat = false;
-    for (int s = 0; s < team_n; ++s) {
-        const SurvivorEvents& se = team[s];
-        float add = se.damage * tune.intensity_factor / 25.f;
-        for (int i = 0; i < se.kills && i < 32; ++i) {
-            const float d = se.kill_dist[i];
-            if (d >= tune.enemy_death_far_range) continue;
-            float k = 1.f;
-            if (d > tune.enemy_death_near_range)
-                k = 1.f - (d - tune.enemy_death_near_range) / (tune.enemy_death_far_range - tune.enemy_death_near_range);
-            add += tune.intensity_factor * 0.2f * k;
+    // [Bin] nothing else moves until a survivor leaves the starting safe area (a survival round
+    // starts by its radio instead).
+    if ((!ev.in_start_area || sv_.on) && !won_) {
+        if (!left_) leave_start();
+        if (!ev.in_checkpoint) all_left_ = true;
+        if (mob_timer_ > 0) mob_timer_ -= dt;
+        for (Timer* t : {&state_timer_, &tank_timer_, &bonus_timer_, &gauntlet_timer_}) t->pass(dt);
+        stage_t_ += dt;
+        tank_tries_ = tank_wanted_ ? tank_tries_ + dt : 0;
+        tank_due_for_ = tank_due_ ? tank_due_for_ + dt : 0;
+        step_scripts();
+        // The order is the game's (0x102742e0).
+        step_survival(dt);
+        step_mobs();
+        step_panic(dt);
+        // [Bin] the Tanks that are not calm; where the survivors were when the first of them woke.
+        if (ev.tanks_awake > 0 && tanks_awake_ == 0) tank_woke_flow_ = flow_ > 0 ? flow_ : 0;
+        tanks_awake_ = ev.tanks_awake;
+        tanks_alive_ = ev.specials_alive[static_cast<int>(special::Class::Tank)];
+        step_tempo();
+        if (all_left_) {
+            // [Bin] the longer the last mob is ago, the bigger the next: its size grows, and ever faster.
+            mob_speed_ += dt * option(kMobRechargeRate, tune.mob_recharge_rate);
+            mob_size_ += dt * mob_speed_;
+            const float most = option(kMobMaxSize, static_cast<float>(tune.mob_max_size));
+            if (mob_size_ > most) mob_size_ = most;
         }
-        float& in = intensity_[s];
-        in += add;
-        if (se.incapacitated) in = 1.f;
-        if (in > 1.f) in = 1.f;
-        // Decay only once no threat has been near for recent_enemy_duration ([Bin] names).
-        since_threat_[s] = se.threat_near ? 0.f : since_threat_[s] + dt;
-        if (since_threat_[s] >= tune.recent_enemy_duration && tune.intensity_decay_time > 0) {
-            in -= dt / tune.intensity_decay_time;
-            if (in < 0) in = 0;
-        }
-        any_threat = any_threat || se.threat_near;
+        step_gauntlet_bonus();
+        step_bosses(dt, ev, &o);
     }
-    for (int s = team_n; s < kMaxTeam; ++s) {  // a slot no survivor holds now
-        intensity_[s] = 0;
-        since_threat_[s] = 1e9f;
-    }
-    since_any_threat_ = any_threat ? 0.f : since_any_threat_ + dt;
-    const float top = intensity();
-
-    // Pacing (the scripts' SustainPeak*, IntensityRelaxThreshold, Relax* over the cvars). It
-    // starts once the survivor leaves the starting safe area.
-    if (!ev.in_start_area) phase_t_ += dt;
-    switch (ev.in_start_area ? Phase::Relax : phase_) {
-        case Phase::BuildUp:
-            // [Ours] reading of director_build_up_min_interval: a peak counts after that long.
-            if (top >= tune.intensity_threshold && phase_t_ >= tune.build_up_min_interval) enter(Phase::SustainPeak);
-            break;
-        case Phase::SustainPeak:
-            if (phase_t_ >= phase_len_) enter(Phase::PeakFade);
-            break;
-        case Phase::PeakFade:
-            // Back off until the fighting is over and the survivor has calmed below the relax threshold.
-            // v0.62.4 [Bin] all survivors below the relax threshold, no threat near any.
-            if (!any_threat && top < option(kIntensityRelaxThreshold, tune.relax_threshold)) enter(Phase::Relax);
-            break;
-        case Phase::Relax: {
-            if (ev.in_start_area) break;
-            const bool travelled =
-                relax_flow_ >= 0 && flow_ >= 0 && flow_ - relax_flow_ > option(kRelaxMaxFlowTravel, tune.relax_max_flow_travel);
-            if (phase_t_ >= phase_len_ || travelled) enter(Phase::BuildUp);
-            break;
-        }
-    }
-
-    // Map events (panic waves, scripts, finales).
-    since_threat_for_events_ = since_any_threat_;
-    tanks_alive_ = ev.specials_alive[static_cast<int>(special::Class::Tank)];
-    step_scripts(dt, living_commons);
-    step_survival(dt);  // v0.57.1
-    step_events(dt, living_commons);
-    step_bosses(dt, ev, &o);
-    o.horde = pending_horde_;
-    o.horde_behind = pending_horde_behind_;
-    pending_horde_ = 0;
-    const bool horde_on = panic_ != PanicStage::None;
-
-    // Mobs: the timer runs always; a mob comes when it is up during build-up (with
-    // PanicForever in every phase, but for relax with PausePanicWhenRelaxing; [Ours] reading).
-    // Its size is MobSpawnSize, or grows from MobMinSize to MobMaxSize with the recharge since
-    // the last one. [Ours] not while a panic wave runs.
-    if (!ev.in_start_area) {
-        mob_charge_ += option(kMobRechargeRate, tune.mob_recharge_rate) * dt;
-        if (mob_charge_ > 1.f) mob_charge_ = 1.f;
-        mob_timer_ -= dt;
-    }
-    const bool forever = option(kPanicForever, 0) != 0;
-    const bool mob_phase =
-        phase_ == Phase::BuildUp || (forever && !(phase_ == Phase::Relax && option(kPausePanicWhenRelaxing, 0) != 0));
-    // v0.57.1 [Est] survival: its own hordes only (no mob timer).
-    if (mob_timer_ <= 0 && mob_phase && !horde_on && !survival_mode_) {
-        int size;
-        if (option(kMobSpawnSize, -1.f) >= 0) {
-            size = static_cast<int>(option(kMobSpawnSize, 0));
-        } else {
-            const float lo = option(kMobMinSize, static_cast<float>(tune.mob_min_size));
-            const float hi = option(kMobMaxSize, static_cast<float>(tune.mob_max_size));
-            size = static_cast<int>(lo + (hi - lo) * mob_charge_ + 0.5f);
-        }
-        if (size > tune.vita_common_cap) size = tune.vita_common_cap;  // [Ours, Vita]
-        if (size > 0) {
-            mob_left_ += size;
-            const int dir = static_cast<int>(option(kPreferredMobDirection, kSpawnNoPreference));
-            if (dir == kSpawnBehind) mob_behind_ = true;
-            else if (dir == kSpawnInFront) mob_behind_ = false;
-            else if (dir == kSpawnAnywhere) mob_behind_ = rand01() < 0.5f;
-            else mob_behind_ = rand01() * 100.f < static_cast<float>(tune.mobs_behind_chance);
-            mob_charge_ = 0;
-            mob_retry_t_ = 0;
-        }
-        mob_timer_ = rand_range(option(kMobSpawnMinTime, tune.mob_min_interval[difficulty_]),
-                                option(kMobSpawnMaxTime, tune.mob_max_interval[difficulty_]));
-    }
-    if (mob_left_ > 0) {
-        mob_retry_t_ -= dt;
-        if (mob_retry_t_ <= 0) {
-            mob_retry_t_ = tune.horde_batch_interval;
-            o.mob = mob_left_;
-            o.mob_behind = mob_behind_;
-        }
-    }
-
-    // Wanderers: none while the peak fades; while relaxing only once the survivor is calm
-    // enough; always with AlwaysAllowWanderers. [Ours] none while a panic wave takes the slots.
-    bool wanderers = phase_ == Phase::BuildUp || phase_ == Phase::SustainPeak;
-    // v0.62.4 [Bin] "All survivors must be below this intensity during RELAX".
-    if (phase_ == Phase::Relax) wanderers = intensity() < tune.relax_allow_wanderers[difficulty_];
-    if (option(kAlwaysAllowWanderers, 0) != 0) wanderers = true;
-    if (horde_on) wanderers = false;
-    if (survival_mode_) wanderers = false;  // v0.57.1 [Obs] no wandering infected in survival
-    if (wanderers) o.wanderers = tune.background_limit;
-
     step_specials(dt, ev, &o);
+
+    o.mob = won_ ? 0 : pending_;
+    o.mob_direction = direction_;
+    o.mob_afresh = afresh_;
+    afresh_ = false;
+    o.wanderers_allowed = wanderers_allowed();
+    o.wanderers = o.wanderers_allowed && event_ == Event::None && !survival_mode_;
     o.common_limit = common_limit();
     o.spawn_range = option(kZombieSpawnRange, tune.spawn_range);
+    o.discard_range = option(kZombieDiscardRange, tune.discard_range);
     {
         // v0.59.1 [Bin] the mob spawn areas: a survival round uses the map's FINALE areas (else the
-        // usual ones); a finale its FINALE areas; otherwise the areas around the survivors, which
-        // must be FINALE ones in a gauntlet and must not be anywhere else
-        // (EnforceFinaleNavSpawnRules, default 1).
+        // usual ones); a finale its FINALE areas; v0.66.0 a panic event that began in an arena the
+        // map's BATTLEFIELD areas; otherwise the areas around the survivors, which must be FINALE
+        // ones in a gauntlet and must not be anywhere else (EnforceFinaleNavSpawnRules, default 1).
         const bool enforce = option(kEnforceFinaleNavSpawnRules, 1.f) != 0.f;
-        const int k = event_kind();
         if (sv_.on) o.mob_areas = MobAreas::FinaleListOrNormal;
-        else if (k == 0 || k == 2 || k == 4) o.mob_areas = MobAreas::FinaleList;
-        else if (k == 1) o.mob_areas = enforce ? MobAreas::NearFinale : MobAreas::Any;
+        else if (event_ == Event::Standard || event_ == Event::Custom || event_ == Event::Scavenge) o.mob_areas = MobAreas::FinaleList;
+        else if (event_ == Event::Gauntlet) o.mob_areas = enforce ? MobAreas::NearFinale : MobAreas::Any;
+        else if (panic_.battlefield) o.mob_areas = MobAreas::Battlefield;
         else o.mob_areas = enforce ? MobAreas::Normal : MobAreas::Any;
     }
+    const bool arena = panic_.battlefield && panic_.stage != PanicStage::Done;
+    o.event = event_ != Event::None || sv_.on || arena;
+    o.gauntlet = event_ == Event::Gauntlet;
+    o.gauntlet_escape = o.gauntlet && state_ == FinaleStage::GauntletEscape;
+    o.ignore_clear = option(kShouldIgnoreClearStateForSpawn, 0) != 0;
+    o.constrain_large = option(kShouldConstrainLargeVolumeSpawn, 1.f) != 0;
+    o.in_fog = option(kZombieSpawnInFog, 0) != 0;
+    o.dont_clear = option(kZombieDontClear, 0) != 0;
+    o.behind = option(kSpawnBehindSurvivorsDistance, 0);
+    o.special_direction = static_cast<int>(option(kPreferredSpecialDirection, -1.f));
     o.reserved_wanderers = static_cast<int>(option(kNumReservedWanderers, 0));
     o.mega_mob_warning = warning_;
     warning_ = false;
@@ -500,31 +438,218 @@ Orders Director::update(float dt, const Events& ev, int living_commons) {
     return o;
 }
 
-void Director::clamp_mob_timer() {
-    // [Ours] new options take effect now: a mob timer running longer than the new
-    // MobSpawnMaxTime is cut to it.
-    const float hi = option(kMobSpawnMaxTime, tune.mob_max_interval[difficulty_]);
-    if (mob_timer_ > hi) mob_timer_ = hi;
+// [Bin] (0x10265680)
+bool Director::wanderers_allowed() const {
+    if (survival_mode_) return false;  // v0.57.1 [Obs] no wandering infected in survival
+    if (option(kAlwaysAllowWanderers, 0) != 0) return true;
+    if (tanks_awake_ > 0 && tank_bypassed()) return true;
+    if (phase_ != Phase::Relax && phase_ != Phase::PeakFade) return true;
+    return intensity() < option(kIntensityRelaxAllowWanderersThreshold, tune.relax_allow_wanderers[difficulty_]);
+}
+
+// ---- the tempo -------------------------------------------------------------------------------
+
+void Director::enter(Phase p, float seconds) {
+    phase_ = p;
+    phase_t_ = 0;
+    phase_left_ = seconds;
+    if (p == Phase::PeakFade || p == Phase::Relax) phase_flow_ = flow_;
+}
+
+// [Bin] (0x10266ca0) a finale, a scripted panic and a survival round keep it in BUILD_UP; its timer
+// runs on meanwhile.
+void Director::step_tempo() {
+    if (option(kLockTempo, event_ != Event::None || sv_.on || locked_mode_ ? 1.f : 0.f) != 0) {
+        if (phase_ != Phase::BuildUp) {
+            phase_ = Phase::BuildUp;
+            phase_t_ = 0;
+        }
+        return;
+    }
+    const float top = intensity();
+    const bool travelled =
+        phase_flow_ >= 0 && flow_ > phase_flow_ + option(kRelaxMaxFlowTravel, tune.relax_max_flow_travel);
+    switch (phase_) {
+        case Phase::BuildUp:
+            if (phase_left_ <= 0 && top >= option(kIntensityThreshold, tune.intensity_threshold))
+                enter(Phase::SustainPeak,
+                      rand_range(option(kSustainPeakMinTime, tune.sustain_peak_min), option(kSustainPeakMaxTime, tune.sustain_peak_max)));
+            break;
+        case Phase::SustainPeak:
+            if (phase_left_ <= 0) enter(Phase::PeakFade, 0);
+            break;
+        case Phase::PeakFade:
+            // Every survivor calmer than the threshold and no Tank after them; or they have moved on.
+            if (travelled || (tanks_awake_ <= 0 && top < option(kIntensityRelaxThreshold, tune.relax_threshold)))
+                enter(Phase::Relax, rand_range(option(kRelaxMinInterval, tune.relax_min), option(kRelaxMaxInterval, tune.relax_max)));
+            break;
+        case Phase::Relax:
+            if (travelled || phase_left_ <= 0) enter(Phase::BuildUp, option(kBuildUpMinInterval, tune.build_up_min_interval));
+            break;
+    }
+}
+
+// ---- mobs ------------------------------------------------------------------------------------
+
+// [Bin] (0x1026e640) the first survivor outside the saferoom.
+void Director::leave_start() {
+    left_ = true;
+    mob_size_ = option(kMobMinSize, static_cast<float>(tune.mob_min_size));
+    mob_speed_ = 0;
+    mob_timer_ = carried_ >= 0 ? (carried_ > 30.f ? carried_ : 30.f) : rand_range(0.25f * mob_interval_min(), mob_interval_max());
+}
+
+void Director::restart_mob_timer() {
+    mob_size_ = option(kMobMinSize, static_cast<float>(tune.mob_min_size));
+    mob_speed_ = 0;
+    mob_timer_ = rand_range(mob_interval_min(), mob_interval_max());
+}
+
+// [Bin] (0x1035a9b0) `size` more to come. Without a preference three mobs in four come from behind;
+// the others, and a gauntlet's from in front.
+void Director::spawn_mob(int size) {
+    if (size <= 0) return;
+    pending_ += size;
+    const int cap = static_cast<int>(option(kMobMaxPending, 0));
+    if (cap > 0 && pending_ > cap) pending_ = cap;
+    if (pending_ >= tune.mob_notify) ++mobs_called_;
+    int d = static_cast<int>(option(kPreferredMobDirection, kSpawnNoPreference));
+    if (d == kSpawnNoPreference) {
+        if (event_ == Event::Gauntlet && state_ != FinaleStage::GauntletEscape) d = kSpawnInFront;
+        else d = rand01() * 100.f < static_cast<float>(tune.mobs_behind_chance) ? kSpawnBehind : kSpawnAnywhere;
+    }
+    direction_ = d;
+    mob_signal_ = d == kSpawnBehind ? 2 : 1;
+    afresh_ = true;
+}
+
+// [Bin] (0x1028a030) not during a panic event, a Tank stage or a delay; nor while every survivor
+// stands in an arena whose event has not begun. (A scripted panic that ends in a delay leaves its
+// state behind, and with it the ban: the game's own doing.)
+bool Director::mobs_allowed() const {
+    if (state_ == FinaleStage::CustomScripted) return true;
+    if (state_ == FinaleStage::CustomTank && option(kShouldAllowMobsWithTank, 0) != 0) return true;
+    if (panic_.stage != PanicStage::Done) return false;
+    if (!arena_done_ && all_in_arena_) return false;
+    return state_ != FinaleStage::CustomDelay;
+}
+
+// [Bin] (0x10270040, 0x1026cd00) a mob when its timer is up.
+void Director::step_mobs() {
+    if (survival_mode_) return;  // its own hordes only
+    if (event_ == Event::None && (phase_ == Phase::Relax || phase_ == Phase::PeakFade)) return;
+    if (event_ != Event::None && step_event()) return;
+    if (!mobs_allowed() || phase_ != Phase::BuildUp || mob_timer_ > 0) return;
+    // With a Tank after them and not left behind, the mob is only put off.
+    if (tanks_awake_ <= 0 || tank_bypassed() || option(kShouldAllowMobsWithTank, 0) != 0) spawn_mob(mob_size());
+    restart_mob_timer();
 }
 
 void Director::mob_placed(int n) {
-    mob_left_ -= n;
-    if (mob_left_ < 0) mob_left_ = 0;
-    // MobMaxPending: what could not be placed waits, up to this many. [Ours] none waits when
-    // no script sets it (c3m1_barge's 0 reads as "none").
-    const int cap = static_cast<int>(option(kMobMaxPending, 0));
-    if (mob_left_ > cap) mob_left_ = cap < 0 ? 0 : cap;
+    pending_ -= n;
+    if (pending_ < 0) pending_ = 0;
 }
 
-// ---- map events -------------------------------------------------------------------------
-
-void Director::start_panic(int waves) {
-    panic_ = PanicStage::MegaMob;
-    waves_left_ = waves;
-    horde_left_ = static_cast<int>(option(kMegaMobSize, static_cast<float>(tune.mega_mob_size)));
-    panic_t_ = 0;
-    batch_t_ = 0;
+// [Bin] (0x104abc20) the infected near a biled survivor come for it, and a mob makes up the
+// numbers from around it.
+void Director::vomit_mob(int told) {
+    const float most = option(kMobMaxSize, static_cast<float>(tune.mob_max_size));
+    const bool scripted = event_ == Event::Custom || event_ == Event::ScriptedPanic || event_ == Event::Scavenge;
+    const int size = static_cast<int>(scripted ? option(kBileMobSize, most) : most);
+    if (told < size) {
+        if (pending_ < size - told) pending_ = size - told;
+        direction_ = kSpawnNearItVictim;
+        afresh_ = true;
+    }
+    restart_mob_timer();
 }
+
+// ---- panic events ----------------------------------------------------------------------------
+
+void Director::panic_event(bool forced) {
+    if (survival_mode_ && !forced) {  // v0.57.1 [Bin] PanicEvent: the survival round starts instead
+        survival_start();
+        return;
+    }
+    if (!forced && panic_.ask_again > 0) return;
+    if (start_panic(0)) panic_.ask_again = 90.f;
+}
+
+// [Bin] (0x1028a0b0) an event restarts the one that runs, but not within 3 s of it. One that begins
+// with a survivor in a FINALE or BATTLEFIELD area is that arena's: its waves come from there, two of
+// them late in a campaign.
+bool Director::start_panic(int waves) {
+    Panic& p = panic_;
+    if (p.again > 0) return false;
+    p.again = 3.f;
+    pending_ = 0;
+    p.stage = PanicStage::InitialDelay;
+    p.left = rand_range(1.f, 2.f);
+    p.waves = waves > 0 ? waves : 1;
+    p.sent = 0;
+    p.warned = false;
+    if (!arena_done_ && one_in_arena_) {
+        arena_done_ = p.battlefield = true;
+        if (waves <= 0) p.waves = progress_ >= 2 ? 2 : 1;
+    }
+    if (size_limit() != 0) out_ |= kPanicEventStarted;
+    return true;
+}
+
+// [Bin] (0x1028c4e0)
+void Director::step_panic(float dt) {
+    Panic& p = panic_;
+    if (p.again > 0) p.again -= dt;
+    if (p.ask_again > 0) p.ask_again -= dt;
+    p.left -= dt;
+    if (p.mega_in >= 0 && (p.mega_in -= dt) <= 0) {
+        p.mega_in = -1;
+        spawn_mob(static_cast<int>(option(kMegaMobSize, static_cast<float>(tune.mega_mob_size))));
+    }
+    // A gauntlet does not go by the option (director_panic_forever, 0).
+    const bool forever = event_ != Event::Gauntlet && option(kPanicForever, 0) != 0;
+    switch (p.stage) {
+        case PanicStage::InitialDelay:
+            if (p.left <= 0) p.stage = PanicStage::MegaMob;
+            break;
+        case PanicStage::MegaMob:
+            if (!p.warned && size_limit() != 0) p.warned = warning_ = true;
+            if (option(kMegaMobSize, static_cast<float>(tune.mega_mob_size)) > 1.f) p.mega_in = rand_range(2.f, 4.f);
+            ++p.sent;
+            p.stage = PanicStage::WaitForCombatToEnd;
+            p.left = 10.f;
+            break;
+        case PanicStage::WaitForCombatToEnd:
+            // 10 s after the last of the wave has come.
+            if (size_limit() == 0) pending_ = 0;
+            if (pending_ > 0) p.left = 10.f;
+            if (p.left > 0) break;
+            if (p.sent >= p.waves && !forever) {
+                panic_done();
+                break;
+            }
+            p.stage = PanicStage::Pause;
+            p.left = rand_range(option(kPanicWavePauseMin, tune.panic_pause_min), option(kPanicWavePauseMax, tune.panic_pause_max));
+            if (event_ != Event::None && !forever) out_ |= kFinalePause;
+            break;
+        case PanicStage::Pause:
+            if (p.left <= 0 && (phase_ == Phase::BuildUp || option(kPausePanicWhenRelaxing, 0) == 0)) p.stage = PanicStage::MegaMob;
+            break;
+        case PanicStage::Done:
+            break;
+    }
+}
+
+void Director::panic_done() {
+    restart_mob_timer();
+    panic_.stage = PanicStage::Done;
+    panic_.battlefield = false;
+    out_ |= kPanicEventFinished;
+    if (state_ == FinaleStage::CustomPanic && (event_ == Event::Custom || event_ == Event::ScriptedPanic || event_ == Event::Scavenge))
+        next_stage();
+}
+
+// ---- survival --------------------------------------------------------------------------------
 
 // v0.57.1 [Bin] survival (server.dll), facts only:
 // - The round starts (0x1028e640) from the info_director's PanicEvent in a survival mode
@@ -573,8 +698,11 @@ void Director::step_survival(float dt) {
     }
     sv_.horde_t -= dt;
     if (sv_.horde_t <= 0 || lull_ended) {
-        start_panic(1);  // STAGE_MEGA_MOB
-        warning_ = true; // [Bin] MegaMobIncoming / PlayerWarnMegaMob
+        // v0.66.0 [Bin] (0x1028ed40) a mega mob of its own, no panic event: the warning, and the mob
+        // 2 to 4 s later.
+        out_ |= kPanicEventStarted;
+        warning_ = true;
+        if (option(kMegaMobSize, static_cast<float>(tune.mega_mob_size)) > 1.f) panic_.mega_in = rand_range(2.f, 4.f);
         sv_.horde_t = sv_.horde_interval;
         sv_.horde_interval -= 2.f;  // survival_horde_stage_interval_decay
         if (sv_.horde_interval < 10.f) sv_.horde_interval = 10.f;
@@ -629,40 +757,14 @@ void Director::survival_tank_placed() {
     sv_.tank_t = sv_.tank_interval;
 }
 
-void Director::panic_event(bool forced) {
-    if (survival_mode_ && !forced) {  // v0.57.1 [Bin] PanicEvent: the survival round starts instead
-        survival_start();
-        return;
-    }
-    plain_panic(forced);
-}
-
-void Director::plain_panic(bool forced) {
-    if (finale_ != FinaleStage::None) return;  // [Ours] the finale runs its own waves
-    if ((panic_ != PanicStage::None || custom_) && !forced) return;  // one at a time; ForcePanicEvent restarts
-    start_panic(1);
-}
+// ---- scripts ---------------------------------------------------------------------------------
 
 void Director::load(const ScriptDef* s, Options* layer) {
     layer->clear();
     layer->apply(s->options);
-    clamp_mob_timer();
     if (s->reset_mob_timer) mob_timer_ = 0;  // Director.ResetMobTimer(): a mob as soon as building up
     if (s->mega_mob_warning) warning_ = true;
     fires_.insert(fires_.end(), s->fires.begin(), s->fires.end());
-}
-
-void Director::scripted_panic(const char* name) {
-    if (finale_ != FinaleStage::None) return;
-    const ScriptDef* s = find_script(name);
-    if (s && !s->stages.empty()) start_custom(s, false);
-    else plain_panic(false);  // [Ours] a script with no stages: a plain panic event
-}
-
-void Director::scripted_panic_def(const ScriptDef* s) {
-    if (finale_ != FinaleStage::None) return;
-    if (s && !s->stages.empty()) start_custom(s, false);
-    else plain_panic(false);  // [Ours] a script with no stages: a plain panic event
 }
 
 bool Director::begin_script(const char* name) {
@@ -685,29 +787,60 @@ void Director::end_script() {
     local_opts_.clear();
 }
 
+void Director::end_local_script() {
+    end_script();
+    if (on_end_script) on_end_script();
+}
+
+void Director::scripted_panic(const char* name) {
+    const ScriptDef* s = find_script(name);
+    if (s && !s->stages.empty()) scripted_panic_def(s);
+    else panic_event(false);  // [Ours] no version of ours with stages: a plain panic event
+}
+
+// [Bin] (0x1026ee50) its first stage a second later.
+void Director::scripted_panic_def(const ScriptDef* s) {
+    if (!s || in_finale()) return;  // [Ours] the finale's stages go on
+    pending_ = 0;
+    start_custom(s, Event::ScriptedPanic, 1.f);
+}
+
+// ---- finales ---------------------------------------------------------------------------------
+
+void Director::set_state(FinaleStage s) {
+    state_ = s;
+    state_timer_.stop();
+    tank_wanted_ = false;
+    if (event_ != Event::ScriptedPanic) finale_changed_ = true;
+}
+
+// [Bin] (0x1028a8a0)
 void Director::finale_start(int type) {
-    if (finale_ != FinaleStage::None) return;
-    panic_ = PanicStage::None;
-    horde_left_ = 0;
-    finale_delay_ = -1;
+    if (in_finale() || won_) return;  // [Ours] once
+    pending_ = 0;
+    ends_asked_ = 0;
+    tank_due_ = tank_came_ = false;
     finale_def_ = finale_override_ ? finale_override_ : finale_script(map_.c_str(), type);
     if (finale_def_) load(finale_def_, &finale_opts_);
     if (type == 1) {
-        set_finale(FinaleStage::Gauntlet);  // director_gauntlet: mobs forever (PanicForever)
-    } else if (finale_def_ && !finale_def_->stages.empty()) {
-        start_custom(finale_def_, true);
-    } else if (type == 4) {
-        set_finale(FinaleStage::Scavenge);
-        start_panic(-1);
-    } else {
-        set_finale(FinaleStage::HordeAttack1);
+        event_ = Event::Gauntlet;
+        set_state(FinaleStage::GauntletStart);
+        gauntlet_flow_ = progress_flow() + option(kGauntletMovementThreshold, tune.gauntlet_threshold);
+        gauntlet_timer_.start(option(kGauntletMovementTimerLength, tune.gauntlet_timer));
+        bonus_ = 0;
+        bonus_timer_.stop();
+    } else if (type != 0 && finale_def_ && !finale_def_->stages.empty()) {
+        start_custom(finale_def_, type == 4 ? Event::Scavenge : Event::Custom, tune.finale_stage_delay);
+    } else {  // [Ours] also for a map whose script lists no stages
+        event_ = Event::Standard;
+        set_state(FinaleStage::HordeAttack1);
         start_panic(tune.finale_panic_waves);
     }
 }
 
-void Director::start_custom(const ScriptDef* s, bool finale) {
+void Director::start_custom(const ScriptDef* s, Event e, float delay) {
+    event_ = e;
     custom_ = s;
-    custom_finale_ = finale;
     stages_ = difficulty_ >= 2 && !s->stages_hard.empty() ? s->stages_hard : s->stages;
     for (size_t i = 0; i + 1 < stages_.size(); ++i)
         if (stages_[i].coin_swap && rand01() < 0.5f) {
@@ -716,134 +849,298 @@ void Director::start_custom(const ScriptDef* s, bool finale) {
             stages_[i + 1] = t;
             ++i;
         }
-    begin_stage(0);
+    stage_ = 0;
+    set_state(FinaleStage::CustomDelay);
+    state_timer_.start(delay);
 }
 
-void Director::begin_stage(int i) {
-    stage_ = i;
-    stage_t_ = stage_len_ = 0;
-    stage_end_asked_ = false;
-    gen_pending_ = false;
+// [Bin] (0x1028b650, 0x1028b270) the script's next stage; after the last a scripted panic is over
+// and a finale's rescue comes.
+void Director::next_stage() {
+    out_ |= kCustomPanicStageFinished;
+    ++stage_;
+    stage_t_ = 0;
     const int n = static_cast<int>(stages_.size());
-    if (i >= n) {
-        if (custom_finale_) {
-            start_escape();
-        } else {
-            custom_ = nullptr;
-            stage_ = -1;
-            out_ |= kPanicEventFinished;
-            enter(Phase::PeakFade);  // [Ours] back off after the event
-        }
+    if (stage_ > n) {
+        end_local_script();
+        if (event_ != Event::ScriptedPanic) return start_escape();
+        event_ = Event::None;
+        custom_ = nullptr;
+        stage_ = 0;
+        stage_opts_.clear();
         return;
     }
-    const int num = i + 1;
-    // v0.56.1 [Bin] (server.dll 0x1028b650): the stage starts (a scripted stage's script is
-    // loaded) before OnBeginCustomFinaleStage(num, type). [Ours] the stage's own numbers
-    // (start_panic's horde size) are taken after the call, as the game reads them later.
-    {
-        const Stage& st0 = stages_[static_cast<size_t>(i)];
-        if (vm_scripts_ && st0.type == StageType::Scripted && on_scripted_stage) on_scripted_stage(st0.script ? st0.script : "");
+    const Stage st = stages_[static_cast<size_t>(stage_ - 1)];
+    // The stage's script is loaded before OnBeginCustomFinaleStage(num, type).
+    if (st.type == StageType::Scripted) {
+        if (vm_scripts_) {
+            if (on_scripted_stage) on_scripted_stage(st.script ? st.script : "");
+        } else if (st.script && *st.script) {
+            begin_script(st.script);
+        }
     }
-    if (on_stage) on_stage(num, static_cast<int>(stages_[static_cast<size_t>(i)].type));
+    switch (st.type) {
+        case StageType::Panic:
+            set_state(FinaleStage::CustomPanic);
+            break;
+        case StageType::Tank:
+            // How many Tanks, one on Easy; the first in a second.
+            set_state(FinaleStage::CustomTank);
+            stage_tanks_ = difficulty_ > 0 && st.value >= 1 ? static_cast<int>(st.value) : 1;
+            tank_due_ = false;
+            tank_timer_.start(1.f);
+            break;
+        case StageType::Delay:
+            set_state(FinaleStage::CustomDelay);
+            if (st.value >= 0) state_timer_.start(st.value_max > st.value ? rand_range(st.value, st.value_max) : st.value);
+            break;
+        case StageType::Scripted:
+            set_state(FinaleStage::CustomScripted);
+            break;
+    }
+    if (on_stage) on_stage(stage_, static_cast<int>(st.type));
     for (const StageFire& f : custom_->stage_fires)
-        if (f.stage == num || (f.stage == 0 && num == n)) fires_.push_back(f.fire);
-    const Stage& st = stages_[static_cast<size_t>(i)];
+        if (f.stage == stage_ || (f.stage == 0 && stage_ == n)) fires_.push_back(f.fire);
     if (custom_->stage_options) {
         // [Data] OnBeginCustomFinaleStage: the first stage's set, else the panic or tank set;
         // a panic's MegaMobSize is random in [MegaMobMinSize, MegaMobMaxSize).
         stage_opts_.clear();
-        if (i == 0) stage_opts_.apply(custom_->first_stage);
+        if (stage_ == 1) stage_opts_.apply(custom_->first_stage);
         else if (st.type == StageType::Panic) stage_opts_.apply(custom_->panic_stage);
         else if (st.type == StageType::Tank) stage_opts_.apply(custom_->tank_stage);
-        if (i != 0 && st.type == StageType::Panic && custom_->mega_max > custom_->mega_min)
+        if (stage_ != 1 && st.type == StageType::Panic && custom_->mega_max > custom_->mega_min)
             stage_opts_.set(kMegaMobSize, static_cast<float>(custom_->mega_min + static_cast<int>(rand01() * (custom_->mega_max - custom_->mega_min))));
-        clamp_mob_timer();
         if (custom_->reset_mob_timer) mob_timer_ = 0;
     }
-    if (custom_finale_) {
-        static const FinaleStage kStage[] = {FinaleStage::CustomPanic, FinaleStage::CustomTank, FinaleStage::CustomDelay,
-                                             FinaleStage::CustomScripted};
-        set_finale(kStage[static_cast<int>(st.type)]);
-    }
-    switch (st.type) {
-        case StageType::Panic:
-            start_panic(st.value >= 1 ? static_cast<int>(st.value) : 1);
-            break;
-        case StageType::Tank:
-            // v0.51 [Data] the stage's value is how many Tanks ([Ours] at least one); it ends
-            // when they are all dead.
-            tanks_left_ = st.value >= 1 ? static_cast<int>(st.value) : 1;
-            break;
-        case StageType::Delay:
-            stage_len_ = st.value_max > st.value ? rand_range(st.value, st.value_max) : st.value;
-            // [Ours] reading: the finale pauses between stages (FinalePause; the maps that
-            // listen for it are the ones with delay stages).
-            if (custom_finale_) out_ |= kFinalePause;
-            break;
-        case StageType::Scripted:
-            if (!vm_scripts_ && *st.script) begin_script(st.script);
-            break;
-    }
-}
-
-void Director::end_stage() {
-    if (!custom_ || stage_ < 0 || stage_ >= static_cast<int>(stages_.size())) return;
-    const Stage& st = stages_[static_cast<size_t>(stage_)];
-    if (st.type == StageType::Panic) {
-        panic_ = PanicStage::None;
-        horde_left_ = 0;
-    }
-    if (st.type == StageType::Scripted && *st.script && local_ == find_script(st.script)) end_script();
-    out_ |= kCustomPanicStageFinished;  // [Data] c2m5 counts its stages with it
-    begin_stage(stage_ + 1);
 }
 
 void Director::start_escape() {
     custom_ = nullptr;
-    stage_ = -1;
+    stage_ = 0;
     stage_opts_.clear();
-    set_finale(FinaleStage::HordeEscape);
     out_ |= kFinaleEscapeStarted;
-    start_panic(-1);  // the horde keeps coming until the rescue leaves
+    set_state(FinaleStage::HordeEscape);
+    state_timer_.start(1.f);  // its first Tank
 }
 
-void Director::advance_finale() {
-    if (custom_ && custom_finale_) {
-        end_stage();
-    } else if (finale_delay_ > 0) {
-        finale_delay_ = 1e-4f;
+// [Bin] the pause of a standard finale (director_finale_stage_delay), begun the first time it is
+// asked for: true once it is over.
+bool Director::pause_over() {
+    if (!state_timer_.on) {
+        state_timer_.start(tune.finale_stage_delay);
+        out_ |= kFinalePause;
+        return false;
+    }
+    return state_timer_.up();
+}
+
+// [Bin] (0x1028b8a0) one update of the event's state.
+bool Director::step_event() {
+    const bool panic_over = panic_.stage == PanicStage::Done;
+    // A Tank that was placed counts once it was awake; [Ours] or if it is gone already.
+    const bool tank_seen = tanks_awake_ > 0 || (tank_due_for_ > 1.f && tanks_alive_ <= 0);
+    switch (state_) {
+        // The standard finale: waves, a Tank, waves, a Tank, the escape.
+        case FinaleStage::HordeAttack1:
+        case FinaleStage::HordeAttack2:
+            if (panic_over && !in_combat_ && pause_over()) tank_wanted_ = true;  // event_tank() goes on
+            return true;
+        case FinaleStage::HalftimeBoss:
+        case FinaleStage::FinalBoss: {
+            const bool last = state_ == FinaleStage::FinalBoss;
+            if (tank_due_) {
+                if (tank_seen) tank_due_ = false;
+                return true;
+            }
+            if (tanks_awake_ > 0 || in_combat_) return true;
+            if (last && !state_timer_.on) out_ |= kFinaleEscapeStarted;
+            if (!pause_over()) return true;
+            set_state(last ? FinaleStage::HordeEscape : FinaleStage::HordeAttack2);
+            if (last) state_timer_.start(2.f * tune.finale_stage_delay);
+            start_panic(last ? 1 : tune.finale_panic_waves);
+            return true;
+        }
+        case FinaleStage::HordeEscape:
+            // One wave after the other, and Tank after Tank, until the rescue leaves.
+            if (panic_over) start_panic(1);
+            if (state_timer_.up() && tanks_awake_ <= 0 && option(kEscapeSpawnTanks, 1.f) != 0) tank_wanted_ = true;
+            return true;
+
+        // A script's stages.
+        case FinaleStage::CustomPanic:
+            // panic_done() goes on to the next stage.
+            if (panic_over && stage_ >= 1 && stage_ <= static_cast<int>(stages_.size()))
+                start_panic(static_cast<int>(stages_[static_cast<size_t>(stage_ - 1)].value));
+            return true;
+        case FinaleStage::CustomTank:
+            if (stage_tanks_ > 0) {
+                // [Ours] the game looks in ten places and then does without; ours keeps trying for 10 s.
+                if (tank_timer_.up()) tank_wanted_ = true;
+                if (tank_wanted_ && tank_tries_ > 10.f) event_tank(false, true);
+            } else if (tank_due_) {
+                if (tank_seen) tank_due_ = false;
+            } else if (tanks_awake_ <= 0) {
+                next_stage();
+            }
+            return option(kShouldAllowMobsWithTank, 0) == 0;
+        case FinaleStage::CustomDelay:
+            if (state_timer_.on && state_timer_.up()) next_stage();
+            return true;
+        case FinaleStage::CustomScripted:
+            if (ends_asked_ <= 0 || stage_t_ < option(kMinimumStageTime, 1.f)) return false;
+            --ends_asked_;
+            end_local_script();
+            next_stage();
+            return true;
+
+        // The gauntlet: mobs from in front without end, later when the survivors take their time; a
+        // Tank at the first GauntletStopPanic; after the second they only chase them to the rescue.
+        case FinaleStage::GauntletStart:
+            tank_came_ = false;
+            set_state(FinaleStage::GauntletHorde);
+            spawn_mob(mob_size());
+            mob_timer_ = rand_range(mob_interval_min(), mob_interval_max());
+            return true;
+        case FinaleStage::GauntletHorde:
+            if (mob_timer_ > mob_interval_max()) mob_timer_ = rand_range(mob_interval_min(), mob_interval_max());
+            if (mob_timer_ > 0) return true;
+            if (bonus_ > 0) bonus_timer_.start(bonus_);
+            set_state(FinaleStage::GauntletBonusTime);
+            return true;
+        case FinaleStage::GauntletBonusTime:
+            if (!bonus_timer_.up()) return true;
+            bonus_timer_.stop();
+            mob_timer_ = rand_range(mob_interval_min(), mob_interval_max());
+            pending_ = 0;
+            spawn_mob(mob_size());
+            set_state(FinaleStage::GauntletHorde);
+            return true;
+        case FinaleStage::GauntletBossIncoming:
+            // Until the last common is dead, or they run on.
+            if (living_ > 0 && !kited()) return true;
+            kite_flow_ = progress_flow();
+            set_state(FinaleStage::GauntletBoss);
+            return true;
+        case FinaleStage::GauntletBoss:
+            if (kited()) {
+                set_state(FinaleStage::GauntletHorde);
+            } else if (tank_due_) {
+                if (tanks_awake_ > 0) tank_came_ = true;
+                if (tank_timer_.up()) tank_due_ = false;
+            } else if (tanks_awake_ <= 0) {
+                if (tank_came_) set_state(FinaleStage::GauntletHorde);
+                else tank_wanted_ = true;
+            }
+            return true;
+        case FinaleStage::GauntletEscape:
+            if (tank_due_ && (tanks_awake_ > 0 || tank_timer_.up())) {
+                tank_due_ = false;
+                tank_timer_.stop();
+            }
+            if (tanks_awake_ <= 0) {
+                if (!tank_timer_.on) tank_timer_.start(20.f);
+                else if (tank_timer_.up()) tank_wanted_ = true;
+            }
+            if (mob_timer_ > 0) return true;
+            mob_timer_ = mob_interval_min();
+            pending_ = 0;
+            spawn_mob(mob_size());
+            return true;
+        case FinaleStage::None:
+        case FinaleStage::Won:
+            break;
+    }
+    return true;
+}
+
+bool Director::kited() const { return reached_ > kite_flow_ + option(kCustomTankKiteDistance, tune.gauntlet_kite); }
+
+// [Bin] (0x10289000) every 500 units on, the next mob of a gauntlet comes in a second; every 10 s
+// without gives 5 s more of a rest before it, 30 at most.
+void Director::step_gauntlet_bonus() {
+    if (event_ != Event::Gauntlet) return;
+    if (reached_ > gauntlet_flow_) {
+        bonus_ = 0;
+        gauntlet_flow_ = reached_ + option(kGauntletMovementThreshold, tune.gauntlet_threshold);
+        gauntlet_timer_.start(option(kGauntletMovementTimerLength, tune.gauntlet_timer));
+        bonus_timer_.stop();
+        mob_timer_ = 1.f;
+    }
+    if (!gauntlet_timer_.up()) return;
+    gauntlet_timer_.start(option(kGauntletMovementTimerLength, tune.gauntlet_timer));
+    bonus_ += option(kGauntletMovementBonus, tune.gauntlet_bonus);
+    const float most = option(kGauntletMovementBonusMax, tune.gauntlet_bonus_max);
+    if (bonus_ > most) bonus_ = most;
+}
+
+// The Tank the event asked for has been placed, or (`none`) never will be.
+void Director::event_tank(bool ok, bool none) {
+    if (state_ == FinaleStage::HordeEscape) {  // [Bin] found a place or not, 5 s to the next try
+        tank_wanted_ = false;
+        state_timer_.start(tune.finale_stage_delay);
+        return;
+    }
+    if (!ok && !none) return;  // again on the next update
+    tank_wanted_ = false;
+    tank_due_for_ = 0;
+    switch (state_) {
+        case FinaleStage::HordeAttack1:
+        case FinaleStage::HordeAttack2:
+            tank_due_ = ok;
+            set_state(state_ == FinaleStage::HordeAttack1 ? FinaleStage::HalftimeBoss : FinaleStage::FinalBoss);
+            break;
+        case FinaleStage::CustomTank:
+            tank_due_ = tank_due_ || ok;
+            --stage_tanks_;
+            tank_timer_.start(tune.finale_tank_spacing);
+            break;
+        case FinaleStage::GauntletBoss:
+            tank_due_ = ok;
+            tank_came_ = none;
+            tank_timer_.start(5.f);
+            break;
+        case FinaleStage::GauntletEscape:
+            tank_due_ = ok;
+            tank_timer_.start(ok ? 5.f : 20.f);
+            break;
+        default:
+            break;
     }
 }
 
-void Director::end_custom_stage() {
-    if (custom_ && stage_ >= 0 && stage_ < static_cast<int>(stages_.size()) &&
-        stages_[static_cast<size_t>(stage_)].type == StageType::Scripted)
-        stage_end_asked_ = true;
+void Director::advance_finale() {
+    if (in_finale() && !won_) next_stage();
+    else if (event_ == Event::ScriptedPanic) next_stage();
 }
 
+// [Bin] each one counts, whatever the stage: a scripted stage begun later uses up the ones before.
+void Director::end_custom_stage() { ++ends_asked_; }
+
+// [Bin] (0x1028acb0)
 void Director::gauntlet_stop() {
-    if (finale_ != FinaleStage::Gauntlet) return;
-    panic_ = PanicStage::None;
-    horde_left_ = 0;
-    set_finale(FinaleStage::FinalBoss);  // v0.51: its Tank, then the escape
-    finale_delay_ = -1;
-    tanks_left_ = 1;
-    boss_stage_wait_ = true;
+    if (event_ != Event::Gauntlet || (state_ != FinaleStage::GauntletHorde && state_ != FinaleStage::GauntletBonusTime)) return;
+    if (tank_came_) {
+        tank_due_ = false;
+        tank_timer_.stop();
+        set_state(FinaleStage::GauntletEscape);
+        return;
+    }
+    tank_due_ = false;
+    pending_ = 0;
+    kite_flow_ = progress_flow();
+    set_state(FinaleStage::GauntletBossIncoming);
 }
 
 void Director::escape_finished() {
-    if (finale_ == FinaleStage::None || finale_ == FinaleStage::Won) return;
-    set_finale(FinaleStage::Won);
+    if (!in_finale() || won_) return;
+    won_ = true;
+    finale_changed_ = true;
     custom_ = nullptr;
-    stage_ = -1;
-    panic_ = PanicStage::None;
-    horde_left_ = mob_left_ = 0;
+    stage_ = 0;
+    panic_ = Panic();
+    pending_ = 0;
+    tank_wanted_ = false;
     out_ |= kEscapeVehicleLeaving | kFinaleWon;
-}
-
-void Director::horde_placed(int n) {
-    horde_left_ -= n;
-    if (horde_left_ < 0) horde_left_ = 0;
 }
 
 bool Director::script_call(const char* code) {
@@ -870,7 +1167,7 @@ bool Director::script_call(const char* code) {
         return true;
     }
     if (c == "GeneratorButtonPressed") {
-        if (finale_def_ && finale_def_->code == kCodeGenerator && finale_ != FinaleStage::None) {
+        if (finale_def_ && finale_def_->code == kCodeGenerator && in_finale()) {
             generator_pressed();
             return true;
         }
@@ -912,7 +1209,7 @@ void Director::generator_pressed() {
     // [Data] c7m3_port_finale GeneratorButtonPressed(): a press in a panic or tank stage moves
     // on (and, in the first of a pair, queues the next delay's end); one in a delay ends it.
     ++gen_presses_;
-    const int cur = custom_ ? stage_ + 1 : -1;
+    const int cur = custom_ ? stage_ : -1;
     int now = 0;
     if (cur == 1 || cur == 4) {
         ++gen_queued_;
@@ -927,13 +1224,12 @@ void Director::generator_pressed() {
     for (int k = 0; k < now; ++k) advance_finale();
 }
 
-void Director::step_scripts(float dt, int living) {
-    (void)dt;
+void Director::step_scripts() {
     if (vm_scripts_) return;  // v0.56.1: the game's scripts do this themselves (their Update())
     // [Data] director_gauntlet RecalculateLimits(): the mob grows with progress over the bridge
     // (BridgeSpan 20000) from 5 to 20, plus up to 15 more for moving fast (50 to 200 units/s);
     // the limit is 1.5 mobs, at most 30.
-    if (finale_def_ && finale_def_->code == kCodeGauntlet && finale_ == FinaleStage::Gauntlet) {
+    if (finale_def_ && finale_def_->code == kCodeGauntlet && event_ == Event::Gauntlet) {
         float progress = flow_ / 20000.f;
         progress = progress < 0 ? 0 : progress > 1 ? 1 : progress;
         float size = 5.f + progress * (20.f - 5.f);
@@ -947,126 +1243,44 @@ void Director::step_scripts(float dt, int living) {
     }
     // [Data] c7m3_port_finale Update(): a queued delay ends once the fighting is over and few
     // infected are left; the survivors are told to start the next generator otherwise.
-    if (finale_def_ && finale_def_->code == kCodeGenerator && custom_ && stage_ >= 0 &&
-        stage_ < static_cast<int>(stages_.size()) && stages_[static_cast<size_t>(stage_)].type == StageType::Delay) {
-        const int cur = stage_ + 1;
-        const bool calm = since_threat_for_events_ >= tune.recent_enemy_duration && mob_left_ + horde_left_ < 1;
-        if (gen_queued_ > 0 && !gen_pending_ && calm && living < 5) {
+    if (finale_def_ && finale_def_->code == kCodeGenerator && custom_ && stage_ >= 1 && state_ == FinaleStage::CustomDelay) {
+        const bool calm = !in_combat_ && pending_ < 1;
+        if (gen_queued_ > 0 && calm && living_ < 5) {
             --gen_queued_;
             advance_finale();
             return;
         }
-        if (cur > 1 && cur < 7 && cur != gen_last_vo_stage_ && gen_presses_ < 3 && gen_queued_ == 0 && !gen_pending_ && calm && living < 1) {
-            gen_last_vo_stage_ = cur;
+        if (stage_ > 1 && stage_ < 7 && stage_ != gen_last_vo_stage_ && gen_presses_ < 3 && gen_queued_ == 0 && calm && living_ < 1) {
+            gen_last_vo_stage_ = stage_;
             out_ |= kUserDefinedScriptEvent1;
         }
     }
 }
 
-void Director::next_finale_stage() {
-    switch (finale_) {
-        case FinaleStage::HordeAttack1:
-            // v0.51: the halftime Tank; the next wave once it is dead.
-            set_finale(FinaleStage::HalftimeBoss);
-            tanks_left_ = 1;
-            boss_stage_wait_ = true;
-            out_ |= kFinalePause;
-            break;
-        case FinaleStage::HalftimeBoss:
-            set_finale(FinaleStage::HordeAttack2);
-            start_panic(tune.finale_panic_waves);
-            break;
-        case FinaleStage::HordeAttack2:
-            set_finale(FinaleStage::FinalBoss);  // v0.51: the final Tank; the escape once it is dead
-            tanks_left_ = 1;
-            boss_stage_wait_ = true;
-            out_ |= kFinalePause;
-            break;
-        case FinaleStage::FinalBoss:
-            start_escape();
-            break;
-        default:
-            break;
+// v0.66.0 threats ----------------------------------------------------------------------------------
+
+void Director::shuffle_deck(Threat last) {
+    deck_[0] = Threat::Witch, deck_[1] = Threat::Tank, deck_[2] = Threat::Nothing;
+    for (int i = 2; i > 0; --i) std::swap(deck_[i], deck_[static_cast<int>(rand01() * static_cast<float>(i + 1)) % (i + 1)]);
+    // Never two Tanks in a row.
+    if (last == Threat::Tank && deck_[0] == Threat::Tank) std::swap(deck_[0], deck_[rand01() < 0.5f ? 1 : 2]);
+    card_ = 0;
+}
+
+Director::Threat Director::threat_card(bool finale_area) {
+    if (event_ != Event::None || survival_mode_ || finale_area || option(kProhibitBosses, 0) != 0) return Threat::Refused;
+    const int no = static_cast<int>(option(kDisallowThreatType, 0));  // [Bin] ZOMBIE_WITCH 7, ZOMBIE_TANK 8
+    for (;;) {
+        const Threat c = deck_[card_];
+        if (c == Threat::Nothing || (c == Threat::Witch && no != 7) || (c == Threat::Tank && no != 8 && !threat_tank_ && rand01() < 0.75f)) return c;
+        if (++card_ == 3) shuffle_deck(Threat::Nothing);
     }
 }
 
-void Director::step_events(float dt, int living) {
-    // v0.51: a halftime or final Tank is dead: on to the next stage after the usual pause.
-    if (boss_stage_wait_ && tanks_left_ <= 0 && tanks_alive_ <= 0) {
-        boss_stage_wait_ = false;
-        finale_delay_ = tune.finale_stage_delay;
-    }
-    if (finale_delay_ > 0) {
-        finale_delay_ -= dt;
-        if (finale_delay_ <= 0) {
-            finale_delay_ = -1;
-            next_finale_stage();
-        }
-    }
-    // Custom stages that end on time or when asked.
-    if (custom_ && stage_ >= 0 && stage_ < static_cast<int>(stages_.size())) {
-        stage_t_ += dt;
-        const Stage& st = stages_[static_cast<size_t>(stage_)];
-        if (st.type == StageType::Tank && tanks_left_ <= 0 && tanks_alive_ <= 0) end_stage();
-        else if (st.type == StageType::Delay && st.value < 9000.f && stage_t_ >= stage_len_) end_stage();
-        // v0.56.1 [Bin] MinimumStageTime defaults to 1 s (server.dll 0x1028b37b).
-        else if (st.type == StageType::Scripted && stage_end_asked_ && stage_t_ >= option(kMinimumStageTime, 1.f)) end_stage();
-    }
-    if (panic_ == PanicStage::None) return;
-    panic_t_ += dt;
-    switch (panic_) {
-        case PanicStage::MegaMob:
-            if (horde_left_ <= 0) {
-                panic_ = PanicStage::WaitForCombatToEnd;
-                panic_t_ = 0;
-                break;
-            }
-            batch_t_ -= dt;
-            if (batch_t_ <= 0) {
-                batch_t_ = tune.horde_batch_interval;
-                int n = horde_left_ < tune.horde_batch ? horde_left_ : tune.horde_batch;
-                const int room = common_limit() - living;
-                if (n > room) n = room;
-                if (n > 0) {
-                    pending_horde_ = n;
-                    pending_horde_behind_ = rand01() * 100.f < static_cast<float>(tune.mobs_behind_chance);
-                }
-            }
-            break;
-        case PanicStage::WaitForCombatToEnd:
-            // [Ours] reading: combat is over once nothing has threatened the survivor for
-            // survivor_intensity_recent_enemy_duration.
-            if (since_threat_for_events_ < tune.recent_enemy_duration || panic_t_ < tune.recent_enemy_duration) break;
-            if (waves_left_ > 0) --waves_left_;
-            if (waves_left_ == 0) {
-                // STAGE_DONE.
-                panic_ = PanicStage::None;
-                if (custom_ && stage_ >= 0 && stage_ < static_cast<int>(stages_.size()) &&
-                    stages_[static_cast<size_t>(stage_)].type == StageType::Panic) {
-                    end_stage();
-                } else if (finale_ == FinaleStage::None) {
-                    out_ |= kPanicEventFinished;
-                    enter(Phase::PeakFade);  // [Ours] back off after the event
-                } else {
-                    next_finale_stage();
-                }
-                break;
-            }
-            panic_ = PanicStage::Pause;
-            panic_t_ = 0;
-            pause_len_ = rand_range(tune.panic_pause_min, tune.panic_pause_max);
-            break;
-        case PanicStage::Pause:
-            if (panic_t_ >= pause_len_) {
-                panic_ = PanicStage::MegaMob;
-                horde_left_ = static_cast<int>(option(kMegaMobSize, static_cast<float>(tune.mega_mob_size)));
-                panic_t_ = 0;
-                batch_t_ = 0;
-            }
-            break;
-        case PanicStage::None:
-            break;
-    }
+void Director::threat_placed(Threat t, bool ok) {
+    if (!ok || t == Threat::Refused) return;
+    if (t == Threat::Tank) threat_tank_ = true;
+    if (++card_ == 3) shuffle_deck(t);
 }
 
 // v0.51 bosses ------------------------------------------------------------------------------------
@@ -1115,11 +1329,7 @@ void Director::boss_placed(special::Class c, bool ok, bool none) {
         }
         return;
     }
-    if (c == special::Class::Tank && tanks_left_ > 0 && (ok || none)) {
-        --tanks_left_;  // a finale's Tank
-        if (none) tanks_left_ = 0;
-        return;
-    }
+    if (c == special::Class::Tank && tank_wanted_) return event_tank(ok, none);
     const int k = c == special::Class::Tank ? 0 : 1;
     if (ok || none) {
         boss_on_[k] = false;
@@ -1132,8 +1342,8 @@ void Director::boss_placed(special::Class c, bool ok, bool none) {
 }
 
 void Director::step_bosses(float dt, const Events& ev, Orders* o) {
-    // A finale's Tanks: near the survivors.
-    if (tanks_left_ > 0) {
+    // A finale's or a survival round's Tanks: near the survivors.
+    if (tanks_left_ > 0 || tank_wanted_) {
         o->boss = special::Class::Tank;
         o->boss_flow = -1;
         return;
@@ -1144,11 +1354,11 @@ void Director::step_bosses(float dt, const Events& ev, Orders* o) {
     // survivors' flow + versus_boss_buffer (2200) reaches its flow, it goes in at that flow + 2200.
     if (survival_mode_) return;  // v0.57.1 survival: its own Tanks only
     if (ev.in_start_area || flow_ < 0 || max_flow_ <= 0 || boss_retry_t_ > 0) return;
-    if (finale_ != FinaleStage::None || option(kProhibitBosses, 0) != 0 || tanks_alive_ > 0) return;
+    if (in_finale() || option(kProhibitBosses, 0) != 0 || tanks_alive_ > 0) return;
     constexpr float kBuffer = 2200.f;
     for (int k = 0; k < 2; ++k) {
         if (!boss_on_[k]) continue;
-        if (option(k == 0 ? kTankLimit : kWitchLimit, 1.f) <= 0) continue;  // [Ours] reading of the limits
+        if ((k == 0 ? tank_limit() : witch_limit()) == 0) continue;
         if (flow_ + kBuffer < boss_frac_[k] * max_flow_) continue;
         o->boss = k == 0 ? special::Class::Tank : special::Class::Witch;
         o->boss_flow = flow_ + kBuffer < max_flow_ ? flow_ + kBuffer : max_flow_;

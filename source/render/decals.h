@@ -12,6 +12,8 @@
 // (ModelLight) facing out of the surface, not by the surface's own lightmap.
 #pragma once
 
+#include "../shared/vsurf_format.h"
+
 #include <stdint.h>
 
 #include <string>
@@ -41,6 +43,7 @@ public:
     bool ready() const { return ready_ && !groups_.empty(); }
 
     // The game material of collision plane `plane` (0: unknown).
+    const vsurffmt::View& surfaces() const { return surf_; }  // v0.65.0 (footsteps)
     uint8_t material(int plane) const;
     // [Data] the TranslationData group for a game material ("Impact.Concrete" for 'C'), or -1.
     int group_for(uint8_t game_material) const;
@@ -90,8 +93,7 @@ private:
     std::vector<Group> groups_;
     int by_letter_[256];
     plat::FileData surf_file_;
-    const uint8_t* surf_ = nullptr;
-    uint32_t surf_count_ = 0;
+    vsurffmt::View surf_;  // v0.65.0 the footsteps' surfaces too
     Decal decals_[kMax];
     int count_ = 0, next_ = 0;
     std::vector<float> verts_;

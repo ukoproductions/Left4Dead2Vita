@@ -50,6 +50,18 @@ struct VnavConnection {
     uint32_t dir;              // VnavDir from the owning area
 };
 
+// v0.62.9, after the place names (4-aligned; absent in older files): kVnavLadders, a count, then
+// the .nav file's own ladders ([SDK] CNavLadder::Save). Areas are indices into areas, -1 = none.
+constexpr uint32_t kVnavLadders = 0x44414C56;  // "VLAD"
+struct VnavLadder {
+    float   width;
+    float   top[3], bottom[3];
+    uint32_t dir;              // VnavDir it faces
+    int32_t top_area[4];       // forward, left, right, behind
+    int32_t bottom_area;
+};
+static_assert(sizeof(VnavLadder) == 52, "layout");
+
 static_assert(sizeof(VnavHeader) == 72, "layout");
 static_assert(sizeof(VnavArea) == 52, "layout");
 static_assert(sizeof(VnavConnection) == 8, "layout");

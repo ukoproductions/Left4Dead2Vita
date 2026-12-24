@@ -40,6 +40,7 @@ bool parse_script(const char* text, size_t size, Script* out) {
         else if (!strcasecmp(key, "PenetrationMaxDistance")) out->penetration_max_distance = f;
         else if (!strcasecmp(key, "CharacterPenetrationMaxDistance")) out->character_penetration_max_distance = f;
         else if (!strcasecmp(key, "CycleTime")) out->cycle_time = f;
+        else if (!strcasecmp(key, "MusicDynamicSpeed")) out->music_speed = f;
         else if (!strcasecmp(key, "clip_size")) out->clip_size = atoi(k.value.c_str());
         else if (!strcasecmp(key, "ReloadDuration")) out->reload_duration = f > 0 ? f : 0;
         else if (!strcasecmp(key, "DeployDuration")) out->deploy = f;

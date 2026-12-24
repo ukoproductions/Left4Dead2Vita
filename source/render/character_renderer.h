@@ -12,11 +12,26 @@
 #include "texture_cache.h"
 #include "vchr_reader.h"
 
+#include <vector>
+
 namespace render {
 
 // Largest skeleton the skinning program accepts (uniform rows = 3 per bone). The witch has
 // 67 bones, the spitter 69.
 constexpr uint32_t kMaxSkinBones = 128;  // v0.43: the rescue helicopter has 81 (anim::kMaxBones)
+
+// v0.63.0: the vertices of the meshes a model's flexes move (its face and eyes), drawn from a
+// buffer of their own while the face is not in its bind pose. cur: the posed copy, refilled off
+// the main thread (reset + face::Face::apply), uploaded each frame it is drawn.
+struct FaceMesh {
+    std::vector<int16_t> to;        // per model vertex: its place here, -1 none
+    std::vector<uint16_t> from;     // the model vertex of each
+    std::vector<vchrfmt::VchrVertex> cur;
+    std::vector<int32_t> first;     // per mesh: its first index in ibo, -1 drawn as ever
+    unsigned vbo = 0, ibo = 0;
+    bool moved = false;             // draw from here
+    bool ok() const { return ibo != 0; }
+};
 
 struct CharacterModel {
     char name[64] = {};
@@ -34,6 +49,11 @@ struct CharacterModel {
     // Loads "<data_dir>/<dir>/<name>.vchr" and its textures.
     bool load(const char* data_dir, const char* name, TexFilter filter, const char* dir = "characters");
     void unload();
+    // v0.63.0 the face: `flexed` (one byte per vertex) marks those a flex moves.
+    FaceMesh face;
+    bool make_face(const uint8_t* flexed);
+    void reset_face();   // cur = the bind pose
+    void upload_face();  // before drawing it, each frame
 };
 
 struct AnimLibrary {
@@ -58,6 +78,7 @@ struct AnimLibrary {
     int find_sequence(const char* label) const;
 
   private:
+    bool load_file(const char* data_dir, const char* name, const char* dir);
     bool load_split(const char* path);
     const uint8_t* fetch(uint32_t anim);
     static const uint8_t* fetch_thunk(void* ctx, uint32_t anim) { return static_cast<AnimLibrary*>(ctx)->fetch(anim); }
@@ -70,6 +91,7 @@ void anim_usage_report(bool per_library);
 
 struct CharacterDrawStats {
     uint32_t characters = 0, draws = 0, triangles = 0, bones = 0;
+    uint32_t flash_merged = 0;  // v0.64.1 draws lit by the flashlight in their own pass
 };
 
 class CharacterRenderer {
@@ -90,6 +112,9 @@ public:
     // these ellipsoids (cutout::rows, 12 floats each, n <= 2); n = 0 stops cutting.
     void set_cuts(const float* rows, int n);
     bool can_cut() const { return cutp_.id != 0; }
+    // v0.66.0 the next draws at this opacity (1 = solid): a body fading out with distance. Blended without
+    // writing depth, as the game draws anything it fades, and not lit by the flashlight (it is far off).
+    void set_opacity(float a) { opacity_ = a; }
     // v0.50: glow outlines (the game's item glow): a ring a few pixels wide round each model
     // drawn between outline_begin() and outline_end() (after begin(), with no draw() between),
     // added onto the frame in `rgb` (0..1, the fade already applied), over walls. Uses stencil
@@ -101,21 +126,45 @@ public:
 private:
     rmath::Mat4 vp_{};
     float fog_[3] = {};
+public:
     struct Program {
         unsigned id = 0;
         int vp = -1, bones = -1, cube = -1, fog = -1, fog_color = -1, tex = -1;
         int pal = -1, tint = -1;  // v0.49: the tint program only
         int cut = -1;             // v0.50.2: the cutting programs only
+        // v0.64.1 the same-pass flashlight programs only
+        int flash_tex = -1, flash_pos = -1, atten = -1, flash_far = -1, cookie = -1;
+        int flash_rgb = -1;       // v0.66.0 the light on a held survivor only
+        int fade = -1;            // v0.66.0 the fading programs only
     };
-    bool link(Program& p, const char* fs, const char* what, bool cut = false);
+
+private:
+    // v0.64.1 the programs are linked once and shared by every CharacterRenderer (each used to
+    // link its own: about 3.4 s apiece on the Vita, six of them).
     Program prog_;
     Program tint_;  // v0.49: Infected-shader materials coloured from their palette (optional)
     Program outline_;  // v0.50: glow outlines (vp, bones; tint = uColor, pal = uExpand)
     Program cutp_, cutt_;  // v0.50.2: prog_ and tint_ cutting wounds (optional)
+    // v0.64.1 prog_, tint_, cutp_ and cutt_ lit by the flashlight in the same pass (fl_[i] for
+    // base(i)); merge_ when each base program that exists has its own.
+    Program fl_[4];
+    bool merge_ = false;
+    // v0.66.0 the same four lit by the light on a held or hanging survivor (flashlight.h
+    // `cinematic`), when it is on in the flashlight's place.
+    Program ci_[4];
+    bool have_cine_ = false, flash_cine_ = false;
+    Program fade_[2];  // v0.66.0 prog_ and tint_ with an opacity (optional: without them a model fades at once)
+    float opacity_ = 1.f;
+    void scene_cube();
+    const Program* base(int i) const { return i == 0 ? &prog_ : i == 1 ? &tint_ : i == 2 ? &cutp_ : &cutt_; }
+    bool in_flash(const CharacterModel& m, const float* skin) const;
     float cuts_[24] = {};
     // v0.51.2 the flashlight's pass (render/flashlight.h).
+    void bind_vertices(unsigned vbo, unsigned ibo);
+    void draw_mesh(const CharacterModel& m, uint32_t mesh, bool* on_face);  // v0.63.0 from the face's buffer or the model's
     void flash_pass(const CharacterModel& m, const float* skin, uint32_t variant, uint32_t body, CharacterDrawStats* stats);
     bool flash_ = false;
+    bool flash_merge_ = false;  // v0.64.1 this frame the lit characters take fl_
     rmath::Frustum flash_frustum_{};
     bool cutting_ = false;
     const Program* cur_ = nullptr;

@@ -41,6 +41,11 @@ struct Params {
     // ghost's); a jump pushes off along the ladder's normal at 270 (0x1060dbd4).
     float climb_speed = 100.f;
     float ladder_jump_speed = 270.f;
+    // v0.65.0 [Bin] server.dll 0x102d5a20: a player who runs into something thin breaks it and goes
+    // on through at the same speed. Asked for each brush or prop model met, with the speed and how
+    // much of it goes into the face; true when it is gone.
+    bool (*gives_way)(void* who, int model, float speed, float into) = nullptr;
+    void* gives_way_to = nullptr;
     // v0.62.8 set by update(): the ladders near enough to touch this step (solid).
     const Ladder* near[8] = {};
     int near_count = 0;
@@ -50,6 +55,10 @@ struct Params {
 // entity gives).
 struct Ladder {
     uint32_t model = 0;
+    // v0.66.0 >= 0: a brush of the world or of another entity made to be climbed (CONTENTS_LADDER). It is
+    // solid by itself, and [Bin] (server.dll 0x102d2f00) any survivor climbs it, on every side but those
+    // textured for the infected.
+    int brush = -1;
     float normal[3] = {1, 0, 0};
     // v0.62.8 [Data] the survivors' own, and with a brush to climb (some are only clip pieces).
     // [Bin] CFuncSimpleLadder::Spawn gives it a solid brush model, and its contents (GRATE |
@@ -68,7 +77,19 @@ struct State {
     float duck_amount = 0;     // 0 standing .. 1 ducked (the view's position)
     int ladder = -1;           // index of the ladder being climbed, -1 = none
     float ladder_normal[3] = {1, 0, 0};  // v0.62.8 the side of it being climbed
+    // v0.65.0 the brush or prop model the last step ran into (-1 none), the face it met and how fast
+    // it was going ([SDK] MoveHelper's AddToTouched: what an entity's touch and a bot's OnContact
+    // are told).
+    int touched = -1;
+    float touched_face[3] = {0, 0, 0}, touched_speed = 0;
+    // v0.66.0 [SDK] the base velocity: what a trigger_push gives whoever is in it. The movement adds it to
+    // the own one for each step; when nothing pushes any more it stays as momentum.
+    float base[3] = {0, 0, 0};
+    bool based = false;  // given since the last step
 };
+
+// v0.66.0 [SDK] CTriggerPush::Touch ([Bin] server.dll 0x101fdb10): every tick, `v` units a second.
+void push(State& s, const float v[3]);
 
 // The hull height and eye height for the current crouch state.
 float hull_height(const State& s, const Params& p);
@@ -84,6 +105,13 @@ struct Input {
     const Ladder* ladders = nullptr;  // the map's ladders (may be null)
     int ladder_count = 0;
 };
+
+// v0.65.0 the side of ladder L a hull (p's, `hmax` its top corner) meets within `reach` along `dir`:
+// where it stops there, which way that side looks, and how far along that is (0..1). False when it
+// meets none that may be climbed.
+void ladder_bounds(const coll::World& w, const Ladder& L, float mn[3], float mx[3]);  // v0.66.0 where it is now
+bool ladder_within(const float from[3], const Ladder& L, const float dir[3], float reach, const coll::World& w, const Params& p, const float hmax[3],
+                   float at[3], float face[3], float* fraction);
 
 // Places the player at `feet`, nudging up (max step_height) out of any overlap.
 void spawn(State& s, const float feet[3], const coll::World& w, const Params& p);

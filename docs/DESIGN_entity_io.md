@@ -43,8 +43,8 @@ are.
   - Its state includes the destination floor, start z, start speed, start time and
     acceleration.
 - **[Bin] use.** The cvars are `player_use_radius`, `player_incap_use_radius` and
-  `z_use_tolerance` (0.82). The radius default was not found in the strings, so 96 is used
-  as [Ours] until the user confirms it (console: `cvarlist player_use`).
+  `z_use_tolerance` (0.82). The radius is 96. Since 0.66.0 the whole search is the game's:
+  `docs/SPEC_use.md`.
 - **[Data] c1m1 positions.** The car's faces span z ±4 around its origin (2460), and
   `top` = 2464 is its floor surface. So a floor marker's z is the car's floor surface, and the
   car moves until origin z + 4 = marker z. [Obs] from the data; the exact server rule is not
@@ -102,7 +102,7 @@ are.
   - Collision brushes of separate models move with the model: a trace tests them with its
     start and end shifted by the model's offset.
   - The player rides what it stands on: the ground brush's model moves the player with it.
-  - Movers do not push or crush a blocking player yet. [Ours] debt
+  - Movers push what stands in the way since 0.66.0 (`docs/SPEC_entities.md`, section 3).
 - **Use.** CIRCLE in walk mode; respawn moves to SELECT+CIRCLE.
   - A ray from the eye up to 96 units against usable models' brushes.
   - Failing that, the nearest usable entity within the radius whose direction from the eye is
@@ -136,10 +136,8 @@ are.
   `Enable`) instead of dropped. Its collision stays out. [Ours]
 - **Respawn** (SELECT+CIRCLE) restarts the map's entities, so the scripts start over with
   the player.
-- **trigger_push** sets at least the push speed along its direction on the player's velocity,
-  standing in for Source's base velocity [Ours].
-- **Not moved yet:** `func_door_rotating`, `func_rotating`, `func_tracktrain` and
-  `prop_door_rotating` stay where they spawn. Movers do not push or crush the player.
+- **trigger_push** gives a base velocity since 0.66.0, as in Source. `func_rotating` and
+  `func_tracktrain` move since then too. All of that is in `docs/SPEC_entities.md`.
 
 ## 6. Task 24b: doors, glows and the game instructor (0.26.0)
 
@@ -186,10 +184,13 @@ floor. Do the doors opening and closing".
   units and 60° of the view (no line-of-sight test); counts are kept for the session only
   (the game saves them); weapon tests fail until there are weapons; the caption is drawn with
   the debug font, and `+use` is shown as `[O]`.
-- **Not yet:** door sounds and their open/close animation easing, doors pushing or being
-  blocked by the player, `func_rotating`, `func_tracktrain`, saving lesson counts, the
-  game's hint icons.
+- **Not yet:** saving lesson counts. Since then: door sounds (0.34.1), doors
+  held back by the player (0.35.4) and by bots and infected (0.65.0), the game's hint look (0.27.0) and its
+  whole hint system (0.63.0), doors that break (`docs/SPEC_breakables.md`).
 
-## 7. Later
+## 7. What came later
 
-Breakables (needs weapons), fire and particles, area portals, sounds, the director, VScript.
+Fire and particles (0.31.0, 0.33.0), sounds (0.34.0), the director (0.40.0), breakable glass (0.29.0) and doors
+(0.53.6), and the game's own scripts (0.57.0). With 0.66.0: trains, turning brushes, held buttons, triggers for
+bots and infected, the maps' scenes and scripted infected, and what hangs on animated props
+(`docs/SPEC_entities.md`). Area portals are not used.

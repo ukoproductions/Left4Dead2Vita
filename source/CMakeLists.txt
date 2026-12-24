@@ -42,7 +42,10 @@ add_executable(l4d2vita
   platform/audio.cpp
   render/debug_draw.cpp
   render/hud_draw.cpp
+  render/shader_cache.cpp
+  render/post_effect.cpp
   render/world_renderer.cpp
+  render/water_renderer.cpp
   render/particle_renderer.cpp
   render/draw_test.cpp
   render/pixel_vis.cpp
@@ -58,6 +61,8 @@ add_executable(l4d2vita
   game/director_scripts.cpp
   game/campaign_stats.cpp
   game/talker.cpp
+  game/expresser.cpp
+  game/face.cpp
   game/vscript.cpp
   game/population.cpp
   game/cutouts.cpp
@@ -66,21 +71,32 @@ add_executable(l4d2vita
   game/items.cpp
   game/survivor_bot.cpp
   game/survivor_legs.cpp
+  game/survivor_brain.cpp
+  game/retreat.cpp
   game/inferno.cpp
   game/infected.cpp
   game/ragdoll.cpp
   game/particles.cpp
   game/sound.cpp
   game/soundscape.cpp
+  game/music.cpp
   game/soundmix.cpp
+  game/footsteps.cpp
   game/navmesh.cpp
   game/mob_areas.cpp
+  game/area_state.cpp
   app/bench.cpp
   app/infected_crowd.cpp
+  app/spawning.cpp
   app/prop_anims.cpp
+  app/map_bodies.cpp
   app/pickups.cpp
   app/survivor_bots.cpp
-  app/boss_music.cpp
+  app/survivor_minds.cpp
+  app/hint_feed.cpp
+  app/talk_feed.cpp
+  app/hint_draw.cpp
+  app/game_music.cpp
   app/viewmodel.cpp
   app/health_panel.cpp
   app/game_feed.cpp
@@ -94,10 +110,13 @@ add_executable(l4d2vita
   game/collision.cpp
   game/movement.cpp
   game/player.cpp
+  game/ledge.cpp
   game/flashlight_aim.cpp
   game/entities.cpp
+  game/entities_small.cpp
   game/weapon.cpp
   game/instructor.cpp
+  game/locator.cpp
   net/protocol.cpp
   net/connection.cpp
   net/session.cpp

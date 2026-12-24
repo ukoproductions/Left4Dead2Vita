@@ -7,6 +7,7 @@
 // model does; body bones the library does not animate keep their bind transform.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "vchr_reader.h"
@@ -93,6 +94,13 @@ PoseScratch& default_scratch();
 // Helpers (exposed for tests).
 void quat_to_matrix(const float q[4], const float t[3], float out[12]);
 void mul34(const float a[12], const float b[12], float out[12]);  // a * b
+// v0.63.3: compares the NEON bone blends and products with the scalar code on made-up data and
+// uses NEON only if every bit matches. Call once at start-up; `report` gets a line for the log.
+bool check_simd(char* report, size_t n);
+// For benchmarks: NEON on (if it passed the check) or off; returns the previous setting. Not
+// while poses are being made on other threads.
+bool set_simd(bool on);
+bool simd_on();
 void nlerp(const float a[4], const float b[4], float s, float out[4]);
 void slerp(const float a[4], const float b[4], float s, float out[4]);
 

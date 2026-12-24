@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "kv.h"
 
@@ -51,18 +54,14 @@ std::string to_utf8(const std::string& s) {
     return o;
 }
 
-bool find_loose(const std::string& root, const std::string& rel, fs::path& out) {
-    if (root.empty()) return false;
-    std::error_code ec;
-    fs::path direct;
-    try {
-        direct = fs::u8path(to_utf8(root)) / fs::u8path(to_utf8(rel));
-    } catch (const std::exception&) {
-        return false;  // a name no file can have
-    }
-    if (!fs::is_regular_file(direct, ec)) return false;
-    out = direct;
-    return true;
+// A file in one read (a map is up to 100 MB).
+bool read_whole(const fs::path& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    const std::streamoff n = f ? static_cast<std::streamoff>(f.tellg()) : -1;
+    if (n < 0) return false;
+    out.resize(static_cast<size_t>(n));
+    f.seekg(0);
+    return n == 0 || static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), n));
 }
 
 // A path as UTF-8 ('/' separators with generic), never throwing.
@@ -72,6 +71,39 @@ std::string u8(const fs::path& p, bool generic = false) {
 }
 
 }  // namespace
+
+struct GameFS::Loose {
+    std::mutex lock;
+    std::unordered_map<std::string, std::unordered_set<std::string>> dirs;  // folder -> names in it, normalized
+
+    bool may_have(const std::string& root, const std::string& rel) {
+        for (char c : rel)
+            if (static_cast<unsigned char>(c) >= 0x80) return true;  // the drive knows its own upper and lower case
+        const size_t cut = rel.find_last_of('/');
+        const std::string dir = cut == std::string::npos ? root : root + "/" + rel.substr(0, cut);
+        const std::lock_guard<std::mutex> hold(lock);
+        auto it = dirs.find(dir);
+        if (it == dirs.end()) {
+            it = dirs.emplace(dir, std::unordered_set<std::string>()).first;
+            std::error_code ec;
+            for (fs::directory_iterator e(fs::u8path(to_utf8(dir)), ec), end; !ec && e != end; e.increment(ec))
+                it->second.insert(vpk::normalize_path(u8(e->path().filename())));
+        }
+        return it->second.count(cut == std::string::npos ? rel : rel.substr(cut + 1)) != 0;
+    }
+    bool find(const std::string& root, const std::string& rel, fs::path& out) {
+        if (root.empty() || !may_have(root, rel)) return false;
+        std::error_code ec;
+        try {
+            out = fs::u8path(to_utf8(root)) / fs::u8path(to_utf8(rel));
+        } catch (const std::exception&) {
+            return false;  // a name no file can have
+        }
+        return fs::is_regular_file(out, ec);
+    }
+};
+
+std::shared_ptr<GameFS::Loose> GameFS::make_loose() { return std::make_shared<Loose>(); }
 
 bool GameFS::add_search_path(const std::string& dir, std::string* error) {
     std::error_code ec;
@@ -181,9 +213,8 @@ bool GameFS::read(std::string_view path, std::vector<uint8_t>& out, std::string*
     for (const Mount& m : mounts_) {
         if (!m.enabled) continue;
         fs::path loose;
-        if (find_loose(m.dir, p, loose)) {
-            std::ifstream f(loose, std::ios::binary);
-            out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (loose_->find(m.dir, p, loose)) {
+            if (!read_whole(loose, out)) return false;
             if (source) *source = m.label + " (loose)";
             return true;
         }
@@ -206,7 +237,7 @@ bool GameFS::exists(std::string_view path) const {
     for (const Mount& m : mounts_) {
         if (!m.enabled) continue;
         fs::path loose;
-        if (find_loose(m.dir, p, loose)) return true;
+        if (loose_->find(m.dir, p, loose)) return true;
         if (m.vpk && m.vpk->find(p)) return true;
     }
     return false;
@@ -350,7 +381,7 @@ void GameFS::list(size_t mi, std::vector<std::string>* paths, std::vector<bool>*
     for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
-        const fs::path rel = fs::relative(it->path(), root, ec);
+        const fs::path rel = it->path().lexically_relative(root);  // no file system calls (fs::relative resolves every part)
         const std::string r = vpk::normalize_path(u8(rel, true));
         if (it->is_directory(ec)) {
             if (!m.addon && it.depth() == 0 && (r == "addons" || r == "downloads" || r == "bin")) it.disable_recursion_pending();
@@ -372,10 +403,8 @@ bool GameFS::read_from(size_t mi, std::string_view path, bool from_vpk, std::vec
         return m.vpk && m.vpk->read(p, out, &err);
     }
     fs::path loose;
-    if (!find_loose(m.dir, p, loose)) return false;
-    std::ifstream f(loose, std::ios::binary);
-    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    return true;
+    if (!loose_->find(m.dir, p, loose)) return false;
+    return read_whole(loose, out);
 }
 
 }  // namespace gamefs

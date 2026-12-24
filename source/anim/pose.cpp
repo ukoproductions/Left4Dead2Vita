@@ -1,11 +1,30 @@
 #include "pose.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "vanm_sample.h"
 
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#include "../shared/neon_cmp.h"
+#define POSE_NEON 1
+#else
+#define POSE_NEON 0
+#endif
+
 namespace anim {
+
+// v0.63.3: NEON for the bone blends and the 3x4 products. Each lane is one bone (or one column),
+// and does the scalar code's sums in the scalar code's order; square roots and divisions stay
+// scalar. The Vita's VFP runs with flush-to-zero and default NaN (fpscr 0x03000000 bits, read
+// at start-up), which is how NEON always runs, and the Cortex-A9 has no fused multiply-add, so
+// the results are the same bits. check_simd() tests that at start-up and turns this off if not.
+namespace {
+bool g_neon = POSE_NEON != 0;     // in use
+bool g_neon_ok = POSE_NEON != 0;  // passed check_simd
+}
 
 PoseScratch& default_scratch() {
     static PoseScratch s;
@@ -95,7 +114,180 @@ void quat_to_matrix(const float q[4], const float t[3], float m[12]) {
     m[11] = t[2];
 }
 
+namespace {
+void mul34_scalar(const float a[12], const float b[12], float o[12]) {
+    for (int r = 0; r < 3; ++r) {
+        const float* A = a + r * 4;
+        for (int c = 0; c < 4; ++c) o[r * 4 + c] = A[0] * b[c] + A[1] * b[4 + c] + A[2] * b[8 + c];
+        o[r * 4 + 3] += A[3];
+    }
+}
+
+#if POSE_NEON
+// A row of o is a row of a times b: the columns in the four lanes. The scalar code adds A[3] to
+// the last column only; here every lane gets an add, the others of -0, which leaves any value
+// as it is (-0 included), so the bits match without moving lane 3 out of NEON and back.
+void mul34_neon(const float a[12], const float b[12], float o[12]) {
+    const float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8);
+    const uint32x4_t last = vsetq_lane_u32(0xFFFFFFFFu, vdupq_n_u32(0), 3);
+    const float32x4_t minus_zero = vdupq_n_f32(-0.0f);
+    for (int r = 0; r < 3; ++r) {
+        const float32x4_t A = vld1q_f32(a + r * 4);
+        const float32x2_t lo = vget_low_f32(A), hi = vget_high_f32(A);
+        float32x4_t row = vmulq_lane_f32(b0, lo, 0);
+        row = vmlaq_lane_f32(row, b1, lo, 1);
+        row = vmlaq_lane_f32(row, b2, hi, 0);
+        row = vaddq_f32(row, vbslq_f32(last, A, minus_zero));
+        vst1q_f32(o + r * 4, row);
+    }
+}
+#endif
+
+#if POSE_NEON
+// v0.64.1 the VFP's square root (IEEE, as sqrtf's), without the errno test sqrtf has for a
+// value below zero (a compare and a flag move per call).
+inline float vfp_sqrt(float x) {
+    float r;
+    __asm__("vsqrt.f32 %0, %1" : "=t"(r) : "t"(x));
+    return r;
+}
+#endif
+
+// nl bones of a pose: rotations a = nlerp(a, b, s), positions a += (b - a) * s.
+void lerp_bones(float* arot, float* apos, const float* brot, const float* bpos, float s, uint32_t nl, bool neon) {
+    uint32_t k = 0;
+#if POSE_NEON
+    if (neon) {
+        const float sa = 1.0f - s;
+        const float32x4_t vs = vdupq_n_f32(s), vns = vdupq_n_f32(-s);
+        for (; k + 4 <= nl; k += 4) {
+            const float32x4x4_t A = vld4q_f32(arot + k * 4), B = vld4q_f32(brot + k * 4);  // x y z w of 4 bones
+            float32x4_t d = vmulq_f32(A.val[0], B.val[0]);
+            d = vmlaq_f32(d, A.val[1], B.val[1]);
+            d = vmlaq_f32(d, A.val[2], B.val[2]);
+            d = vmlaq_f32(d, A.val[3], B.val[3]);
+            // v0.64.1 d < 0 on the bits (neon_cmp.h): vcltq_f32 compiled to four VFP compares.
+            const float32x4_t sb = vbslq_f32(neoncmp::lt_zero(d), vns, vs);
+            float32x4x4_t O;
+            for (int c = 0; c < 4; ++c) O.val[c] = vmlaq_f32(vmulq_n_f32(A.val[c], sa), B.val[c], sb);
+            float32x4_t l = vmulq_f32(O.val[0], O.val[0]);
+            l = vmlaq_f32(l, O.val[1], O.val[1]);
+            l = vmlaq_f32(l, O.val[2], O.val[2]);
+            l = vmlaq_f32(l, O.val[3], O.val[3]);
+            // v0.64.1 the scalar code's l > 0 ? 1 / sqrt(l) : 1 without a compare per lane: l is a
+            // sum of squares, so l > 0 is any bit but the sign's (neon_cmp.h); 1 / sqrt(l) is the
+            // same two VFP instructions (sqrt(0) gives 1 / 0, replaced by 1).
+            const uint32x4_t lpos = neoncmp::gt_zero_nonneg(l);
+            float lv[4];
+            vst1q_f32(lv, l);
+            for (int j = 0; j < 4; ++j) lv[j] = 1.0f / vfp_sqrt(lv[j]);
+            const float32x4_t li = vbslq_f32(lpos, vld1q_f32(lv), vdupq_n_f32(1.0f));
+            for (int c = 0; c < 4; ++c) O.val[c] = vmulq_f32(O.val[c], li);
+            vst4q_f32(arot + k * 4, O);
+            float32x4x3_t P = vld3q_f32(apos + k * 3);
+            const float32x4x3_t Q = vld3q_f32(bpos + k * 3);
+            for (int c = 0; c < 3; ++c) P.val[c] = vmlaq_f32(P.val[c], vsubq_f32(Q.val[c], P.val[c]), vs);
+            vst3q_f32(apos + k * 3, P);
+        }
+    }
+#else
+    (void)neon;
+#endif
+    for (; k < nl; ++k) {
+        nlerp(arot + k * 4, brot + k * 4, s, arot + k * 4);
+        for (int c = 0; c < 3; ++c) apos[k * 3 + c] += (bpos[k * 3 + c] - apos[k * 3 + c]) * s;
+    }
+}
+}  // namespace
+
+bool check_simd(char* report, size_t n) {
+#if POSE_NEON
+    // Quaternions of every sign and size, blend weights across 0..1, matrices of every scale.
+    uint32_t r = 0x2545F491u;
+    auto u = [&]() {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        return static_cast<float>(r >> 8) / 16777216.f * 2.f - 1.f;
+    };
+    static float a[kMaxBones * 4], ap[kMaxBones * 3], b[kMaxBones * 4], bp[kMaxBones * 3], c[kMaxBones * 4], cp[kMaxBones * 3];
+    uint32_t lerps = 0, products = 0, differ = 0;
+    // Products and sums below the smallest normal float: equal only if the VFP flushes them to
+    // zero as NEON does (the Vita's fpscr has FZ and DN set).
+    {
+        const float x[12] = {1e-20f, 3e-19f, -2e-20f, 1e-30f, 0.5f, 1e-21f, 1, 0, -1e-19f, 1e-20f, 1e-25f, -1e-37f};
+        const float y[12] = {1e-20f, -1e-19f, 4e-20f, 2e-38f, 1e-19f, 2e-20f, 1e-21f, 1e-37f, 1, -1e-20f, 3e-19f, 1};
+        // and sums that come out as -0 (a -0 must stay -0)
+        const float nx[12] = {-1, 1, 1, -0.0f, 1, -1, 0, 0, 0, 0, -1, -0.0f};
+        const float ny[12] = {0, 0, 0, 0, -0.0f, -0.0f, 0, -0.0f, -0.0f, 0, -0.0f, -0.0f};
+        float n1[12], n2[12];
+        mul34_neon(nx, ny, n1);
+        mul34_scalar(nx, ny, n2);
+        differ += memcmp(n1, n2, sizeof n1) != 0;
+        ++products;
+        float o1[12], o2[12];
+        mul34_neon(x, y, o1);
+        mul34_scalar(x, y, o2);
+        differ += memcmp(o1, o2, sizeof o1) != 0;
+        ++products;
+        float qa[8] = {1e-20f, 2e-20f, 1, 3e-21f, 0.7f, 1e-19f, 0.7f, -1e-20f}, qb[8] = {1e-20f, -1e-19f, 1, 1e-20f, 0.7f, 1e-20f, 0.7f, 2e-20f};
+        float qc[8], pa[6] = {1e-20f, 1e-37f, 2, 0, 1e-38f, -1e-38f}, pb[6] = {2e-20f, 3e-37f, 2, 1e-38f, 0, 1e-38f}, pc[6];
+        memcpy(qc, qa, sizeof qa);
+        memcpy(pc, pa, sizeof pa);
+        lerp_bones(qa, pa, qb, pb, 1e-19f, 2, true);
+        lerp_bones(qc, pc, qb, pb, 1e-19f, 2, false);
+        differ += memcmp(qa, qc, sizeof qa) != 0 || memcmp(pa, pc, sizeof pa) != 0;
+        lerps += 2;
+    }
+    for (int round = 0; round < 64; ++round) {
+        const uint32_t nl = 1 + static_cast<uint32_t>(round * 7) % kMaxBones;
+        for (uint32_t k = 0; k < nl * 4; ++k) a[k] = u(), b[k] = u() * (round % 3 ? 1.f : 1e-3f);
+        for (uint32_t k = 0; k < nl * 3; ++k) ap[k] = u() * 500.f, bp[k] = u() * 500.f;
+        const float s = round % 5 == 0 ? 1.f : (u() + 1.f) * 0.5f;
+        memcpy(c, a, nl * 16);
+        memcpy(cp, ap, nl * 12);
+        lerp_bones(a, ap, b, bp, s, nl, true);
+        lerp_bones(c, cp, b, bp, s, nl, false);
+        differ += memcmp(a, c, nl * 16) != 0 || memcmp(ap, cp, nl * 12) != 0;
+        lerps += nl;
+        for (int m = 0; m < 16; ++m) {
+            float x[12], y[12], o1[12], o2[12];
+            for (int k = 0; k < 12; ++k) x[k] = u() * (k % 4 == 3 ? 900.f : 1.f), y[k] = u() * (k % 4 == 3 ? 40.f : 1.f);
+            mul34_neon(x, y, o1);
+            mul34_scalar(x, y, o2);
+            differ += memcmp(o1, o2, sizeof o1) != 0;
+            ++products;
+        }
+    }
+    uint32_t fpscr = 0;
+#if defined(__arm__)
+    asm volatile("vmrs %0, fpscr" : "=r"(fpscr));
+#endif
+    g_neon = g_neon_ok = differ == 0;
+    snprintf(report, n, "anim: NEON bone blends and matrix products %s the scalar code (%u bones, %u products, fpscr %08x)%s",
+             differ ? "DIFFER from" : "match", lerps, products, static_cast<unsigned>(fpscr), differ ? ": scalar used" : ", bit for bit");
+    return differ == 0;
+#else
+    snprintf(report, n, "anim: no NEON in this build (scalar bone blends)");
+    return true;
+#endif
+}
+
+bool set_simd(bool on) {
+    const bool was = g_neon;
+    g_neon = on && g_neon_ok;
+    return was;
+}
+
+bool simd_on() { return g_neon; }
+
 void mul34(const float a[12], const float b[12], float o[12]) {
+#if POSE_NEON
+    if (g_neon) {
+        mul34_neon(a, b, o);
+        return;
+    }
+#endif
     for (int r = 0; r < 3; ++r) {
         const float* A = a + r * 4;
         for (int c = 0; c < 4; ++c) o[r * 4 + c] = A[0] * b[c] + A[1] * b[4 + c] + A[2] * b[8 + c];
@@ -146,19 +338,12 @@ void sample_lib(const vchrfmt::VanmView& lib, const vchrfmt::VanmAnim& a, float 
     float* r1 = sc.next.rot;
     float* p1 = sc.next.pos;
     vchrfmt::sample_frame(lib, a, f1, r1, p1);
-    const uint32_t nl = lib.bone_count();
-    for (uint32_t k = 0; k < nl; ++k) {
-        nlerp(out->rot + k * 4, r1 + k * 4, s, out->rot + k * 4);
-        for (int c = 0; c < 3; ++c) out->pos[k * 3 + c] += (p1[k * 3 + c] - out->pos[k * 3 + c]) * s;
-    }
+    lerp_bones(out->rot, out->pos, r1, p1, s, lib.bone_count(), g_neon);
 }
 
 void blend_lib(LibPose* a, const LibPose& b, float s, uint32_t nl) {  // a = lerp(a, b, s)
     if (s <= 0) return;
-    for (uint32_t k = 0; k < nl; ++k) {
-        nlerp(a->rot + k * 4, b.rot + k * 4, s, a->rot + k * 4);
-        for (int c = 0; c < 3; ++c) a->pos[k * 3 + c] += (b.pos[k * 3 + c] - a->pos[k * 3 + c]) * s;
-    }
+    lerp_bones(a->rot, a->pos, b.rot, b.pos, s, nl, g_neon);
 }
 
 // Grid cell index and fraction along one axis (Studio_LocalPoseParameter). Pose keys hold the

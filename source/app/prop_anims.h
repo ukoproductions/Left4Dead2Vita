@@ -11,6 +11,9 @@
 
 #include <stdint.h>
 
+#include <string>
+#include <vector>
+
 #include "../anim/animator.h"
 #include "../anim/pose.h"
 #include "../game/entities.h"
@@ -28,8 +31,22 @@ public:
     void clear();
     // Animation inputs, time, OnAnimationDone.
     void update(float dt, ent::System& ents);
-    void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], ent::System& ents, render::CharacterDrawStats* stats);
+    // v0.66.0 `in_pvs`: those outside the view or the camera's PVS are not drawn (all were, before).
+    void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], ent::System& ents, render::CharacterDrawStats* stats,
+              bool (*in_pvs)(void* ctx, const float mn[3], const float mx[3]) = nullptr, void* ctx = nullptr);
     int count() const { return prop_count_; }
+    // v0.62.9 [SDK] the sequences' own events since the last call: AE_CL_CREATE_PARTICLE_EFFECT
+    // ("<effect> <how> <attachment>") and AE_CL_PLAYSOUND (a sound script).
+    struct Event {
+        int entity = -1;
+        bool sound = false;
+        bool follow = false;    // follow_attachment / follow_origin: moves with it
+        std::string name;       // the effect or the sound script
+        std::string attachment; // "" = the prop's origin
+    };
+    std::vector<Event>& events() { return events_; }
+    // Where entity `e` (one of ours) stands now: its origin and axes.
+    bool origin(int e, ent::System& ents, float pos[3], float axis[3][3]) const;
     // v0.62.8 a mounted gun's aim (degrees from where it rests), for its pose.
     void set_aim(int e, float yaw, float pitch);
     // v0.47: the attachment `name` of animated prop entity `e` as it is posed now: world
@@ -42,6 +59,7 @@ private:
         render::CharacterModel body;
         anim::Rig rig;
         bool ok = false;
+        std::vector<float> reach;  // v0.66.0 per bone: from its origin to the farthest corner of the mesh at bind
     };
     struct Prop {
         int entity = -1;
@@ -50,6 +68,8 @@ private:
         anim::SeqRef def;      // default animation
         bool playing_set = false;  // a SetAnimation sequence is playing
         float place[12];       // model -> spawn space (origin and angles)
+        bool lit_at = false;   // v0.62.9 "lightingorigin": lit where that entity stands
+        float light[3] = {0, 0, 0};
     };
     int model_index(const char* stem, const char* data_dir, render::TexFilter filter, void (*log)(const char*, ...));
     int lib_index(const char* name, const char* data_dir);
@@ -62,7 +82,12 @@ private:
     int lib_count_ = 0;
     Prop props_[kMaxProps];
     int prop_count_ = 0;
+    std::vector<Event> events_;
     anim::Pose pose_;
     anim::PoseScratch scratch_;
+    // v0.66.0 which prop's pose scratch_ holds (-1 none), and where it stood: the next question about it
+    // is answered from there.
+    int posed_ = -1;
+    float posed_at_[12] = {};
     float skin_[render::kMaxSkinBones * 12];
 };

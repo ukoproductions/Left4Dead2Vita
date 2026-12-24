@@ -152,6 +152,22 @@ int propdata_health(const gamefs::GameFS& fs, const std::string& model, bool* gl
     return health;
 }
 
+// [Data] scripts/propdata.txt's blocks.
+const kv::Node* propdata_table(const gamefs::GameFS& fs) {
+    static std::unique_ptr<kv::Document> table;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        std::vector<uint8_t> t;
+        if (fs.read("scripts/propdata.txt", t)) {
+            try { table = std::make_unique<kv::Document>(kv::parse(std::string(t.begin(), t.end()))); } catch (...) {}
+        }
+    }
+    if (!table) return nullptr;
+    const kv::Node* n = table->root.find("PropData.txt");
+    return n ? n : table->root.find("PropData");
+}
+
 // [Data] the named block of a model's keyvalues text, e.g. "door_options".
 std::unique_ptr<kv::Document> model_block(const gamefs::GameFS& fs, const std::string& model, const char* name) {
     std::vector<uint8_t> b;
@@ -211,6 +227,55 @@ std::string door_sounds(const gamefs::GameFS& fs, const std::string& model, int 
     return out;
 }
 
+// v0.65.0 what an entity prop that breaks says of itself, as extra keys of its entity (read by
+// source/game/entities.cpp): [Data] its prop data, its own block first, then the bases it names.
+//   "_dmg"     the scales of bullets, blows, blasts and fire ("dmg.bullets", "dmg.club",
+//              "dmg.explosive", "dmg.fire"), when not all 1
+//   "_nowalk"  "AIWalkable" 0: an infected smashes it rather than climb over it
+//   "_only"    [Bin] game_interactions "only_breakable_by": "tank" or "mob"
+//   "_burns"   fire_interactions "flammable"
+std::string prop_keys(const gamefs::GameFS& fs, const std::string& model) {
+    static std::map<std::string, std::string> cache;
+    auto it = cache.find(model);
+    if (it != cache.end()) return it->second;
+    std::string out;
+    const std::unique_ptr<kv::Document> d = model_block(fs, model, "prop_data");
+    const kv::Node* own = d ? d->root.find("prop_data") : nullptr;
+    auto value = [&](const char* k) {
+        const kv::Node* n = own;
+        for (int depth = 0; n && depth < 9; ++depth) {
+            const std::string v(n->get(k));
+            if (!v.empty()) return v;
+            const std::string base(n->get("base"));
+            const kv::Node* t = propdata_table(fs);
+            n = base.empty() || !t ? nullptr : t->find(base);
+        }
+        return std::string();
+    };
+    float k[4] = {1, 1, 1, 1};
+    static const char* const kScales[4] = {"dmg.bullets", "dmg.club", "dmg.explosive", "dmg.fire"};
+    bool any = false;
+    for (int i = 0; i < 4; ++i) {
+        const std::string v = value(kScales[i]);
+        if (!v.empty()) k[i] = static_cast<float>(std::atof(v.c_str()));
+        any |= k[i] != 1.f;
+    }
+    if (any) {
+        char b[96];
+        std::snprintf(b, sizeof b, "\"_dmg\" \"%g %g %g %g\"\n", k[0], k[1], k[2], k[3]);
+        out += b;
+    }
+    if (value("AIWalkable") == "0") out += "\"_nowalk\" \"1\"\n";
+    const std::unique_ptr<kv::Document> g = model_block(fs, model, "game_interactions");
+    const kv::Node* gi = g ? g->root.find("game_interactions") : nullptr;
+    if (gi && !gi->get("only_breakable_by").empty()) out += "\"_only\" \"" + std::string(gi->get("only_breakable_by")) + "\"\n";
+    const std::unique_ptr<kv::Document> f = model_block(fs, model, "fire_interactions");
+    const kv::Node* fi = f ? f->root.find("fire_interactions") : nullptr;
+    if (fi && kv::iequals(fi->get("flammable"), "yes")) out += "\"_burns\" \"1\"\n";
+    cache[model] = out;
+    return out;
+}
+
 // The damage scales of a damaged door's own prop_data, packed for vmapfmt::PROP_STAGE_SHIFT.
 // [Bin] each key it does not give keeps the door's (Door.Standard: 1, 1.25, 1.5); blocklos if not given.
 int stage_data(const gamefs::GameFS& fs, const std::string& model) {
@@ -255,11 +320,33 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
     breakmodels::Surfaces surfaces;
     bool surfaces_loaded = false;
     // Pass 0: everything but physics props; pass 1: physics props (settled onto pass-0 props).
-    for (int pass = 0; pass < 2; ++pass)
-    for (const vmf::Entity& e : map.entities) {
-        if (!opt.classes.count(e.classname) || !e.origin) continue;
-        const bool physics = e.classname.rfind("prop_physics", 0) == 0;
-        if (physics != (pass == 1)) continue;
+    // v0.62.9 pass 1: the physics props that lie still; pass 2: the awake ones, the lowest first.
+    auto number = [](const vmf::Entity& e, const char* k) {
+        const std::string_view v = e.get(k);
+        return v.empty() ? 0.0 : std::atof(std::string(v).c_str());
+    };
+    std::set<std::string> held;  // what constraints hold
+    for (const vmf::Entity& e : map.entities)
+        for (const char* k : {"attach1", "attach2"})
+            if (!e.get(k).empty()) held.insert(std::string(e.get(k)));
+    auto pass_of = [&](const vmf::Entity& e) {
+        if (e.classname.rfind("prop_physics", 0) != 0) return 0;
+        const int f = static_cast<int>(number(e, "spawnflags"));
+        const bool stays = (f & (1 | 8)) || number(e, "damagetoenablemotion") > 0 || number(e, "forcetoenablemotion") > 0 ||
+                           !e.get("parentname").empty() || held.count(std::string(e.get("targetname")));
+        return stays ? 1 : 2;
+    };
+    std::vector<std::pair<int, const vmf::Entity*>> todo;
+    for (const vmf::Entity& e : map.entities)
+        if (opt.classes.count(e.classname) && e.origin) todo.push_back({pass_of(e), &e});
+    std::stable_sort(todo.begin(), todo.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.first == 2 && a.second->origin->z < b.second->origin->z;
+    });
+    std::map<std::string, std::pair<bool, settle::Body>> bodies;
+    for (const auto& [pass, ep] : todo) {
+        const vmf::Entity& e = *ep;
+        const bool physics = pass > 0;
         // Task 24: an entity prop (it has a lump index) that starts disabled is still placed
         // as an instance, hidden until an Enable input; baked props cannot be shown later.
         const bool start_disabled = e.get("StartDisabled") == "1";
@@ -272,6 +359,10 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         if (model.size() < 4) continue;
         for (char& c : model) c = static_cast<char>(c == '\\' ? '/' : std::tolower(static_cast<unsigned char>(c)));
         if (model.compare(model.size() - 4, 4, ".mdl") != 0) continue;
+        // v0.66.0 most of what speaks for a map is not seen.
+        const bool orator = e.classname == "func_orator";
+        if (orator && (e.get("rendermode") == "10" || e.get("renderamt") == "0")) continue;
+        const bool cabinet = e.classname == "prop_health_cabinet", barrel = e.classname == "prop_fuel_barrel";
 
         auto& slot = cache[model];
         if (!slot) {
@@ -300,11 +391,15 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
 
         // World bounds of the rotated model box, for the region test.
         vmf::Bounds wb;
-        for (int k = 0; k < 8; ++k) {
-            const vmf::Vec3 corner{(k & 1) ? c.bounds.hi.x : c.bounds.lo.x, (k & 2) ? c.bounds.hi.y : c.bounds.lo.y,
-                                   (k & 4) ? c.bounds.hi.z : c.bounds.lo.z};
-            wb.add(o + rotate(m, corner));
-        }
+        auto world_bounds = [&]() {
+            wb = vmf::Bounds();
+            for (int k = 0; k < 8; ++k) {
+                const vmf::Vec3 corner{(k & 1) ? c.bounds.hi.x : c.bounds.lo.x, (k & 2) ? c.bounds.hi.y : c.bounds.lo.y,
+                                       (k & 4) ? c.bounds.hi.z : c.bounds.lo.z};
+                wb.add(o + rotate(m, corner));
+            }
+        };
+        world_bounds();
         if (opt.bbox) {
             const vmf::Bounds& b = *opt.bbox;
             if (wb.hi.x < b.lo.x || wb.lo.x > b.hi.x || wb.hi.y < b.lo.y || wb.lo.y > b.hi.y || wb.hi.z < b.lo.z || wb.lo.z > b.hi.z) {
@@ -313,20 +408,48 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             }
         }
 
-        if (physics && opt.settle_physics) {
-            double bottom = 1e300;
-            for (const mdl::Vertex& v : c.model.verts) bottom = std::min(bottom, (o + rotate(m, v.pos)).z);
-            double ground = opt.ground_below ? opt.ground_below(o.x, o.y, bottom + 1.0) : -1e300;
-            for (const CollisionHull& h : placed_hulls) {
-                if (o.x < h.bounds.lo.x || o.x > h.bounds.hi.x || o.y < h.bounds.lo.y || o.y > h.bounds.hi.y) continue;
-                const double top = vertical_top(h.planes, o.x, o.y);
-                if (top <= bottom + 1.0) ground = std::max(ground, top);
+        const bool debris = physics && (static_cast<int>(number(e, "spawnflags")) & 4);
+        if (opt.solids && physics) {
+            auto bi = bodies.find(model);
+            if (bi == bodies.end()) {
+                bi = bodies.emplace(model, std::pair<bool, settle::Body>{false, {}}).first;
+                bi->second.first = load_phy(model, c) && c.phy.solid_count == 1 && settle::make_body(c.phy, &bi->second.second);
             }
-            const double drop = bottom - ground;
-            if (drop > 0.05 && drop <= opt.max_settle) {
-                o.z -= drop;
-                ++st.settled;
-                st.settled_max = std::max(st.settled_max, drop);
+            if (bi->second.first) {
+                if (pass == 2) {
+                    double r[3][3];
+                    std::memcpy(r, m, sizeof r);
+                    vmf::Vec3 at = o;
+                    const settle::Result res = settle::settle(*opt.solids, bi->second.second, debris, r, &at);
+                    if (res == settle::Result::Embedded || res == settle::Result::Fell) {
+                        ++st.settle_left;
+                    } else {
+                        if (res == settle::Result::Restless) ++st.settle_restless;
+                        ++st.settled;
+                        double turn = -1;
+                        for (int i = 0; i < 3; ++i)
+                            for (int k = 0; k < 3; ++k) turn += r[i][k] * m[i][k];
+                        const double dx = at.x - o.x, dy = at.y - o.y, dz = at.z - o.z;
+                        const bool moved = dx * dx + dy * dy + dz * dz > 1 || turn * 0.5 < std::cos(5 * 3.14159265358979 / 180);
+                        if (moved) ++st.settled_moved;
+                        if (moved && std::getenv("PROPS_DEBUG"))
+                            std::printf("  settled %s at %.0f %.0f %.0f (flags %d): %.1f %.1f %.1f, turned %.0f\n", model.c_str(), o.x, o.y, o.z,
+                                        static_cast<int>(number(e, "spawnflags")), dx, dy, dz,
+                                        std::acos(std::max(-1.0, std::min(1.0, turn * 0.5))) * 180 / 3.14159265358979);
+                        std::memcpy(m, r, sizeof m);
+                        o = at;
+                        world_bounds();
+                        // The engine leaves it there (entities.cpp settle_prop).
+                        if (opt.instances && !ent_index.empty())
+                            opt.instances->entity_keys[std::atoi(std::string(ent_index).c_str())] += "\"_settled\" \"1\"\n";
+                    }
+                }
+                for (const phy::Hull& h : c.phy.hulls) {  // what comes after may lie on it
+                    std::vector<vmf::Vec3> wp;
+                    for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
+                    std::vector<phy::Plane> planes;
+                    if (phy::hull_planes(wp, h.tris, planes)) opt.solids->add(std::move(planes), debris, &wp);
+                }
             }
         }
 
@@ -417,14 +540,23 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             }
             if (!ent_index.empty()) in.entity = std::atoi(std::string(ent_index).c_str());
             in.start_disabled = start_disabled;
+            const bool wall = e.classname == "prop_wall_breakable";  // v0.65.0 [Bin] a door's damage and stages
             if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0 ||
-                                       e.classname == "prop_door_rotating")) {
+                                       e.classname == "prop_door_rotating" || wall)) {
                 // [SDK] an entity's own "health" key overrides the model's prop_data.
                 const std::string_view hk = e.get("health");
                 in.health = !hk.empty() && std::atoi(std::string(hk).c_str()) > 0 ? std::atoi(std::string(hk).c_str()) : propdata_health(fs, model);
                 propdata_health(fs, model, &in.damage_glass);
                 if (in.health > 0) ++st.breakable;
+                if (in.health > 0 && !wall && e.classname != "prop_door_rotating") {
+                    const std::string own = prop_keys(fs, model);
+                    if (!own.empty()) I.entity_keys[std::atoi(std::string(ent_index).c_str())] += own;
+                }
                 if (std::getenv("PROPS_DEBUG")) std::printf("  health: %s %s ent %s -> %d\n", e.classname.c_str(), model.c_str(), std::string(ent_index).c_str(), in.health);
+            }
+            if (barrel && !ent_index.empty()) {
+                in.health = 20;  // v0.66.0 [Bin] fuel_barrel_health
+                ++st.breakable;
             }
             size_t tris = 0;
             for (const InstModel::Part& part : I.models[in.model].parts) tris += part.idx.size() / 3;
@@ -544,14 +676,43 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 }
             };
             if (breakable) place_pieces(model, c, parent_index);
-            if (!ent_index.empty() && e.classname.rfind("prop_door", 0) == 0) {
+            if (breakable && barrel) {
+                // v0.66.0 [Bin] CFuelBarrelProp (server.dll 0x102c0a40): the "basepiece" and four of the
+                // "flyingpiece01", each starting at the barrel's middle, with its angles.
+                if (!surfaces_loaded) {
+                    surfaces.load(fs);
+                    surfaces_loaded = true;
+                }
+                const breakmodels::Surface of = load_phy(model, c) ? surfaces.get(breakmodels::surfaceprop(c.phy)) : breakmodels::Surface();
+                const vmf::Vec3 middle = (c.bounds.lo + c.bounds.hi) * 0.5;
+                for (int k = 0; k < 5; ++k) {
+                    std::string path(e.get(k == 0 ? "basepiece" : "flyingpiece01"));
+                    for (char& ch : path) ch = static_cast<char>(ch == '\\' ? '/' : std::tolower(static_cast<unsigned char>(ch)));
+                    if (path.empty()) continue;
+                    const int placed = place_hidden(path, middle);
+                    if (placed < 0) { ++st.break_pieces_failed; continue; }
+                    Cached& gc = load_cached(path);
+                    Break br;
+                    br.parent = parent_index;
+                    br.piece = static_cast<uint32_t>(placed);
+                    br.fade_time = 0;  // it stays
+                    br.fuel = k == 0 ? 1 : 2;
+                    const breakmodels::Surface ps = load_phy(path, gc) ? surfaces.get(breakmodels::surfaceprop(gc.phy)) : of;
+                    br.elasticity = ps.elasticity;
+                    br.friction = ps.friction;
+                    br.break_sound = of.break_sound;
+                    I.breaks.push_back(std::move(br));
+                    ++st.break_pieces;
+                }
+            }
+            if (!ent_index.empty() && (e.classname.rfind("prop_door", 0) == 0 || wall)) {
                 const std::string snd = door_sounds(fs, model, skin, e);
                 if (!snd.empty()) I.entity_keys[std::atoi(std::string(ent_index).c_str())] = snd;
             }
             // v0.62.8 [Bin] a door loses its health in steps: at each it becomes the next
             // "damageN" model of its door_options ([Data] holes in it, seen and shot through),
             // and the last one's pieces come off.
-            if (breakable && e.classname == "prop_door_rotating") {
+            if (breakable && (e.classname == "prop_door_rotating" || wall)) {
                 int n = 0;
                 for (const std::string& path : door_stages(fs, model, skin)) {
                     if (n == 15) break;
@@ -563,10 +724,12 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     Cached& sc = load_cached(path);
                     place_pieces(path, sc, static_cast<uint32_t>(at));
                     if (!opt.collision || !load_phy(path, sc) || sc.phy.solid_count > 1) continue;
+                    const uint8_t sc_surf = opt.surfaces ? opt.surfaces->id(breakmodels::surfaceprop(sc.phy)) : uint8_t(0);
                     for (const phy::Hull& h : sc.phy.hulls) {
                         std::vector<vmf::Vec3> wp;
                         for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
                         CollisionHull ch;
+                        ch.surface = sc_surf;
                         ch.entity = I.list[parent_index].entity;
                         ch.stage = n;
                         ch.origin = o;
@@ -620,10 +783,11 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         // makes solid with EnableCollision once a route is picked) had nothing to stand on. Named
         // props' hulls belong to their entity below, so the inputs switch them.
 
-        if (opt.collision || (opt.settle_physics && !physics)) {
+        if (opt.collision || (opt.solids && !physics)) {
             // Task 24b: doors collide now, as entity hulls that turn with the door.
             const bool door = e.classname.rfind("prop_door", 0) == 0;
-            if ((door && (ent_index.empty() || !opt.instances)) || e.get("solid") == "0") {
+            const bool ghost = orator && (static_cast<int>(number(e, "spawnflags")) & 1);  // v0.66.0 "not solid"
+            if ((door && (ent_index.empty() || !opt.instances)) || e.get("solid") == "0" || ghost) {
                 ++st.coll_not_solid;
                 continue;
             }
@@ -634,6 +798,10 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             }
             if (!c.phy_ok) { ++st.coll_no_phy; continue; }
             if (c.phy.solid_count > 1) { ++st.coll_not_solid; continue; }  // ragdoll: pieces are in bone space
+            if (debris) {  // v0.62.9 [SDK] COLLISION_GROUP_DEBRIS: never in a player's way
+                ++st.coll_debris_flag;
+                continue;
+            }
             if (physics) {  // small debris does not block (see Options::min_physics_collision_height)
                 double lo = 1e300, hi = -1e300;
                 for (const phy::Hull& h : c.phy.hulls)
@@ -647,18 +815,20 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     continue;
                 }
             }
-            bool breakable_entity = false;
+            bool breakable_entity = cabinet || barrel;  // v0.66.0 used, and blown up: its own hull
             if (!ent_index.empty() && (e.classname.rfind("prop_physics", 0) == 0 || e.classname.rfind("prop_dynamic", 0) == 0 ||
-                                       e.classname == "prop_door_rotating")) {
+                                       e.classname == "prop_door_rotating" || e.classname == "prop_wall_breakable")) {
                 const std::string_view hk = e.get("health");
                 breakable_entity = (!hk.empty() && std::atoi(std::string(hk).c_str()) > 0) || propdata_health(fs, model) > 0;
             }
             size_t added = 0;
+            const uint8_t surf = opt.surfaces ? opt.surfaces->id(breakmodels::surfaceprop(c.phy)) : uint8_t(0);
             for (const phy::Hull& h : c.phy.hulls) {
                 std::vector<vmf::Vec3> wp;
                 wp.reserve(h.points.size());
                 for (const vmf::Vec3& p : h.points) wp.push_back(o + rotate(m, p));
                 CollisionHull ch;
+                ch.surface = surf;
                 // Doors move, and breakable props vanish when broken (task 19), so their hulls
                 // belong to their entity. v0.43: so do any prop the map can address (named or
                 // parented): it may be killed, hidden, moved or have its collision switched
@@ -671,6 +841,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 }
                 if (!phy::hull_planes(wp, h.tris, ch.planes)) { ++st.coll_bad_hulls; continue; }
                 for (const vmf::Vec3& p : wp) ch.bounds.add(p);
+                if (opt.solids && !physics) opt.solids->add(ch.planes, false, &wp);  // props come to rest on it
                 placed_hulls.push_back(std::move(ch));
                 ++added;
             }

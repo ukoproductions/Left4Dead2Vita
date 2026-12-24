@@ -143,36 +143,43 @@ TEST(vertical_top_of_a_box) {
     CHECK(props::vertical_top(box, 20, 0) < -1e299);  // line misses the box
 }
 
-// Hardware report (task 11c): physics props such as cans floated a little. They are dropped
-// onto the surface below at conversion: a paint bucket placed 5 units above a floor at z 0
-// must end up resting on it, and one 100 units up (beyond max_settle) stays where it is.
+// v0.62.9: an awake physics prop falls, tips over and lies down; one asleep (spawnflag 1) or
+// held by motiondisabled (8) stays where the map has it.
 TEST(physics_props_settle_onto_the_ground) {
     if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
     gamefs::GameFS fs;
     CHECK(mount(fs));
-    for (double height : {5.0, 100.0}) {
+    struct Case { const char* model; const char* angles; const char* flags; double height; bool falls; double top; };
+    const Case cases[] = {{"models/props_debris/paintbucket01.mdl", "0 30 0", "0", 5, true, 0},
+                          {"models/props_debris/paintbucket01.mdl", "0 30 0", "0", 100, true, 0},
+                          {"models/props_debris/paintbucket01.mdl", "0 30 0", "1", 100, false, 0},
+                          {"models/props_junk/cinderblock01a.mdl", "0 260 -39", "260", 42, true, 12},  // c8m1's: 12 x 12 x 24, lying flat
+                          {"models/props_junk/cinderblock01a.mdl", "0 260 -39", "8", 42, false, 0}};
+    for (const Case& c : cases) {
         vmf::Map map;
         vmf::Entity e;
         e.classname = "prop_physics";
-        e.keys = {{"classname", "prop_physics"}, {"model", "models/props_debris/paintbucket01.mdl"}, {"angles", "0 30 0"}};
-        e.origin = vmf::Vec3{0, 0, height};
+        e.keys = {{"classname", "prop_physics"}, {"model", c.model}, {"angles", c.angles}, {"spawnflags", c.flags}};
+        e.origin = vmf::Vec3{0, 0, c.height};
         map.entities.push_back(e);
         props::Options po;
-        po.ground_below = [](double, double, double z) { return z >= 0 ? 0.0 : -1e300; };
+        settle::World solids;
+        solids.add({{{0, 0, 1}, 0}, {{0, 0, -1}, 64}, {{1, 0, 0}, 500}, {{-1, 0, 0}, 500}, {{0, 1, 0}, 500}, {{0, -1, 0}, 500}});
+        po.solids = &solids;
         mesh::Mesh m;
         props::Stats st;
         props::add_props(map, fs, po, m, st);
-        double bottom = 1e30;
-        for (const vmf::Vec3& v : m.verts) bottom = std::min(bottom, v.z);
-        std::printf("  placed at %.0f: settled %zu, lowest point %.2f\n", height, st.settled, bottom);
-        CHECK_EQ(st.placed, size_t(1));
-        if (height < 50) {
-            CHECK_EQ(st.settled, size_t(1));
-            CHECK_NEAR(bottom, 0.0, 0.01);
-        } else {
-            CHECK_EQ(st.settled, size_t(0));
-            CHECK(bottom > 90);
+        double bottom = 1e30, top = -1e30;
+        for (const vmf::Vec3& v : m.verts) {
+            bottom = std::min(bottom, v.z);
+            top = std::max(top, v.z);
         }
+        std::printf("  %s at %.0f, flags %s: settled %zu, from %.2f to %.2f\n", c.model, c.height, c.flags, st.settled, bottom, top);
+        CHECK_EQ(st.placed, size_t(1));
+        CHECK_EQ(st.settled, size_t(c.falls ? 1 : 0));
+        if (c.falls) CHECK(std::fabs(bottom) < 0.6);
+        else CHECK(bottom > 20);
+        if (c.top > 0) CHECK(top < c.top);
     }
 }
 

@@ -13,13 +13,16 @@
 #include "animator.h"
 #include "collision.h"
 #include "navmesh.h"
+#include "obstacle.h"
 #include "special_class.h"
 #include "vmap_format.h"
 
 namespace infected {
 
 // v0.50: Ability is a special infected using its ability or holding a survivor (Agent::phase).
-enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, Climb, Shoved, Dead, Ability, kCount };
+enum class State : uint8_t { Idle, Wander, Shamble, Sit, Lie, React, Chase, Attack, Lost, Land, Climb, Shoved, Dead, Ability,
+                           Smash,  // v0.65.0 [Bin] PunchVictim on a door or something else in its way
+                           kCount };
 const char* state_name(State s);
 
 // Tuning. Values tagged [Bin] are the game's own defaults, read from its server binary as data
@@ -93,7 +96,6 @@ struct Tuning {
                                             // z_exploding_speed, z_hunter_speed, z_spitter_speed, z_jockey_speed; the
                                             // Charger's [Ours] (z_speed); z_tank_speed, z_witch_speed
         float gravity = 800.f;              // [SDK] sv_gravity: specials are players and fly as players do
-        float head_factor = 4.f;            // [Ours] a head hit on a special: no instant kill, x4
         // Hunter.
         float pounce_ready_range = 500.f;   // hunter_pounce_ready_range
         float pounce_crouch = 1.f;          // z_pounce_crouch_delay: crouched before the lunge
@@ -125,7 +127,7 @@ struct Tuning {
         float vomit_interval = 30.f;        // z_vomit_interval
         float vomit_yaw = 10.f;             // z_vomit_hit_yaw_max (degrees either side)
         float vomit_pitch = 15.f;           // z_vomit_hit_pitch_max
-        float bile_time = 10.f;             // z_vomit_fade_start + z_vomit_fade_duration ([Ours] reading)
+        float bile_time = 20.f;             // v0.66.0 [Bin] survivor_it_duration
         float splat_radius = 200.f;         // z_exploding_splat_radius: biled when it bursts
         // Spitter.
         float spit_range = 850.f;           // z_spitter_range
@@ -220,9 +222,10 @@ struct Context {
     const float* player_look = nullptr;  // unit view direction (null: not known)
     bool player_flashlight = false;      // v0.51.1: the player's flashlight is on
     float player_fired_ago = 1e9f;       // v0.51.2: seconds since the player last fired a weapon
-    // v0.53.6: whether brush or prop model `m` (a trace's Trace::model) is a closed door the
-    // infected can break (null: none).
-    bool (*is_door)(int m) = nullptr;
+    // v0.65.0 what brush or prop model `m` (a trace's Trace::model) is to an infected that runs
+    // into it (game/obstacle.h); false: nothing it does anything about (null: none known). Only
+    // reads: agents think on the job workers.
+    bool (*obstacle)(int m, obst::By by, obst::Obstacle* out) = nullptr;
 };
 
 // v0.50: what a special is doing (Agent::phase).
@@ -238,6 +241,7 @@ struct Agent : anim::EventSink {
     float yaw_deg = 0;         // facing (model +X)
     float vz = 0;              // vertical speed while falling
     bool on_ground = true;
+    int ground_model = -1;     // v0.66.0 the brush model it stands on, -1 none or the world
     float fall_from = 0;       // height the current fall started at
     State state = State::Idle;
     State after_land = State::Idle;
@@ -256,6 +260,11 @@ struct Agent : anim::EventSink {
     float progress_best = 0;   // closest to the current waypoint so far
     float progress_for = 0;    // seconds without getting 16 units closer to it
     int progress_wp = -1;
+    float progress_pos[2] = {0, 0};  // v0.62.9 where it last counted as moving (the last waypoint moves with the target)
+    // v0.62.9 running straight at the survivor (infected.cpp, direct_chase).
+    bool direct = false;
+    float direct_in = 0;             // until the way is checked again
+    float lead[2] = {0, 0};          // how far ahead of the survivor it aims
     float blocked_for = 0;
     // Climbing: start, facing, the ledge top, and the clip's root motion scaled onto it.
     float climb_from[3] = {0, 0, 0}, climb_to[3] = {0, 0, 0};
@@ -267,18 +276,41 @@ struct Agent : anim::EventSink {
     int path_next = 0;
     const char* activity = "";
     uint32_t events = 0, footsteps = 0;
+    uint8_t steps = 0;  // v0.65.0 footstep events not played yet: 1 left, 2 right (the app takes them)
     // Claw hits (task 19): AE_ATTACK_HIT events fired by the animation this tick, and those
     // that reached the player (within attack_max_range of the hull [Bin]); the app takes
     // `hits_on_player` and applies the damage.
     uint8_t pending_hits = 0, hits_on_player = 0;
-    // v0.53.6: blows on the door model `door_model` since the crowd last took them.
-    int door_model = -1;
-    uint8_t door_hits = 0;
+    // v0.65.0 what this step ran into: the brush or prop model (-1 none), the face it met and the
+    // way it was going (both in the plane, unit length).
+    int hit_model = -1;
+    float hit_normal[3] = {0, 0, 0}, hit_dir[2] = {0, 0};
+    // Its blows on such things since the crowd last took them (ent::System::blow).
+    struct Blow {
+        int model = -1;
+        obst::Striker who = obst::Striker::Common;
+        uint8_t count = 0;
+    };
+    Blow blows[4];
+    int blow_count = 0;
+    const char* const* smash_clip = nullptr;
+    int smash = -1;            // the model it beats on (Smash), punches (a Tank) or slashes (the Witch)
+    float smash_t = 0;         // how long it has been at it
+    float smash_yaw = 0;       // a special: which way that is
+    float claw_in = 0;         // a special: until its next claw at it; a common: until it uses a func_door again
+    // [SDK] ILocomotion::StuckMonitor: 100 units from here is getting somewhere.
+    float stuck_at[3] = {0, 0, 0}, stuck_for = 0;
+    bool stuck = false;
     float health = 50.f;       // set from Tuning::health at spawn
     float shove_dir[2] = {0, 0};  // Shoved: unit push direction (world), moved along by the clip
     float dead_for = 0;        // Dead: seconds since the death clip ended
     bool death_clip = false;   // Dead: a death clip is playing (none: straight to the ragdoll)
     const char* death_tag = "";  // Dead: the AE_HIT_* tag the death clip was chosen by ("" none)
+    bool head_shot = false;    // v0.66.0 Dead: by a hit to the head
+    // v0.66.0 [Bin] InfectedBurn (server.dll 0x10414a70): a common that catches fire counts as dead from
+    // that moment, but runs on, alight, for 5 to 8 s; each time the flames reach it, it turns for a while.
+    float burn_run = 0;        // Dead: seconds left to run
+    float burn_turn = 0, burn_turn_for = 0;  // degrees a second, and for how long
     int model = 0;             // owner's bookkeeping
     uint32_t variant = 0;
     uint32_t body = 0;  // v0.50.2: sub-model per body part, 4 bits each (CharacterRenderer::draw)
@@ -349,11 +381,31 @@ struct Agent : anim::EventSink {
     void model_matrix(float m[12]) const;
 };
 
+// v0.66.0 [Bin] the special infected are players to the game, and stop at an env_player_blocker for their
+// team too (BlockType 3); the commons and the Witch do not (0x103f4de0).
+inline uint32_t solid_for(const Agent* a) {
+    return a->cls == special::Class::None || a->cls == special::Class::Witch ? kMaskNpcSolid : kMaskNpcSolid | vmapfmt::CONTENTS_TEAM2;
+}
+
 // Starts an agent at `feet` facing `yaw_deg` (Idle, or Sit/Lie by ambient_chance).
 bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, uint32_t seed, const Tuning& t);
 
 // One behaviour, movement and animation step.
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
+
+// v0.62.9 [Bin] what a bullet's damage is multiplied by for where it lands (server.dll
+// CTerrorPlayer::TraceAttack and its damage modifier, Infected::TraceAttack):
+// - the player-like specials: head x4 (buckshot x1.25), stomach x1.25, legs x0.75;
+// - the Tank: the same damage everywhere;
+// - commons and the Witch: x1 to the head (which kills a common outright), `non_head`
+//   (tune::non_head_damage_factor) elsewhere.
+inline float bullet_factor(special::Class c, int group, bool buckshot, float non_head) {
+    if (c == special::Class::Tank) return 1.f;
+    if (c == special::Class::None || c == special::Class::Witch) return group == 1 ? 1.f : non_head;
+    if (group == 1) return buckshot ? 1.25f : 4.f;
+    if (group == 3) return 1.25f;                // [SDK] HITGROUP_STOMACH
+    return group == 6 || group == 7 ? 0.75f : 1.f;  // HITGROUP_LEFTLEG / RIGHTLEG
+}
 
 // Task 19. Damage from a survivor's weapon at `from` (the shooter's position). [Bin] a headshot
 // is fatal for a common; otherwise health goes down by `amount` (the caller applies the
@@ -364,11 +416,14 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
 // v0.59.1 `short_pain`: [Bin] bullet or club damage (a special says its PainShort line; fire,
 // blasts and slashes its Pain line).
 bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group = 0, bool short_pain = true);
+// v0.66.0 pushed by the map (trigger_push) at `v` units/s for `dt`.
+void push(Agent* a, const float v[3], float dt, const coll::World& w, const Tuning& t);
 // v0.59.1: the caller played the agent's sounds; `busy` whether its voice line still plays.
 void consume_sounds(Agent* a, bool busy);
 // A shove from `from`: the stagger clip for the push direction relative to the agent's facing
-// (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead.
-void shove(Agent* a, const float from[3], const Tuning& t);
+// (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead. v0.66.0 `blast`: a bomb
+// did it, which moves a Tank and a Charger too ([Bin] 0x10331ae0; game/blast.h says when).
+void shove(Agent* a, const float from[3], const Tuning& t, bool blast = false);
 // v0.50: makes a spawned agent a special infected of class `c` (health and speed), rushing.
 void make_special(Agent* a, special::Class c, const Tuning& t);
 // v0.50: drops the survivor it holds, if any (back to chasing; knocked off: staggered first).
@@ -378,6 +433,15 @@ void release(Agent* a, bool knocked, const Tuning& t);
 void rush(Agent* a, const Tuning& t);
 // True in the unalerted states (idle, wandering, shambling, sitting, lying).
 bool is_calm(State s);
+// v0.66.0 A common catches fire (see Agent::burn_run). True: it died of it just now (it runs on if it has
+// the clip). Again, when it stands in the flames already alight: it turns for 0.3 to 0.6 s.
+bool catch_fire(Agent* a, const Tuning& t);
+// v0.66.0 What an infected is about, as its voice and the music go by it ([Bin] its behaviour, and its
+// body's arousal: 0 calm, 1 alert, 2 at its most aroused).
+// The last three are a wandering Witch's, whom somebody stands too close to: a quarter, a half and three
+// quarters of her patience are gone (Alert: less; Enraged: she attacks).
+enum class Mood : uint8_t { Calm, Resting, Alert, Enraged, Punching, Uneasy, Angry, Furious, kCount };
+Mood mood(const Agent& a, const Tuning& t);
 // A noise (gunshot) at `src`: a calm agent that hears it (Tuning: hear_gunfire_range,
 // force_attack_sound_range) reacts as on noticing the survivor. Returns true when it reacted.
 bool hear_noise(Agent* a, const float src[3], const coll::World& w, const Tuning& t);

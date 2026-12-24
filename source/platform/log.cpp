@@ -95,6 +95,18 @@ void log_init(const char* path) {
         if (strchr(dir, ':') && dir[strlen(dir) - 1] != ':') sceIoMkdir(dir, 0777);
         *p = '/';
     }
+    // v0.64.1 the last launch's log is kept as <name>_prev.txt (a restart used to lose it).
+    {
+        char prev[260];
+        const char* dot = strrchr(path, '.');
+        const size_t stem = dot ? static_cast<size_t>(dot - path) : strlen(path);
+        if (stem + 10 < sizeof prev) {
+            memcpy(prev, path, stem);
+            snprintf(prev + stem, sizeof prev - stem, "_prev%s", dot ? dot : "");
+            sceIoRemove(prev);
+            sceIoRename(path, prev);
+        }
+    }
     g_fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     sceKernelCreateLwMutex(&g_mutex, "log", 0, 0, nullptr);
     // Lower priority than the main thread (larger number = lower), on any core.

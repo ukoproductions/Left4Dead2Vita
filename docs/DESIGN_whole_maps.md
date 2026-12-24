@@ -1,4 +1,7 @@
-# Whole maps on the Vita (task 16b-2): design for approval
+# Whole maps on the Vita (task 16b-2): design
+
+**Status: built.** Phase A 0.23.0, phase B 0.24.0, phase C 0.55.12. Phase D was left out: most props have one
+level of detail only, and nothing is streamed.
 
 Tags as in `docs/PLAN_faithful_port.md`. The measurements are in `docs/SPEC_maps.md` §4
 (host, 2026-12-03) and below.

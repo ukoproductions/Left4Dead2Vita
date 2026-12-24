@@ -8,7 +8,9 @@
 
 #include "collision.h"
 #include "damage.h"
+#include "ledge.h"
 #include "movement.h"
+#include "stress.h"
 #include "tuning.h"
 
 namespace player {
@@ -29,8 +31,32 @@ struct Input {
     float look_x = 0, look_y = 0;  // right stick: +x turn right, +y look down
     bool jump = false;
     bool duck = false;                       // held
+    bool walk = false;                       // v0.66.0 held: no faster than Survivor::walk_speed (a map's walking area)
     const move::Ladder* ladders = nullptr;   // the map's ladders
     int ladder_count = 0;
+    // v0.65.0 hanging and being down. `ledges`: what the search for an edge needs of the map (null:
+    // it falls past every edge).
+    const ledge::Env* ledges = nullptr;
+    bool jump_held = false;     // [Bin] reaches for nothing
+    int standing = 1;           // the team's survivors on their feet
+    bool helped = false;        // someone is lifting it
+    bool pounced = false, tongued = false;  // held so
+    bool water_slows = true;    // [Bin] the script's WaterSlowsMovement
+    const float* climb = nullptr;  // while pulled up: how far its clip has moved it (forward, left, up)
+    bool climb_ducked = false;  // ... the clip that ends crouched
+};
+
+// v0.65.0 hanging from an edge, and the fall when it lets go ([Bin] docs/SPEC_ledges.md).
+struct Hang {
+    bool on = false;       // hanging by the hands (Life::Incapacitated too)
+    bool falling = false;  // it let go at the end of its strength: what would put it down kills it
+    bool was = false;      // the last time it was down it hung (kept once it is up: revive_success's ledge_hang)
+    ledge::Hold hold;
+    float since = 0;       // seconds it has hung
+    float health = 0, temp = 0;  // its own, kept until it is up again
+    float check = 0;       // to the next look for a floor within reach
+    enum class Did : uint8_t { Nothing, Grabbed, Released, Slipped };
+    Did did = Did::Nothing;  // in the last update
 };
 
 struct Player {
@@ -49,15 +75,35 @@ struct Player {
     float health = 100;            // permanent health
     float temp_health = 0;         // temporary health (pills, revive), decays
     float damage_taken = 0;        // v0.60.0: all take_damage has taken, for the stats (the app empties it)
-    float incap_health = 0;        // while incapacitated
+    float attacked_ago = 1e9f;     // v0.65.0 [Bin] seconds since an infected last hurt it (the "in combat" test)
+    stress::Felt felt;             // v0.66.0 what wore it down since the director last asked (stress.h)
+    float enemy_seen_ago = 1e9f;   // v0.66.0 [Bin] seconds since it saw an infected that is not calm near it
+    float incap_health = 0;        // while incapacitated (or hanging: Hang)
+    float drain_in = 0;            // v0.65.0 to the next second's loss while down
+    Hang hang;                     // v0.65.0
+    float safe_for = 0;            // v0.65.0 [Bin] just lifted, or let go by a special: only a fall hurts it
+    float ladder_ago = 1e9f;       // v0.65.0 seconds since it was on a ladder
+    float room_for = 0;            // v0.65.0 [Bin] just pulled up: teammates do not push it aside
+    // v0.66.0 [Bin] the map's inputs IgnoreFallDamage and IgnoreFallDamageWithoutReset (server.dll
+    // 0x102fd410, 0x102fd460): seconds in which a fall costs nothing, and whether the first one ends them.
+    float falls_free = 0;
+    bool falls_free_once = false;
     int incap_count = 0;           // times incapacitated since the last health kit
-    float slow_for = 0;            // seconds left of the slow-down after an infected hit
+    float slowed = 1.f;            // v0.65.0 how much of its speed a hit left it (1: all)
+    float adrenaline = 0;          // v0.65.0 seconds of it left
+    bool fading = false;           // v0.65.0 [Bin] m_isGoingToDie: only temporary health holds it up, until a kit
+    bool in_water = false;         // v0.65.0 water that slows it, at its feet
+    float water_in = 0;            // to the next look for it
+    float drained = 0;             // v0.65.0 the health being down cost it in the last update
 
     // View effects (degrees, seconds).
     float punch[2] = {0, 0};       // pitch, yaw offset
     float punch_vel[2] = {0, 0};
     float flash = 0;               // seconds left of the damage flash
     float fell = 0;                // v0.50: fall damage taken in the last update (0 none)
+    // v0.63.5 [SDK] SmoothViewOnStairs: the height the eye follows, and the eye height it was
+    // measured with (see stair_view_offset).
+    float view_old_z = 0, view_old_offset = 0;
     // v0.51.1: thrown by a Tank's punch: no control in the air, then getting up (seconds left).
     bool flung = false;
     float getup = 0;
@@ -111,12 +157,36 @@ bool limping(const Player& p);
 bool last_life(const Player& p);               // "black and white": the next incap kills
 float eye_height(const Player& p);
 float current_max_speed(const Player& p);
+// v0.65.0 [Bin] 0x102c9a30: with a Jockey on its back, by its health but at least `least` of its
+// speed; or what water leaves it.
+float ridden_speed(const Player& p, float least);
 float view_roll(const Player& p);              // degrees
+// v0.63.5 [SDK] CBasePlayer::SmoothViewOnStairs (baseplayer_shared.cpp, smoothstairs 1), once a
+// drawn frame: standing on the world (MOVETYPE_NONE ground; not a moving brush model) with the eye
+// height unchanged, the eye follows a change of the feet's height at 150 units a second of frame
+// time, never more than 18 units behind. Returns what to add to the eye's height; anything else
+// resets it to the feet.
+float stair_view_offset(Player& p, float frametime);
 float flash_alpha(const Player& p);
+// v0.65.0 a survivor whose movement comes from another Vita (its place is already set in p.mv): its
+// health and timers, the edge it reaches for, and a landing at `landed` units/s (0: none).
+void follow(Player& p, const Input& in, float landed, float dt, const coll::World& w);
+
 // v0.45: a teammate's help. revive: an incapacitated survivor stands up with 1 health and [Bin]
-// survivor_revive_health 30 temporary health ([Obs] the bleeding bar). defibrillate: a dead
-// survivor comes back with [Bin] z_survivor_respawn_health 50.
-void revive(Player& p);
-void defibrillate(Player& p);            // 0..1 of the screen tint
+// survivor_revive_health 30 temporary health ([Obs] the bleeding bar). v0.65.0 one that hangs from
+// an edge keeps as much of its own health as it had strength left, and stands on top (`w`, `nav`
+// find the free place; without a world, where it was going to stand). defibrillate: a dead survivor
+// comes back with [Bin] z_survivor_respawn_health 50.
+void revive(Player& p, const coll::World* w = nullptr, const navm::NavMesh* nav = nullptr);
+void defibrillate(Player& p);
+// v0.65.0 a first aid kit ([Bin] first_aid_heal_percent of what is missing), and with it a clean
+// slate; pain pills or adrenaline ([Bin] pain_pills_health_value 50, adrenaline_health_buffer 25,
+// never past 100 in all; adrenaline's 15 s).
+void use_kit(Player& p);
+void use_pills(Player& p, bool adrenaline);
+// v0.65.0 the hold taken by another Vita's survivor, or shown on a client: hanging from here on.
+void start_hanging(Player& p, const ledge::Hold& hold);
+// ... and which way its body faces: at the wall.
+float hang_yaw(const Player& p);
 
 }  // namespace player

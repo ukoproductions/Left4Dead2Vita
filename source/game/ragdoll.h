@@ -5,9 +5,18 @@
 // motion here is our own solver [Ours]: rigid bodies stepped with position-based dynamics
 // (Mueller et al. 2020, "Detailed Rigid Body Simulation with Extended Position Based
 // Dynamics"): ball joints at each child bone's origin, the .phy's angle limits about the child's
-// axes measured from the model's "ragdoll" sequence pose ([SDK] the reference pose of the
-// constraints), and the hull points kept out of the world with friction. A body at rest goes
-// to sleep and costs nothing.
+// axes measured from the bind pose ([SDK] ragdoll_shared.cpp RagdollAddConstraint: the child is
+// the constraint's reference object, constraintToReference the identity, constraintToAttached
+// Studio_CalcBoneToBoneTransform from the bones' poseToBone; the common infected's "ragdoll"
+// sequence is that same pose), and the hull points kept out of the world with friction. A body
+// at rest goes to sleep and costs nothing.
+//
+// v0.63.5, so a dead body drops instead of being thrown: the start motion is the bones' over the
+// last 0.1 s ([SDK] C_BaseAnimating::BecomeRagdollOnClient boneDt 0.1, the entity's own movement
+// included); errors already in the start pose (the clips end outside the .phy's limits, e.g. a
+// knee bent 134 degrees against 120) and deep penetrations are taken out of the positions without
+// becoming speed; contacts take the surface a hull point would cross on its own way; and the
+// method's velocity pass leaves a point pushed out of the world no speed along the push.
 //
 // Platform-independent (host tests and the Vita).
 #pragma once
@@ -24,12 +33,14 @@ constexpr int kMaxBodies = 32;
 
 struct Params {
     float gravity = 386.f;      // [Bin] client.dll cl_ragdoll_gravity default
-    float friction = 0.8f;      // [Ours] flesh against the world
+    float friction = 0.8f;      // [Data] surfaceproperties: "flesh" (from "default") and most world materials 0.8
     int substeps = 8;           // [Ours]
     float sleep_speed = 3.f;    // [Ours] units/s: every body slower than this ...
     float sleep_spin = 0.2f;    // [Ours] rad/s
     float sleep_time = 0.6f;    // [Ours] ... for this long, and the ragdoll sleeps
     float max_time = 10.f;      // [Ours] simulated at most this long
+    float settle_time = 5.f;    // [Bin] client.dll ragdoll_sleepaftertime: the root body still this long ...
+    float settle_move = 1.f;    // [SDK] ragdoll.cpp RAGDOLL_SLEEP_TOLERANCE: ... moving no more per update on any axis
     uint32_t mask = 0;          // what it collides with (set by the caller)
 };
 
@@ -54,16 +65,22 @@ struct Ragdoll {
     float rel[anim::kMaxBones * 12];
     uint16_t bones = 0;
     bool asleep = false;
+    bool fresh = true;          // the start pose is put right on the first step
     float still = 0, age = 0;
+    float settle = 0;           // seconds the root body has kept within settle_move a step
+    float last_root[3] = {0, 0, 0};
 };
 
-// Reference rotations for `body`'s ragdoll bodies, from the bone matrices (3x4 per bone, any
-// common space) of its "ragdoll" pose: out[body] = parent^-1 * child. False without a ragdoll.
+// Reference rotations for `body`'s ragdoll bodies from bone matrices (3x4 per bone, any common
+// space) of a pose: out[body] = parent^-1 * child. False without a ragdoll.
 bool reference(const vchrfmt::VchrView& body, const float* bone_world, float (*out)[4]);
+// The joints' reference as the game has it: reference() of the bind pose (the bones' poseToBone).
+bool bind_reference(const vchrfmt::VchrView& body, float (*out)[4]);
 
-// Starts a ragdoll from the body's bones now (`world`, 3x4 per bone) and `dt` seconds later
-// (`world_next`: the velocities), with the reference rotations from reference().
-bool start(Ragdoll* r, const vchrfmt::VchrView& body, const float* world, const float* world_next, float dt, const float (*ref)[4]);
+// Starts a ragdoll from the body's bones `world` (3x4 per bone), moving as they moved from
+// `world_prev` over the `dt` seconds before ([SDK] 0.1 s), with the reference rotations from
+// bind_reference().
+bool start(Ragdoll* r, const vchrfmt::VchrView& body, const float* world_prev, const float* world, float dt, const float (*ref)[4]);
 
 // One frame. Does nothing once asleep.
 void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World& world, const Params& p);

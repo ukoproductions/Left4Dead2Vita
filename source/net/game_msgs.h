@@ -43,6 +43,7 @@ enum class GameMsg : uint8_t {
     Speak,             // reliable: a survivor's line
     Feed,              // reliable: a kill feed line
     Skip,              // reliable: everyone voted: the outro ends
+    Music,             // v0.66.0 reliable: what the music of every player answers to
     kLast
 };
 
@@ -50,13 +51,14 @@ constexpr size_t kClsMax = 31;        // a weapon's class name ("weapon_rifle_ak
 constexpr size_t kCharMax = 15;       // a survivor's character ("Gambler")
 constexpr size_t kInputMax = 47, kParamMax = 95;
 constexpr size_t kModelMax = 63;
+constexpr uint8_t kMaxMood = 7;      // v0.66.0 infected::Mood's last, all that three bits hold
 constexpr int kNetMaxInfected = 32;   // InfectedCrowd's agent slots
 constexpr int kNetStatCount = 31;     // cstats::kStats
 constexpr float kMaxCoord = 65536.f;  // the map's extent and then some
 constexpr float kMaxDamage = 10000.f;
 
 // v0.62.8 what a survivor's body is doing, for the others to see.
-enum class BodyAction : uint8_t { None, HealSelf, HealFriend, Revive, PourGas, PlaceCola, MountedGun, kCount };
+enum class BodyAction : uint8_t { None, HealSelf, HealFriend, Revive, PourGas, PlaceCola, MountedGun, PressButton, kCount };  // PressButton v0.66.0
 
 struct CmdMsg {
     uint32_t seq = 0;
@@ -73,6 +75,7 @@ struct HitMsg {
     uint32_t uid = 0;
     float amount = 0;
     bool headshot = false;
+    uint8_t round = 0;    // v0.66.0 InfectedCrowd::Round
     uint8_t group = 0;
     float from[3] = {};
 };
@@ -109,7 +112,14 @@ struct NetSurvivor {
     uint8_t shots = 0;  // v0.62.0 as CmdMsg::shots
     BodyAction action = BodyAction::None;  // v0.62.8
     bool laser = false;  // v0.62.8 a laser sight on the gun held
+    bool hanging = false;  // v0.65.0 from a ledge (life 1): `yaw` is the way its body faces, at the wall
+    bool helped = false;   // v0.65.0 down or hanging, and someone is lifting it
+    // v0.66.0 for the music on every Vita (music::Fate): who holds it, 0 nobody; covered in bile, standing in
+    // spit; it lost its hold on an edge and falls.
+    uint8_t held = 0;
+    bool biled = false, burned = false, falling = false;
 };
+constexpr uint8_t kMaxHeld = 6;  // music::Fate::kHolds - 1
 struct SurvivorsMsg {
     uint32_t tick = 0;
     uint32_t time_ms = 0;  // v0.62.5 as CmdMsg::time_ms
@@ -129,6 +139,9 @@ struct NetInfected {
     int16_t gseq = -1;
     float gcycle = 0;
     bool dead = false, burning = false;
+    // v0.66.0 for its voice and the music on every Vita (infected::Mood), and how it died.
+    uint8_t mood = 0;
+    bool sees = false, fallen = false, head_shot = false;
 };
 struct InfectedMsg {
     uint32_t tick = 0;
@@ -195,7 +208,7 @@ enum class ItemOp : uint8_t {
     kCount
 };
 struct NetItem {
-    static constexpr uint8_t kFlying = 1, kLive = 2, kHasHeld = 4, kDual = 8, kAmmo = 16, kLaser = 32;  // kLaser v0.62.8
+    static constexpr uint8_t kFlying = 1, kLive = 2, kHasHeld = 4, kDual = 8, kAmmo = 16, kLaser = 32, kGlows = 64;  // kLaser v0.62.8, kGlows v0.66.0
     ItemOp op = ItemOp::Add;
     uint16_t index = 0;
     int16_t entity = -1;
@@ -224,7 +237,7 @@ struct EntDamageMsg {
     float amount = 0;
 };
 // The outputs a client may ask the host to fire (the app's own use of fire_output).
-enum class EntOutputName : uint8_t { UseStarted, UseFinished, UseCancelled, TeamScored, FireStart, FireStop, kCount };
+enum class EntOutputName : uint8_t { UseStarted, UseFinished, UseCancelled, TeamScored, FireStart, FireStop, TouchedActiveWeapon, kCount };
 struct EntOutputMsg {
     uint16_t entity = 0;
     EntOutputName output = EntOutputName::UseStarted;
@@ -259,6 +272,16 @@ struct FeedMsg {
     char by[kCharMax + 1] = {};
 };
 
+// v0.66.0 what everybody's music answers to (app/game_music.h). No name crosses the network: a piece is the
+// hash of one in the receiver's own table.
+enum class Cue : uint8_t { State, Mob, MobBehind, MegaMob, Revealed, Stage, FinalBattle, SafeRoom, SurvivalStart, Won, Lost, kCount };
+struct MusicMsg {
+    Cue cue = Cue::State;
+    uint32_t piece = 0;                      // Stage: its hash
+    bool finale = false, resting = false;    // State: a finale runs; the director rests
+    uint8_t spawn = 25, stop = 8, scan = 3;  // State: how many commons make a horde (music::World)
+};
+
 // Each writes the body (false: it did not fit); each read fails unless the body is exactly one
 // well-formed message.
 bool write(Writer& w, const CmdMsg& m);
@@ -284,6 +307,7 @@ bool write(Writer& w, const SkipMsg& m);
 bool write(Writer& w, const EntSpawnMsg& m);
 bool write(Writer& w, const SpeakMsg& m);
 bool write(Writer& w, const FeedMsg& m);
+bool write(Writer& w, const MusicMsg& m);
 bool read(Reader& r, CmdMsg* m);
 bool read(Reader& r, HitsMsg* m);
 bool read(Reader& r, ShoveMsg* m);
@@ -307,6 +331,7 @@ bool read(Reader& r, SkipMsg* m);
 bool read(Reader& r, EntSpawnMsg* m);
 bool read(Reader& r, SpeakMsg* m);
 bool read(Reader& r, FeedMsg* m);
+bool read(Reader& r, MusicMsg* m);
 
 // How many NetInput fit in one message after the ones already counted (the host batches).
 size_t input_size(const NetInput& in);

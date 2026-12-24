@@ -13,12 +13,14 @@
 #include <vector>
 
 #include "entities.h"
+#include "box_map.h"
 #include "bsp.h"
 #include "bspmesh.h"
 #include "collision.h"
 #include "mesh.h"
 #include "bot_ladder.h"
 #include "movement.h"
+#include "penetration.h"
 #include "props.h"
 #include "test.h"
 #include "vmap_reader.h"
@@ -339,6 +341,66 @@ TEST(highway_terrain_walk_stays_on_displacements) {
         CHECK_EQ(sunk, 0);
         CHECK(grounded > frames / 2);
     }
+}
+
+// v0.63.3: line traces skip the cells and brushes the line cannot touch. On the highway's
+// terrain, buildings and clips, with lines of every length (to brush corners too, where ties and
+// grazes happen), every field of every result must be what the full box scan gives.
+TEST(line_traces_match_the_full_scan) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    vmf::Bounds b;
+    b.lo = {8700, 5800, -1500};
+    b.hi = {12700, 9900, 1000};
+    TestWorld tw;
+    vmapw::Stats st;
+    CHECK(build_real("c2m1_highway.bsp", b, tw, &st));
+    const vmapfmt::VmapView& v = tw.view;
+    const uint32_t nb = v.header->coll_brushes.count;
+    uint32_t r = 12345;
+    auto rnd = [&]() {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        return r;
+    };
+    auto u = [&]() { return static_cast<float>(rnd() >> 8) / 16777216.f; };
+    const uint32_t masks[3] = {vmapfmt::MASK_SOLID, vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE,
+                               vmapfmt::MASK_PLAYERSOLID & ~vmapfmt::CONTENTS_PLAYERCLIP};
+    int differ = 0, hits = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const vmapfmt::CollisionBrush& br = v.coll_brushes[rnd() % nb];
+        float s[3], e[3];
+        for (int a = 0; a < 3; ++a) s[a] = (br.bounds_min[a] + br.bounds_max[a]) * 0.5f;
+        s[2] = br.bounds_max[2] + 8.f + 64.f * u();
+        const float len = 8.f + 1500.f * u(), th = 6.2831853f * u(), ph = (u() - 0.6f) * 1.2f;
+        e[0] = s[0] + len * cosf(th) * cosf(ph);
+        e[1] = s[1] + len * sinf(th) * cosf(ph);
+        e[2] = s[2] + len * sinf(ph);
+        if (i % 4 == 3) {  // a corner of the next brush near the far end
+            for (uint32_t k = 0, j = rnd() % nb; k < 4000; ++k, j = (j + 1) % nb) {
+                const vmapfmt::CollisionBrush& c = v.coll_brushes[j];
+                float d2 = 0;
+                for (int a = 0; a < 3; ++a) d2 += (c.bounds_min[a] - e[a]) * (c.bounds_min[a] - e[a]);
+                if (d2 > 200.f * 200.f) continue;
+                for (int a = 0; a < 3; ++a) e[a] = ((rnd() & 1) ? c.bounds_min[a] : c.bounds_max[a]) + (u() - 0.5f) * 0.1f;
+                break;
+            }
+        }
+        coll::Trace fast, full;
+        tw.world.set_reference_broadphase(false);
+        tw.world.trace(s, e, kZero, kZero, masks[i % 3], &fast);
+        tw.world.set_reference_broadphase(true);
+        tw.world.trace(s, e, kZero, kZero, masks[i % 3], &full);
+        hits += full.fraction < 1.f;
+        if (memcmp(&fast.fraction, &full.fraction, sizeof fast.fraction) || memcmp(fast.end, full.end, sizeof fast.end) ||
+            memcmp(fast.normal, full.normal, sizeof fast.normal) || fast.contents != full.contents || fast.brush != full.brush ||
+            fast.model != full.model || fast.plane != full.plane || fast.start_solid != full.start_solid || fast.all_solid != full.all_solid)
+            ++differ;
+    }
+    tw.world.set_reference_broadphase(false);
+    std::printf("  20000 lines, %d hit something, %d differ\n", hits, differ);
+    CHECK(hits > 2000);
+    CHECK_EQ(differ, 0);
 }
 
 // Hardware report (task 9): an invisible wall at y ~7168 near x 10600..11100 on the highway.
@@ -753,6 +815,265 @@ TEST(bots_climb_a_ladder_both_ways) {
         CHECK(there);
         CHECK(climbed > 3.f);  // [Bin] 100 units a second, over 380 high
     }
+}
+
+TEST(bullets_go_through_walls_by_material_and_thickness) {
+    // Walls across x: 8 thick, 32 thick and 64 thick, each on its own line (y).
+    std::string s = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+    s += box(2, 100, 0, 0, 108, 50, 100);
+    s += box(3, 100, 100, 0, 132, 150, 100);
+    s += box(4, 100, 200, 0, 164, 250, 100);
+    s += "}\n";
+    TestWorld tw;
+    CHECK(build_world(s, tw));
+    static uint8_t mat;
+    const pen::MaterialFn fn = [](void*, int) { return mat; };
+    const float dir[3] = {1, 0, 0}, zero[3] = {0, 0, 0};
+    auto shoot = [&](float y, uint8_t m, float power, int layers, float maxd, float* x, int* left) {
+        mat = m;
+        const float a[3] = {0, y, 50}, b[3] = {1000, y, 50};
+        coll::Trace t;
+        tw.world.trace(a, b, zero, zero, vmapfmt::MASK_SHOT, &t);
+        float out[3] = {0, 0, 0};
+        *left = layers;
+        const bool r = pen::through(tw.world, t, dir, t.fraction * 1000.f, power, maxd, fn, nullptr, left, out);
+        *x = out[0];
+        return r;
+    };
+    float x;
+    int left;
+    CHECK(shoot(25, 'C', 50, 2, 0, &x, &left));  // 8 <= 50 x 0.4
+    CHECK(std::fabs(x - 108.f) < 0.5f);
+    CHECK(left == 1);
+    CHECK(!shoot(25, 'C', 50, 1, 0, &x, &left));   // the last layer stays in the wall
+    CHECK(!shoot(25, 'C', 50, 2, 50, &x, &left));  // beyond PenetrationMaxDistance
+    CHECK(!shoot(125, 'C', 50, 2, 0, &x, &left));  // 32 > 20
+    CHECK(shoot(125, 'W', 30, 2, 0, &x, &left));   // wood to wood: 60
+    CHECK(shoot(125, 'M', 50, 2, 0, &x, &left));   // metal to metal: 50
+    CHECK(!shoot(125, 'M', 30, 2, 0, &x, &left));  // 30
+    CHECK(!shoot(225, 'W', 50, 2, 0, &x, &left));  // no way out within 36
+}
+
+// v0.66.0 a survivor in a world with entities, moved by them and by its own movement alone.
+namespace {
+struct Rider {
+    move::Params mp;
+    move::State ms;
+    float turned = 0;
+    Rider(const coll::World& w, float x, float y, float z) {
+        mp.mask = vmapfmt::MASK_PLAYERSOLID;
+        const float feet[3] = {x, y, z};
+        move::spawn(ms, feet, w, mp);
+        for (int i = 0; i < 30; ++i) move::update(ms, move::Input(), 1.f / 60.f, w, mp);
+    }
+    void step(ent::System& s, const coll::World& w, float dt = 1.f / 60.f) {
+        ent::PlayerView pv;
+        ent::Effects fx;
+        pv.present = pv.alive = true;
+        std::memcpy(pv.feet, ms.pos, sizeof pv.feet);
+        std::memcpy(pv.mins, mp.hull_mins, sizeof pv.mins);
+        std::memcpy(pv.maxs, mp.hull_maxs, sizeof pv.maxs);
+        pv.ground_model = ms.on_ground ? ms.ground_model : -1;
+        s.update(dt, pv, &fx);
+        for (int a = 0; a < 3; ++a) ms.pos[a] += fx.carry[a];
+        turned += fx.turn[1];
+        for (int a = 0; a < 3; ++a) ms.vel[a] += fx.impulse[a];
+        if (fx.impulse[2] > 0) ms.on_ground = false;
+        if (fx.push[0] != 0 || fx.push[1] != 0 || fx.push[2] != 0) move::push(ms, fx.push);
+        move::update(ms, move::Input(), dt, w, mp);
+    }
+};
+}  // namespace
+
+TEST(a_turning_floor_takes_its_riders_round) {
+    BoxMap m;
+    m.box(-1024, -1024, -64, 1024, 1024, 0);
+    m.box(-40, 100, 16, 40, 140, 200);
+    const float lo[3] = {-160, -160, 0}, hi[3] = {160, 160, 16};
+    m.entity("\"classname\" \"func_rotating\"\n\"targetname\" \"table\"\n\"origin\" \"0 0 8\"\n\"maxspeed\" \"15\"\n\"solidbsp\" \"0\"\n\"spawnflags\" \"0\"\n", lo, hi);
+    struct { coll::World world; } tw;
+    tw.world.init(m.view());
+    ent::System s;
+    CHECK(s.init(m.view(), &tw.world, "table"));
+    const int table = s.find("table");
+    CHECK(table >= 0 && s.model_of(table) >= 0);
+    Rider p(tw.world, 90, 0, 30);
+    CHECK_EQ(p.ms.ground_model, s.model_of(table));
+    const float height = p.ms.pos[2];  // whoever lands within 2 units of a floor stands
+    CHECK(height >= 16.f && height <= 18.f);
+    s.post("table", "Start", "", 0);
+    for (int i = 0; i < 121; ++i) p.step(s, tw.world);  // the input goes out with the first
+    const float at = std::atan2(p.ms.pos[1], p.ms.pos[0]) * 57.29578f, r = std::hypot(p.ms.pos[0], p.ms.pos[1]);
+    std::printf("  2 s on: %.2f degrees round, %.2f from the middle, the view turned %.2f, at height %.3f\n", at, r, p.turned, p.ms.pos[2]);
+    // [SDK] the corner of its box at the back of the way keeps its place on the floor, so the rider goes
+    // round a point 16 units off the middle, and outward: from (90, 0) about (-16, 16).
+    CHECK_NEAR(p.turned, 30.f, 0.3f);
+    const float th = p.turned / 57.29578f, ex = -16.f + 106.f * std::cos(th) + 16.f * std::sin(th), ey = 16.f + 106.f * std::sin(th) - 16.f * std::cos(th);
+    CHECK_NEAR(p.ms.pos[0], ex, 0.1f);
+    CHECK_NEAR(p.ms.pos[1], ey, 0.1f);
+    CHECK_NEAR(p.ms.pos[2], height, 0.05f);
+    // The wall over its far side: it takes the rider along as far as that, and goes on under it.
+    for (int i = 0; i < 60 * 6; ++i) p.step(s, tw.world);
+    const float held[3] = {p.ms.pos[0], p.ms.pos[1], p.ms.pos[2]}, before = p.turned;
+    for (int i = 0; i < 60; ++i) p.step(s, tw.world);
+    std::printf("  at the wall: (%.1f %.1f %.1f), turned %.1f, a second later (%.1f %.1f %.1f), %.1f\n", held[0], held[1], held[2], before, p.ms.pos[0], p.ms.pos[1],
+                p.ms.pos[2], p.turned);
+    coll::Trace tr;
+    tw.world.trace(p.ms.pos, p.ms.pos, p.mp.hull_mins, p.mp.hull_maxs, p.mp.mask, &tr);
+    CHECK(!tr.start_solid);
+    CHECK_NEAR(p.ms.pos[0], held[0], 0.01f);
+    CHECK_NEAR(p.turned - before, 15.f, 0.3f);
+}
+
+TEST(a_push_is_a_base_velocity) {
+    auto windy = [&](const char* dir, const char* speed, const char* flags, float x0, float x1) {
+        BoxMap m;
+        m.box(-1024, -1024, -64, 1024, 1024, 0);
+        const float lo[3] = {x0, -100, 0}, hi[3] = {x1, 100, 100};
+        m.entity(std::string("\"classname\" \"trigger_push\"\n\"targetname\" \"wind\"\n\"pushdir\" \"") + dir + "\"\n\"speed\" \"" + speed + "\"\n\"spawnflags\" \"" + flags + "\"\n",
+                 lo, hi, true);
+        return m;
+    };
+    struct Made { coll::World world; };
+    {  // along the floor: at its speed from the first moment, friction or not; out of it, slowing down
+        BoxMap m = windy("0 0 0", "100", "1", -50, 200);
+        Made tw;
+        tw.world.init(m.view());
+        ent::System s;
+        CHECK(s.init(m.view(), &tw.world, "wind"));
+        Rider p(tw.world, 0, 0, 2);
+        for (int i = 0; i < 6; ++i) p.step(s, tw.world);
+        const float x = p.ms.pos[0];
+        for (int i = 0; i < 60; ++i) p.step(s, tw.world);
+        std::printf("  in the wind: %.1f units in a second\n", p.ms.pos[0] - x);
+        CHECK_NEAR(p.ms.pos[0] - x, 100.f, 1.f);
+        CHECK_EQ(p.ms.ground_model, -1);
+        for (int i = 0; i < 60 * 4; ++i) p.step(s, tw.world);
+        std::printf("  out of it at 216 it comes to rest at %.1f, speed %.2f\n", p.ms.pos[0], std::hypot(p.ms.vel[0], p.ms.vel[1]));
+        CHECK(p.ms.pos[0] > 216.f && p.ms.pos[0] < 260.f);
+        CHECK(std::hypot(p.ms.vel[0], p.ms.vel[1]) < 1.f);
+    }
+    // Upwards it works like gravity: 400 does not lift anybody (gravity takes 800); 2000 does, off the ground
+    // to the top of the trigger (100 units at 2000 - 800) and on up with what it had (1200 / 800 of that).
+    for (const char* speed : {"400", "2000"}) {
+        BoxMap m = windy("-90 0 0", speed, "1", -50, 50);
+        Made tw;
+        tw.world.init(m.view());
+        ent::System s;
+        CHECK(s.init(m.view(), &tw.world, "wind"));
+        Rider p(tw.world, 0, 0, 2);
+        float top = 0;
+        for (int i = 0; i < 90; ++i) {
+            p.step(s, tw.world);
+            top = std::max(top, p.ms.pos[2]);
+        }
+        std::printf("  at %s: up to %.1f\n", speed, top);
+        if (speed[0] == '4') CHECK(top < 10.f);
+        else CHECK_NEAR(top, 250.f, 15.f);
+    }
+    {  // spawnflag 128: once, onto the velocity, and it is gone
+        BoxMap m = windy("0 90 0", "300", "129", -50, 50);
+        Made tw;
+        tw.world.init(m.view());
+        ent::System s;
+        CHECK(s.init(m.view(), &tw.world, "wind"));
+        const int e = s.find("wind");
+        Rider p(tw.world, 0, 0, 2);
+        p.step(s, tw.world);
+        CHECK(!s.alive(e));
+        std::printf("  one push: %.0f units/s\n", p.ms.vel[1]);
+        CHECK(p.ms.vel[1] > 200.f && p.ms.vel[1] <= 300.f);
+    }
+}
+
+// v0.66.0 [Bin] 0x102d2f00: a climbable brush of the world takes every survivor, on every side but those
+// textured for the infected ([Data] No Mercy's subway has both kinds).
+TEST(ladders_that_are_brushes_of_the_world) {
+    for (const bool infected : {false, true}) {
+        BoxMap m;
+        m.box(-512, -512, -16, 512, 512, 0);
+        m.box(100, -512, 0, 512, 512, 160);  // a wall to climb up on
+        const uint32_t ladder = static_cast<uint32_t>(m.brushes.size());
+        m.box(96, -24, 0, 100, 24, 160, vmapfmt::CONTENTS_LADDER | vmapfmt::CONTENTS_GRATE);
+        if (infected) m.ladder_sides.push_back(m.brushes[ladder].first_plane + 1);  // the one that looks along -x
+        coll::World w;
+        w.init(m.view());
+        CHECK_EQ(w.ladder_brushes().size(), static_cast<size_t>(1));
+        CHECK_EQ(w.any_side_for_infected(ladder), infected);
+        move::Ladder L;
+        L.brush = static_cast<int>(w.ladder_brushes()[0]);
+        L.normal[0] = 0, L.normal[2] = 1;
+        move::Params p;
+        move::State s;
+        const float at[3] = {60, 10, 0};
+        move::spawn(s, at, w, p);
+        move::Input in;
+        in.ladders = &L;
+        in.ladder_count = 1;
+        in.pitch_deg = -40;
+        in.forward = 1;
+        bool on = false;
+        for (int i = 0; i < 120; ++i) {
+            move::update(s, in, 1.f / 60.f, w, p);
+            on = on || s.ladder >= 0;
+        }
+        CHECK_EQ(on, !infected);
+        if (infected) {
+            CHECK_NEAR(s.pos[2], 0.f, 0.1f);  // it is solid all the same
+            CHECK_NEAR(s.pos[0], 80.f, 0.1f);
+            // From beside, along the wall: that side is anybody's.
+            const float beside[3] = {83.9f, 60, 0};
+            move::spawn(s, beside, w, p);
+            in.yaw_deg = -90;
+            for (int i = 0; i < 40; ++i) move::update(s, in, 1.f / 60.f, w, p);
+            CHECK(s.ladder >= 0 && s.pos[2] > 40.f);
+        } else {
+            CHECK_NEAR(s.pos[2], 160.f, 0.1f);
+            CHECK(s.on_ground && s.pos[0] > 90.f);  // over the top
+            CHECK_NEAR(s.pos[1], 10.f, 0.1f);  // nobody pulls them to its middle: it is the world's
+        }
+    }
+}
+
+// One on something that moves (c11m2's crane): climbed where it is now, and only while that is solid.
+TEST(ladders_on_what_moves) {
+    BoxMap m;
+    m.box(-512, -512, -16, 512, 512, 0);
+    const float lo[3] = {100, -100, 300}, hi[3] = {200, 100, 460};
+    const int e = m.entity("\"classname\" \"func_brush\"\n", lo, hi);
+    CHECK_EQ(e, 1);
+    m.brushes.back().contents = vmapfmt::CONTENTS_LADDER | vmapfmt::CONTENTS_GRATE | vmapfmt::CONTENTS_MOVEABLE;
+    coll::World w;
+    w.init(m.view());
+    CHECK_EQ(w.ladder_brushes().size(), static_cast<size_t>(1));
+    move::Ladder L;
+    L.brush = static_cast<int>(w.ladder_brushes()[0]);
+    L.normal[0] = 0, L.normal[2] = 1;
+    move::Input in;
+    in.ladders = &L;
+    in.ladder_count = 1;
+    in.pitch_deg = -40;
+    in.forward = 1;
+    auto climbs = [&]() {
+        move::Params p;
+        move::State s;
+        const float at[3] = {60, 30, 0};
+        move::spawn(s, at, w, p);
+        for (int i = 0; i < 130; ++i) move::update(s, in, 1.f / 60.f, w, p);
+        return s;
+    };
+    CHECK_NEAR(climbs().pos[2], 0.f, 0.1f);  // it hangs overhead
+    float xf[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -300};
+    w.set_model(0, xf, true);
+    float mn[3], mx[3];
+    move::ladder_bounds(w, L, mn, mx);
+    CHECK_NEAR(mn[2], 0.f, 0.01f);
+    CHECK_NEAR(mx[2], 160.f, 0.01f);
+    const move::State up = climbs();
+    CHECK_NEAR(up.pos[2], 160.f, 0.1f);
+    CHECK_NEAR(up.pos[1], 0.f, 8.f);  // [Bin] towards the middle of what it belongs to
+    w.set_model(0, xf, false);
+    CHECK(climbs().pos[2] < 1.f && climbs().pos[0] > 110.f);  // gone: walked through
 }
 
 TEST_MAIN()

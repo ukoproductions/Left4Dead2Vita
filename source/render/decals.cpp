@@ -1,4 +1,8 @@
 #include "decals.h"
+#include "shader_cache.h"
+
+#include "flashlight.h"
+#include "fog_math.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -16,12 +20,12 @@ namespace {
 
 // CG (see particle_renderer.cpp): position, uv, colour; the fog amount in vFog.
 const char* kVs =
-    "void main(float3 aPosition, float2 aTexCoord, float4 aColor, uniform float4x4 uVP, uniform float3 uFog,\n"
+    "void main(float3 aPosition, float2 aTexCoord, float4 aColor, uniform float4x4 uVP, uniform float4 uFog[3],\n"
     "    float4 out gl_Position : POSITION, float4 out vColor : COLOR, float2 out vTex : TEXCOORD0,\n"
     "    float out vFog : TEXCOORD1)\n"
     "{\n"
     "    gl_Position = mul(float4(aPosition, 1.0), uVP);\n"
-    "    vFog = saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z;\n"
+    "    vFog = min(saturate((length(float2(dot(gl_Position, uFog[1]), dot(gl_Position, uFog[2]))) - uFog[0].x) * uFog[0].y), uFog[0].z);\n"
     "    vColor = aColor;\n"
     "    vTex = aTexCoord;\n"
     "}\n";
@@ -33,31 +37,15 @@ const char* kFs[2] = {
     "    uniform sampler2D uTex, uniform float3 uFogColor) : COLOR\n"
     "{\n"
     "    float4 c = tex2D(uTex, vTex) * vColor;\n"
-    "    return float4(lerp(c.rgb, uFogColor, vFog), c.a);\n"
+    "    return float4(lerp(c.rgb, uFogColor, vFog * vFog), c.a);\n"
     "}\n",
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOORD1,\n"
     "    uniform sampler2D uTex, uniform float3 uFogColor) : COLOR\n"
     "{\n"
     "    float4 t = tex2D(uTex, vTex);\n"
-    "    return float4(lerp(t.rgb, float3(0.5, 0.5, 0.5), vFog), 1.0);\n"
+    "    return float4(lerp(t.rgb, float3(0.5, 0.5, 0.5), vFog * vFog), 1.0);\n"
     "}\n",
 };
-
-GLuint compile(GLenum type, const char* src, const char* what) {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char msg[512] = {};
-        glGetShaderInfoLog(s, sizeof msg, nullptr, msg);
-        LOGI("%s shader compile failed: %s", what, msg);
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
-}
 
 float frand(uint32_t* r) {
     *r = *r * 1664525u + 1013904223u;
@@ -71,9 +59,9 @@ bool Decals::init() {
     for (int m = 0; m < 2; ++m) {
         char what[48];
         snprintf(what, sizeof what, "decal %s vertex", names[m]);
-        GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kVs, what);
+        GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVs, what);
         snprintf(what, sizeof what, "decal %s fragment", names[m]);
-        GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kFs[m], what);
+        GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFs[m], what);
         if (!vs || !fs) return false;
         Prog& p = progs_[m];
         p.id = glCreateProgram();
@@ -179,28 +167,27 @@ bool Decals::load(const char* data_dir) {
 void Decals::load_map(const char* data_dir, const char* map, uint32_t planes) {
     clear();
     surf_file_.release();
-    surf_ = nullptr;
-    surf_count_ = 0;
+    surf_ = vsurffmt::View();
     char path[256];
     snprintf(path, sizeof path, "%s/maps/%s.vsurf", data_dir, map);
     if (!plat::read_file(path, &surf_file_)) {
         LOGI("decals: no maps/%s.vsurf: bullet holes take the concrete ones", map);
         return;
     }
-    uint32_t n = 0;
-    surf_ = vsurffmt::parse(surf_file_.data, surf_file_.size, &n);
-    if (!surf_ || n != planes) {
-        LOGI("decals: maps/%s.vsurf has %u planes, the map %u: not used", map, n, planes);
-        surf_ = nullptr;
+    if (!vsurffmt::parse(static_cast<const uint8_t*>(surf_file_.data), surf_file_.size, &surf_) || surf_.plane_count != planes) {
+        LOGI("decals: maps/%s.vsurf has %u planes, the map %u: not used", map, surf_.plane_count, planes);
+        surf_ = vsurffmt::View();
         surf_file_.release();
         return;
     }
-    surf_count_ = n;
-    LOGI("decals: surface materials for %u planes", n);
+    if (surf_.version < 2)
+        LOGI("decals: surface materials for %u planes (version 1: no footsteps until mapconv --surf-only runs again)", surf_.plane_count);
+    else
+        LOGI("decals: %u surfaces for %u planes", surf_.surface_count ? surf_.surface_count - 1 : 0, surf_.plane_count);
 }
 
 uint8_t Decals::material(int plane) const {
-    return surf_ && plane >= 0 && static_cast<uint32_t>(plane) < surf_count_ ? surf_[plane] : 0;
+    return surf_.material(plane);
 }
 
 int Decals::group_for(uint8_t gm) const { return by_letter_[gm]; }
@@ -320,9 +307,9 @@ void Decals::draw(const DecalView& v) {
                 verts_.insert(verts_.end(), d.pos[c], d.pos[c] + 3);
                 verts_.push_back(d.uv[c][0]);
                 verts_.push_back(d.uv[c][1]);
-                verts_.push_back(d.rgb[0]);
-                verts_.push_back(d.rgb[1]);
-                verts_.push_back(d.rgb[2]);
+                verts_.push_back(d.rgb[0] * g_scene);  // v0.66.0 (the mod2x sheets do not read it)
+                verts_.push_back(d.rgb[1] * g_scene);
+                verts_.push_back(d.rgb[2] * g_scene);
                 verts_.push_back(1.f);
             }
             for (int c = 1; c + 1 < d.corners; ++c) {
@@ -336,7 +323,9 @@ void Decals::draw(const DecalView& v) {
         const Prog& p = progs_[s.mod2x ? 1 : 0];
         glUseProgram(p.id);
         glUniformMatrix4fv(p.vp, 1, GL_FALSE, v.view_proj.m);
-        glUniform3f(p.fog, v.fog[0], v.fog[1], v.fog[2]);
+        float fog_u[12];
+        rmath::fog_uniforms(v.view_proj, v.fog, fog_u);
+        glUniform4fv(p.fog, 3, fog_u);
         glUniform3f(p.fog_color, v.fog_color[0], v.fog_color[1], v.fog_color[2]);
         glUniform1i(p.tex, 0);
         glBindTexture(GL_TEXTURE_2D, s.tex);

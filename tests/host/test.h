@@ -1,6 +1,7 @@
 // Minimal dependency-free test harness for host tools.
 #pragma once
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -27,9 +28,17 @@ struct Register {
     Register(const char* n, std::function<void()> f) { registry().push_back({n, std::move(f)}); }
 };
 
-inline int run_all() {
+// With names on the command line, only the cases whose name contains one of them (so that a long
+// suite can be run in parts, side by side).
+inline int run_all(int argc = 0, char** argv = nullptr) {
     int failed_cases = 0;
+    size_t ran = 0;
     for (const Case& c : registry()) {
+        bool wanted = argc < 2;
+        for (int k = 1; k < argc; ++k) wanted = wanted || std::string(c.name).find(argv[k]) != std::string::npos;
+        if (!wanted) continue;
+        ++ran;
+        const auto from = std::chrono::steady_clock::now();
         const int before = failures();
         try {
             c.fn();
@@ -38,11 +47,13 @@ inline int run_all() {
             ++failures();
         }
         const bool ok = failures() == before;
-        std::printf("[%s] %s\n", ok ? " OK " : "FAIL", c.name);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+        if (secs >= 1) std::printf("[%s] %s (%.1f s)\n", ok ? " OK " : "FAIL", c.name, secs);
+        else std::printf("[%s] %s\n", ok ? " OK " : "FAIL", c.name);
         if (!ok) ++failed_cases;
     }
-    std::printf("%zu cases, %d failed\n", registry().size(), failed_cases);
-    return failed_cases ? 1 : 0;
+    std::printf("%zu cases, %d failed\n", ran, failed_cases);
+    return failed_cases || !ran ? 1 : 0;
 }
 
 }  // namespace t
@@ -97,4 +108,4 @@ std::string str(const T& v) {
 }  // namespace t
 
 #define TEST_MAIN() \
-    int main() { return t::run_all(); }
+    int main(int argc, char** argv) { return t::run_all(argc, argv); }

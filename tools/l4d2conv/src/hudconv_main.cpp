@@ -146,6 +146,12 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> mt;
     if (!fs.read("scripts/mod_textures.txt", mt)) { std::fprintf(stderr, "missing scripts/mod_textures.txt\n"); return 3; }
     write_file(out / "scripts/mod_textures.txt", mt);
+    // v0.66.0: the last life's colour table, byte for byte (render/post_effect).
+    {
+        std::vector<uint8_t> lut;
+        if (fs.read("materials/correction/thirdstrike.raw", lut)) write_file(out / "textures/effects/thirdstrike.raw", lut);
+        else std::fprintf(stderr, "warning: no materials/correction/thirdstrike.raw: the last life keeps its colours\n");
+    }
     // v0.56.0: the game mode table (the update's scripts/gamemodes.txt), byte for byte.
     {
         std::vector<uint8_t> gm;
@@ -244,6 +250,8 @@ int main(int argc, char** argv) {
             "vgui/s_panel_namvet", "vgui/s_panel_teenangst", "vgui/s_panel_manager", "vgui/s_panel_biker",
             // v0.51.1: the flashlight's cookie ([Bin] client.dll's effects/flashlight001).
             "effects/flashlight001",
+            // v0.66.0: the cookie of the light on a held or hanging survivor ([Bin] effects/spotlight).
+            "effects/spotlight",
             // v0.51.3: the loading screen's progress bar ([Bin] gameui.dll's vgui/loadingbar and
             // vgui/loadingbar_bg; their materials' $basetexture is the same name).
             "vgui/loadingbar", "vgui/loadingbar_bg",

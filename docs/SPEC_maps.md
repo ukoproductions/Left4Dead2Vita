@@ -88,7 +88,7 @@ the `third_party/left4dead2_decompiled_maps` submodule.
   - `func_detail` (merged into the world);
   - `env_cubemap`, `info_lighting`;
   - `info_overlay` (moved to the overlay lump; not drawn yet);
-  - `func_ladder` (becomes `func_simpleladder`).
+  - `func_ladder` (its brushes become part of the world; see section 7).
 
 ## 3. Checks against the old (VMF) conversion
 
@@ -104,7 +104,13 @@ The differences:
   is now included when its surface reaches into the region, which is the same rule the render
   mesh uses.
 
-## 4. Not done yet (task 16b-2)
+## 4. What a whole map costs (measured for task 16b-2)
+
+Done since: whole maps with visibility (0.23.0), each prop model stored once (0.24.0), props fading with
+distance (0.55.12). Lower-detail prop models are not used: they would save 4 to 8 % of the triangles. What the
+maps carry since 0.65.0 for breaking things is in `docs/SPEC_breakables.md`, section 8.
+
+What was measured then:
 
 - A whole map converts:
   - c1m1: 2.2 million triangles (2.17 million of them props), 80 MB `.vmap`, 2 min 40 s;
@@ -112,8 +118,7 @@ The differences:
 - **[SDK]** The game draws only what the visibility data (PVS, `LUMP_VISIBILITY`) says can be
   seen from the camera's cluster. Props fade out between `fademindist` and `fademaxdist`, and
   models switch LOD.
-- These are needed before whole maps run on the Vita. The `--bbox` region stays as a debugging
-  option.
+- The `--bbox` region stays as a debugging option.
 
 ### Measured for task 16b-2 (host, 2026-12-03)
 
@@ -145,3 +150,60 @@ The differences:
   triangle.
 - Five models make up about half of the region's prop triangles: shrub walls, giant trees, a
   bus, guardrails, a race car.
+
+## 5. Level changes and the players' start (0.66.0)
+
+- **[Bin]** The game removes a level change (`info_changelevel`, `trigger_changelevel`) as the map starts when:
+  - its `map` is empty or names this very map;
+  - its `landmark` is empty;
+  - or its spawnflags have the 2 set.
+- **[Data]** Some maps keep one of these in their start saferoom. c1m2's names c1m2 itself.
+- The converter leaves them out when it looks for the start: the saferoom with a level change in it is the end
+  one. Before 0.66.0, c3m3_shantytown opened in its end saferoom because of this.
+- The game's runtime removes them too, so a way out of the map is always the true one.
+
+## 6. What the nav files carry for the director (0.66.0)
+
+- **[Data]** Each area in a `.nav` file lists the areas that can be seen from it: "potentially" (some of it) or
+  "completely" (all of it). The file also says how bright each corner of an area is.
+- **[Data]** In version 16 (all campaign maps) an entry is the area's place in the file. In version 15 (the
+  tutorials) it is the area's id. An area can also take over the list of another one, which it names by id.
+- `mapconv` writes these lists to `<map>.vvis`, beside `<map>.vnav`. Both number the areas the same way.
+- **Size:** 0.1 to 3 MB a map. The game keeps the file in memory while the map is loaded.
+- The layout is in `source/shared/vvis_format.h`. What the lists are for is in `docs/SPEC_director.md`,
+  sections 8 to 10.
+- **Kept since 0.66.0 too:** the brushes of `func_nav_attribute_region` entities, which mark areas of the mesh.
+
+## 7. Ladders (0.66.0)
+
+- **[SDK]** A brush can be climbed when its contents have `CONTENTS_LADDER`.
+- **[Data]** 3,308 of them belong to a `func_simpleladder`. That entity gives the climbing side and the team: 0 for
+  everybody, 2 for the infected of versus.
+- **[Data]** 52 more are brushes of the world (29) or of another entity (23), in 26 maps.
+  - **[Bin]** 0x102d2f00: the infected climb them on every side. A survivor does so on every side except one whose texture
+    is `TOOLS/CLIMB_VERSUS` or `noclimb`.
+  - Survivors can therefore use 18 of them. No Mercy's subway has two. Others are a drainpipe on c2m2, the
+    scissor lift on c8m3, and the back of the dumpster that c11m2's crane lowers.
+- The converter writes the numbers of the sides that are the infected's into the map (`ladder_sides`,
+  `source/shared/vmap_format.h`). A map converted before 0.66.0 has no such list, and these ladders are missing there.
+- The bots' ways are linked anew when such a ladder appears, goes or has moved.
+
+## 8. Brush entities stored turned (0.66.0)
+
+- **[SDK]** A piece of a map can be placed turned (`func_instance`). vbsp then keeps the brushes of its entities as they were
+  drawn and gives the entity `angles`. The game turns the model by them.
+- **[Data]** 488 brush entities are stored that way. 240 of them are the panes in c1m3's mall, at 45° to the walls.
+- Until 0.66.0 the converter ignored the angles, so doors, panes, signs and triggers stood askew in their frames.
+- The axis of a `func_door_rotating` and of a `func_rotating` is turned by the angles too.
+- Checked: c1m3's 240 panes, 33 of which were stuck in the world before and none now.
+
+## 9. The entity lump
+
+- What counts is the lump after the update's patches (`<name>_l_0.lmp`, section 1). The .bsp alone gives the state of
+  2009: other triggers, no scripts, no ladders of later fixes. `mapconv` applies the patches, and tools that look at a map's
+  entities have to do the same.
+- The patches also bring classes the .bsp does not know, such as `script_trigger_once` and `script_nav_blocker`
+  (`docs/SPEC_entities.md`, section 4).
+- Every brush entity class the game acts on keeps its brushes in the `.vmap` since 0.66.0. Before that,
+  `func_button_timed`, `func_platrot`, `func_extinguisher`, `trigger_look`, `trigger_escape` and the fog, colour and rain
+  volumes were dropped.

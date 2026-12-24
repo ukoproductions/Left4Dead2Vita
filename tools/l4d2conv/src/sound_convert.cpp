@@ -255,7 +255,10 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     std::map<std::string, std::string> queue_of;
     // [Data] infected waves spell "$gender": the game puts in the speaker's "male" or
     // "female"; such a script becomes "<name>@male" and "<name>@female".
-    std::vector<std::pair<std::string, std::string>> todo;  // (name as asked, gender or "")
+    // v0.65.0 and "$survivor" the speaker's name: "<name>@gambler" and so on.
+    static const char* const kGender = "$gender", *const kSurvivor = "$survivor";
+    static const char* const kSurvivors[] = {"gambler", "producer", "coach", "mechanic", "namvet", "teengirl", "biker", "manager"};
+    std::vector<std::pair<std::string, std::string>> todo;  // (name as asked, who speaks or "")
     // Music queues the next track ([Data] GameData MusicAutoQueue): follow the chain.
     std::vector<std::string> all = names;
     for (size_t i = 0; i < all.size(); ++i) {
@@ -268,31 +271,37 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     }
     for (const std::string& name : all) {
         auto e = entries.find(lower(name));
-        bool gendered = false;
-        if (e != entries.end())
-            for (const kv::Node& c : e->second->children) {
-                if (c.value.find("$gender") != std::string_view::npos) gendered = true;
-                for (const kv::Node& w : c.children)
-                    if (w.value.find("$gender") != std::string_view::npos) gendered = true;
-            }
-        if (gendered) {
+        auto spells = [&](const char* what) {
+            if (e != entries.end())
+                for (const kv::Node& c : e->second->children) {
+                    if (c.value.find(what) != std::string_view::npos) return true;
+                    for (const kv::Node& w : c.children)
+                        if (w.value.find(what) != std::string_view::npos) return true;
+                }
+            return false;
+        };
+        if (spells(kGender)) {
             todo.push_back({name, "male"});
             todo.push_back({name, "female"});
+        } else if (spells(kSurvivor)) {
+            for (const char* who : kSurvivors) todo.push_back({name, who});
         } else {
             todo.push_back({name, ""});
         }
     }
-    for (const auto& [name, gender] : todo) {
+    for (const auto& [name, speaker] : todo) {
         // A bare wave's script name drops its prefix characters ("(ambient/x.wav" ->
         // "ambient/x.wav"); the wave itself keeps them for its flags.
         std::string bare = lower(name);
         if (bare.size() > 4 && bare.compare(bare.size() - 4, 4, ".wav") == 0)
             while (!bare.empty() && std::strchr(")^*#@<>!?&~`+%(", bare[0])) bare.erase(0, 1);
-        const std::string key = bare + (gender.empty() ? "" : "@" + gender);
+        const std::string key = bare + (speaker.empty() ? "" : "@" + speaker);
         if (scripts.count(key) || pending.count(key)) continue;
         auto gwave = [&](std::string w) {
-            const size_t g = w.find("$gender");
-            if (g != std::string::npos) w.replace(g, 7, gender);
+            for (const char* what : {kGender, kSurvivor}) {
+                const size_t g = w.find(what);
+                if (g != std::string::npos) w.replace(g, std::strlen(what), speaker);
+            }
             return wave(w);
         };
         vsnd::Script s{};
@@ -383,6 +392,92 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     out->scripts = static_cast<int>(list.size());
     out->waves = static_cast<int>(waves.size());
     out->sample_bytes = samples.size() * 2;
+    return true;
+}
+
+bool music_table(const gamefs::GameFS& fs, std::string* text, std::vector<std::string>* names, std::string* err) {
+    text->clear();
+    if (names) names->clear();
+    std::vector<uint8_t> mb;
+    if (!fs.read("scripts/game_sounds_manifest.txt", mb)) {
+        if (err) *err = "no scripts/game_sounds_manifest.txt";
+        return false;
+    }
+    // A value without what separates the fields.
+    auto plain = [](std::string_view v) {
+        std::string s(v);
+        for (char& c : s)
+            if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        while (!s.empty() && s.front() == ' ') s.erase(0, 1);
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        return s;
+    };
+    *text = "# sndconv: how the game's pieces of music follow each other ([Data] the sound scripts' GameData)\n";
+    std::map<std::string, bool> seen;  // [Ours] the first of a name counts, as in convert()
+    try {
+        const kv::Document m = kv::parse(std::string(mb.begin(), mb.end()));
+        const kv::Node* root = m.root.children.empty() ? nullptr : &m.root.children[0];
+        for (size_t i = 0; root && i < root->children.size(); ++i) {
+            std::vector<uint8_t> sb;
+            if (!fs.read(std::string(root->children[i].value), sb)) continue;
+            kv::Document d;
+            try {
+                d = kv::parse(std::string(sb.begin(), sb.end()));
+            } catch (const std::exception&) {
+                continue;  // (convert() says which)
+            }
+            for (const kv::Node& n : d.root.children) {
+                if (!n.is_block || !seen.emplace(lower(std::string(n.key)), true).second) continue;
+                const kv::Node* gd = n.find("GameData");
+                bool music = false;
+                if (gd)
+                    for (const kv::Node& c : gd->children) music = music || (c.key.size() > 5 && kv::iequals(c.key.substr(0, 5), "Music"));
+                if (!music) continue;
+                std::string line = plain(n.key);
+                auto field = [&](const char* as, const char* key) {
+                    const std::string v = plain(gd->get(key));
+                    if (!v.empty()) line += std::string("\t") + as + "=" + v;
+                };
+                field("track", "MusicTrack");
+                field("queue", "MusicAutoQueue");
+                field("tagtrack", "MusicTagTrack");
+                field("block", "MusicBlockTrackList");
+                field("duck", "MusicDuckTrackList");
+                field("stop", "MusicStopTrackList");
+                field("priority", "MusicPriority");
+                field("div", "MusicMasterDivTags");
+                field("index", "MusicTagIndex");
+                field("tagdelay", "MusicTagDelay");
+                field("tagmult", "MusicTagDelayMult");
+                field("delay", "MusicDelayTime");
+                field("fade", "MusicFadeOut");
+                if (const kv::Node* tags = gd->find("MusicMasterTags")) {
+                    std::string list;
+                    for (const kv::Node& t : tags->children)
+                        if (!t.is_block) list += (list.empty() ? "" : ",") + plain(t.value);
+                    if (!list.empty()) line += "\ttags=" + list;
+                }
+                std::string is;
+                auto flag = [&](const char* key, const char* what, const char* as) {
+                    if (gd->get(key).find(what) != std::string_view::npos) is += (is.empty() ? "" : ",") + std::string(as);
+                };
+                flag("MusicMaster", "PLAY_TO_END", "to_end");
+                flag("MusicParameters", "AFTER_DEATH", "after_death");
+                flag("MusicParameters", "AFTER_MISSION_END", "after_end");
+                // [Bin] such a wave is never started.
+                std::string wave = lower(std::string(n.get("wave")));
+                while (!wave.empty() && std::strchr(")^*#@<>!?&~`+%(", wave[0])) wave.erase(0, 1);
+                for (char& c : wave) c = c == '\\' ? '/' : c;
+                if (wave == "common/null.wav") is += (is.empty() ? "" : ",") + std::string("silent");
+                if (!is.empty()) line += "\tis=" + is;
+                *text += line + "\n";
+                if (names) names->push_back(std::string(n.key));
+            }
+        }
+    } catch (const std::exception& ex) {
+        if (err) *err = std::string("manifest: ") + ex.what();
+        return false;
+    }
     return true;
 }
 

@@ -12,8 +12,8 @@
 //   inferno_max_range 500                 "Maximum distance flames can spread from their initial ignition point"
 //   inferno_surface_offset 20, inferno_damage 40 ("Damage per second")
 // [Ours] the first flame's children go every way; a child keeps its parent's heading within
-// the spawn angle; a flame's lifetime is the average +-25%; a flame burns what is within half
-// the spacing of it.
+// the spawn angle; a flame's lifetime is the average +-25%.
+// v0.65.0 what it burns, and for how much, is the game's own rule (box, centres, tick, touches).
 //
 // Platform-independent and host-tested.
 #pragma once
@@ -26,6 +26,10 @@ constexpr int kMaxFlames = 32;
 constexpr float kSpacing = 50.f, kLifetime = 15.f, kInitialInterval = 0.05f, kIntervalStep = 1.f, kMaxInterval = 1.f;
 constexpr float kSpawnDuration = 5.f, kSpawnAngle = 45.f, kMaxRange = 500.f, kSurfaceOffset = 20.f, kDamage = 40.f;
 constexpr int kMaxDepth = 4;
+// [Bin] CInferno's think (server.dll 0x103856d0, 0x10383df0): every 0.2 s, whatever has its box
+// within 60 of a flame's middle, 40 above the flame.
+constexpr float kFlameWidth = 30.f, kFlameHeight = 80.f, kFlameMiddle = 40.f, kReach = 60.f;
+constexpr float kTick = 0.2f, kGrow = 2.f;
 
 struct Flame {
     float pos[3] = {0, 0, 0};
@@ -43,14 +47,25 @@ using GroundFn = bool (*)(void* ctx, const float from[3], const float to[3], flo
 
 class Inferno {
 public:
-    void start(const float pos[3], uint32_t seed);
+    // v0.66.0 `most`: the flames it may make in all (a fuel barrel's 8).
+    void start(const float pos[3], uint32_t seed, int most = kMaxFlames);
     void update(float dt, GroundFn ground, void* ctx);
+    void put_out();  // v0.66.0 every flame, at once
     bool active() const { return live_ > 0; }
     int live() const { return live_; }
     const Flame& flame(int i) const { return flames_[i]; }
     int capacity() const { return kMaxFlames; }
-    // Is `p` within `radius` (plus half the spacing) of a burning flame (and roughly level)?
-    bool burns(const float p[3], float radius) const;
+    // The damage due in this step to all it touches: inferno_damage a second dealt every 0.2 s,
+    // growing from none over its first 2 s; 0 between those. DMG_BURN.
+    float tick(float dt);
+    // The box it looks in: 30 to each side of its flames, from the lowest to 80 above the highest.
+    bool box(float mins[3], float maxs[3]) const;
+    // Where its flames burn from; returns how many.
+    int centres(float (*out)[3]) const;
+    // Whether the box [mins, maxs] burns. `clear` ([Bin] asked for players only): nothing solid
+    // between a flame's middle and the nearest point of the box.
+    using LineFn = bool (*)(void* ctx, const float from[3], const float to[3]);
+    bool touches(const float mins[3], const float maxs[3], LineFn clear = nullptr, void* ctx = nullptr) const;
     // Flames that started / went out since the last call (their slot indices).
     int take_started(int* out, int max);
     int take_ended(int* out, int max);
@@ -60,7 +75,8 @@ private:
     float rand01();
     bool add(const float pos[3], float heading, int depth);
     Flame flames_[kMaxFlames];
-    int live_ = 0, made_ = 0;
+    int live_ = 0, made_ = 0, most_ = kMaxFlames;
+    float age_ = 0, next_tick_ = 0;
     float origin_[3] = {0, 0, 0};
     uint32_t rng_ = 1;
     int started_[kMaxFlames], ended_[kMaxFlames];

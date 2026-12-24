@@ -57,6 +57,14 @@ show is left for the menu step.
 - Remote humans take the bots' survivor slots. A survivor body is driven by network input
   instead of the bot brain, and a bot takes it back when its player leaves.
 
+## Where it stands (0.65.0)
+
+- Steps 1 to 3: 0.59.0 to 0.59.2. Step 4: 0.61.0 to 0.62.8. Played on two Vitas over the home network with
+  0.61 and 0.62. The ad hoc link has not been seen working, and 0.65.0 and 0.66.0 have not been played together.
+- The protocol is version 9, so every Vita needs the same build. What is still different from the game is in
+  `KNOWN_ISSUES.md`.
+- Step 5 has not been started.
+
 ## Steps
 
 1. **Net core** (`source/net`, host-testable). This step:

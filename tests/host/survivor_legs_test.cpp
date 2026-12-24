@@ -122,6 +122,40 @@ TEST(legs_retreat_from_a_dangerous_threat_until_safe_or_out_of_sight) {
     CHECK(b.current() == sbot::Legs::StayClose);
 }
 
+TEST(legs_retreat_from_a_pipe_bomb_and_give_up_on_a_threat_gone_from_view) {
+    sbot::Tuning t;
+    sbot::LegsBrain b;
+    uint32_t rng = 1;
+    sbot::LegsOut o;
+    sbot::LegsSense s = near_human(100.f);
+    s.bomb = true;
+    s.bomb_pos[0] = 60.f;
+    s.bomb_dist = 60.f;
+    b.update(s, t, &rng, &o);
+    CHECK(b.current() == sbot::Legs::Retreat);
+    b.update(s, t, &rng, &o);
+    CHECK(o.move == sbot::LegsOut::Away);
+    CHECK_NEAR(o.to[0], 60.f, 1e-4f);
+    // Gone off: back to the team.
+    s.bomb = false;
+    b.update(s, t, &rng, &o);
+    CHECK(b.current() == sbot::Legs::StayClose);
+    // A threat out of sight for more than a second: no longer backed off from.
+    s.threat = s.threat_dangerous = s.threat_visible = true;
+    s.threat_id = 3;
+    s.danger_range = 450.f;
+    s.threat_dist = 200.f;
+    b.update(s, t, &rng, &o);
+    CHECK(b.current() == sbot::Legs::Retreat);
+    s.threat_visible = false;
+    s.threat_unseen = 0.5f;
+    b.update(s, t, &rng, &o);
+    CHECK(b.current() == sbot::Legs::Retreat);
+    s.threat_unseen = 1.1f;
+    b.update(s, t, &rng, &o);
+    CHECK(b.current() == sbot::Legs::StayClose);
+}
+
 TEST(legs_move_on_near_the_end_saferoom_but_never_lead_the_humans) {
     sbot::Tuning t;
     sbot::LegsBrain b;

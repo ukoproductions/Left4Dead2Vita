@@ -1,275 +1,296 @@
-// v0.59.1 See mob_areas.h.
+// v0.66.0 See mob_areas.h.
 #include "mob_areas.h"
 
 #include <math.h>
 
+#include <algorithm>
+
 namespace mobarea {
+
+using namespace navm;
 
 namespace {
 
-uint32_t next(uint32_t* s) {
-    uint32_t x = *s ? *s : 0x9E3779B9u;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    return *s = x;
+constexpr float kFar = 3.4e38f;
+
+float distance(const float a[3], const float b[3]) {
+    const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return sqrtf(x * x + y * y + z * z);
 }
-float rand01(uint32_t* s) { return static_cast<float>(next(s) >> 8) / 16777216.f; }
 
-float floor_area(const vnavfmt::VnavArea& a) { return (a.x1 - a.x0) * (a.y1 - a.y0); }
+// What a direction measures against: the survivors' flows and heights.
+struct Marks {
+    float last = kFar, first = NavMesh::kNoFlow, biled = NavMesh::kNoFlow, top = -kFar;
+};
 
-void center(const navm::NavMesh& nav, int i, float c[3]) {
-    const vnavfmt::VnavArea& a = nav.area(i);
-    c[0] = (a.x0 + a.x1) * 0.5f;
-    c[1] = (a.y0 + a.y1) * 0.5f;
-    c[2] = nav.height(i, c[0], c[1]);
+Marks marks_of(const NavMesh& nav, const areas::Team& team) {
+    Marks m;
+    for (int i = 0; i < team.n; ++i) {
+        const areas::Survivor& s = team.s[i];
+        if (!s.alive) continue;
+        const float f = nav.flow(s.area);
+        if (f != NavMesh::kNoFlow) m.last = std::min(m.last, f), m.first = std::max(m.first, f);
+        if (i == team.biled) m.biled = f;
+        m.top = std::max(m.top, s.pos[2]);
+    }
+    if (m.last == kFar) m.last = NavMesh::kNoFlow;
+    return m;
+}
+
+bool on_side(const NavMesh& nav, const areas::Team& team, const Ask& ask, const Marks& m, int direction, int a) {
+    const float f = nav.flow(a);
+    float c[3];
+    switch (direction) {
+        case kBehind: return f <= std::max(0.f, m.last - ask.behind);  // (one no flow reaches counts as behind)
+        case kNearItVictim: return f >= m.biled - 1000.f && f <= m.biled + 2000.f;
+        case kSpecialsInFront:
+        case kInFront: return nav.has_flow(a) && f >= m.first;
+        case kAbove: nav.middle(a, c); return c[2] >= m.top + 100.f;
+        case kVersusFinale: {  // z_finale_spawn_mob_safety_range 600, and no more than twice that
+            nav.middle(a, c);
+            float d;
+            return team.nearest(c, &d) && d >= 600.f && d <= 1200.f;
+        }
+        case kLargeVolume:
+            nav.middle(a, c);
+            for (int i = 0; i < team.n; ++i) {
+                const float* p = team.s[i].pos;
+                const float dx = p[0] - c[0], dy = p[1] - c[1];
+                if (team.s[i].alive && (!ask.constrain_large || dx * dx + dy * dy < kOpenFarXY * kOpenFarXY) && fabsf(p[2] - c[2]) < kOpenFarZ) return true;
+            }
+            return false;
+        default: return true;  // [Ours] SPAWN_NEAR_POSITION too: its place is given by scripts we do not run
+    }
 }
 
 }  // namespace
 
-void Spawner::reset() {
+void hull_of(special::Class c, float* half, float* height) {
+    // [Bin] the widths the director tests: a Witch 26, a Tank 32; the others a player's hull.
+    *half = c == special::Class::Witch ? 13.f : 16.f;
+    *height = 72.f;
+}
+
+void Places::reset() {
+    for (List& l : lists_) l.areas.clear(), l.until = -1;
     count_ = 0;
     recent_n_ = 0;
     rechoose_at_ = -1.f;
 }
 
-bool Spawner::area_ok(const navm::NavMesh& nav, int i, Rule rule) const {
-    const vnavfmt::VnavArea& a = nav.area(i);
-    if (a.attributes & (kBaseCrouchJump | kBaseOther)) return false;
-    const uint32_t f = a.l4d2_flags;
-    if (f & (kRescue | kPlayerStart | kCheckpoint | kNoMobs)) return false;
-    const bool fin = (f & kFinale) != 0;
-    switch (rule) {
-        case Rule::Normal: return !fin;
-        case Rule::NearFinale:
-        case Rule::FinaleList:
-        case Rule::FinaleListOrNormal: return fin;
-        case Rule::Any: return true;
-    }
-    return true;
-}
-
-void Spawner::collect_near(const navm::NavMesh& nav, Rule rule, const float (*feet)[3], int team, bool behind, float min_dist,
-                           float max_dist, std::vector<int>* out) {
+void Places::collect(const NavMesh& nav, const areas::State& st, const areas::Team& team, const Ask& ask, int direction, std::vector<int>* out) {
     out->clear();
-    const size_t n = nav.area_count();
-    if (team <= 0 || n == 0) return;
-    // [Est] each survivor's areas reachable within the spawn range (path length over area centres).
-    reach_.resize(static_cast<size_t>(team));
-    std::vector<int> start(static_cast<size_t>(team), -1);
-    std::vector<float> here(static_cast<size_t>(team), -1.f);
-    for (int s = 0; s < team; ++s) {
-        std::vector<int>& r = reach_[static_cast<size_t>(s)];
-        r.clear();
-        start[static_cast<size_t>(s)] = nav.find_area(feet[s]);
-        if (start[static_cast<size_t>(s)] < 0) continue;
-        here[static_cast<size_t>(s)] = nav.flow(start[static_cast<size_t>(s)]);
-        dist_.assign(n, -1.f);
-        queue_.clear();
-        queue_.push_back(start[static_cast<size_t>(s)]);
-        dist_[static_cast<size_t>(start[static_cast<size_t>(s)])] = 0;
-        for (size_t q = 0; q < queue_.size(); ++q) {
-            const int a = queue_[q];
-            float ca[3];
-            center(nav, a, ca);
-            for (uint32_t k = 0; k < nav.area(a).conn_count; ++k) {
-                const int b = nav.neighbour(a, k);
-                if (b < 0 || static_cast<size_t>(b) >= n) continue;
-                float cb[3];
-                center(nav, b, cb);
-                const float d = dist_[static_cast<size_t>(a)] + sqrtf((cb[0] - ca[0]) * (cb[0] - ca[0]) + (cb[1] - ca[1]) * (cb[1] - ca[1]));
-                if (d > max_dist) continue;
-                float& db = dist_[static_cast<size_t>(b)];
-                if (db >= 0 && db <= d) continue;
-                const bool first = db < 0;
-                db = d;
-                if (first) queue_.push_back(b);
-            }
-        }
-        r = queue_;
+    const Marks m = marks_of(nav, team);
+    const bool counts_clear = (ask.event || direction == kSpecialsInFront || direction == kSpecialsAnywhere || direction == kNearPosition) && !ask.ignore_clear;
+    uint32_t wanted = 0;  // whole-map lists: the areas with this
+    bool finale = ask.rule == Rule::NearFinale || ask.rule == Rule::FinaleList, no_finale = ask.rule == Rule::Normal || ask.rule == Rule::Battlefield;
+    if (ask.rule == Rule::Battlefield) wanted = kNavBattlefield;
+    if (ask.rule == Rule::FinaleList) wanted = kNavFinale;
+    if (ask.rule == Rule::FinaleListOrNormal) {
+        wanted = kNavBattlefield;
+        for (uint32_t a = 0; a < nav.area_count() && wanted != kNavFinale; ++a)
+            if (nav.spawn_attr(static_cast<int>(a)) & kNavFinale) wanted = kNavFinale, finale = true;
     }
-    // Straight-line distance from that survivor, then the side; v0.62.4 never within the safety
-    // range of any survivor, and an area once only.
-    taken_.assign(n, 0);
-    for (int side = 0; side < 3 && out->empty(); ++side)
-        for (int s = 0; s < team; ++s)
-            for (int a : reach_[static_cast<size_t>(s)]) {
-                if (taken_[static_cast<size_t>(a)] || !area_ok(nav, a, rule)) continue;
-                bool own_area = false;
-                for (int t = 0; t < team; ++t) own_area = own_area || a == start[static_cast<size_t>(t)];
-                if (own_area) continue;
-                float c[3];
-                center(nav, a, c);
-                const float dx = c[0] - feet[s][0], dy = c[1] - feet[s][1], dz = c[2] - feet[s][2];
-                const float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (d > max_dist) continue;
-                bool near_one = false;
-                for (int t = 0; t < team && !near_one; ++t) {
-                    const float ex = c[0] - feet[t][0], ey = c[1] - feet[t][1], ez = c[2] - feet[t][2];
-                    near_one = ex * ex + ey * ey + ez * ez < min_dist * min_dist;
-                }
-                if (near_one) continue;
-                const float f = nav.flow(a), h = here[static_cast<size_t>(s)];
-                if (side < 2 && h >= 0 && f >= 0) {
-                    const bool is_behind = f < h;
-                    if (is_behind != (side == 0 ? behind : !behind)) continue;
-                }
-                taken_[static_cast<size_t>(a)] = 1;
-                out->push_back(a);
-            }
-}
-
-void Spawner::collect(const navm::NavMesh& nav, Rule rule, const float (*feet)[3], int team, bool behind, float min_dist,
-                      float max_dist, std::vector<int>* out) {
-    out->clear();
-    if (rule == Rule::FinaleList || rule == Rule::FinaleListOrNormal) {
-        for (uint32_t i = 0; i < nav.area_count(); ++i)
-            if ((nav.area(static_cast<int>(i)).l4d2_flags & kFinale) && area_ok(nav, static_cast<int>(i), rule))
-                out->push_back(static_cast<int>(i));
-        if (!out->empty() || rule == Rule::FinaleList) return;
-        // [Bin] a survival round with no usable FINALE area: the usual areas, still FINALE only.
-        collect_near(nav, Rule::NearFinale, feet, team, behind, min_dist, max_dist, out);
-        return;
-    }
-    collect_near(nav, rule, feet, team, behind, min_dist, max_dist, out);
-}
-
-bool Spawner::area_hidden(const navm::NavMesh& nav, int a, const Host& host) {
-    // The candidate's index in cand_ caches the test for this spawn.
-    for (size_t k = 0; k < cand_.size(); ++k)
-        if (cand_[k] == a) {
-            if (hidden_[k] == 0) {
-                float c[3];
-                center(nav, a, c);
-                const float head[3] = {c[0], c[1], c[2] + kHeadHeight};
-                c[2] += 1.f;  // [Ours] just above the floor, so the floor itself does not block the line
-                hidden_[k] = (!host.in_sight(host.ctx, c) && !host.in_sight(host.ctx, head)) ? 1 : 2;
-            }
-            return hidden_[k] == 1;
+    auto fits = [&](int a, int dir) {
+        if (nav.mesh_attr(a) & (kMeshCrouch | kMeshJump | kMeshTankOnly | kMeshMobOnly)) return false;
+        const uint32_t f = nav.spawn_attr(a);
+        if (f & (kNavPlayerStart | kNavRescueVehicle | kNavRescueCloset)) return false;
+        if ((f & kNavNoMobs) && dir != kSpecialsInFront && dir != kSpecialsAnywhere && dir != kAbove) return false;
+        if ((f & kNavCheckpoint) && nav.max_flow_outside() > nav.flow(a)) return false;
+        if (nav.blocked(a, NavMesh::kInfected) || st.beyond_border(a)) return false;
+        if (dir != kNearItVictim && ((finale && !(f & kNavFinale)) || (no_finale && (f & kNavFinale)))) return false;
+        if (counts_clear && !st.uncleared(a)) return false;
+        if (st.completely_visible(a)) {
+            float c[3];
+            nav.middle(a, c);
+            if (!ask.in_fog || !team.beyond_fog(c)) return false;
         }
-    return false;
+        return on_side(nav, team, ask, m, dir, a);
+    };
+    if (wanted) {
+        // [Bin] the whole map's, on open ground if that is asked for and there is some.
+        for (int dir : {direction == kLargeVolume ? kLargeVolume : kAnywhere, kAnywhere}) {
+            for (uint32_t a = 0; a < nav.area_count(); ++a)
+                if ((nav.spawn_attr(static_cast<int>(a)) & wanted) && fits(static_cast<int>(a), dir)) out->push_back(static_cast<int>(a));
+            if (!out->empty() || dir == kAnywhere) break;
+        }
+        if (!out->empty() || ask.rule != Rule::FinaleListOrNormal) return;
+        direction = kAnywhere;
+    }
+    taken_.assign(nav.area_count(), 0);
+    for (int i = 0; i < team.n; ++i) {
+        if (!team.s[i].alive) continue;
+        for (int a : st.active_set(i)) {
+            if (taken_[static_cast<size_t>(a)]) continue;
+            taken_[static_cast<size_t>(a)] = 1;
+            if (fits(a, direction)) out->push_back(a);
+        }
+    }
 }
 
-void Spawner::choose(const navm::NavMesh& nav, const std::vector<int>& cand, uint32_t* rng, const Host& host) {
+const std::vector<int>& Places::list(const NavMesh& nav, const areas::State& st, const areas::Team& team, const Ask& ask, int direction,
+                                     float now) {
+    List& l = lists_[direction < 0 || direction >= kDirections ? kAnywhere : direction];
+    if (now >= l.until || l.rule != ask.rule) {
+        collect(nav, st, team, ask, direction, &l.areas);
+        l.until = now + kListTime;
+        l.rule = ask.rule;
+    }
+    return l.areas;
+}
+
+void Places::used(int area) {
+    if (recent_n_ == kRecent) {
+        for (int r = 1; r < kRecent; ++r) recent_[r - 1] = recent_[r];
+        --recent_n_;
+    }
+    recent_[recent_n_++] = area;
+}
+
+void Places::choose(const NavMesh& nav, const areas::Team& team, const std::vector<int>& cand, int direction, float now, uint32_t* rng) {
     count_ = 0;
-    recent_n_ = 0;
-    // Weighted by floor area, without picking an area twice; an area in sight is dropped and the
-    // draw made again.
-    std::vector<float> w(cand.size());
-    float total = 0;
-    for (size_t k = 0; k < cand.size(); ++k) total += (w[k] = floor_area(nav.area(cand[k])));
-    while (count_ < kChosen && total > 0) {
-        float r = rand01(rng) * total;
+    const bool open = direction == kLargeVolume;
+    rechoose_at_ = now + areas::random_range(rng, kRechooseMin, open ? kRechooseMaxOpen : kRechooseMax);
+    float top = 0;  // [Bin] (survivors below 0 do not lower it)
+    for (int i = 0; i < team.n; ++i)
+        if (team.s[i].alive) top = std::max(top, team.s[i].pos[2]);
+    weight_.resize(cand.size());
+    float left = 0;
+    for (size_t k = 0; k < cand.size(); ++k) {
+        float w = nav.floor_area(cand[k]);
+        if (open) {
+            // Nearer ground is up to five times as likely, five times again around a survivor who is
+            // on its own, and again on the highest one's level.
+            float c[3], d = 0;
+            nav.middle(cand[k], c);
+            const areas::Survivor* s = team.nearest(c, &d);
+            w *= 5.f - 4.f * std::min(std::max(d, 0.1f), kOpenFarXY) / kOpenFarXY;
+            float other = kFar, other_z = 0;
+            for (int i = 0; s && i < team.n; ++i) {
+                const areas::Survivor& o = team.s[i];
+                if (&o == s || !o.alive) continue;
+                const float dx = o.pos[0] - s->pos[0], dy = o.pos[1] - s->pos[1], e = sqrtf(dx * dx + dy * dy);
+                if (e < other) other = e, other_z = fabsf(o.pos[2] - s->pos[2]);
+            }
+            if (s && (other > 1000.f || other_z > 120.f)) w *= 5.f;
+            if (fabsf(c[2] - top) < 120.f) w *= 5.f;
+        }
+        left += weight_[k] = w;
+    }
+    for (int most = open ? 4 : 2; count_ < most && left > 0;) {
+        const float r = areas::random_range(rng, 0, left);
+        float sum = 0;
         size_t pick = cand.size();
         for (size_t k = 0; k < cand.size(); ++k) {
-            if (w[k] <= 0) continue;
-            if (r < w[k]) {
-                pick = k;
-                break;
-            }
-            r -= w[k];
+            if (weight_[k] <= 0) continue;
+            pick = k;  // (rounding: the last one left will do)
+            if ((sum += weight_[k]) >= r) break;
         }
-        if (pick == cand.size()) {  // rounding: the last one left
-            for (size_t k = cand.size(); k-- > 0;)
-                if (w[k] > 0) {
-                    pick = k;
-                    break;
-                }
-            if (pick == cand.size()) break;
-        }
-        total -= w[pick];
-        w[pick] = 0;
-        if (!area_hidden(nav, cand[pick], host)) continue;
+        if (pick == cand.size()) break;
+        left -= weight_[pick];
+        weight_[pick] = 0;
         areas_[count_].area = cand[pick];
-        areas_[count_].population = static_cast<int>(floor_area(nav.area(cand[pick])) * kPopulationDensity);
-        ++count_;
+        areas_[count_++].population = static_cast<int>(nav.floor_area(cand[pick]) * kPopulationDensity);
+        used(cand[pick]);
     }
 }
 
-int Spawner::adjacent(const navm::NavMesh& nav, int full, const std::vector<int>& cand, const Host& host) {
-    float cf[3];
-    center(nav, full, cf);
-    // The nearest candidate (centre to centre) not used lately; [Ours] in sight ones are skipped
-    // (the game's candidates are already out of sight).
-    for (;;) {
-        int best = -1;
-        float best_d = 3.4e38f;
-        for (size_t k = 0; k < cand.size(); ++k) {
-            const int a = cand[k];
-            if (a == full || hidden_[k] == 2) continue;
-            bool used = false;
-            for (int r = 0; r < recent_n_ && !used; ++r) used = recent_[r] == a;
-            if (used) continue;
-            float c[3];
-            center(nav, a, c);
-            const float d = (c[0] - cf[0]) * (c[0] - cf[0]) + (c[1] - cf[1]) * (c[1] - cf[1]) + (c[2] - cf[2]) * (c[2] - cf[2]);
-            if (d < best_d) {
-                best_d = d;
-                best = a;
-            }
-        }
-        if (best < 0) return -1;
-        if (!area_hidden(nav, best, host)) continue;  // now marked in sight; look again
-        if (recent_n_ >= kRecent) {
-            for (int r = 1; r < kRecent; ++r) recent_[r - 1] = recent_[r];
-            --recent_n_;
-        }
-        recent_[recent_n_++] = best;
-        return best;
+int Places::adjacent(const NavMesh& nav, int full, const std::vector<int>& cand) {
+    float from[3];
+    nav.middle(full, from);
+    int best = -1;
+    float best_d = kFar;
+    for (int a : cand) {
+        if (a == full || std::find(recent_, recent_ + recent_n_, a) != recent_ + recent_n_) continue;
+        float c[3];
+        nav.middle(a, c);
+        const float d = distance(c, from);
+        if (d < best_d) best_d = d, best = a;
     }
+    return best;
 }
 
-int Spawner::spawn(const navm::NavMesh& nav, Rule rule, const float (*feet)[3], int team, bool behind, float min_dist,
-                   float max_dist, int n, float now, uint32_t* rng, const Host& host) {
-    if (n <= 0 || !nav.ok() || !host.in_sight || !host.place) return 0;
-    collect(nav, rule, feet, team, behind, min_dist, max_dist, &cand_);
-    hidden_.assign(cand_.size(), 0);
-    if (cand_.empty()) {
-        count_ = 0;
-        return 0;
-    }
-    // Chosen areas no longer candidates (the survivors moved, the rule changed) are dropped.
-    for (int i = 0; i < count_;) {
-        bool still = false;
-        for (int a : cand_) still = still || a == areas_[i].area;
-        if (still) {
-            ++i;
-            continue;
-        }
-        areas_[i] = areas_[--count_];
-    }
-    if (rule != rule_ || count_ == 0 || now >= rechoose_at_) {
-        rule_ = rule;
-        choose(nav, cand_, rng, host);
-        rechoose_at_ = now + kRechooseMin + (kRechooseMax - kRechooseMin) * rand01(rng);
-    }
-    if (count_ == 0) return 0;
-    int made = 0, misses = 0;
-    // [Ours] the frames the game would take, at once: round the chosen areas until done, or until
-    // a few points in a row were in sight or could not be used.
-    for (int turn = 0; made < n && count_ > 0 && misses < 4 * n + 8; ++turn) {
-        const int i = turn % count_;
-        const int a = areas_[i].area;
-        const vnavfmt::VnavArea& ar = nav.area(a);
-        float p[3] = {ar.x0 + (ar.x1 - ar.x0) * rand01(rng), ar.y0 + (ar.y1 - ar.y0) * rand01(rng), 0};
-        p[2] = nav.height(a, p[0], p[1]);
-        const float low[3] = {p[0], p[1], p[2] + 1.f}, head[3] = {p[0], p[1], p[2] + kHeadHeight};
-        if (host.in_sight(host.ctx, low) || host.in_sight(host.ctx, head) || !host.place(host.ctx, p, a)) {
-            ++misses;
+int Places::mob(const NavMesh& nav, const areas::State& st, const areas::Team& team, const Ask& ask, int pending, int room, float now,
+                uint32_t* rng, const areas::Host& host) {
+    if (pending <= 0 || room <= 0 || !nav.ok()) return 0;
+    const std::vector<int>& cand = list(nav, st, team, ask, ask.direction, now);
+    if (count_ == 0 || now >= rechoose_at_) choose(nav, team, cand, ask.direction, now, rng);
+    const int tries = std::min(pending, std::max(4, 2 * count_));
+    int made = 0;
+    for (int t = 0; count_ > 0 && t < tries && made < room; ++t) {
+        Chosen& from = areas_[t % count_];
+        if (from.area < 0) break;
+        float p[3];
+        areas::random_point(nav, from.area, rng, p);
+        const float head[3] = {p[0], p[1], p[2] + kHeadHeight};
+        const bool open = (areas::seen(nav, team, host, p, from.area, true) || areas::seen(nav, team, host, head, from.area, true)) &&
+                          !(ask.in_fog && team.beyond_fog(p));
+        if (open || !host.place(host.ctx, p, from.area)) {
+            rechoose_at_ -= kSeenPenalty;
             continue;
         }
         ++made;
-        if (--areas_[i].population <= 0) {
-            const int next_area = adjacent(nav, a, cand_, host);
-            if (next_area < 0) {
-                areas_[i] = areas_[--count_];
-                continue;
-            }
-            areas_[i].area = next_area;
-            areas_[i].population = static_cast<int>(floor_area(nav.area(next_area)) * kPopulationDensity);
-        }
+        if (--from.population > 0) continue;
+        from.area = adjacent(nav, from.area, cand);
+        if (from.area < 0) break;
+        from.population = static_cast<int>(nav.floor_area(from.area) * kPopulationDensity);
+        used(from.area);
     }
     return made;
+}
+
+bool special_fits(const NavMesh& nav, areas::State* st, const areas::Team& team, const Ask& ask, special::Class c, const float p[3], int area,
+                  const areas::Host& host) {
+    if (area < 0 || (nav.mesh_attr(area) & kMeshCrouch)) return false;
+    float half, height;
+    hull_of(c, &half, &height);
+    if (!host.fits(host.ctx, p, half, height)) return false;
+    const uint32_t f = nav.spawn_attr(area);
+    if ((f & kNavCheckpoint) && !ask.left_start) return false;
+    if (f & kNavPlayerStart) return false;
+    if (nav.blocked(area, NavMesh::kInfected) || st->beyond_border(area)) return false;
+    float d;
+    const areas::Survivor* s = team.nearest(p, &d);
+    if (!s) return false;
+    if (f & kNavObscured) {
+        if (d < areas::kObscureRange) return false;
+    } else {
+        for (float up : {56.8f, 35.5f, 1.f}) {
+            const float q[3] = {p[0], p[1], p[2] + up};
+            if (!areas::seen(nav, team, host, q, area, false)) continue;
+            if (ask.in_fog && team.beyond_fog(p)) break;
+            st->clear(area);
+            return false;
+        }
+    }
+    const float safe = kSpecialSafety - fabsf(s->pos[2] - p[2]);
+    return safe * safe <= d * d;
+}
+
+bool Places::special(const NavMesh& nav, areas::State* st, const areas::Team& team, const Ask& ask, special::Class c, int tries, float now,
+                     uint32_t* rng, const areas::Host& host, float at[3], int* area) {
+    const bool gauntlet_tank = c == special::Class::Tank && ask.gauntlet;
+    int dir = ask.event && !gauntlet_tank ? kSpecialsAnywhere : kSpecialsInFront;
+    if (ask.gauntlet_escape) dir = kSpecialsAnywhere;
+    if (c == special::Class::Smoker) dir = kAbove;
+    else if (c == special::Class::Charger && areas::random_int(rng, 100) < 10) dir = kBehind;
+    if (ask.special_direction >= 0) dir = ask.special_direction;
+    const std::vector<int>* from = &list(nav, *st, team, ask, dir, now);
+    if (from->empty()) from = &list(nav, *st, team, ask, kSpecialsAnywhere, now);
+    if (gauntlet_tank) tries += 5;
+    for (int t = 0; t < tries && !from->empty(); ++t) {
+        if (t > tries / 2 && !gauntlet_tank) {  // half of them in vain: anywhere, then
+            from = &list(nav, *st, team, ask, kSpecialsAnywhere, now);
+            if (from->empty()) return false;
+        }
+        const int a = (*from)[static_cast<size_t>(areas::random_int(rng, static_cast<int>(from->size())))];
+        areas::random_point(nav, a, rng, at);
+        *area = a;
+        if (special_fits(nav, st, team, ask, c, at, a, host)) return true;
+        at[2] += 18.f;
+        if (special_fits(nav, st, team, ask, c, at, a, host)) return true;
+    }
+    return false;
 }
 
 }  // namespace mobarea

@@ -79,14 +79,14 @@ TEST(cmd_round_trip) {
 TEST(hits_bounds) {
     HitsMsg h;
     h.count = 2;
-    h.h[0].uid = 5, h.h[0].amount = 20.f, h.h[0].headshot = true;
+    h.h[0].uid = 5, h.h[0].amount = 20.f, h.h[0].headshot = true, h.h[0].round = 5;
     h.h[1].uid = 9, h.h[1].amount = 4000.f;
     uint8_t buf[kMaxMessage];
     size_t n = encode(h, buf, sizeof buf);
     HitsMsg o;
     CHECK(decode(buf, n, &o));
     CHECK_EQ(o.count, 2);
-    CHECK(o.h[0].headshot);
+    CHECK(o.h[0].headshot && o.h[0].round == 5 && !o.h[1].headshot && o.h[1].round == 0);
     CHECK(strict(h));
     // Damage out of range, none at all, and an empty batch are refused.
     h.h[1].amount = 1e9f;
@@ -112,6 +112,10 @@ TEST(infected_full_fits) {
         m.a[i].cycle = 0.5f;
         m.a[i].rate = 1.f;
         m.a[i].dead = i & 1;
+        m.a[i].mood = static_cast<uint8_t>(i % (kMaxMood + 1));
+        m.a[i].sees = (i & 2) != 0;
+        m.a[i].fallen = (i & 4) != 0;
+        m.a[i].head_shot = (i & 8) != 0;
     }
     uint8_t buf[kMaxMessage];
     const size_t n = encode(m, buf, sizeof buf);
@@ -123,6 +127,8 @@ TEST(infected_full_fits) {
     std::printf("  a full infected snapshot: %u bytes\n", static_cast<unsigned>(n));
     CHECK_NEAR(o.a[31].cycle, 0.5f, 0.001f);
     CHECK(o.a[31].dead);
+    for (int i = 0; i < o.count; ++i)
+        CHECK(o.a[i].mood == m.a[i].mood && o.a[i].sees == m.a[i].sees && o.a[i].fallen == m.a[i].fallen && o.a[i].head_shot == m.a[i].head_shot);
     CHECK(strict(m));
 }
 
@@ -213,6 +219,8 @@ TEST(fuzz) {
         if (decode(buf, n, &sh)) CHECK(isfinite(sh.fwd[0]));
         ItemMsg it;
         if (decode(buf, n, &it)) CHECK(static_cast<int>(it.item) < static_cast<int>(ItemUse::kCount));
+        MusicMsg mu;
+        if (decode(buf, n, &mu)) CHECK(static_cast<int>(mu.cue) < static_cast<int>(Cue::kCount));
     }
 }
 
@@ -270,6 +278,19 @@ TEST(v062_messages) {
     fm.cls = 3;
     strcpy(fm.by, "Producer");
     CHECK(strict(fm));
+    MusicMsg mm;  // v0.66.0
+    mm.cue = Cue::Stage;
+    mm.piece = 0xDEADBEEFu;
+    mm.finale = mm.resting = true;
+    mm.spawn = 8;
+    mm.stop = 2;
+    mm.scan = 1;
+    CHECK(strict(mm));
+    MusicMsg mo;
+    n = encode(mm, buf, sizeof buf);
+    CHECK(decode(buf, n, &mo) && mo.cue == Cue::Stage && mo.piece == 0xDEADBEEFu && mo.finale && mo.resting && mo.spawn == 8 && mo.stop == 2 && mo.scan == 1);
+    buf[0] = static_cast<uint8_t>(Cue::kCount);
+    CHECK(!decode(buf, n, &mo));
     EntSpawnMsg es;
     es.entity = 2000;
     strcpy(es.cls, "info_target");

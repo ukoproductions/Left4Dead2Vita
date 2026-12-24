@@ -340,7 +340,6 @@ TEST(instanced_props_match_baked) {
     props::Options po;
     po.bbox = kRegionA;
     po.collision = false;
-    po.settle_physics = false;
     mesh::Mesh baked, inst_mesh;
     props::Stats sb, si;
     props::add_props(em, gfs, po, baked, sb);

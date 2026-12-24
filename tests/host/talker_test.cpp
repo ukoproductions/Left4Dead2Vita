@@ -2,8 +2,10 @@
 // the local install through the game file system.
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 
+#include "expresser.h"
 #include "gamefs.h"
 #include "talker.h"
 #include "test.h"
@@ -45,6 +47,44 @@ TEST(loads_the_game_talker_files) {
     CHECK(t.responses() > 10000);
 }
 
+// v0.63.3: queries look only at the rules of their concept (and those with none). Against the
+// full scan, on the game's files: the same line, rule and group, and the same random state after.
+TEST(concept_index_answers_like_the_full_scan) {
+    talker::System a, b;
+    if (!load(a) || !load(b)) { std::printf("  SKIP: no game install\n"); return; }
+    a.log = b.log = nullptr;
+    b.set_reference_scan(true);
+    const char* concepts[] = {"PlayerHealing", "PlayerReviveFriend", "RevivedByFriend", "SurvivorWasPounced", "PlayerGrabbedByTongue",
+                              "PlayerChoke", "HealedByFriend", "RelaxedSigh", "PlayerIncapacitated", "PlayerReloading", "PlayerWarnBoomer",
+                              "PlayerWarnHunter", "PlayerSpotPills", "PlayerLaugh", "PlayerNiceShot", "PlayerHurrah", "Idle", "NoSuchConcept",
+                              "playerhealing", "C1M2FirstOutside", "PlayerAlsoWarnTank", "PlayerKillThanks"};
+    const char* who[] = {"Gambler", "Producer", "Coach", "Mechanic", "NamVet", "TeenGirl", "Biker", "Manager"};
+    uint32_t r = 99;
+    auto rnd = [&]() {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        return r;
+    };
+    int answered = 0, differ = 0;
+    for (int i = 0; i < 3000; ++i) {
+        const char* w = who[rnd() % 8];
+        talker::Facts f = base(concepts[rnd() % (sizeof concepts / sizeof *concepts)], w);
+        for (const char* k : {"InCombat", "InSafeSpot", "Incapacitated", "HasFirstAidKit", "TankActive", "InStartArea"}) f.push_back({k, rnd() % 3 ? "0" : "1"});
+        f.push_back({"health", std::to_string(rnd() % 100)});
+        f.push_back({"DistToClosestSurvivor", std::to_string(rnd() % 1000)});
+        talker::Line la, lb;
+        const bool ra = a.speak(w, f, &la), rb = b.speak(w, f, &lb);
+        answered += ra;
+        if (ra != rb || la.rule != lb.rule || la.what != lb.what || la.group != lb.group || a.rng != b.rng) ++differ;
+        a.advance(0.4f);
+        b.advance(0.4f);
+    }
+    std::printf("  3000 queries, %d answered, %d differ\n", answered, differ);
+    CHECK(answered > 300);
+    CHECK_EQ(differ, 0);
+}
+
 TEST(c1m2_intercom_whitaker_answers_and_opens_the_door) {
     talker::System t;
     if (!load(t)) { std::printf("  SKIP: no game install\n"); return; }
@@ -83,6 +123,163 @@ TEST(scene_table) {
         CHECK(sc->seconds > 7.7f && sc->seconds < 7.8f);
         CHECK_EQ(sc->sounds.size(), size_t(1));
     }
+}
+
+// v0.66.0 the scenes that maps play themselves.
+TEST(scene_table_of_the_maps) {
+    talker::Scenes s;
+    const char* txt = "// sndconv\n\"scenes/plain.vcd\" 1000/900 a@0@Coach\n\"scenes/intro.vcd\" 2000/0 =orator !1@2000@orator\n\"scenes/none.vcd\" -1\n"
+                      "\"scenes/chat.vcd\" 5000/4000 =Biker =Manager LineB@1500@Manager !3@700 LineA@200@Biker\n";
+    CHECK(s.load(txt, std::strlen(txt)));
+    mapscene::Info i;
+    CHECK(!s.map_scene("scenes/plain.vcd", &i));  // nobody's map plays it
+    CHECK(s.map_scene("scenes\\Intro.vcd", &i));
+    CHECK(!i.missing && i.seconds == 2.f && i.cast.size() == 1 && i.events.size() == 1 && i.events[0].output == 1 && i.events[0].at == 2.f && i.events[0].actor == "orator");
+    CHECK(s.map_scene("scenes/none.vcd", &i) && i.missing);
+    CHECK(s.find("scenes/none.vcd") == nullptr);
+    CHECK(s.map_scene("scenes/chat.vcd", &i));
+    CHECK(!i.missing && i.cast.size() == 2 && i.events.size() == 3);
+    if (i.events.size() == 3) {
+        CHECK(i.events[0].sound == "LineA" && i.events[0].actor == "Biker" && i.events[0].output == 0);
+        CHECK(i.events[1].output == 3 && i.events[1].actor.empty());
+        CHECK(i.events[2].sound == "LineB");
+    }
+    const talker::Scenes::Scene* sc = s.find("scenes/chat.vcd");
+    CHECK(sc && sc->sounds.size() == 2 && sc->speech == 4.f);
+}
+
+// v0.63.0: who may speak (source/game/expresser.*), on small rules of this test's own.
+namespace {
+const char* kRules = R"(
+criterion "IsA" "Who" "a" "required"
+criterion "IsB" "Who" "b" "required"
+criterion "IsC" "Who" "c" "required"
+criterion "ConTalk" "Concept" "Talk" "required"
+criterion "ConHurt" "Concept" "Hurt" "required"
+criterion "ConAsk" "Concept" "Ask" "required"
+criterion "ConReply" "Concept" "Reply" "required"
+criterion "ConOver" "Concept" "Over" "required"
+criterion "IsNotSpeaking" "speaking" "0" "required"
+criterion "Near" "dist_from_issuer" "<500" weight 5
+response TalkA { scene "a_talk.vcd" }
+response HurtA { scene "a_hurt.vcd" }
+response AskA { scene "a_ask.vcd" then any Reply told:yes 0.5 }
+response OverA { scene "a_ask.vcd" then b Reply told:yes -0.4 }
+response ReplyB { scene "b_reply.vcd" }
+response ReplyC { scene "c_reply.vcd" }
+rule TalkA
+{
+ criteria ConTalk IsA IsNotSpeaking
+ Response TalkA
+}
+rule HurtA
+{
+ criteria ConHurt IsA
+ Response HurtA
+}
+rule AskA
+{
+ criteria ConAsk IsA
+ Response AskA
+}
+rule OverA
+{
+ criteria ConOver IsA
+ Response OverA
+}
+rule ReplyB
+{
+ criteria ConReply IsB Near
+ Response ReplyB
+}
+rule ReplyC
+{
+ criteria ConReply IsC Near
+ Response ReplyC
+}
+)";
+struct Stage : talker::Cast {
+    struct One { std::string name; float x; bool alive = true; };
+    std::vector<One> all{{"a", 0}, {"b", 1000}, {"c", 300}};
+    std::vector<std::string> said;
+    std::vector<int> cut;
+    void speakers(std::vector<int>* ids) override { for (size_t i = 0; i < all.size(); ++i) ids->push_back(static_cast<int>(i)); }
+    int find(const std::string& n) override { for (size_t i = 0; i < all.size(); ++i) if (all[i].name == n) return static_cast<int>(i); return talker::kNobody; }
+    std::string name(int id) override { return all[static_cast<size_t>(id)].name; }
+    bool alive(int id) override { return all[static_cast<size_t>(id)].alive; }
+    bool position(int id, float o[3]) override { o[0] = all[static_cast<size_t>(id)].x; o[1] = o[2] = 0; return true; }
+    void facts(int id, talker::Facts* f) override { f->push_back({"Who", name(id)}); }
+    bool length(const talker::Line&, float* scene, float* speech) override { *scene = 3; *speech = 2; return true; }
+    void start(int, const talker::Line& l) override { said.push_back(l.what); }
+    void stop(int id) override { cut.push_back(id); }
+    void fire(const talker::Line&) override {}
+};
+bool small(talker::System& t) {
+    return t.load([](const std::string&, std::string* text) { *text = kRules; return true; }, {"rules.txt"});
+}
+}  // namespace
+
+TEST(a_speaker_says_one_line_at_a_time) {
+    talker::System t;
+    CHECK(small(t));
+    Stage st;
+    talker::Speech sp(t, st);
+    sp.update(10);
+    CHECK(sp.say(0, "Talk", {}));
+    CHECK(!sp.say(0, "Talk", {}));  // its rule asks IsNotSpeaking
+    sp.update(11);
+    CHECK(!sp.say(0, "Talk", {}));
+    CHECK(!sp.say(0, "Hurt", {}, 0));  // a lower priority does not cut a line off
+    CHECK_EQ(st.said.size(), size_t(1));
+    CHECK(st.cut.empty());
+    CHECK(sp.say(0, "Hurt", {}, 1));  // an equal one does, and the old line stops
+    CHECK_EQ(st.cut.size(), size_t(1));
+    sp.update(13.5);
+    CHECK(sp.speaking(0));  // to the end of the scene, past its last sound
+    sp.update(14.5);
+    CHECK(sp.say(0, "Talk", {}));
+    st.all[0].alive = false;
+    sp.update(14.6);
+    CHECK_EQ(st.cut.size(), size_t(2));
+    CHECK(!sp.say(0, "Hurt", {}));
+}
+
+TEST(one_best_survivor_answers_after_the_line) {
+    talker::System t;
+    CHECK(small(t));
+    Stage st;
+    talker::Speech sp(t, st);
+    sp.update(1);
+    CHECK(sp.say(0, "Ask", {}));
+    sp.update(3.4);  // 2 s of speech and 0.5 after it
+    CHECK_EQ(st.said.size(), size_t(1));
+    sp.update(3.6);
+    CHECK_EQ(st.said.size(), size_t(2));
+    CHECK(st.said.back() == "c_reply.vcd");  // c stands near, and scores best
+    sp.update(10);
+    st.all[1].x = st.all[2].x = 5000;  // nobody within 1800 units
+    CHECK(sp.say(0, "Ask", {}));
+    sp.update(13);
+    CHECK_EQ(st.said.size(), size_t(3));
+    sp.update(20);
+    CHECK(sp.say(0, "Over", {}));  // a negative delay counts from the line's start, to one by name
+    sp.update(20.5);
+    CHECK_EQ(st.said.size(), size_t(5));
+    CHECK(st.said.back() == "b_reply.vcd");
+}
+
+TEST(a_cut_off_speaker_loses_their_queued_lines) {
+    talker::System t;
+    CHECK(small(t));
+    Stage st;
+    talker::Speech sp(t, st);
+    sp.update(1);
+    CHECK(sp.say(1, "Reply", {}));
+    CHECK(sp.say(0, "Over", {}));  // queues a Reply of b's at 1.4
+    sp.update(1.2);
+    CHECK(sp.say(1, "Reply", {}));  // b cuts in with another line: the queued one goes
+    sp.update(2);
+    CHECK_EQ(st.said.size(), size_t(3));
 }
 
 TEST_MAIN()

@@ -41,6 +41,8 @@ struct Surface {
     float friction = 0.8f;
     std::string break_sound;   // "break"
     char game_material = 'C';  // v0.50.1: "gamematerial" (the "default" entry's 'C' if none)
+    // v0.65.0 the footsteps: "walkleft", "walkright", "runleft", "runright" ("concrete.RunLeft").
+    std::string walk_left, walk_right, run_left, run_right;
 };
 
 class Surfaces {
@@ -50,9 +52,27 @@ public:
     // The surface's properties with "base" and "default" filled in. Unknown names give "default".
     Surface get(const std::string& name) const;
     size_t size() const { return entries_.size(); }
+    bool has(const std::string& name) const;  // v0.65.0 the name (any case) is an entry
 
 private:
     std::map<std::string, std::map<std::string, std::string>> entries_;  // lower-case names and keys
+};
+
+// v0.65.0 the surfaces a map uses, numbered for maps/<name>.vsurf (vsurf_format.h version 2):
+// 0 = unknown.
+class SurfaceTable {
+public:
+    explicit SurfaceTable(const Surfaces& s) : surfaces_(s) { names_.emplace_back(); }
+    // The number of a surfaceprop ("" gives "default", as a material without one); 0 when the
+    // table is full.
+    uint8_t id(const std::string& name);
+    // The version 2 file for these plane numbers.
+    std::vector<uint8_t> write(const std::vector<uint8_t>& planes) const;
+    size_t size() const { return names_.size() - 1; }
+
+private:
+    const Surfaces& surfaces_;
+    std::vector<std::string> names_;
 };
 
 }  // namespace breakmodels

@@ -4,6 +4,7 @@
 // (alpha blend, depth write off), drawn after all opaque geometry.
 #pragma once
 
+#include <functional>
 #include "../shared/venv_format.h"
 
 #include <vector>
@@ -16,6 +17,7 @@
 
 #include "entities.h"
 #include "mat4.h"
+#include "prop_cull.h"
 #include "prop_fade.h"
 #include "texture_cache.h"
 #include "vmap_reader.h"
@@ -41,6 +43,7 @@ struct DrawStats {
     uint32_t props_fading = 0, props_faded_out = 0;  // 0.55.12: by the distance/screen fade
     uint32_t prop_draws = 0, prop_triangles = 0;  // also counted in draws / triangles
     uint32_t draws = 0, triangles = 0, texture_binds = 0, program_switches = 0;
+    uint32_t flash_merged = 0;  // v0.64.0 draws lit by the flashlight in their own pass (also in draws)
 };
 
 // Renderer options, switchable at runtime so the on-device benchmark can A/B them.
@@ -56,6 +59,10 @@ struct RenderTweaks {
     uint32_t skip = 0;
     // Task 16b-2: skip chunks outside the camera cluster's PVS, as the engine does. [SDK]
     bool pvs = true;
+    // v0.64.0 the flashlight drawn as its own added pass over everything it lights (the
+    // engine's way, and this renderer's before 0.64.0) instead of in the surfaces' own pass.
+    // The same picture; for the before/after capture and the GPU breakdown. false in play.
+    bool flash_two_pass = false;
 };
 enum : uint32_t {
     SKIP_WORLD = 1u << 0,        // the whole map
@@ -82,13 +89,30 @@ public:
     void draw(const rmath::Mat4& view_proj, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* stats);
 
     RenderTweaks& tweaks() { return tweaks_; }
+    // v0.64.0 the same-pass flashlight programs linked (else the flashlight is the added pass).
+    // v0.65.0 materials something else draws (the water: 1) or nobody (2), by .vmap material.
+    void set_left_out(const std::vector<uint8_t>& mats) { left_out_ = mats; }
+    // Called once the opaque surfaces are drawn, before the blended ones (the water): it may
+    // change any GL state but the depth buffer's contents behind it.
+    std::function<void(const rmath::Mat4& vp, const float eye[3], const float fog[3])> before_blended;
+    bool flash_same_pass() const { return have_flash_merge_; }
+    bool red_light_ready() const { return have_cine_; }  // v0.66.0 its programs linked
     // Task 24: the entities' brush model and prop states (offset from spawn, shown or not),
     // read every draw; null = everything at its spawn position. They must stay valid.
-    void set_entity_states(const ent::ModelState* models, uint32_t model_count, const ent::PropState* props, uint32_t prop_count) {
+    // v0.63.4 also the props' states as bits and how many glow (ent::System::prop_shown_bits,
+    // prop_moved_bits, prop_glow_count; null: every state is read).
+    void set_entity_states(const ent::ModelState* models, uint32_t model_count, const ent::PropState* props, uint32_t prop_count,
+                           const uint32_t* shown_bits = nullptr, const uint32_t* moved_bits = nullptr,
+                           const uint32_t* glow_count = nullptr) {
         mstate_ = models;
         mstate_n_ = model_count;
         pstate_ = props;
         pstate_n_ = prop_count;
+        pshown_ = shown_bits;
+        pmoved_ = moved_bits;
+        pglows_ = glow_count;
+        pbits_off_ = false;
+        pbits_frames_ = 0;
     }
     // 0.55.12: the view inputs of the props' fade (render/prop_fade.h), set before each draw:
     // the FOV factor (current / default FOV), the camera's up axis and the viewport height.
@@ -102,6 +126,19 @@ public:
     void set_level_screen_fade(float min_px, float max_px) {
         level_fade_min_ = min_px;
         level_fade_max_ = max_px >= min_px ? max_px : min_px;  // [Bin] engine 0x101b04b0
+    }
+    // v0.66.0 what those fades leave of a model drawn elsewhere (a dead body), 0..1, in this frame's view.
+    float prop_opacity(const rmath::Mat4& vp, const float eye[3], const float mn[3], const float mx[3], const propfade::Range& r) const {
+        float d2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float v = eye[a] < mn[a] ? mn[a] - eye[a] : (eye[a] > mx[a] ? eye[a] - mx[a] : 0.f);
+            d2 += v * v;
+        }
+        const float zf = propfade::zfar(fog_.far_z);
+        float fade = propfade::distance(d2, pf_fov_sq_, r, zf * zf);
+        if (fade > 0.f && level_fade_min_ > 0.f && r.scale > 0.f)
+            fade = propfade::screen(fade, propfade::sphere_pixels(vp, pf_up_, pf_viewport_h_, mn, mx), r.scale, level_fade_min_, level_fade_max_);
+        return static_cast<float>(propfade::alpha(255.f, fade)) / 255.f;
     }
     // Whether the box [mn, mx] is in the PVS of the cluster holding `eye` (true when visibility
     // is off, missing, or the eye is outside the world). For culling characters as the world.
@@ -124,6 +161,7 @@ public:
         float max_ms[kPartCount] = {};   // the worst frame
         uint32_t draws[kPartCount] = {}; // summed over the frames
         uint32_t props_visited = 0;      // prop instances the cull loop looked at, summed
+        uint32_t flash_merged = 0;       // v0.64.0 draws lit by the flashlight in their own pass, summed
     };
     void set_gpu_idle_next(bool idle) { gpu_idle_next_ = idle; }  // the next draw() starts with the GPU drained
     void take_parts(PartTimes* busy, PartTimes* idle);            // and starts new sums
@@ -166,6 +204,9 @@ private:
         int tint = -1;  // v0.49: uTint (vertex-lit tint program only)
         int env = -1, env_tint = -1, env_params = -1, eye = -1, env_mask = -1;  // v0.49: reflection programs only
         int model = -1, flash_vp = -1, flash_pos = -1, atten = -1, cookie = -1;    // v0.51.1: flashlight programs only
+        int flash_far = -1;  // v0.64.0 the same-pass flashlight programs: 1 / (0.4 x far)
+        int flash_rgb = -1;  // v0.66.0 the light on a held survivor: its colour
+        int blend2 = -1;     // v0.64.1 the added flashlight pass: uBlend2 (1 for a two-layer blend)
     };
 
     enum class Pass { Opaque, AlphaTest, Translucent };
@@ -176,7 +217,40 @@ private:
            kLitEnv, kLitEnvAlpha,  // v0.49: lightmapped with a cube map reflection
            kBaseFade, kLitFade,    // v0.62.8 brush models drawn faded by an areaportal window
            kWindow,                // v0.62.8 [SDK] WindowImposter: the cube map along the eye ray
+           // v0.64.0 kLitBase, kLitBlend, kLitEnv and kVcolBase with the flashlight's term added
+           // in the same pass (one program each, with the fog code, in both sets).
+           kFlLit, kFlLitBlend, kFlLitEnv, kFlVcol,
+           // v0.66.0 the same for the light on a held or hanging survivor (flashlight.h
+           // `cinematic`), each opaque and alpha-tested, and the tinted props.
+           kCiLit, kCiLitAlpha, kCiLitBlend, kCiLitBlendAlpha, kCiLitEnv, kCiLitEnvAlpha, kCiVcol, kCiVcolAlpha, kCiTint,
            kProgramCount };
+
+    // How draw_pass draws one of a chunk's draws (v0.64.0: also asked by draw_flashlight, so
+    // both agree on which draws took the flashlight in their own pass).
+    struct Pick {
+        int pi;  // the program without the flashlight
+        bool is_trans, is_alpha, wfade, two, lit, imposter, env, fade_prog, black;
+    };
+    Pick pick(uint32_t c, const DrawInfo& dr, const MatInfo& m, ShadeMode mode) const;
+    // The same-pass flashlight program for an opaque chunk draw this frame, or -1 (the
+    // flashlight's own pass lights it, if its chunk is in the light; nothing for the other light).
+    int flash_program(const Pick& k) const {
+        if (k.is_trans || k.wfade || k.black) return -1;
+        if (flash_cine_) {  // v0.66.0 the alpha-tested ones too: that light has no added pass
+            const int c = k.pi == kLitBase ? kCiLit : k.pi == kLitBaseAlpha ? kCiLitAlpha
+                        : k.pi == kLitBlend ? kCiLitBlend : k.pi == kLitBlendAlpha ? kCiLitBlendAlpha
+                        : k.pi == kLitEnv ? kCiLitEnv : k.pi == kLitEnvAlpha ? kCiLitEnvAlpha
+                        : k.pi == kVcolBase ? kCiVcol : k.pi == kVcolBaseAlpha ? kCiVcolAlpha : -1;
+            return c >= 0 && prog_[set_][c].id ? c : -1;
+        }
+        if (k.is_alpha) return -1;
+        const int f = k.pi == kLitBase ? kFlLit : k.pi == kLitBlend ? kFlLitBlend : k.pi == kLitEnv ? kFlLitEnv
+                    : k.pi == kVcolBase ? kFlVcol : -1;
+        return f >= 0 && prog_[set_][f].id ? f : -1;
+    }
+    // Sets a program's uMVP to the view-projection (and a same-pass flashlight program's uModel
+    // to the identity), as mvp_state_ -1 means.
+    void reset_mvp(const Program& p, const rmath::Mat4& vp);
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
     void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s);
@@ -218,6 +292,17 @@ private:
     Program glow_;                    // flat colour, position only
     Program flashp_[2];               // v0.51.1 the flashlight pass: [0] opaque, [1] alpha-tested
     void draw_flashlight(const TextureCache& tex, const rmath::Mat4& vp, const float fog[3], DrawStats& s);
+    // v0.64.0 this frame: the flashlight is on (flash_lit_) and the opaque passes light what they
+    // can themselves (flash_merge_); which visible chunks (by visible_ index) and props (by pvis_
+    // index) its frustum reaches.
+    std::vector<uint8_t> left_out_;
+    bool left_out(uint32_t material) const { return material < left_out_.size() && left_out_[material]; }
+    bool flash_lit_ = false, flash_merge_ = false;
+    bool have_flash_merge_ = false;  // any same-pass flashlight program linked
+    bool have_cine_ = false;         // v0.66.0 the programs of the light on a held survivor linked
+    bool flash_cine_ = false;        // this frame that light is on, in the flashlight's place
+    uint8_t* vis_lit_ = nullptr;
+    uint8_t* pvis_lit_ = nullptr;
     Program prog_[2][kProgramCount];  // [0] without fog, [1] with fog (task 13a)
     int set_ = 0;                     // program set used this frame
     bool have_fog_ = false;
@@ -296,6 +381,24 @@ private:
     float pf_fov_sq_ = 1.f, pf_up_[3] = {0.f, 0.f, 1.f}, pf_viewport_h_ = 544.f;
     float level_fade_min_ = 0.f, level_fade_max_ = 0.f;
     uint32_t ptrans_count_ = 0;
+    // v0.63.3 (prop_cull.h): the instances' boxes four at a time, and per instance (a bit each)
+    // those an entity can hide, move or fade (they always take the full test) and this frame's
+    // candidates. The first frames of a map also run the full test on everything and log whether
+    // the quick look ever dropped one it should not have (then it is turned off).
+    Box4* pbox4_ = nullptr;
+    uint32_t* pdyn_ = nullptr;
+    uint32_t* pcand_ = nullptr;
+    uint32_t pcull_frames_ = 0, pcull_checks_ = 0, pcull_skipped_ = 0;
+    bool pcull_off_ = false;
+    const uint32_t* pshown_ = nullptr;  // v0.63.4 (set_entity_states)
+    const uint32_t* pmoved_ = nullptr;
+    const uint32_t* pglows_ = nullptr;
+    bool pbits_off_ = false;            // the bits were found wrong: every state is read
+    uint32_t pbits_frames_ = 0;
+    uint32_t props_looked_ = 0;         // candidates the cull loop took, this frame
+    void precull_props(const rmath::Frustum& fr, const Frustum4& f4);
+    void check_precull(const rmath::Frustum& fr);
+    void check_prop_bits();
 };
 
 }  // namespace render

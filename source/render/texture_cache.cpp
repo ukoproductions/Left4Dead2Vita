@@ -19,6 +19,9 @@ extern "C" void SwizzleTexData64Bpp(uint8_t* dst, uint8_t* src, uint32_t x, uint
 extern "C" void SwizzleTexData128Bpp(uint8_t* dst, uint8_t* src, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
                                      uint32_t stride, uint32_t tile_size);
 
+// vitaGL's own (gxm.c, not in vitaGL.h): frees everything on its purge lists now.
+extern "C" void drain_garbage_collector(void);
+
 namespace render {
 
 const char* tex_filter_name(TexFilter f) {
@@ -44,6 +47,31 @@ void apply_filter(unsigned t, TexFilter f) {
 bool is_po2(uint32_t v) { return v && !(v & (v - 1)); }
 uint32_t next_po2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
 
+// v0.63.4 where the last texture's memory came from (VGL_MEM_ALL: nowhere).
+vglMemType g_tex_pool = VGL_MEM_ALL;
+
+// v0.63.4 memory for a texture, from vitaGL's pools in the order vitaGL takes its own GPU data
+// from them ([vitaGL source] gpu_utils.c gpu_alloc_mapped_aligned_for_gpu: VRAM, its RAM pool,
+// phycont, the cdlg budget), and as it does when all are full: wait for the GPU, free what it
+// is done with, try once more. Before, only VRAM and RAM were tried: on c1m2 after c1m1 both
+// were full and the survivors' textures failed (drawn white) with 11 MB of phycont free.
+void* alloc_texture_memory(uint32_t size) {
+    static const vglMemType kOrder[] = {VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT, VGL_MEM_BUDGET};
+    for (int pass = 0; pass < 2; ++pass) {
+        for (vglMemType type : kOrder)
+            if (void* p = vglAlloc(size, type)) {
+                g_tex_pool = type;
+                return p;
+            }
+        if (pass == 0) {
+            glFinish();
+            drain_garbage_collector();
+        }
+    }
+    g_tex_pool = VGL_MEM_ALL;
+    return nullptr;
+}
+
 // Fast path for power-of-two DXT textures: allocate the whole GXM mip chain once, CPU-swizzle
 // every level into it and hand it to vitaGL with vglSetupTexture. This avoids vitaGL's
 // per-level realloc + asynchronous sceGxmTransferCopy (which corrupted the heap on hardware,
@@ -60,8 +88,7 @@ unsigned upload_vtex_swizzled(const vmapfmt::VtexView& v, const char* name, TexF
         case vmapfmt::TEX_DXT5: gfmt = SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR; big_blocks = true; break;
         default: return 0;
     }
-    uint8_t* mem = static_cast<uint8_t*>(vglAlloc(h.data_size, VGL_MEM_VRAM));
-    if (!mem) mem = static_cast<uint8_t*>(vglAlloc(h.data_size, VGL_MEM_RAM));
+    uint8_t* mem = static_cast<uint8_t*>(alloc_texture_memory(h.data_size));
     if (!mem) {
         LOGI("texture %s: out of GPU memory (%u bytes)", name, h.data_size);
         return 0;
@@ -131,8 +158,7 @@ unsigned upload_vtex_linear_rgba8(const vmapfmt::VtexView& v, const char* name, 
         if (!v.mip(l, &off, &sz, &w, &hh)) return 0;
         total += (w < 8 ? 8 : w) * hh * bpp;
     }
-    uint8_t* mem = static_cast<uint8_t*>(vglAlloc(total, VGL_MEM_VRAM));
-    if (!mem) mem = static_cast<uint8_t*>(vglAlloc(total, VGL_MEM_RAM));
+    uint8_t* mem = static_cast<uint8_t*>(alloc_texture_memory(total));
     if (!mem) {
         LOGI("texture %s: out of GPU memory (%u bytes)", name, total);
         return 0;
@@ -258,11 +284,14 @@ unsigned upload_vtex_file(const plat::FileData& f, const char* name, TexFilter f
     const size_t vram0 = vglMemFree(VGL_MEM_VRAM);  // v0.49: which pool the texture went to
     const bool bc = tv.header->format != vmapfmt::TEX_RGBA8;
     const bool fast = is_po2(tv.header->width) && is_po2(tv.header->height);
+    g_tex_pool = VGL_MEM_ALL;
     const unsigned t = !fast ? upload_vtex(tv, name, filter) : bc ? upload_vtex_swizzled(tv, name, filter) : upload_vtex_linear_rgba8(tv, name, filter);
-    const bool in_vram = vglMemFree(VGL_MEM_VRAM) < vram0;
+    // v0.63.4 the pool by name on the fast paths (vitaGL picks it on the per-level path), and
+    // a failed upload says so (it read "not in VRAM" before).
+    const char* where = !t ? ", FAILED" : vglMemFree(VGL_MEM_VRAM) < vram0 ? "" : !fast ? ", not in VRAM" : g_tex_pool == VGL_MEM_RAM ? ", in RAM"
+                        : g_tex_pool == VGL_MEM_PHYCONT ? ", in phycont" : g_tex_pool == VGL_MEM_BUDGET ? ", in cdlg" : ", not in VRAM";
     LOGI("texture %s: %ux%u, %u mips, %s path, %u bytes, %.1f ms%s", name, tv.header->width, tv.header->height, tv.header->mip_count,
-         !fast ? "per-level" : bc ? "swizzled" : "linear", static_cast<unsigned>(f.size), (plat::now_us() - tu0) / 1000.0,
-         in_vram ? "" : ", not in VRAM");
+         !fast ? "per-level" : bc ? "swizzled" : "linear", static_cast<unsigned>(f.size), (plat::now_us() - tu0) / 1000.0, where);
     if (t && bytes) *bytes = tv.header->data_size;
     if (width) *width = tv.header->width;
     if (height) *height = tv.header->height;

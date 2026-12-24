@@ -24,6 +24,8 @@ public:
 private:
     unsigned prog_ = 0;
     int mvp_ = -1, tex_ = -1;
+    unsigned dim_ = 0;  // v0.66.0 while the scene is dimmed (flashlight.h g_scene)
+    int dim_mvp_ = -1, dim_tex_ = -1, dim_scene_ = -1;
     unsigned vbo_ = 0;
     unsigned faces_[6] = {};
     bool has_ = false;

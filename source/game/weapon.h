@@ -24,6 +24,7 @@ struct Script {
     float penetration_power = 30, penetration_max_distance = 0, character_penetration_max_distance = 0;
     int bullets = 1;               // "Bullets"
     float cycle_time = 0.175f;     // "CycleTime": seconds between shots
+    float music_speed = 0;         // v0.66.0 "MusicDynamicSpeed": how much a shot counts in the music (music.h)
     int clip_size = 15;            // "clip_size"
     // v0.47: "ReloadDuration" on the shotguns' scripts ([Data] pump/chrome 0.473, auto/spas
     // 0.396): they load one shell at a time, this long each ([SDK] the shotguns' reload start,

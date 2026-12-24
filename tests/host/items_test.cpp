@@ -74,6 +74,69 @@ TEST(the_catalog_reads_every_weapon_script) {
     CHECK(rifle->snd_shot == "Rifle.Fire");
 }
 
+// v0.65.0: what a survivor's body plays with each item ([Bin] the weapon classes' own tables).
+TEST(each_weapon_has_its_own_stance) {
+    using S = items::Kind::Stance;
+    const items::Catalog& cat = catalog();
+    auto is = [&](const char* cls, S st, bool dual, const char* want) {
+        const items::Kind* k = cat.find(cls);
+        CHECK(k != nullptr);
+        if (!k) return;
+        char act[48];
+        k->stance(st, dual, act, sizeof act);
+        if (std::strcmp(act, want) != 0) std::printf("  %s: %s, wanted %s\n", cls, act, want);
+        CHECK(std::strcmp(act, want) == 0);
+    };
+    is("weapon_rifle", S::Idle, false, "ACT_IDLE_RIFLE");
+    is("weapon_rifle_ak47", S::WalkCalm, false, "ACT_WALK_CALM_RIFLE");
+    is("weapon_smg_mp5", S::Run, false, "ACT_RUN_RIFLE");
+    is("weapon_smg", S::RunInjured, false, "ACT_RUN_INJURED_SMG");
+    is("weapon_pumpshotgun", S::IdleCalm, false, "ACT_IDLE_CALM_PUMPSHOTGUN");
+    is("weapon_autoshotgun", S::Idle, false, "ACT_IDLE_SHOTGUN");
+    is("weapon_autoshotgun", S::IdleInjured, false, "ACT_IDLE_INJURED_PUMPSHOTGUN");
+    is("weapon_shotgun_spas", S::RunCalm, false, "ACT_RUN_CALM_PUMPSHOTGUN");
+    is("weapon_pumpshotgun", S::Jump, false, "ACT_JUMP_SHOTGUN");
+    is("weapon_hunting_rifle", S::Idle, false, "ACT_IDLE_SNIPER");
+    is("weapon_sniper_military", S::RunCrouch, false, "ACT_RUN_CROUCH_SNIPER_MILITARY");
+    is("weapon_rifle_m60", S::Jump, false, "ACT_JUMP_RIFLE");
+    is("weapon_pistol", S::Idle, false, "ACT_IDLE_PISTOL");
+    is("weapon_pistol", S::Idle, true, "ACT_IDLE_ELITES");
+    is("weapon_pistol", S::Jump, true, "ACT_JUMP_DUAL_PISTOL");
+    is("weapon_first_aid_kit", S::WalkCalm, false, "ACT_WALK_FIRSTAIDKIT");
+    is("weapon_gascan", S::WalkInjured, false, "ACT_WALK_GASCAN");
+    is("weapon_gascan", S::IdleCalm, false, "ACT_IDLE_CALM_GASCAN");
+    is("weapon_pain_pills", S::Jump, false, "ACT_JUMP_ITEM");
+    // [Data] a melee weapon's are its script's.
+    const items::Kind* axe = cat.find("weapon_melee", "fireaxe");
+    CHECK(axe != nullptr);
+    if (axe) {
+        char act[48];
+        axe->stance(S::Idle, false, act, sizeof act);
+        CHECK(std::strcmp(act, "ACT_IDLE_AXE") == 0);
+        axe->stance(S::IdleCalm, false, act, sizeof act);
+        CHECK(std::strcmp(act, "ACT_IDLE_CALM_AXE") == 0);
+        axe->stance(S::WalkCalm, false, act, sizeof act);
+        CHECK(std::strcmp(act, "ACT_WALK_AXE") == 0);
+    }
+    auto fire = [&](const char* cls, bool dual, bool left) { return std::string(cat.find(cls)->fire_act(dual, left)); };
+    auto load = [&](const char* cls, bool dual) { return std::string(cat.find(cls)->reload_act(dual)); };
+    CHECK(fire("weapon_smg_mp5", false, false) == "ACT_PRIMARYATTACK_SMG");
+    CHECK(fire("weapon_autoshotgun", false, false) == "ACT_PRIMARYATTACK_XM1014");
+    CHECK(fire("weapon_shotgun_chrome", false, false) == "ACT_PRIMARYATTACK_PUMPSHOTGUN");
+    CHECK(fire("weapon_rifle_m60", false, false) == "ACT_PRIMARYATTACK_RIFLE");
+    CHECK(fire("weapon_pistol", true, true) == "ACT_PRIMARYATTACK_ELITES_L");
+    CHECK(fire("weapon_pistol", true, false) == "ACT_PRIMARYATTACK_ELITES_R");
+    CHECK(fire("weapon_pistol_magnum", false, false) == "ACT_PRIMARYATTACK_PISTOL");
+    CHECK(load("weapon_rifle_m60", false) == "ACT_RELOAD_M4");
+    CHECK(load("weapon_rifle_sg552", false) == "ACT_RELOAD_RIFLE");
+    CHECK(load("weapon_smg_mp5", false) == "ACT_RELOAD_RIFLE");
+    CHECK(load("weapon_smg_silenced", false) == "ACT_RELOAD_SMG");
+    CHECK(load("weapon_shotgun_spas", false) == "ACT_RELOAD_SHOTGUN");
+    CHECK(load("weapon_pumpshotgun", false) == "ACT_RELOAD_PUMPSHOTGUN");
+    CHECK(load("weapon_grenade_launcher", false) == "ACT_RELOAD_GRENADE_LAUNCHER");
+    CHECK(load("weapon_pistol", true) == "ACT_RELOAD_ELITES");
+}
+
 TEST(the_inventory_takes_swaps_and_refills) {
     const items::Catalog& cat = catalog();
     if (cat.size() == 0) return;
@@ -159,15 +222,40 @@ TEST(a_fire_spreads_within_its_limits_and_burns_out) {
             }
     }
     CHECK(far <= fire::kSpacing * fire::kMaxDepth + 1.f);
-    const float on[3] = {0, 0, 10}, off[3] = {600, 0, 0};
-    CHECK(f.burns(on, 16.f));
-    CHECK(!f.burns(off, 16.f));
+    // v0.65.0 [Bin] CInferno: it burns the boxes within 60 of a flame's middle (40 up) that reach
+    // into its own box; a player only with a clear line.
+    auto at_x = [&](const fire::Inferno& q, float x, float z, fire::Inferno::LineFn line = nullptr) {
+        const float mn[3] = {x - 16.f, -16.f, z}, mx[3] = {x + 16.f, 16.f, z + 72.f};
+        return q.touches(mn, mx, line, nullptr);
+    };
+    CHECK(at_x(f, 0, 0));
+    CHECK(!at_x(f, 600, 0));
     // A wall: nothing spreads.
     fire::Inferno g;
     g.start(at, 7);
     auto wall = [](void*, const float*, const float*, float*) -> bool { return false; };
     for (int i = 0; i < 300; ++i) g.update(0.01f, wall, nullptr);
     CHECK_EQ(g.live(), 1);
+    CHECK(at_x(g, 45, 0) && !at_x(g, 47, 0));         // one flame: its box is 30 wide each way
+    CHECK(at_x(g, 0, 79) && !at_x(g, 0, 81));         // and 80 high
+    CHECK(!at_x(g, 0, 0, [](void*, const float*, const float*) -> bool { return false; }));
+    {
+        fire::Inferno h;
+        h.start(at, 7);
+        float sum = 0, first = -1;
+        int ticks = 0;
+        for (int i = 0; i < 100; ++i) {  // ten seconds
+            const float d = h.tick(0.1f);
+            if (d <= 0) continue;
+            if (first < 0) first = d;
+            sum += d;
+            ++ticks;
+        }
+        std::printf("  ten seconds of one fire: %d ticks, first %.2f, %.0f damage in all\n", ticks, first, sum);
+        CHECK(ticks >= 49 && ticks <= 51);
+        CHECK(first < 1.f);
+        CHECK(sum > 355.f && sum < 370.f);  // 40 a second, growing over the first two
+    }
     for (int i = 0; i < 2000; ++i) f.update(0.01f, flat, nullptr);  // 20 s more: past every lifetime
     CHECK(!f.active());
 }

@@ -1,19 +1,23 @@
-// v0.43.2: the wandering population. The director places wandering commons over the map's nav
-// areas when a chapter starts and spawns each area's share once the survivor comes near.
+// v0.66.0 the infected that wander about a map before anyone is there, and the places where a Witch or
+// a Tank waits. A clean-room version of server.dll's TerrorNavMesh (PlaceWanderingPopulation
+// 0x1035f480, MaintainWanderingPopulation 0x102f0ba0, the area's share 0x102ef010, the threat areas)
+// and of the director's threats (0x10274ce0). [Bin] unless marked:
 //
-// Sources:
-// - [Bin] server.dll: TerrorNavMesh::MaintainWanderingPopulation and its log line "Total
-//   wandering zombie population = %d wanderers", the area test IsValidForWanderingPopulation,
-//   z_wandering_density 0.03, and cleared_wanderer_respawn_chance 0 ("Chance to replenish
-//   wanderers in cleared nav areas"): an area the survivor has cleared is not filled again.
-// - [Bin] z_mob_population_density's help text counts density per square inch, with one
-//   25 x 25 nav grid cell as the unit it quotes ("0.0064 = 4 per 1x1 nav area").
-// - [Data] the nav spawn attributes: EMPTY areas hold no wanderers; the start room and the
-//   saferooms (PLAYER_START, CHECKPOINT) hold none either.
-// - [Ours] z_wandering_density is read as wanderers per 25 x 25 cell (625 square units); an
-//   area's fraction is rounded up or down at random. "Cleared" is read as: the area's flow is
-//   below the farthest the survivor has reached. Where in an area each wanderer stands is up to
-//   the app.
+// - When a round starts, the length of the map's main route (navmesh.h) times z_wandering_density
+//   0.03 infected are dealt out, each to any area of the mesh, all as likely whatever their size: not
+//   to CROUCH, JUMP, TANK_ONLY or MOB_ONLY parts, blocked ones, EMPTY areas, the start, saferooms and
+//   rescue closets, nor to areas not joined to the start.
+// - They are put down when their area is in a survivor's active set (area_state.h) and nobody has any
+//   sight of it: those of newly reached areas soon after, and each second those of the next survivor's
+//   whole set. A point that turns out to be in a survivor's view clears the area: its infected are
+//   gone for good. One that finds no room moves on to a neighbouring area.
+// - Not while an event runs, in survival, or when the director allows no wanderers; never more than
+//   CommonLimit.
+// - Threat areas: along the main route, the first one 2 * ZombieSpawnRange and up to 5000 from the
+//   start, then 4000..6000 apart (director_threat_min/max_separation 5000, in co-op 0.8..1 and 1..1.2
+//   of it), at most about four (director_max_threat_areas). When one enters an active set the director
+//   deals a card (director.h); the Witch or Tank goes to the first area on the way on from there where
+//   nobody would see it.
 //
 // Platform-independent and host-tested.
 #pragma once
@@ -22,41 +26,53 @@
 
 #include <vector>
 
+#include "area_state.h"
+#include "mob_areas.h"
 #include "navmesh.h"
 
 namespace wander {
 
-constexpr float kDensity = 0.03f;     // [Bin] z_wandering_density
-constexpr float kCellArea = 625.f;    // [Ours] one 25 x 25 nav grid cell
+constexpr float kDensity = 0.03f;          // z_wandering_density
+constexpr float kEnteredEvery = 0.1f;      // (3 ticks)
+constexpr float kSweepEvery = 1.f;
+constexpr int kMostAreas = 100;            // worked on in one pass
+constexpr int kAreasAFrame = 4;            // [Ours] ... of them in one frame
+
+bool valid(const navm::NavMesh& nav, int a);  // may wanderers be dealt to it
 
 class Population {
 public:
-    // Fills every valid area of the mesh (a new chapter, or the chapter started over).
-    void populate(const navm::NavMesh& nav, float density, uint32_t seed);
-    void clear() { count_.clear(); total_ = 0; }
-    int total() const { return total_; }       // as placed by populate()
-    int left() const;                          // not spawned yet
-    int count(int area) const { return area >= 0 && static_cast<size_t>(area) < count_.size() ? count_[static_cast<size_t>(area)] : 0; }
-    // Areas still holding wanderers whose nearest point is min_dist..max_dist from `feet`
-    // (straight line), whose flow is known and not below `cleared_flow` (< 0: none cleared),
-    // nearest first. Returns how many were written to `out`.
-    // v0.62.4 the survivor team: `feet` holds `team` survivors; an area counts within max_dist of
-    // any of them and no nearer than min_dist to every one of them, nearest (to any) first.
-    int candidates(const navm::NavMesh& nav, const float (*feet)[3], int team, float min_dist, float max_dist, float cleared_flow,
-                   int* out, int max) const;
-    int candidates(const navm::NavMesh& nav, const float feet[3], float min_dist, float max_dist, float cleared_flow, int* out,
-                   int max) const {
-        const float one[1][3] = {{feet[0], feet[1], feet[2]}};
-        return candidates(nav, one, 1, min_dist, max_dist, cleared_flow, out, max);
-    }
-    // `n` of an area's wanderers were spawned.
-    void take(int area, int n);
-    // A wanderer that never noticed the survivor was removed far away: it goes back to its area.
-    void give_back(int area);
+    // A round starts: deals them out. `st` must have been reset. Returns how many there are.
+    int place(const navm::NavMesh& nav, areas::State* st, float density, uint32_t* rng);
+    // Every frame. `on`: they may appear now (no event, not survival, wanderers allowed); `room`: how
+    // many more commons there may be; `all`: a pass over a survivor's whole set now. Returns how many
+    // were put down.
+    int step(const navm::NavMesh& nav, areas::State* st, const areas::Team& team, bool on, int room, bool in_fog, float now, uint32_t* rng,
+             const areas::Host& host, bool all = false);
+    int total() const { return total_; }   // as dealt out
+    int left(const areas::State& st, const navm::NavMesh& nav) const;
 
 private:
-    std::vector<uint8_t> count_;
-    int total_ = 0;
+    int pass(int most, const navm::NavMesh& nav, areas::State* st, const areas::Team& team, int room, bool in_fog, uint32_t* rng,
+             const areas::Host& host);
+    int total_ = 0, turn_ = 0;
+    std::vector<int> work_;    // the areas of the pass going on, from at_ on; worked_ of them had infected
+    size_t at_ = 0;
+    int worked_ = 0;
+    float entered_at_ = 0, sweep_at_ = 0;
 };
+
+// Where the map's threats wait: marks areas along the route kNavThreat (and takes the last round's
+// marks off). Returns how many. `coop`: the mode is based on co-op.
+int mark_threats(navm::NavMesh* nav, bool coop, float spawn_range, uint32_t* rng);
+
+// [Bin] where the threat of an area goes: on from it towards the goal, up to 100 areas, the first that
+// is big enough and where nobody would see the box; there, or at a random point of it where the hull
+// fits. A Tank without room goes wherever a special infected would. False: nowhere.
+bool threat_place(const navm::NavMesh& nav, areas::State* st, const areas::Team& team, const mobarea::Ask& ask, mobarea::Places* places,
+                  special::Class c, int from, float now, uint32_t* rng, const areas::Host& host, float at[3], int* area);
+// [Bin] a Witch keeps the wanderers away: the areas within 500 (director_threat_clear_radius) of her
+// are cleared.
+void clear_around(const navm::NavMesh& nav, areas::State* st, int area, const float at[3], float radius = 500.f);
 
 }  // namespace wander

@@ -1,4 +1,7 @@
 #include "character_renderer.h"
+#include "shader_cache.h"
+
+#include "fog_math.h"
 
 #include <initializer_list>
 #include <string>
@@ -35,7 +38,7 @@ namespace {
 const char* kVsHead =
     "void main(\n"
     "    float3 aPosition,\n    float3 aNormal,\n    float2 aTexCoord,\n    float4 aBones,\n    float4 aWeights,\n"
-    "    uniform float4x4 uVP,\n    uniform float4 uBones[" CR_STR(384) "],\n    uniform float3 uCube[6],\n    uniform float3 uFog,\n"
+    "    uniform float4x4 uVP,\n    uniform float4 uBones[" CR_STR(384) "],\n    uniform float3 uCube[6],\n    uniform float4 uFog[3],\n"
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0)\n"
     "{\n"
     "    int i0 = int(aBones.x) * 3, i1 = int(aBones.y) * 3, i2 = int(aBones.z) * 3;\n"
@@ -51,7 +54,7 @@ const char* kVsTail =  // appended to kVsHead
     "    float3 lit = n2.x * lerp(uCube[1], uCube[0], up.x) + n2.y * lerp(uCube[3], uCube[2], up.y) +\n"
     "                 n2.z * lerp(uCube[5], uCube[4], up.z);\n"
     "    gl_Position = mul(float4(wp, 1.0), uVP);\n"
-    "    float f = saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z;\n"
+    "    float f = min(saturate((length(float2(dot(gl_Position, uFog[1]), dot(gl_Position, uFog[2]))) - uFog[0].x) * uFog[0].y), uFog[0].z);\n"
     "    vColor = float4(lit * (1.0 - f), f);\n"
     "    vTex = aTexCoord;\n"
     "}\n";
@@ -59,7 +62,7 @@ static_assert(kMaxSkinBones * 3 == 384, "keep the shader array size in sync");
 
 const char* kFs =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, uniform sampler2D uTex, uniform float3 uFogColor) : COLOR\n"
-    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb + uFogColor * vColor.a, 1.0);\n}\n";
+    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n";
 
 // v0.49: Infected-shader materials (source/shared/infected_tint.h): the tint base's alpha is
 // the luminance, its colour the skin mask; uPal (unit 1) the palette, uTint = (skin row v, cloth
@@ -69,7 +72,18 @@ const char* kFsTint =
     "            uniform float4 uTint, uniform float3 uFogColor) : COLOR\n"
     "{\n    float4 b = tex2D(uTex, vTex);\n    float u = b.a * uTint.z + uTint.w;\n"
     "    float3 s = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uPal, float2(u, uTint.y)).rgb;\n"
-    "    return float4(lerp(c, s, b.g) * vColor.rgb + uFogColor * vColor.a, 1.0);\n}\n";
+    "    return float4(lerp(c, s, b.g) * vColor.rgb * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n";
+
+// v0.66.0 the two above at an opacity (set_opacity).
+const char* kFsFade =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, uniform sampler2D uTex, uniform float3 uFogColor, uniform float uFade) : COLOR\n"
+    "{\n    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n";
+const char* kFsTintFade =
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, uniform sampler2D uTex, uniform sampler2D uPal,\n"
+    "            uniform float4 uTint, uniform float3 uFogColor, uniform float uFade) : COLOR\n"
+    "{\n    float4 b = tex2D(uTex, vTex);\n    float u = b.a * uTint.z + uTint.w;\n"
+    "    float3 s = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uPal, float2(u, uTint.y)).rgb;\n"
+    "    return float4(lerp(c, s, b.g) * vColor.rgb * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n";
 
 // v0.50.2: the same with the wound cut: the bind-pose position rides in vRef; a fragment
 // inside either ellipsoid (uCut rows, cutout::rows) is discarded. [Ours] no ragged edge texture
@@ -83,12 +97,12 @@ const char* kFsTint =
     "    clip(min(dot(a, a), dot(b, b)) - 1.0);\n"
 const char* kFsCut =
     CR_CUT_HEAD("")
-    "    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb + uFogColor * vColor.a, 1.0);\n}\n";
+    "    float4 t = tex2D(uTex, vTex);\n    return float4(t.rgb * vColor.rgb * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n";
 const char* kFsTintCut =
     CR_CUT_HEAD("            uniform sampler2D uPal, uniform float4 uTint,\n")
     "    float4 bt = tex2D(uTex, vTex);\n    float u = bt.a * uTint.z + uTint.w;\n"
     "    float3 s = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uPal, float2(u, uTint.y)).rgb;\n"
-    "    return float4(lerp(c, s, bt.g) * vColor.rgb + uFogColor * vColor.a, 1.0);\n}\n";
+    "    return float4(lerp(c, s, bt.g) * vColor.rgb * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n";
 #undef CR_CUT_HEAD
 
 // v0.50: the glow outline: skinned with at most kOutlineBones bones (a small uniform block:
@@ -122,10 +136,12 @@ const char* kFsOutline = "float4 main(uniform float4 uColor) : COLOR\n{\n    ret
 // v0.51.2 the flashlight's pass over a character (render/flashlight.h, [SDK] DoFlashlight, the
 // same terms as the world's pass), added with GL_ONE, GL_ONE after the model's own draw. One
 // program for every material: uTint.z = 0 is untinted, an unused cut ellipsoid cuts nothing.
+// v0.63.2: the palette samples go through float3 locals. Passed to lerp directly they are half3,
+// which with a float weight is "ambiguous call to 'lerp'": it had never compiled.
 const char* kVsFlashChar =
     "void main(\n"
     "    float3 aPosition,\n    float3 aNormal,\n    float2 aTexCoord,\n    float4 aBones,\n    float4 aWeights,\n"
-    "    uniform float4x4 uVP,\n    uniform float4 uBones[" CR_STR(384) "],\n    uniform float3 uFog,\n"
+    "    uniform float4x4 uVP,\n    uniform float4 uBones[" CR_STR(384) "],\n    uniform float4 uFog[3],\n"
     "    float4 out gl_Position : POSITION,\n    float2 out vTex : TEXCOORD0,\n    float4 out vWorld : TEXCOORD1,\n"
     "    float3 out vNormal : TEXCOORD2,\n    float3 out vRef : TEXCOORD3)\n"
     "{\n"
@@ -137,7 +153,7 @@ const char* kVsFlashChar =
     "    float3 wp = float3(dot(r0, p), dot(r1, p), dot(r2, p));\n"
     "    vNormal = float3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));\n"
     "    gl_Position = mul(float4(wp, 1.0), uVP);\n"
-    "    vWorld = float4(wp, saturate((gl_Position.w - uFog.x) * uFog.y) * uFog.z);\n"
+    "    vWorld = float4(wp, min(saturate((length(float2(dot(gl_Position, uFog[1]), dot(gl_Position, uFog[2]))) - uFog[0].x) * uFog[0].y), uFog[0].z));\n"
     "    vTex = aTexCoord;\n"
     "    vRef = aPosition;\n"
     "}\n";
@@ -151,7 +167,8 @@ const char* kFsFlashChar =
     "    clip(min(dot(a, a), dot(b, b)) - 1.0);\n"
     "    float4 bt = tex2D(uTex, vTex);\n"
     "    float u = bt.a * uTint.z + uTint.w;\n"
-    "    float3 tinted = lerp(tex2D(uPal, float2(u, uTint.y)).rgb, tex2D(uPal, float2(u, uTint.x)).rgb, bt.g);\n"
+    "    float3 ts = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 tc = tex2D(uPal, float2(u, uTint.y)).rgb;\n"
+    "    float3 tinted = lerp(tc, ts, bt.g);\n"
     "    float3 albedo = uTint.z != 0.0 ? tinted : bt.rgb;\n"
     "    float4 lp = mul(float4(vWorld.xyz, 1.0), uFlashVP);\n"
     "    float3 c = tex2D(uCookie, float2(0.5, -0.5) * (lp.xy / max(lp.w, 0.001)) + 0.5).rgb * step(0.0, lp.w);\n"
@@ -160,8 +177,82 @@ const char* kFsFlashChar =
     "    l = l / d;\n"
     "    float nl = saturate(dot(normalize(vNormal), l));\n"
     "    float at = saturate(uAtten.x + uAtten.y / d + uAtten.z / (d * d)) * saturate((uFlashPos.w - d) / (0.4 * uFlashPos.w));\n"
-    "    return float4(albedo * c * (nl * at * uAtten.w * (1.0 - vWorld.w)), 1.0);\n"
+    "    return float4(albedo * c * (nl * at * uAtten.w * (1.0 - vWorld.w * vWorld.w)), 1.0);\n"
     "}\n";
+
+// v0.64.1 the flashlight in the character's own pass, as the world's since 0.64.0: the same
+// terms as kFsFlashChar (and as the world's same-pass programs), added to the cube's light before
+// the albedo multiplies it: albedo x (light + flash) + fog = the own draw plus the added pass's
+// albedo x flash, in one draw. The vertex side (vs_source) gives the cookie's projected
+// coordinates (vProj: x, y, w through uFlashTex, the light's clip space with the cookie's scale
+// and offset), the way to the light (vLight) and the normal; vColor.a is the fog amount.
+#define CR_FL_IN "float3 vProj : TEXCOORD2, float3 vLight : TEXCOORD3, float3 vNormal : TEXCOORD4"
+#define CR_FL_UNI "uniform sampler2D uCookie, uniform float4 uAtten, uniform float uFlashFar"
+#define CR_FL_TERM                                                                                                      \
+    "    float dd = dot(vLight, vLight);\n    float rd = rsqrt(dd);\n"                                                   \
+    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                              \
+    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n"       \
+    "    float3 flash = tex2Dproj(uCookie, vProj).rgb * (step(0.0, vProj.z) * nl * at * uAtten.w * (1.0 - vColor.a));\n"
+// v0.66.0 the light on a held or hanging survivor in that place (flashlight.h `cinematic`), added
+// in linear light (world_renderer.cpp WR_FS_CINE_TERM: the same terms).
+#define CR_CI_UNI CR_FL_UNI ", uniform float3 uFlashColor"
+#define CR_CI_TERM                                                                                                      \
+    "    float dd = dot(vLight, vLight);\n    float rd = rsqrt(dd);\n"                                                   \
+    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                              \
+    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n"       \
+    "    float ck = tex2Dproj(uCookie, vProj).r;\n"                                                                      \
+    "    ck = pow(max(ck * (1.0 - vColor.a), 0.0001), 2.2);\n"                                                          \
+    "    float3 flash = uFlashColor * (step(0.0, vProj.z) * nl * at * ck);\n"
+#define CR_SUM_FL "(vColor.rgb + flash)"
+#define CR_SUM_CI "pow(pow(max(vColor.rgb, float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) + flash, float3(0.4545455, 0.4545455, 0.4545455))"
+#define CR_FS_FL(uni, term, sum)                                                                                         \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, " CR_FL_IN ",\n"                                         \
+    "            uniform sampler2D uTex, uniform float3 uFogColor, " uni ") : COLOR\n"                                    \
+    "{\n    float4 t = tex2D(uTex, vTex);\n" term                                                                        \
+    "    return float4(t.rgb * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n"
+#define CR_FS_TINT_FL(uni, term, sum)                                                                                    \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, " CR_FL_IN ",\n"                                         \
+    "            uniform sampler2D uTex, uniform sampler2D uPal, uniform float4 uTint, uniform float3 uFogColor,\n"       \
+    "            " uni ") : COLOR\n"                                                                                      \
+    "{\n    float4 b = tex2D(uTex, vTex);\n    float u = b.a * uTint.z + uTint.w;\n"                                     \
+    "    float3 s = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uPal, float2(u, uTint.y)).rgb;\n" term     \
+    "    return float4(lerp(c, s, b.g) * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n"
+const char* kFsFl = CR_FS_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
+const char* kFsCi = CR_FS_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
+const char* kFsTintFl = CR_FS_TINT_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
+const char* kFsTintCi = CR_FS_TINT_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
+#define CR_CUT_FL_HEAD(extra, uni)                                                                                 \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float3 vRef : TEXCOORD1, " CR_FL_IN ",\n"           \
+    "            uniform sampler2D uTex,\n" extra "            uniform float4 uCut[6], uniform float3 uFogColor, " uni ") : COLOR\n" \
+    "{\n"                                                                                                          \
+    "    float3 a = float3(dot(uCut[0].xyz, vRef) + uCut[0].w, dot(uCut[1].xyz, vRef) + uCut[1].w, dot(uCut[2].xyz, vRef) + uCut[2].w);\n" \
+    "    float3 b = float3(dot(uCut[3].xyz, vRef) + uCut[3].w, dot(uCut[4].xyz, vRef) + uCut[4].w, dot(uCut[5].xyz, vRef) + uCut[5].w);\n" \
+    "    clip(min(dot(a, a), dot(b, b)) - 1.0);\n"
+#define CR_FS_CUT_FL(uni, term, sum)                                                                               \
+    CR_CUT_FL_HEAD("", uni)                                                                                        \
+    "    float4 t = tex2D(uTex, vTex);\n" term                                                                     \
+    "    return float4(t.rgb * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n"
+#define CR_FS_TINT_CUT_FL(uni, term, sum)                                                                          \
+    CR_CUT_FL_HEAD("            uniform sampler2D uPal, uniform float4 uTint,\n", uni)                             \
+    "    float4 bt = tex2D(uTex, vTex);\n    float u = bt.a * uTint.z + uTint.w;\n"                                \
+    "    float3 s = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uPal, float2(u, uTint.y)).rgb;\n" term \
+    "    return float4(lerp(c, s, bt.g) * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), 1.0);\n}\n"
+const char* kFsCutFl = CR_FS_CUT_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
+const char* kFsCutCi = CR_FS_CUT_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
+const char* kFsTintCutFl = CR_FS_TINT_CUT_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
+const char* kFsTintCutCi = CR_FS_TINT_CUT_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
+#undef CR_FS_TINT_CUT_FL
+#undef CR_FS_CUT_FL
+#undef CR_FS_TINT_FL
+#undef CR_FS_FL
+#undef CR_SUM_CI
+#undef CR_SUM_FL
+#undef CR_CI_TERM
+#undef CR_CI_UNI
+#undef CR_CUT_FL_HEAD
+#undef CR_FL_TERM
+#undef CR_FL_UNI
+#undef CR_FL_IN
 
 // The flashlight program, shared by every CharacterRenderer (compiled once: a link costs seconds).
 struct FlashCharProgram {
@@ -170,22 +261,6 @@ struct FlashCharProgram {
     bool tried = false;
 };
 FlashCharProgram g_fc;
-
-GLuint compile(GLenum type, const char* src, const char* what) {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char msg[512] = {};
-        glGetShaderInfoLog(s, sizeof msg, nullptr, msg);
-        LOGI("%s shader compile failed: %s", what, msg);
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
-}
 
 }  // namespace
 
@@ -251,6 +326,9 @@ bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilte
             // failing, and a failed load also falls back to one that loaded, so an infected is
             // never drawn with the plain white texture while any of its textures exist. [Ours]
             // the reserve kept free for the rest of the map (particles, props, other models).
+            // v0.63.4 phycont (textures may now go there, texture_cache.cpp) is left out on purpose:
+            // it is the overflow for what loads after the infected (pickups, the survivors), not for
+            // extra tints.
             constexpr size_t kReserve = 6u * 1024u * 1024u;
             if (v > 0 && tex[m * h.variant_count] &&
                 vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < kReserve + 512u * 1024u) {
@@ -278,11 +356,59 @@ bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilte
     }
     ok = true;
     LOGI("character %s: %u bones, %u verts, %u tris, %u meshes, %u materials x %u variants, %u textures (%u failed, %u shared, "
-         "%u KB new), free VRAM %u KB, RAM %u KB, %.1f ms",
+         "%u KB new), free VRAM %u KB, RAM %u KB, phycont %u KB, %.1f ms",
          model_name, h.bones.count, h.vertices.count, h.indices.count / 3, h.meshes.count, h.materials.count, h.variant_count,
          tex_loaded, tex_failed, tex_shared, tex_bytes / 1024, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
-         static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024), (plat::now_us() - t0) / 1000.0);
+         static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_PHYCONT) / 1024),
+         (plat::now_us() - t0) / 1000.0);
     return true;
+}
+
+bool CharacterModel::make_face(const uint8_t* flexed) {
+    if (!ok || face.ok()) return face.ok();
+    const vchrfmt::VchrHeader& h = *view.header;
+    face.to.assign(h.vertices.count, -1);
+    face.first.assign(h.meshes.count, -1);
+    std::vector<uint16_t> idx;
+    for (uint32_t m = 0; m < h.meshes.count; ++m) {
+        const vchrfmt::VchrMesh& me = view.meshes[m];
+        bool moves = false;
+        for (uint32_t k = 0; k < me.index_count && !moves; ++k) moves = flexed[view.indices[me.index_start + k]] != 0;
+        if (!moves) continue;
+        face.first[m] = static_cast<int32_t>(idx.size());
+        for (uint32_t k = 0; k < me.index_count; ++k) {
+            const uint16_t v = view.indices[me.index_start + k];
+            if (face.to[v] < 0) {
+                if (face.from.size() >= 32767) {
+                    face = FaceMesh();
+                    return false;
+                }
+                face.to[v] = static_cast<int16_t>(face.from.size());
+                face.from.push_back(v);
+            }
+            idx.push_back(static_cast<uint16_t>(face.to[v]));
+        }
+    }
+    if (idx.empty()) {
+        face = FaceMesh();
+        return false;
+    }
+    face.cur.resize(face.from.size());
+    glGenBuffers(1, &face.vbo);
+    glGenBuffers(1, &face.ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, face.ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizei>(idx.size() * sizeof(uint16_t)), idx.data(), GL_STATIC_DRAW);
+    return true;
+}
+
+void CharacterModel::reset_face() {
+    for (size_t k = 0; k < face.from.size(); ++k) face.cur[k] = view.vertices[face.from[k]];
+}
+
+void CharacterModel::upload_face() {
+    if (!face.ok() || !face.moved) return;
+    glBindBuffer(GL_ARRAY_BUFFER, face.vbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizei>(face.cur.size() * sizeof(vchrfmt::VchrVertex)), face.cur.data(), GL_DYNAMIC_DRAW);
 }
 
 void CharacterModel::unload() {
@@ -306,6 +432,9 @@ void CharacterModel::unload() {
     if (vbo) glDeleteBuffers(1, &vbo);
     if (ibo) glDeleteBuffers(1, &ibo);
     vbo = ibo = 0;
+    if (face.vbo) glDeleteBuffers(1, &face.vbo);
+    if (face.ibo) glDeleteBuffers(1, &face.ibo);
+    face = FaceMesh();
     file.release();
     view = vchrfmt::VchrView();
     tex_bytes = tex_loaded = tex_failed = tex_shared = 0;
@@ -439,6 +568,14 @@ const uint8_t* AnimLibrary::fetch(uint32_t k) {
 }
 
 bool AnimLibrary::load(const char* data_dir, const char* lib_name, const char* dir) {
+    if (!load_file(data_dir, lib_name, dir)) return false;
+    const uint32_t n = view.header->sequences.count;
+    view.act_keys = static_cast<uint32_t*>(malloc((n ? n : 1) * sizeof(uint32_t)));  // v0.65.0
+    for (uint32_t s = 0; view.act_keys && s < n; ++s) view.act_keys[s] = vchrfmt::name_key(view.str(view.sequences[s].activity));
+    return true;
+}
+
+bool AnimLibrary::load_file(const char* data_dir, const char* lib_name, const char* dir) {
     unload();
     snprintf(name, sizeof name, "%s", lib_name);
     char path[192];
@@ -481,6 +618,8 @@ void AnimLibrary::unload() {
         }
     free(view.used);
     view.used = nullptr;
+    free(view.act_keys);
+    view.act_keys = nullptr;
     if (anim_data) {  // v0.55
         for (uint32_t k = 0; view.header && k < view.header->anims.count; ++k) free(const_cast<uint8_t*>(anim_data[k]));
         free(anim_data);
@@ -548,21 +687,36 @@ int AnimLibrary::find_sequence(const char* label) const {
     return -1;
 }
 
-bool CharacterRenderer::link(Program& p, const char* fs_src, const char* what, bool cut) {
-    static char src[4096];
-    snprintf(src, sizeof src, "%s%s", kVsHead, kVsTail);
-    if (cut) {
-        // The bind-pose position out as vRef (TEXCOORD1).
-        std::string v(src);
-        const std::string o = "float2 out vTex : TEXCOORD0)";
-        const size_t at = v.find(o);
-        if (at == std::string::npos) return false;
-        v.replace(at, o.size(), "float2 out vTex : TEXCOORD0,\n    float3 out vRef : TEXCOORD1)");
-        v.insert(v.rfind("}"), "    vRef = aPosition;\n");
-        snprintf(src, sizeof src, "%s", v.c_str());
+namespace {
+
+// v0.64.1 the skinning vertex program: with the wound cut's bind-pose position (vRef,
+// TEXCOORD1) and/or the same-pass flashlight's outputs (TEXCOORD2-4).
+std::string vs_source(bool cut, bool flash) {
+    std::string v = std::string(kVsHead) + kVsTail;
+    const std::string o = "float2 out vTex : TEXCOORD0)";
+    const size_t at = v.find(o);
+    if (at == std::string::npos) return std::string();
+    std::string outs = "float2 out vTex : TEXCOORD0";
+    if (cut) outs += ",\n    float3 out vRef : TEXCOORD1";
+    if (flash) outs += ",\n    float3 out vProj : TEXCOORD2,\n    float3 out vLight : TEXCOORD3,\n    float3 out vNormal : TEXCOORD4";
+    v.replace(at, o.size(), outs + ")");
+    std::string tail;
+    if (cut) tail += "    vRef = aPosition;\n";
+    if (flash) {
+        const std::string u = "    uniform float4 uFog[3],\n";
+        const size_t ua = v.find(u);
+        if (ua == std::string::npos) return std::string();
+        v.insert(ua + u.size(), "    uniform float4x4 uFlashTex,\n    uniform float3 uFlashPos,\n");
+        tail += "    vProj = mul(float4(wp, 1.0), uFlashTex).xyw;\n    vLight = uFlashPos - wp;\n    vNormal = n;\n";
     }
-    GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, src, "character vertex");
-    GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, fs_src, what);
+    v.insert(v.rfind("}"), tail);
+    return v;
+}
+
+using Prog = CharacterRenderer::Program;
+
+bool link_program(Prog& p, GLuint vs, const char* fs_src, const char* what, bool cut) {
+    GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, fs_src, what);
     if (!vs || !fs) return false;
     p.id = glCreateProgram();
     glAttachShader(p.id, vs);
@@ -590,96 +744,182 @@ bool CharacterRenderer::link(Program& p, const char* fs_src, const char* what, b
     p.pal = glGetUniformLocation(p.id, "uPal");
     p.tint = glGetUniformLocation(p.id, "uTint");
     p.cut = glGetUniformLocation(p.id, "uCut");
+    p.flash_tex = glGetUniformLocation(p.id, "uFlashTex");
+    p.flash_pos = glGetUniformLocation(p.id, "uFlashPos");
+    p.atten = glGetUniformLocation(p.id, "uAtten");
+    p.flash_far = glGetUniformLocation(p.id, "uFlashFar");
+    p.flash_rgb = glGetUniformLocation(p.id, "uFlashColor");
+    p.cookie = glGetUniformLocation(p.id, "uCookie");
+    p.fade = glGetUniformLocation(p.id, "uFade");
     return p.bones != -1 && (!cut || p.cut != -1);
 }
 
+// v0.64.1 linked by the first init(), copied by the rest.
+struct SharedPrograms {
+    bool tried = false;
+    Prog prog, tint, cutp, cutt, outline, fl[4], ci[4], fade[2];
+    bool merge = false, cine = false;
+    unsigned white = 0;
+};
+SharedPrograms g_sh;
+
+}  // namespace
+
 bool CharacterRenderer::init() {
-    const uint64_t t0 = plat::now_us();
-    if (!link(prog_, kFs, "character fragment")) return false;
-    if (!g_fc.tried) {  // v0.51.2 the flashlight pass (optional: without it characters are not lit by it)
-        g_fc.tried = true;
-        GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kVsFlashChar, "character flashlight vertex");
-        GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kFsFlashChar, "character flashlight fragment");
-        if (vs && fs) {
-            g_fc.id = glCreateProgram();
-            glAttachShader(g_fc.id, vs);
-            glAttachShader(g_fc.id, fs);
-            glBindAttribLocation(g_fc.id, 0, "aPosition");
-            glBindAttribLocation(g_fc.id, 1, "aNormal");
-            glBindAttribLocation(g_fc.id, 2, "aTexCoord");
-            glBindAttribLocation(g_fc.id, 3, "aBones");
-            glBindAttribLocation(g_fc.id, 4, "aWeights");
-            glLinkProgram(g_fc.id);
-            GLint ok = 0;
-            glGetProgramiv(g_fc.id, GL_LINK_STATUS, &ok);
-            if (!ok) {
-                glDeleteProgram(g_fc.id);
-                g_fc.id = 0;
-            } else {
-                g_fc.vp = glGetUniformLocation(g_fc.id, "uVP");
-                g_fc.bones = glGetUniformLocation(g_fc.id, "uBones");
-                g_fc.fog = glGetUniformLocation(g_fc.id, "uFog");
-                g_fc.tex = glGetUniformLocation(g_fc.id, "uTex");
-                g_fc.pal = glGetUniformLocation(g_fc.id, "uPal");
-                g_fc.cookie = glGetUniformLocation(g_fc.id, "uCookie");
-                g_fc.tint = glGetUniformLocation(g_fc.id, "uTint");
-                g_fc.cut = glGetUniformLocation(g_fc.id, "uCut");
-                g_fc.flash_vp = glGetUniformLocation(g_fc.id, "uFlashVP");
-                g_fc.flash_pos = glGetUniformLocation(g_fc.id, "uFlashPos");
-                g_fc.atten = glGetUniformLocation(g_fc.id, "uAtten");
+    if (g_sh.tried) {  // v0.64.1 linked once, shared
+        if (!g_sh.prog.id) return false;
+    } else {
+        g_sh.tried = true;
+        const uint64_t t0 = plat::now_us();
+        // One vertex program for each set of outputs, shared by the programs that use it.
+        const std::string src_plain = vs_source(false, false), src_cut = vs_source(true, false);
+        const GLuint vs_plain = compile_shader(GL_CG_VERTEX_SHADER_EXT, src_plain.c_str(), "character vertex");
+        if (!link_program(g_sh.prog, vs_plain, kFs, "character fragment", false)) {
+            g_sh.prog = Prog();
+            return false;
+        }
+        if (!g_fc.tried) {  // v0.51.2 the flashlight pass (optional: without it characters are not lit by it)
+            g_fc.tried = true;
+            GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVsFlashChar, "character flashlight vertex");
+            GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsFlashChar, "character flashlight fragment");
+            if (vs && fs) {
+                g_fc.id = glCreateProgram();
+                glAttachShader(g_fc.id, vs);
+                glAttachShader(g_fc.id, fs);
+                glBindAttribLocation(g_fc.id, 0, "aPosition");
+                glBindAttribLocation(g_fc.id, 1, "aNormal");
+                glBindAttribLocation(g_fc.id, 2, "aTexCoord");
+                glBindAttribLocation(g_fc.id, 3, "aBones");
+                glBindAttribLocation(g_fc.id, 4, "aWeights");
+                glLinkProgram(g_fc.id);
+                GLint ok = 0;
+                glGetProgramiv(g_fc.id, GL_LINK_STATUS, &ok);
+                if (!ok) {
+                    glDeleteProgram(g_fc.id);
+                    g_fc.id = 0;
+                } else {
+                    g_fc.vp = glGetUniformLocation(g_fc.id, "uVP");
+                    g_fc.bones = glGetUniformLocation(g_fc.id, "uBones");
+                    g_fc.fog = glGetUniformLocation(g_fc.id, "uFog");
+                    g_fc.tex = glGetUniformLocation(g_fc.id, "uTex");
+                    g_fc.pal = glGetUniformLocation(g_fc.id, "uPal");
+                    g_fc.cookie = glGetUniformLocation(g_fc.id, "uCookie");
+                    g_fc.tint = glGetUniformLocation(g_fc.id, "uTint");
+                    g_fc.cut = glGetUniformLocation(g_fc.id, "uCut");
+                    g_fc.flash_vp = glGetUniformLocation(g_fc.id, "uFlashVP");
+                    g_fc.flash_pos = glGetUniformLocation(g_fc.id, "uFlashPos");
+                    g_fc.atten = glGetUniformLocation(g_fc.id, "uAtten");
+                }
+            }
+            LOGI("character flashlight program: %s", g_fc.id ? "ready" : "unavailable");
+        }
+        // v0.49: optional; without it a tinted infected draws its grey tint base.
+        if (!link_program(g_sh.tint, vs_plain, kFsTint, "character tint fragment", false) || g_sh.tint.pal == -1 ||
+            g_sh.tint.tint == -1) {
+            LOGI("character tint program unavailable");
+            g_sh.tint = Prog();
+        }
+        // v0.66.0 the same two with an opacity (optional).
+        if (!link_program(g_sh.fade[0], vs_plain, kFsFade, "character fade fragment", false) || g_sh.fade[0].fade == -1) g_sh.fade[0] = Prog();
+        if (g_sh.tint.id && (!link_program(g_sh.fade[1], vs_plain, kFsTintFade, "character tint fade fragment", false) || g_sh.fade[1].fade == -1 ||
+                             g_sh.fade[1].pal == -1 || g_sh.fade[1].tint == -1))
+            g_sh.fade[1] = Prog();
+        // v0.50.2: the wound programs (optional: without them wounds do not cut).
+        const GLuint vs_cut = compile_shader(GL_CG_VERTEX_SHADER_EXT, src_cut.c_str(), "character cut vertex");
+        if (!link_program(g_sh.cutp, vs_cut, kFsCut, "character cut fragment", true)) {
+            LOGI("character cut program unavailable: wounds are not cut");
+            g_sh.cutp = Prog();
+        } else if (g_sh.tint.id && (!link_program(g_sh.cutt, vs_cut, kFsTintCut, "character tint cut fragment", true) ||
+                                    g_sh.cutt.pal == -1 || g_sh.cutt.tint == -1)) {
+            LOGI("character tint cut program unavailable");
+            g_sh.cutt = Prog();
+        }
+        // v0.64.1 the same-pass flashlight programs, one for each program above (optional:
+        // without them the flashlight is the added pass).
+        if (g_fc.id) {
+            const std::string src_fl = vs_source(false, true), src_flcut = vs_source(true, true);
+            const GLuint vs_fl = compile_shader(GL_CG_VERTEX_SHADER_EXT, src_fl.c_str(), "character same-pass flashlight vertex");
+            const GLuint vs_flcut = g_sh.cutp.id ? compile_shader(GL_CG_VERTEX_SHADER_EXT, src_flcut.c_str(), "character same-pass flashlight cut vertex") : 0;
+            const Prog* bases[4] = {&g_sh.prog, &g_sh.tint, &g_sh.cutp, &g_sh.cutt};
+            const char* fss[2][4] = {{kFsFl, kFsTintFl, kFsCutFl, kFsTintCutFl}, {kFsCi, kFsTintCi, kFsCutCi, kFsTintCutCi}};
+            const char* names[2][4] = {{"character same-pass flashlight fragment", "character same-pass flashlight tint fragment",
+                                        "character same-pass flashlight cut fragment", "character same-pass flashlight tint cut fragment"},
+                                       {"character red light fragment", "character red light tint fragment",
+                                        "character red light cut fragment", "character red light tint cut fragment"}};
+            for (int set = 0; set < 2; ++set) {  // v0.66.0 [1]: the light on a held survivor
+                Prog* const out = set ? g_sh.ci : g_sh.fl;
+                bool all = true;
+                for (int i = 0; i < 4 && all; ++i) {
+                    if (!bases[i]->id) continue;
+                    Prog& f = out[i];
+                    const bool cut = i >= 2, tinted = (i & 1) != 0;
+                    if (!link_program(f, cut ? vs_flcut : vs_fl, fss[set][i], names[set][i], cut) || f.flash_tex == -1 ||
+                        f.flash_pos == -1 || f.atten == -1 || f.flash_far == -1 || f.cookie == -1 || (set && f.flash_rgb == -1) ||
+                        (tinted && (f.pal == -1 || f.tint == -1)))
+                        all = false;
+                }
+                (set ? g_sh.cine : g_sh.merge) = all;
+                if (!all)
+                    for (int i = 0; i < 4; ++i) {
+                        if (out[i].id) glDeleteProgram(out[i].id);
+                        out[i] = Prog();
+                    }
+                LOGI("character %s programs: %s", set ? "red light" : "same-pass flashlight",
+                     all ? "ready" : set ? "unavailable (that light leaves them out)" : "unavailable (the added pass is used)");
             }
         }
-        LOGI("character flashlight program: %s", g_fc.id ? "ready" : "unavailable");
-    }
-    // v0.49: optional; without it a tinted infected draws its grey tint base.
-    if (!link(tint_, kFsTint, "character tint fragment") || tint_.pal == -1 || tint_.tint == -1) {
-        LOGI("character tint program unavailable");
-        tint_ = Program();
-    }
-    // v0.50.2: the wound programs (optional: without them wounds do not cut).
-    if (!link(cutp_, kFsCut, "character cut fragment", true)) {
-        LOGI("character cut program unavailable: wounds are not cut");
-        cutp_ = Program();
-    } else if (tint_.id && (!link(cutt_, kFsTintCut, "character tint cut fragment", true) || cutt_.pal == -1 || cutt_.tint == -1)) {
-        LOGI("character tint cut program unavailable");
-        cutt_ = Program();
-    }
-    // v0.50: the glow outline program (optional: without it nothing glows).
-    {
-        GLuint vs = compile(GL_CG_VERTEX_SHADER_EXT, kVsOutline, "outline vertex");
-        GLuint fs = compile(GL_CG_FRAGMENT_SHADER_EXT, kFsOutline, "outline fragment");
-        if (vs && fs) {
-            outline_.id = glCreateProgram();
-            glAttachShader(outline_.id, vs);
-            glAttachShader(outline_.id, fs);
-            glBindAttribLocation(outline_.id, 0, "aPosition");
-            glBindAttribLocation(outline_.id, 1, "aNormal");
-            glBindAttribLocation(outline_.id, 3, "aBones");
-            glBindAttribLocation(outline_.id, 4, "aWeights");
-            glLinkProgram(outline_.id);
-            GLint ok = 0;
-            glGetProgramiv(outline_.id, GL_LINK_STATUS, &ok);
-            if (!ok) {
-                LOGI("outline program link failed");
-                glDeleteProgram(outline_.id);
-                outline_.id = 0;
-            } else {
-                outline_.vp = glGetUniformLocation(outline_.id, "uVP");
-                outline_.bones = glGetUniformLocation(outline_.id, "uBones");
-                outline_.tint = glGetUniformLocation(outline_.id, "uColor");
-                outline_.pal = glGetUniformLocation(outline_.id, "uExpand");
+        // v0.50: the glow outline program (optional: without it nothing glows).
+        {
+            GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVsOutline, "outline vertex");
+            GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsOutline, "outline fragment");
+            Prog& o = g_sh.outline;
+            if (vs && fs) {
+                o.id = glCreateProgram();
+                glAttachShader(o.id, vs);
+                glAttachShader(o.id, fs);
+                glBindAttribLocation(o.id, 0, "aPosition");
+                glBindAttribLocation(o.id, 1, "aNormal");
+                glBindAttribLocation(o.id, 3, "aBones");
+                glBindAttribLocation(o.id, 4, "aWeights");
+                glLinkProgram(o.id);
+                GLint ok = 0;
+                glGetProgramiv(o.id, GL_LINK_STATUS, &ok);
+                if (!ok) {
+                    LOGI("outline program link failed");
+                    glDeleteProgram(o.id);
+                    o.id = 0;
+                } else {
+                    o.vp = glGetUniformLocation(o.id, "uVP");
+                    o.bones = glGetUniformLocation(o.id, "uBones");
+                    o.tint = glGetUniformLocation(o.id, "uColor");
+                    o.pal = glGetUniformLocation(o.id, "uExpand");
+                }
             }
         }
+        const uint8_t px[4] = {255, 255, 255, 255};
+        glGenTextures(1, &g_sh.white);
+        glBindTexture(GL_TEXTURE_2D, g_sh.white);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        LOGI("character program ready in %.0f ms", (plat::now_us() - t0) / 1000.0);
     }
-    const uint8_t px[4] = {255, 255, 255, 255};
-    glGenTextures(1, &white_);
-    glBindTexture(GL_TEXTURE_2D, white_);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    LOGI("character program ready in %.0f ms", (plat::now_us() - t0) / 1000.0);
+    prog_ = g_sh.prog;
+    tint_ = g_sh.tint;
+    cutp_ = g_sh.cutp;
+    cutt_ = g_sh.cutt;
+    outline_ = g_sh.outline;
+    for (int i = 0; i < 4; ++i) {
+        fl_[i] = g_sh.fl[i];
+        ci_[i] = g_sh.ci[i];
+    }
+    for (int i = 0; i < 2; ++i) fade_[i] = g_sh.fade[i];
+    merge_ = g_sh.merge;
+    have_cine_ = g_sh.cine;
+    white_ = g_sh.white;
     return true;
 }
 
 const Flashlight* g_flashlight = nullptr;
+float g_scene = 1.f;
 
 void CharacterRenderer::begin(const rmath::Mat4& vp, const float fog[3], const float fog_color[3]) {
     glEnable(GL_DEPTH_TEST);
@@ -688,12 +928,59 @@ void CharacterRenderer::begin(const rmath::Mat4& vp, const float fog[3], const f
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
     glFrontFace(GL_CCW);
-    for (const Program* pp : {&cutt_, &cutp_, &tint_, &prog_}) {  // prog_ last: it stays bound
+    // v0.51.2 the flashlight this frame; v0.64.1 in the characters' own pass unless the
+    // comparison asks for the added pass.
+    float fog_u[12];
+    rmath::fog_uniforms(vp, fog, fog_u);  // v0.65.0 the game's fog (fog_math.h)
+    flash_ = g_fc.id && g_flashlight && g_flashlight->lit() && (!g_flashlight->cinematic || have_cine_);
+    flash_cine_ = flash_ && g_flashlight->cinematic;  // v0.66.0 in the characters' own pass only
+    flash_merge_ = flash_cine_ || (flash_ && merge_ && !g_flashlight->two_pass);
+    // The programs are shared: the renderers drawn after the first with the same view, fog and
+    // light find these uniforms already set.
+    static struct {
+        float vp[16], fog[3], fog_color[3], light[16], pos[3], far_z, rgb[3];
+        bool set;
+    } fl_sets[2] = {};
+    auto& fl_set = fl_sets[flash_cine_ ? 1 : 0];
+    if (flash_merge_ && !(fl_set.set && !memcmp(fl_set.vp, vp.m, sizeof fl_set.vp) && !memcmp(fl_set.fog, fog, sizeof fl_set.fog) &&
+                          !memcmp(fl_set.fog_color, fog_color, sizeof fl_set.fog_color) &&
+                          !memcmp(fl_set.light, g_flashlight->vp.m, sizeof fl_set.light) && !memcmp(fl_set.pos, g_flashlight->pos, sizeof fl_set.pos) &&
+                          fl_set.far_z == g_flashlight->far_z && !memcmp(fl_set.rgb, g_flashlight->rgb, sizeof fl_set.rgb))) {
+        const Flashlight& fl = *g_flashlight;
+        memcpy(fl_set.vp, vp.m, sizeof fl_set.vp);
+        memcpy(fl_set.fog, fog, sizeof fl_set.fog);
+        memcpy(fl_set.fog_color, fog_color, sizeof fl_set.fog_color);
+        memcpy(fl_set.light, fl.vp.m, sizeof fl_set.light);
+        memcpy(fl_set.pos, fl.pos, sizeof fl_set.pos);
+        fl_set.far_z = fl.far_z;
+        memcpy(fl_set.rgb, fl.rgb, sizeof fl_set.rgb);
+        fl_set.set = true;
+        // The cookie's [SDK] (0.5, -0.5) scale and 0.5 offset after the light's projection, as
+        // the world's same-pass programs (column-major).
+        const rmath::Mat4 bias = {{0.5f, 0.f, 0.f, 0.f, 0.f, -0.5f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.5f, 0.5f, 0.f, 1.f}};
+        const rmath::Mat4 tex_vp = rmath::mul(bias, fl.vp);
+        for (const Program& p : flash_cine_ ? ci_ : fl_) {
+            if (!p.id) continue;
+            glUseProgram(p.id);
+            glUniformMatrix4fv(p.vp, 1, GL_FALSE, vp.m);
+            glUniform4fv(p.fog, 3, fog_u);
+            glUniform3f(p.fog_color, fog_color[0], fog_color[1], fog_color[2]);
+            glUniform1i(p.tex, 0);
+            if (p.pal != -1) glUniform1i(p.pal, 1);
+            glUniformMatrix4fv(p.flash_tex, 1, GL_FALSE, tex_vp.m);
+            glUniform3f(p.flash_pos, fl.pos[0], fl.pos[1], fl.pos[2]);
+            glUniform4f(p.atten, Flashlight::kConstant, Flashlight::kLinear, Flashlight::kQuadratic, Flashlight::kScale);
+            glUniform1f(p.flash_far, 1.f / (0.4f * fl.far_z));
+            glUniform1i(p.cookie, 2);
+            if (p.flash_rgb != -1) glUniform3f(p.flash_rgb, fl.rgb[0], fl.rgb[1], fl.rgb[2]);
+        }
+    }
+    for (const Program* pp : {&fade_[1], &fade_[0], &cutt_, &cutp_, &tint_, &prog_}) {  // prog_ last: it stays bound
         const Program& p = *pp;
         if (!p.id) continue;
         glUseProgram(p.id);
         glUniformMatrix4fv(p.vp, 1, GL_FALSE, vp.m);
-        glUniform3f(p.fog, fog[0], fog[1], fog[2]);
+        glUniform4fv(p.fog, 3, fog_u);
         glUniform3f(p.fog_color, fog_color[0], fog_color[1], fog_color[2]);
         glUniform1i(p.tex, 0);
         if (p.pal != -1) glUniform1i(p.pal, 1);
@@ -703,15 +990,14 @@ void CharacterRenderer::begin(const rmath::Mat4& vp, const float fog[3], const f
     vp_ = vp;
     memcpy(fog_, fog, sizeof fog_);
     ModelLight::fallback(cube_);
-    // v0.51.2 the flashlight this frame.
-    flash_ = g_fc.id && g_flashlight && g_flashlight->lit();
+    scene_cube();
     if (flash_) {
         const Flashlight& fl = *g_flashlight;
         flash_frustum_ = rmath::frustum_from(fl.vp);
         const float pos4[4] = {fl.pos[0], fl.pos[1], fl.pos[2], fl.far_z};
         glUseProgram(g_fc.id);
         glUniformMatrix4fv(g_fc.vp, 1, GL_FALSE, vp.m);
-        glUniform3f(g_fc.fog, fog[0], fog[1], fog[2]);
+        glUniform4fv(g_fc.fog, 3, fog_u);
         glUniform1i(g_fc.tex, 0);
         glUniform1i(g_fc.pal, 1);
         glUniform1i(g_fc.cookie, 2);
@@ -727,28 +1013,57 @@ void CharacterRenderer::begin(const rmath::Mat4& vp, const float fog[3], const f
 }
 
 // v0.51.2 the flashlight's pass over the model just drawn, when its box can be in the light.
-// [Ours] the test: the bind-pose box carried by bone 0 and grown by half its diagonal (a posed
-// limb can reach beyond the bind pose); only skips models certainly outside.
+void CharacterRenderer::bind_vertices(unsigned vbo, unsigned ibo) {
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    const GLsizei stride = sizeof(vchrfmt::VchrVertex);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, pos)));
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, normal)));
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, uv)));
+    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, bone)));
+    glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, weight)));
+}
+
+void CharacterRenderer::draw_mesh(const CharacterModel& m, uint32_t mesh, bool* on_face) {
+    const vchrfmt::VchrMesh& me = m.view.meshes[mesh];
+    const bool face = m.face.moved && m.face.ok() && m.face.first[mesh] >= 0;
+    if (face != *on_face) {
+        if (face) bind_vertices(m.face.vbo, m.face.ibo);
+        else bind_vertices(m.vbo, m.ibo);
+        *on_face = face;
+    }
+    const uint32_t first = face ? static_cast<uint32_t>(m.face.first[mesh]) : me.index_start;
+    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(me.index_count), GL_UNSIGNED_SHORT,
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(first) * sizeof(uint16_t)));
+}
+
+// Whether the model can be in the flashlight's light. [Ours] the test: the bind-pose box carried
+// by bone 0 and grown by half its diagonal (a posed limb can reach beyond the bind pose); only
+// skips models certainly outside.
+bool CharacterRenderer::in_flash(const CharacterModel& m, const float* skin) const {
+    const vchrfmt::VchrHeader& h = *m.view.header;
+    const float* b0 = skin;  // bone 0's 3x4 rows
+    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+    float diag = 0;
+    for (int k = 0; k < 3; ++k) diag += (h.bounds_max[k] - h.bounds_min[k]) * (h.bounds_max[k] - h.bounds_min[k]);
+    const float grow = 0.5f * sqrtf(diag);
+    for (int c = 0; c < 8; ++c) {
+        const float p[3] = {(c & 1) ? h.bounds_max[0] : h.bounds_min[0], (c & 2) ? h.bounds_max[1] : h.bounds_min[1],
+                            (c & 4) ? h.bounds_max[2] : h.bounds_min[2]};
+        for (int r = 0; r < 3; ++r) {
+            const float w = b0[r * 4] * p[0] + b0[r * 4 + 1] * p[1] + b0[r * 4 + 2] * p[2] + b0[r * 4 + 3];
+            if (w - grow < mn[r]) mn[r] = w - grow;
+            if (w + grow > mx[r]) mx[r] = w + grow;
+        }
+    }
+    return !rmath::aabb_outside(flash_frustum_, mn, mx);
+}
+
+// v0.51.2 the flashlight's added pass over the model just drawn (v0.64.1 only when the same-pass
+// programs are off or the comparison asks for it; the caller tests in_flash).
 void CharacterRenderer::flash_pass(const CharacterModel& m, const float* skin, uint32_t variant, uint32_t body,
                                    CharacterDrawStats* stats) {
     const vchrfmt::VchrHeader& h = *m.view.header;
-    {
-        const float* b0 = skin;  // bone 0's 3x4 rows
-        float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
-        float diag = 0;
-        for (int k = 0; k < 3; ++k) diag += (h.bounds_max[k] - h.bounds_min[k]) * (h.bounds_max[k] - h.bounds_min[k]);
-        const float grow = 0.5f * sqrtf(diag);
-        for (int c = 0; c < 8; ++c) {
-            const float p[3] = {(c & 1) ? h.bounds_max[0] : h.bounds_min[0], (c & 2) ? h.bounds_max[1] : h.bounds_min[1],
-                                (c & 4) ? h.bounds_max[2] : h.bounds_min[2]};
-            for (int r = 0; r < 3; ++r) {
-                const float w = b0[r * 4] * p[0] + b0[r * 4 + 1] * p[1] + b0[r * 4 + 2] * p[2] + b0[r * 4 + 3];
-                if (w - grow < mn[r]) mn[r] = w - grow;
-                if (w + grow > mx[r]) mx[r] = w + grow;
-            }
-        }
-        if (rmath::aabb_outside(flash_frustum_, mn, mx)) return;
-    }
     glUseProgram(g_fc.id);
     glUniform4fv(g_fc.bones, static_cast<GLsizei>(h.bones.count * 3), skin);
     static const float kNoCut[24] = {0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -757,6 +1072,8 @@ void CharacterRenderer::flash_pass(const CharacterModel& m, const float* skin, u
     glBlendFunc(GL_ONE, GL_ONE);
     glDepthMask(GL_FALSE);  // the frame's depth test is GL_LEQUAL (the world sets it): equal depth passes
     static const float kNoTint[4] = {0, 0, 0, 0};
+    bind_vertices(m.vbo, m.ibo);
+    bool on_face = false;
     for (uint32_t i = 0; i < h.meshes.count; ++i) {
         const vchrfmt::VchrMesh& me = m.view.meshes[i];
         if (me.material < h.materials.count && (m.view.materials[me.material].flags & vchrfmt::VCHRM_NODRAW)) continue;
@@ -771,8 +1088,7 @@ void CharacterRenderer::flash_pass(const CharacterModel& m, const float* skin, u
             glActiveTexture(GL_TEXTURE0);
         }
         glBindTexture(GL_TEXTURE_2D, t ? t : white_);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(me.index_count), GL_UNSIGNED_SHORT,
-                       reinterpret_cast<void*>(static_cast<uintptr_t>(me.index_start) * sizeof(uint16_t)));
+        draw_mesh(m, i, &on_face);
         if (stats) ++stats->draws;
     }
     glDepthMask(GL_TRUE);
@@ -784,16 +1100,19 @@ void CharacterRenderer::draw(const CharacterModel& m, const float* skin, uint32_
     if (!m.ok || !cur_) return;
     const vchrfmt::VchrHeader& h = *m.view.header;
     if (variant >= h.variant_count) variant = 0;
-    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    const bool fading = opacity_ < 1.f;  // v0.66.0
+    if (fading && (opacity_ <= 0.f || !fade_[0].id)) return;
+    if (fading) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+    }
+    const bool lit = !fading && flash_ && in_flash(m, skin);
+    const bool merged = lit && flash_merge_;  // v0.64.1 lit in its own draws
     glUniform4fv(cur_->bones, static_cast<GLsizei>(h.bones.count * 3), skin);
     glUniform3fv(cur_->cube, 6, &cube_[0][0]);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
-    const GLsizei stride = sizeof(vchrfmt::VchrVertex);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, pos)));
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, normal)));
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, uv)));
-    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, bone)));
-    glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, weight)));
+    bind_vertices(m.vbo, m.ibo);
+    bool on_face = false;
     for (uint32_t i = 0; i < h.meshes.count; ++i) {
         const vchrfmt::VchrMesh& me = m.view.meshes[i];
         if (me.material < h.materials.count && (m.view.materials[me.material].flags & vchrfmt::VCHRM_NODRAW)) continue;
@@ -804,6 +1123,8 @@ void CharacterRenderer::draw(const CharacterModel& m, const float* skin, uint32_
         const bool tinted = tint_.id && m.pal && me.material < h.materials.count && m.pal[me.material] && t;
         const Program* want = tinted ? &tint_ : &prog_;
         if (cutting_) want = tinted ? (cutt_.id ? &cutt_ : &tint_) : &cutp_;
+        if (merged) want = &(flash_cine_ ? ci_ : fl_)[want == &prog_ ? 0 : want == &tint_ ? 1 : want == &cutp_ ? 2 : 3];
+        if (fading) want = tinted && fade_[1].id ? &fade_[1] : &fade_[0];
         if (want != cur_) {
             glUseProgram(want->id);
             cur_ = want;
@@ -811,6 +1132,7 @@ void CharacterRenderer::draw(const CharacterModel& m, const float* skin, uint32_
             glUniform3fv(cur_->cube, 6, &cube_[0][0]);
         }
         if (want->cut != -1) glUniform4fv(want->cut, 6, cuts_);
+        if (want->fade != -1) glUniform1f(want->fade, opacity_);
         if (tinted) {
             glUniform4fv(want->tint, 1, m.tint + (me.material * h.variant_count + variant) * 4);
             glActiveTexture(GL_TEXTURE1);
@@ -818,14 +1140,18 @@ void CharacterRenderer::draw(const CharacterModel& m, const float* skin, uint32_
             glActiveTexture(GL_TEXTURE0);
         }
         glBindTexture(GL_TEXTURE_2D, t ? t : white_);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(me.index_count), GL_UNSIGNED_SHORT,
-                       reinterpret_cast<void*>(static_cast<uintptr_t>(me.index_start) * sizeof(uint16_t)));
+        draw_mesh(m, i, &on_face);
         if (stats) {
             ++stats->draws;
             stats->triangles += me.index_count / 3;
+            stats->flash_merged += merged;
         }
     }
-    if (flash_) flash_pass(m, skin, variant, body, stats);
+    if (lit && !merged) flash_pass(m, skin, variant, body, stats);
+    if (fading) {
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    }
     if (stats) {
         ++stats->characters;
         stats->bones += h.bones.count;
@@ -845,6 +1171,13 @@ void CharacterRenderer::set_cuts(const float* rows, int n) {
 void CharacterRenderer::light_at(const float p[3]) {
     if (g_model_light) g_model_light->cube_at(p, cube_);
     else ModelLight::fallback(cube_);
+    scene_cube();
+}
+
+void CharacterRenderer::scene_cube() {
+    if (g_scene == 1.f) return;  // v0.66.0 the scene is dimmed: its light on the models with it
+    for (float(&side)[3] : cube_)
+        for (float& c : side) c *= g_scene;
 }
 
 void CharacterRenderer::outline_begin() {

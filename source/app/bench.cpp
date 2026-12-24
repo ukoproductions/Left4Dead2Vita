@@ -54,6 +54,7 @@ int parse(const char* text, size_t len, Script* out) {
                 else if (parse_flag(tok, "split", &c.split_alphatest)) {}
                 else if (parse_flag(tok, "fog", &c.fog)) {}
                 else if (parse_flag(tok, "farclip", &c.far_clip)) {}
+                else if (parse_flag(tok, "shot", &c.shot)) {}
                 else parse_flag(tok, "f2b", &c.front_to_back);
             }
             out->configs[out->config_count++] = c;
@@ -70,10 +71,34 @@ int parse(const char* text, size_t len, Script* out) {
             v.yaw = static_cast<float>(atof(f[3]));
             v.pitch = static_cast<float>(atof(f[4]));
             out->views[out->view_count++] = v;
+        } else if (strcmp(cmd, "play") == 0 && out->play_count < kMaxPlays) {
+            Play p;
+            const char* map = strtok_r(nullptr, " \t\r", &save);
+            const char* secs = strtok_r(nullptr, " \t\r", &save);
+            if (!map || !secs || atof(secs) <= 0) continue;
+            snprintf(p.map, sizeof p.map, "%s", map);
+            p.seconds = static_cast<float>(atof(secs));
+            while (const char* tok = strtok_r(nullptr, " \t\r", &save)) {
+                if (strncmp(tok, "shots=", 6) == 0) p.shots = static_cast<float>(atof(tok + 6));
+                else if (strncmp(tok, "walk=", 5) == 0) p.walk = static_cast<float>(atof(tok + 5));
+                else if (strncmp(tok, "stand=", 6) == 0) p.stand = static_cast<float>(atof(tok + 6));
+                else if (strncmp(tok, "put=", 4) == 0 && tok[4] && (tok[5] == ',' || tok[5] == ':') && strchr(tok, ',') && p.put_count < 6) {
+                    Play::Put& put = p.puts[p.put_count++];
+                    const char* comma = strchr(tok, ',');
+                    put.what = tok[4];
+                    if (tok[5] == ':') snprintf(put.name, sizeof put.name, "%.*s", static_cast<int>(comma - tok - 6), tok + 6);
+                    put.at = static_cast<float>(atof(comma + 1));
+                } else if (strncmp(tok, "drop=", 5) == 0 && p.drop_count < 4) {
+                    Play::Drop d;
+                    if (sscanf(tok + 5, "%d,%f,%f,%f,%f,%f", &d.who, &d.at, &d.pos[0], &d.pos[1], &d.pos[2], &d.yaw) == 6) p.drops[p.drop_count++] = d;
+                }
+            }
+            if (p.walk + p.stand <= 0) p.walk = 1;
+            out->plays[out->play_count++] = p;
         }
     }
     if (out->view_count && !out->config_count) out->configs[out->config_count++] = Config();
-    return out->view_count;
+    return out->view_count + out->play_count;
 }
 
 }  // namespace bench

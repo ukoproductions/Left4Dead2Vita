@@ -1,5 +1,9 @@
 #include "breakmodels.h"
 
+#include "vsurf_format.h"
+
+#include <cstring>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -115,7 +119,68 @@ Surface Surfaces::get(const std::string& name) const {
     if (const std::string* v = key("friction")) s.friction = static_cast<float>(std::atof(v->c_str()));
     if (const std::string* v = key("break")) s.break_sound = *v;
     if (const std::string* v = key("gamematerial"); v && !v->empty()) s.game_material = (*v)[0];
+    if (const std::string* v = key("walkleft")) s.walk_left = *v;
+    if (const std::string* v = key("walkright")) s.walk_right = *v;
+    if (const std::string* v = key("runleft")) s.run_left = *v;
+    if (const std::string* v = key("runright")) s.run_right = *v;
     return s;
+}
+
+bool Surfaces::has(const std::string& name) const { return entries_.count(lower(name)) != 0; }
+
+uint8_t SurfaceTable::id(const std::string& name) {
+    // [SDK] an unknown $surfaceprop falls back to "default".
+    std::string n = lower(name);
+    if (n.empty() || !surfaces_.has(n)) n = "default";
+    for (size_t k = 1; k < names_.size(); ++k)
+        if (names_[k] == n) return static_cast<uint8_t>(k);
+    if (names_.size() >= 256) return 0;
+    names_.push_back(n);
+    return static_cast<uint8_t>(names_.size() - 1);
+}
+
+std::vector<uint8_t> SurfaceTable::write(const std::vector<uint8_t>& planes) const {
+    std::vector<char> str(1, '\0');
+    std::map<std::string, uint32_t> at;
+    auto put = [&](const std::string& t) -> uint32_t {
+        if (t.empty()) return 0;
+        auto it = at.find(t);
+        if (it != at.end()) return it->second;
+        const uint32_t o = static_cast<uint32_t>(str.size());
+        str.insert(str.end(), t.begin(), t.end());
+        str.push_back('\0');
+        at.emplace(t, o);
+        return o;
+    };
+    std::vector<vsurffmt::Surface> table(names_.size());
+    for (size_t k = 1; k < names_.size(); ++k) {
+        const Surface s = surfaces_.get(names_[k]);
+        vsurffmt::Surface& t = table[k];
+        t.name = put(names_[k]);
+        t.walk_left = put(s.walk_left);
+        t.walk_right = put(s.walk_right);
+        t.run_left = put(s.run_left);
+        t.run_right = put(s.run_right);
+        t.material = static_cast<uint8_t>(s.game_material);
+    }
+    while (str.size() % 4) str.push_back('\0');
+    vsurffmt::Header h{};
+    std::memcpy(h.magic, vsurffmt::kMagic, 4);
+    h.version = vsurffmt::kVersion;
+    h.plane_count = static_cast<uint32_t>(planes.size());
+    h.surface_count = static_cast<uint32_t>(table.size());
+    std::vector<uint8_t> out(sizeof h);
+    std::memcpy(out.data(), &h, sizeof h);
+    auto add = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        out.insert(out.end(), b, b + n);
+    };
+    add(table.data(), table.size() * sizeof(vsurffmt::Surface));
+    const uint32_t ss = static_cast<uint32_t>(str.size());
+    add(&ss, 4);
+    add(str.data(), str.size());
+    if (!planes.empty()) add(planes.data(), planes.size());
+    return out;
 }
 
 }  // namespace breakmodels

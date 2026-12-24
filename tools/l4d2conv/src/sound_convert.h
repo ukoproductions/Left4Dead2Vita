@@ -39,4 +39,9 @@ struct Result {
 // they use. Unknown names are warnings; fails only if the manifest cannot be read.
 bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Result* out, std::string* err);
 
+// v0.66.0 sound/music.txt (source/game/music.h, Table): every entry of the manifest's files whose
+// "GameData" says how it behaves as a piece of music, a line each: its name, then key=value fields
+// with tabs between them. `names` gets the pieces' names as the scripts spell them.
+bool music_table(const gamefs::GameFS& fs, std::string* text, std::vector<std::string>* names, std::string* err);
+
 }  // namespace sndc

@@ -21,6 +21,7 @@ struct VmapView {
     const TextureRef* textures = nullptr;
     const CollisionBrush* coll_brushes = nullptr;
     const Plane* coll_planes = nullptr;
+    const uint32_t* ladder_sides = nullptr;  // v0.66.0
     const char* strings = nullptr;
     uint32_t strings_size = 0;
     // v8 visibility (all null when the map has none)
@@ -115,6 +116,11 @@ inline bool parse_vmap(const void* data, size_t size, VmapView* v, const char** 
     if (!section(base, size, h->textures, &v->textures, err, "textures out of range")) return false;
     if (!section(base, size, h->coll_brushes, &v->coll_brushes, err, "collision brushes out of range")) return false;
     if (!section(base, size, h->coll_planes, &v->coll_planes, err, "collision planes out of range")) return false;
+    if (h->flags & VMAP_LADDER_SIDES) {  // v0.66.0
+        if (!section(base, size, h->ladder_sides, &v->ladder_sides, err, "ladder sides out of range")) return false;
+        for (uint32_t i = 0; i < h->ladder_sides.count; ++i)
+            if (v->ladder_sides[i] >= h->coll_planes.count) { *err = "ladder side out of range"; return false; }
+    }
     const char* strings = nullptr;
     if (h->strings.count) {
         if (uint64_t(h->strings.offset) + h->strings.count > size) { *err = "strings out of range"; return false; }
