@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.52: env_fade's screen fade (game/screen_fade.h).
 #include "game/screen_fade.h"
 

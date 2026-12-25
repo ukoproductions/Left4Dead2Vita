@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.49: cube map reflections (source/shared/venv_format.h, tools/l4d2conv/src/envmap.*): the
 // converter reads a material's envmap parameters as the engine would, and the runtime reader
 // accepts what the converter writes and rejects damaged files.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.43: the response system ("talker"): who says what, when a map or the game asks a character
 // to speak a concept. Clean-room, from the public SDK's description of the response rules
 // format and matching ([SDK] response_rules.txt's own header documents the grammar) and the
@@ -91,6 +94,11 @@ private:
         float weight = 1;
         bool required = false;
         std::vector<std::string> any_of;  // a { A B C } set: matches if any member does
+        // v0.67.0 worked out once all files are read (index_rules).
+        std::vector<int> any;     // any_of's criteria, those there are
+        int fact = -1;            // key's number in fact_ids_
+        bool is_num = false;      // m.text reads as a number
+        float num = 0;
     };
     struct Response {
         bool scene = false, none = false;
@@ -123,6 +131,15 @@ private:
     Matcher make_matcher(const std::string& s) const;
     bool test(const Matcher& m, const std::string& value) const;
     bool crit_matches(int c, const Facts& f, int depth) const;
+    // v0.67.0 one query's facts by their key's number, each read as a number once, and what each criterion said.
+    struct Known {
+        const std::string* value = nullptr;
+        uint32_t query = 0;                  // of an older query: no such fact in this one
+        bool read = false, is_num = false;
+        float num = 0, lead = 0;             // the value as a whole number text, and as atof() reads it
+    };
+    bool holds(int c, int depth);
+    void look_up(const Facts& f);
     int find_crit(const std::string& name) const;
     int pick(Group& g);
     float frand();
@@ -138,6 +155,10 @@ private:
     void index_rules();
     std::unordered_map<std::string, std::vector<int>> by_concept_;
     std::vector<int> any_concept_;
+    std::unordered_map<std::string, int> fact_ids_;  // the keys the criteria ask for, lower case
+    std::vector<Known> known_;
+    std::vector<uint32_t> said_;  // by criterion: query_ * 2, and 1 more for yes; anything else: not asked yet
+    uint32_t query_ = 0;
     bool reference_ = false;
     std::unordered_map<std::string, float> enums_;      // "enum::name" lower-case
     std::unordered_map<std::string, std::unordered_map<std::string, Ctx>> ctx_;  // speaker ("" = world) -> key -> value

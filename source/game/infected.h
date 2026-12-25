@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 14e: infected behaviour, implemented from the clean-room specification in
 // docs/SPEC_infected_behaviour.md: the game's data, the public SDK, and tuning facts read from
 // its server binary (no code copied). Platform-independent; host-tested.
@@ -10,6 +13,8 @@
 
 #include <stdint.h>
 
+#include "held.h"
+#include "common_mind.h"
 #include "animator.h"
 #include "collision.h"
 #include "navmesh.h"
@@ -84,7 +89,7 @@ struct Tuning {
     // cross-fades out) or the clip ends, whichever comes first [Ours].
     float shove_stun = 1.25f;
     // Corpses (task 19b) are kept until far ([Bin] z_ragdoll_discard_range 2000) or their slot
-    // is needed ([Bin] the ragdoll manager retires the oldest past sv_ragdoll_maxcount_generic 45).
+    // is needed; v0.67.0 at most as many as the consoles show (body_limit.h).
     float corpse_discard_range = 2000.f;
 
     // v0.50 special infected. [Bin] the game's cvar defaults (name in the comment); [Ours] marked.
@@ -143,16 +148,21 @@ struct Tuning {
         float ride_delay = 1.f;             // z_jockey_ride_damage_delay
         float ride_speed = 0.6f;            // z_jockey_min_mounted_speed: of the survivor's speed
         // Charger.
-        float charge_range = 500.f;         // [Ours] starts a charge this close with a clear line
-        float charge_warmup = 0.5f;         // z_charge_warmup
-        float charge_start_speed = 250.f;   // z_charge_start_speed
+        // v0.66.1 [Bin] docs/SPEC_infected_behaviour.md section 8.
+        float charge_near = 72.f, charge_far = 937.5f;  // charges at a survivor between these (0.75 of the way a charge goes)
+        float charge_height = 120.f;        // no higher or lower than this
+        float charge_aim = 0.9f;            // facing it this closely (cosine)
+        float charge_react[2] = {0.1f, 0.33f};  // seconds before it goes (Normal; the crowd sets them by the difficulty)
         float charge_max_speed = 500.f;     // z_charge_max_speed
         float charge_duration = 2.5f;       // z_charge_duration
         float charge_interval = 12.f;       // z_charge_interval
-        float charge_impact_radius = 120.f; // z_charge_impact_radius: survivors knocked aside
-        float charge_impact_damage = 10.f;  // z_charge_max_damage
+        float charge_again = 0.2f;          // after it has pounded someone
+        float charge_impact_radius = 120.f; // z_charge_impact_radius: a run into a wall makes these stumble
+        float charge_impact_damage = 2.f;
+        float charge_damage = 10.f;         // z_charge_max_damage: thrown aside (by the difficulty: 5, 10, 15, 20)
+        float charge_force[2] = {550.f, 800.f};  // z_charge_min_force, z_charge_max_force
+        float slam_damage = 10.f;           // by the difficulty: 10, 10, 15, 20
         float pound_damage = 15.f;          // z_charger_pound_dmg, each slam
-        float pound_interval = 1.5f;        // [Ours] when the pound clip has no hit events
         // v0.51 Tank. [Bin] ZombieTankHealth: z_tank_health x 0.75 on Easy, x 1 on Normal, x 2 on
         // Advanced and Expert (the crowd sets the factor from the difficulty).
         float tank_health_scale = 1.f;
@@ -226,16 +236,36 @@ struct Context {
     // into it (game/obstacle.h); false: nothing it does anything about (null: none known). Only
     // reads: agents think on the job workers.
     bool (*obstacle)(int m, obst::By by, obst::Obstacle* out) = nullptr;
+    // v0.66.1 the whole team, for a charge: slot 0 the player, k + 1 the others. `slot`: whose `player` is.
+    struct Body {
+        float feet[3] = {0, 0, 0};
+        float height = 72.f;
+        bool up = false;        // alive and not incapacitated
+        int character = 0;      // the game's number (held.h)
+        // v0.66.6 what the commons go by (common_mind.h)
+        bool alive = false, held = false;          // on their feet, down or hanging; a special infected has them
+        bool biled = false, flashlight = false, on_ladder = false;
+        float eye = 64.f;                          // above the feet
+        float look[3] = {1, 0, 0}, vel[3] = {0, 0, 0};
+        float fired_ago = 1e9f, ran_for = 0;       // seconds since their last shot, and of running
+        int area = -1;                             // where they stand on the navigation mesh
+        float flow = -1e30f;                       // how far along the map that is
+    };
+    const Body* team = nullptr;
+    int team_n = 0, slot = 0;
+    const cmind::Around* around = nullptr;  // v0.66.6 the crowd, the lures, the time of day
+    uint32_t self = 0;                      // its own number in the crowd
 };
 
 // v0.50: what a special is doing (Agent::phase).
 enum class Phase : uint8_t { None, Windup, Fly, Pin, Recover, Punch, Throw };
 // What a pinning special does to its survivor (Agent::pin).
-enum class Pin : uint8_t { None, Pounce, Tongue, Choke, Ride, Carry, Pound };
+using Pin = held::Pin;
 
 struct Agent : anim::EventSink {
     const anim::Rig* rig = nullptr;
     anim::Animator anim;
+    cmind::Mind mind;  // v0.66.6 a common's behaviours and legs
     uint32_t rng = 1;
     float pos[3] = {0, 0, 0};  // feet
     float yaw_deg = 0;         // facing (model +X)
@@ -329,6 +359,24 @@ struct Agent : anim::EventSink {
     float progress_t = 0;      // the Smoker: dragging without getting closer
     float los_lost = 0;        // the Smoker: seconds without sight of the survivor
     float hurt_in_pin = 0;     // damage taken while holding (the Smoker's tongue breaks)
+    // v0.66.1 the Charger ([Bin] server.dll CCharge; section 8 of the spec).
+    float pin_t = 0;           // seconds since `pin` became what it is
+    uint8_t charge_met = 0;    // the survivors this charge has met, a bit for each slot
+    float charge_from[3] = {0, 0, 0}, charge_look = 0;  // where it stood at the last look, and until the next
+    float grab_z = 0;          // its height when it took hold of someone
+    bool wall_slam = false;    // the last slam was against a wall
+    bool slam_carried = false; // ... of someone it carried
+    held::Pound pound = held::Pound::Down;
+    struct Struck {            // what it did to survivors this step (the crowd sees to it)
+        enum Kind : uint8_t { Grabbed, Flung, Slammed } kind = Grabbed;
+        uint8_t slot = 0;
+        bool drop = false;     // Slammed after falling more than 360 units with it
+        float share = 0;       // Flung: how far into the charge (0.5 to 1)
+        float dir[2] = {0, 0}; // ... and the way it was going
+    };
+    Struck struck[4];
+    uint8_t struck_n = 0;
+    bool crashed = false;      // it ran into a wall alone
     int8_t victim = -2;        // the survivor it locked on to (-1 the player, 0.. a bot; -2 none)
     uint8_t shots = 0;         // this step: 1 spit launched, 2 vomiting, 4 charge hit someone
     float ride_dir[2] = {1, 0};// the Jockey: where it steers (the crowd sets it)
@@ -387,6 +435,9 @@ inline uint32_t solid_for(const Agent* a) {
     return a->cls == special::Class::None || a->cls == special::Class::Witch ? kMaskNpcSolid : kMaskNpcSolid | vmapfmt::CONTENTS_TEAM2;
 }
 
+// v0.66.6 a blow against part of the map or a prop: the crowd hands it on.
+void strike(Agent* a, int model, obst::Striker who, int n = 1);
+
 // Starts an agent at `feet` facing `yaw_deg` (Idle, or Sit/Lie by ambient_chance).
 bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, uint32_t seed, const Tuning& t);
 
@@ -415,7 +466,8 @@ inline float bullet_factor(special::Class c, int group, bool buckshot, float non
 // landed and from which side ([Data] the clips' AE_HIT_* events).
 // v0.59.1 `short_pain`: [Bin] bullet or club damage (a special says its PainShort line; fire,
 // blasts and slashes its Pain line).
-bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group = 0, bool short_pain = true);
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group = 0, bool short_pain = true,
+            uint32_t by_infected = 0);  // the number of the infected whose blow it was
 // v0.66.0 pushed by the map (trigger_push) at `v` units/s for `dt`.
 void push(Agent* a, const float v[3], float dt, const coll::World& w, const Tuning& t);
 // v0.59.1: the caller played the agent's sounds; `busy` whether its voice line still plays.

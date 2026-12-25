@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the game's music as this Vita's survivor hears it: the rules of game/music.h, fed from the crowd,
 // the team and the director, played through the mixer.
 //

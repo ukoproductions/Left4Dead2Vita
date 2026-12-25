@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.51.2 the survivor's flashlight placement (see flashlight_aim.h for the facts).
 #include "flashlight_aim.h"
 

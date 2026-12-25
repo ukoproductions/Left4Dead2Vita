@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // First-person walking movement against coll::World, in the style of Source's player
 // movement (simplified): ground friction and acceleration, air control, gravity, jumping,
 // sliding along up to four clip planes per move, and stair stepping. Platform-independent.
@@ -46,6 +49,9 @@ struct Params {
     // much of it goes into the face; true when it is gone.
     bool (*gives_way)(void* who, int model, float speed, float into) = nullptr;
     void* gives_way_to = nullptr;
+    // v0.66.3 [Bin] 0x10300110: is that model something to use (a door, a button)? Nobody crouches by itself
+    // before one.
+    bool (*usable)(void* who, int model) = nullptr;
     // v0.62.8 set by update(): the ladders near enough to touch this step (solid).
     const Ladder* near[8] = {};
     int near_count = 0;
@@ -72,7 +78,7 @@ struct State {
     bool on_ground = false;
     float ground_normal[3] = {0, 0, 1};
     int ground_model = -1;     // brush model stood on (task 24), -1 = static world or none
-    bool stuck = false;        // could not leave a solid this frame
+    bool stuck = false;        // it stands in something and no place beside is free
     bool ducked = false;       // the ducked hull is in use
     float duck_amount = 0;     // 0 standing .. 1 ducked (the view's position)
     int ladder = -1;           // index of the ladder being climbed, -1 = none
@@ -86,6 +92,13 @@ struct State {
     // the own one for each step; when nothing pushes any more it stays as momentum.
     float base[3] = {0, 0, 0};
     bool based = false;  // given since the last step
+    // v0.66.3 [Bin] m_autoCrouchTimer: how much longer it crouches by itself (Input::auto_duck).
+    float auto_duck_for = 0;
+    bool odd = false;    // every other step: what the search for a low way alternates by
+    // v0.66.3 [Bin] m_StuckLast and the time of the next look: see check_stuck() in movement.cpp.
+    float check_in = 0;
+    int nudge = 0;
+    bool in_solid = false;  // the last step's own trace began in something
 };
 
 // v0.66.0 [SDK] CTriggerPush::Touch ([Bin] server.dll 0x101fdb10): every tick, `v` units a second.
@@ -102,6 +115,9 @@ struct Input {
     float pitch_deg = 0; // view pitch (down = +), for climbing ladders
     bool jump = false;   // pressed this frame
     bool duck = false;   // held
+    // v0.66.3 [Bin] m_isAutoCrouchEnabled (0x102c8900): it crouches by itself where only a crouched hull gets
+    // on. A survivor bot always, a player inside a trigger_auto_crouch.
+    bool auto_duck = false;
     const Ladder* ladders = nullptr;  // the map's ladders (may be null)
     int ladder_count = 0;
 };

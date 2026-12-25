@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 14e: navigation-mesh queries and pathfinding over a .vnav (the game's own .nav areas,
 // cropped to the region). Platform-independent; host-tested. See
 // docs/SPEC_infected_behaviour.md section 2.
@@ -6,6 +9,8 @@
 #include "thread_slot.h"
 
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <stdint.h>
 #include <string.h>
 
@@ -36,6 +41,7 @@ enum SpawnAttr : uint32_t {
     kNavRescueVehicle = 0x8000,  // v0.48: where a finale's rescue arrives
     kNavRescueCloset = 0x10000,  // v0.66.0 [Bin] around an info_survivor_rescue
     kNavNoThreat = 0x80000,   // v0.51.3 [Bin] NOTHREAT (server.dll's attribute name table)
+    kNavLyingDown = 0x100000,  // v0.66.6 [Bin] LYINGDOWN: half of the calm infected that begin here lie down
 };
 
 // v0.66.0 the mesh's own attributes the director's rules read (VnavArea::attributes): [SDK] nav.h's
@@ -44,6 +50,7 @@ enum MeshAttr : uint32_t {
     kMeshCrouch = 0x1, kMeshJump = 0x2, kMeshPrecise = 0x4, kMeshStairs = 0x1000,
     kMeshTankOnly = 0x10000, kMeshMobOnly = 0x20000,
     kMeshPlayerClip = 0x40000,  // survivors cannot get in
+    kMeshBreakableWall = 0x80000,  // v0.66.6 a wall stands there that has to be broken down
 };
 
 struct Path {
@@ -113,6 +120,41 @@ public:
     // v0.62.8 `ladders`: the ladders given to set_ladders may be climbed too.
     bool find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out,
                    float max_climb = 0.f, bool ladders = false, int team = kAnyTeam) const;
+    // v0.66.3 [SDK] NavAreaBuildPath, as the game's bots use it: from area `start` to area `goal` (none: to
+    // the one that holds `goal_at`), over the links and ladders `toll` lets it take. `out`: the areas passed,
+    // `start` first, and how each was got to. When there is no way there it is the way to the area that came
+    // nearest to `goal_at`, and the answer is false.
+    struct Step {
+        int area = -1;
+        uint8_t how = kNoWay;  // the link's direction (vnavfmt::NAV_*), kLadderUp or kLadderDown
+        int16_t link = -1;     // the ladder, in ladder_links()
+    };
+    static constexpr uint8_t kLadderUp = 4, kLadderDown = 5, kNoWay = 9;
+    struct LadderLink;
+    // v0.67.0 which links a toll takes at all, whatever they cost.
+    struct Can {
+        float up = 0, down = 1e9f;           // step_up() from one area to the next, at most
+        uint32_t shut = 0, shut_walk = 0;    // the marks (kMesh...) of areas it never enters; ... but by a ladder
+        bool operator==(const Can& o) const { return up == o.up && down == o.down && shut == o.shut && shut_walk == o.shut_walk; }
+    };
+    struct Toll {
+        virtual ~Toll() = default;
+        // What going on from one area into the next costs; below 0: it cannot go there. v0.67.0 `up`: step_up(from, to)
+        // (0 for a ladder), which the mesh keeps for every link.
+        virtual float cost(int from, int to, const LadderLink* ladder, float up) const = 0;
+        // v0.67.0 `cost` is below 0 for just the links that `out` rules out. False: it cannot say so beforehand.
+        virtual bool can(Can* out) const { (void)out; return false; }
+    };
+    // v0.67.0 is there a way at all: what `search` answers, without going over the mesh for it.
+    bool reachable(int start, int goal, const float goal_at[3], const Toll& toll, int team) const;
+    bool search(int start, int goal, const float goal_at[3], const Toll& toll, int team, std::vector<Step>* out) const;
+    // v0.66.3 [SDK] CNavArea::IsEdge: no neighbour on that side that also leads back.
+    bool edge(int a, uint32_t dir) const;
+    // v0.66.6 [Bin] 0x102e3650: a narrow lane: it leads on only to two opposite sides, and is less than 52.5
+    // units across.
+    bool lane(int a) const;
+    // How much higher `to` is than `from` where they come closest ([Bin] 0x10476bb0).
+    float step_up(int from, int to) const;
     // v0.62.8 a ladder a survivor can climb: its volume and outward normal. set_ladders joins the
     // area at its foot with the one it leads up to (a ladder with neither leads nowhere). Call it
     // before compute_flow, which follows them.
@@ -171,6 +213,10 @@ public:
         bool c4m4 = false;                        // c4m4_milltown_b: its area 0x8140e is in no saferoom
     };
     int goal_area(const GoalHints& h) const;
+    // v0.67.0 [Bin] ExitCheckpoint (0x10257b00): the largest area of the first saferoom with a way out of the map; -1: the
+    // map has none (a finale), or it is the one it begins in. find_exit is asked after compute_flow.
+    void find_exit(const GoalHints& h);
+    int exit() const { return exit_; }
     // [Bin] the map's saferooms (0x1025a510): the CHECKPOINT areas in the file's order, joined through
     // their links. `exit`: a level change out of the map is nearer than the room's box is long.
     struct Saferoom {
@@ -194,6 +240,11 @@ public:
     // come within `range` of `pos` on the level and are at most 1.5 times as far along the way.
     // `take` is asked once for each; false: the search does not go on from it.
     void search_around(int start, const float pos[3], float range, bool incoming, const std::function<bool(int area)>& take) const;
+    // v0.66.3 where a finale's rescue is boarded ([Bin] 0x102f2650): of the areas marked for it (kNavRescueVehicle)
+    // the one deepest among them, the first of equals; and (0x103bc6c0) the first area found from there that is not
+    // marked, within 2000 units: where to wait for it. -1: none.
+    int rescue_area() const;
+    int rescue_wait(int rescue) const;
     void middle(int a, float out[3]) const {      // [SDK] CNavArea::GetCenter
         const vnavfmt::VnavArea& r = view_.areas[a];
         out[0] = 0.5f * (r.x0 + r.x1), out[1] = 0.5f * (r.y0 + r.y1), out[2] = 0.5f * (r.z_nw + r.z_se);
@@ -215,9 +266,13 @@ public:
     float max_flow() const { return max_flow_; }
     // v0.66.0 [Bin] the largest flow of an area outside the saferooms: an end saferoom lies past it.
     float max_flow_outside() const { return max_flow_outside_; }
-    // v0.62.8 [SDK] func_nav_blocker: the areas touching these boxes (7 floats each: mins, maxs, the team
-    // it is for or kAnyTeam) are closed to find_path and random_reachable; the others are open again.
-    void set_blockers(const std::vector<float>& boxes);
+    // v0.62.8 [SDK] func_nav_blocker: the areas touching these boxes (8 floats each: mins, maxs, the team
+    // it is for or kAnyTeam, v0.67.0 whether it "affectsFlow") are closed to every search; the others are open again.
+    // True: the way to the map's end is to be measured anew (remeasure), kRemeasure seconds from now.
+    bool set_blockers(const std::vector<float>& boxes);
+    static constexpr float kRemeasure = 3.f;  // [Bin] TerrorNavMesh::OnAreaBlocked, OnAreaUnblocked (0x102e64a0, 0x102e6550)
+    // v0.67.0 [Bin] compute_flow and compute_route again (0x102f4e50), from and to where they were asked for last.
+    void remeasure(const uint8_t* light);
     // v0.66.0 [SDK] CNavArea::IsBlocked: closed to that team; kAnyTeam: to either of them.
     static constexpr int kAnyTeam = -1, kSurvivors = 2, kInfected = 3;
     static constexpr uint8_t team_bits(int team) { return team == kSurvivors ? 1 : team == kInfected ? 2 : 3; }
@@ -228,6 +283,12 @@ public:
 
     // Stats of the last find_path (for the overlay / tests).
     uint32_t last_expanded() const { return scratch_[par::slot()].last_expanded; }
+    // v0.67.0 all threads' searches since the last call (when none runs).
+    struct Work {
+        uint32_t searches = 0, vain = 0, areas = 0, most = 0;  // `most`: areas looked at by one of them
+        uint32_t joins = 0;                                    // how often it was worked out anew what is joined to what
+    };
+    Work take_work() const;
 
 private:
     // Shared edge between areas a and b (b lies in direction `dir` from a): segment endpoints.
@@ -237,13 +298,16 @@ private:
     float cell_ = 128.f, gx0_ = 0, gy0_ = 0;
     int gw_ = 0, gh_ = 0;
     std::vector<uint32_t> grid_start_, grid_items_;
+    // v0.66.5 every area that reaches within `r` of p, seen from above (some come more than once).
+    template <class F>
+    void around(const float p[3], float r, F&& f) const;
+    int exit_area(const GoalHints& h) const;
     std::vector<uint8_t> start_room_;
     std::vector<uint32_t> spawn_, mesh_;       // v0.66.0 the areas' attributes now
     std::vector<uint32_t> in_first_, in_;      // v0.66.0 one-way links by the area they lead to
     bool linked(int from, int to) const;
     // v0.66.0 [Bin] can a survivor step from one area to the next (0x10476bb0)?
     bool walkable(int from, int to) const;
-    float step_up(int from, int to) const;
     enum class Spread : uint8_t { ToGoal, EitherWay, Onward };
     void spread(int from, Spread how, std::vector<float>* dist) const;
     // A* scratch, sized to the area count. v0.49: one set per thread slot (thread_slot.h), so
@@ -255,19 +319,62 @@ private:
         std::vector<uint32_t> stamp;
         std::vector<int32_t> heap;
         std::vector<int> chain;
+        std::vector<uint8_t> how;                       // v0.66.3 search(): how each area was got to
+        std::vector<std::pair<float, int32_t>> open;    // ... and its open list
         uint32_t search = 0;
         uint32_t last_expanded = 0;
+        Work work;
+        void done(bool found) {
+            ++work.searches;
+            work.vain += !found;
+            work.areas += last_expanded;
+            if (last_expanded > work.most) work.most = last_expanded;
+        }
     };
     mutable Scratch scratch_[par::kSlots];
+    // v0.67.0 What is joined to what for one who can go so far (Can), team by team: the areas that lead to each other and back
+    // are one part, and the parts lead on to others. Worked out when first asked for, and again once something opens or shuts.
+    // [Ours] A search for a place that cannot be got to went over every area it could reach before it knew: 5,000 of them,
+    // several frames of a Vita, for each bot and each infected again and again.
+    struct Reach {
+        Can can;
+        int team = 0;
+        bool walk = false;                    // find_path's links: by the step where they meet, without ladders
+        uint32_t epoch = 0, used = 0;
+        std::vector<int32_t> part;            // by area
+        std::vector<uint32_t> first, next;    // by part: those it leads on to
+        struct From {
+            int part = -1;
+            uint32_t used = 0;
+            std::vector<uint32_t> to;         // a bit for each part that can be got to from there
+        };
+        From from[8];
+    };
+    struct Reaches {
+        std::mutex lock;  // the infected ask on every core
+        Reach r[8];
+        uint32_t used = 0;
+    };
+    std::unique_ptr<Reaches> reaches_ = std::make_unique<Reaches>();
+    const Reach::From& reach(const Can& can, int team, bool walk, int start, const Reach** of) const;  // (locked)
+    void join(Reach* r) const;
+    std::vector<float> up_, up_at_;  // v0.67.0 by link: step_up, and the step where the two areas meet (find_path)
+    bool takes(const Reach& r, int from, uint32_t link) const;
+    // Of the areas `start` leads to the one nearest to `at`, or `goal` if that is one of them.
+    int nearest_reached(const Can& can, int team, int start, int goal, const float at[3]) const;
     std::vector<float> flow_, from_start_;
     std::vector<int> route_;
     float route_length_ = 0;
     int start_ = -1, goal_ = -1;
+    int asked_ = -1;                           // v0.67.0 the goal compute_flow was asked for, reached or not
+    int exit_ = -1;                            // v0.67.0 (exit)
     std::vector<uint8_t> blocked_;             // team_bits
+    std::vector<uint8_t> flow_shut_;           // v0.67.0 [Bin] IsBlocked(survivors, affects flow) (0x10477fb0): by area, or empty
     std::vector<LadderLink> links_;
     std::vector<std::pair<int, int>> lift_links_;  // from, to
     std::vector<uint8_t> joint_;  // v0.66.0 areas a ladder or lift starts or ends at
     void mark_joints();
+    uint32_t epoch_ = 1;                       // v0.67.0 changes whenever what is open to somebody does
     // Calls f(area, ladder or null) for every area a ladder or lift leads to from `a`.
     template <class F>
     void beyond(int a, F&& f) const {

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 what wears a survivor down: how much each event adds to its intensity, the director's
 // measure of the pressure on it (docs/SPEC_director.md section 1). Facts from server.dll [Bin]
 // unless marked; nothing here is copied from it.

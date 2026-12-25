@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // VMT (Valve material) resolution: reads "materials/<name>.vmt" through a GameFS, follows
 // "patch" materials (include + insert/replace), and extracts the parameters the viewer
 // needs. Shader-specific semantics beyond that are not interpreted.
@@ -22,7 +25,10 @@ struct Material {
     bool found = false;
     std::string source;                       // where the (top-level) VMT came from
     std::string shader;                       // lower-cased, e.g. "lightmappedgeneric"
-    std::map<std::string, std::string> params;  // lower-cased "$key" -> raw value (top-level only)
+    // Lower-cased "$key" -> raw value. 0.66.4: with the nested block the PC game takes with HDR on laid
+    // over the material's own keys, and keys with a condition ("srgb?$color") settled (see from_text).
+    std::map<std::string, std::string> params;
+    std::map<std::string, std::map<std::string, std::string>> blocks;  // the nested blocks, by lower-case name (not Proxies)
     // 0.55.13: the "Proxies" block, in order: each proxy's lower-cased name and keys.
     struct Proxy {
         std::string name;
@@ -34,6 +40,10 @@ struct Material {
     std::string basetexture() const;   // normalized, or empty
     std::string basetexture2() const;  // WorldVertexTransition second layer
     bool flag(const std::string& key) const;  // "$translucent" etc.: non-zero number
+    float number(const std::string& key, float otherwise) const;
+    // Up to `most` numbers: "[1 .5 .2]", or "{255 128 51}" in 255ths; one number counts for all.
+    // How many there are now (0: the key is missing, `out` untouched).
+    int vector(const std::string& key, float* out, int most) const;
     bool translucent() const { return flag("$translucent") || flag("$additive"); }
     bool alphatest() const { return flag("$alphatest"); }
     // 0.55.13: [SDK] whether VertexLitGeneric/UnlitGeneric leave the base texture's alpha out of

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "expresser.h"
 
 #include <math.h>
@@ -22,7 +25,7 @@ const std::string* value(const Facts& f, const char* key) {
 
 void put(Facts* f, const Fact& x) {  // the later one holds, as AppendCriteria and Merge do
     for (Fact& o : *f)
-        if (strcasecmp(o.key.c_str(), x.key.c_str()) == 0) {
+        if (o.key.size() == x.key.size() && strcasecmp(o.key.c_str(), x.key.c_str()) == 0) {
             o.value = x.value;
             return;
         }

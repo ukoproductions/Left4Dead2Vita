@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "talker.h"
 
 #include <ctype.h>
@@ -110,6 +113,18 @@ bool System::load(const std::function<bool(const std::string&, std::string*)>& r
 void System::index_rules() {
     by_concept_.clear();
     any_concept_.clear();
+    fact_ids_.clear();
+    for (Criterion& c : crit_) {
+        c.any.clear();
+        for (const std::string& n : c.any_of) {
+            const int k = find_crit(n);
+            if (k >= 0) c.any.push_back(k);
+        }
+        c.fact = c.any_of.empty() ? fact_ids_.emplace(lower(c.key), static_cast<int>(fact_ids_.size())).first->second : -1;
+        c.is_num = is_number(c.m.text, &c.num);
+    }
+    known_.assign(fact_ids_.size(), Known());
+    said_.assign(crit_.size(), 0);
     for (size_t ri = 0; ri < rules_.size(); ++ri) {
         int gate = -1;
         for (int c : rules_[ri].crit) {
@@ -210,6 +225,70 @@ bool System::crit_matches(int ci, const Facts& f, int depth) const {
         if (strcasecmp(x.key.c_str(), c.key.c_str()) == 0) { v = &x.value; break; }
     static const std::string kEmpty;
     return test(c.m, v ? *v : kEmpty);
+}
+
+// v0.67.0 The same answers as crit_matches(), for one query after another: the facts are filed under the numbers of their
+// keys once, and a criterion that many rules share is tested once. Before, each rule compared each of its criteria's keys
+// with each of up to 100 facts by name; on a Vita the survivors asked for one line took 28 to 266 ms of a single frame
+// (the logs of 0.66.0: "talk").
+void System::look_up(const Facts& f) {
+    if (++query_ >= 0x7FFFFFFFu) {
+        query_ = 1;
+        for (Known& k : known_) k.query = 0;
+        std::fill(said_.begin(), said_.end(), 0u);
+    }
+    std::string key;
+    for (const Fact& x : f) {
+        key.assign(x.key);
+        for (char& c : key) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        const auto it = fact_ids_.find(key);
+        if (it == fact_ids_.end()) continue;
+        Known& k = known_[static_cast<size_t>(it->second)];
+        if (k.query == query_) continue;  // the first of that name counts
+        k = Known();
+        k.value = &x.value;
+        k.query = query_;
+    }
+}
+
+bool System::holds(int ci, int depth) {
+    uint32_t& said = said_[static_cast<size_t>(ci)];
+    if (said >> 1 == query_) return (said & 1) != 0;
+    const Criterion& c = crit_[static_cast<size_t>(ci)];
+    bool ok = false;
+    if (!c.any_of.empty()) {
+        if (depth > 8) return false;
+        for (size_t i = 0; i < c.any.size() && !ok; ++i) ok = holds(c.any[i], depth + 1);
+        if (depth == 0) said = query_ << 1 | (ok ? 1u : 0u);  // deeper, the limit above may have had a say
+        return ok;
+    }
+    Known& k = known_[static_cast<size_t>(c.fact)];
+    const bool there = k.query == query_;  // a missing fact reads as "" = 0. [SDK]
+    if (there && !k.read && (c.m.numeric || c.is_num)) {
+        k.read = true;
+        k.is_num = k.value->empty() || is_number(*k.value, &k.num);
+        k.lead = k.is_num ? k.num : static_cast<float>(atof(k.value->c_str()));
+    }
+    if (c.m.numeric) {
+        const float x = there ? k.lead : 0.f;
+        ok = true;
+        for (int i = 0; i < c.m.nb && ok; ++i) {
+            switch (c.m.op[i]) {
+                case 1: ok = x < c.m.v[i]; break;
+                case 2: ok = x <= c.m.v[i]; break;
+                case 3: ok = x > c.m.v[i]; break;
+                case 4: ok = x >= c.m.v[i]; break;
+                default: ok = x == c.m.v[i]; break;
+            }
+        }
+    } else if (c.is_num && (!there || k.is_num)) {
+        ok = c.num == (there ? k.num : 0.f);
+    } else {
+        ok = strcasecmp(c.m.text.c_str(), there ? k.value->c_str() : "") == 0;
+    }
+    ok = ok != c.m.negate;
+    said = query_ << 1 | (ok ? 1u : 0u);
+    return ok;
 }
 
 bool System::parse(const std::string& text, const std::function<bool(const std::string&, std::string*)>& read, int depth) {
@@ -497,7 +576,7 @@ bool System::find(const std::string& speaker, Facts f, Line* out) {
         float score = 0;
         for (int c : r.crit) {
             const Criterion& cr = crit_[static_cast<size_t>(c)];
-            if (crit_matches(c, f, 0)) score += cr.weight;
+            if (reference_ ? crit_matches(c, f, 0) : holds(c, 0)) score += cr.weight;
             else if (cr.required) return;
         }
         if (score > best_score) { best_score = score; best.clear(); }
@@ -506,6 +585,7 @@ bool System::find(const std::string& speaker, Facts f, Line* out) {
     if (reference_) {
         for (size_t ri = 0; ri < rules_.size(); ++ri) score_rule(ri);
     } else {
+        look_up(f);
         // The query's concept as crit_matches reads it: the first fact of that name.
         const std::string* cv = nullptr;
         for (const Fact& x : f)

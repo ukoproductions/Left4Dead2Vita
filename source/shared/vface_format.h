@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0 Faces. Little-endian, 4-byte aligned, absolute offsets.
 //
 // .vface (faces/<model>.vface): a character model's flex controllers, flex rules, eyelids and

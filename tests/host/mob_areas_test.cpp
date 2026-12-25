@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 where the director's infected come from: what the survivors see, their active areas
 // (game/area_state.h), mobs and special infected (game/mob_areas.h), the wanderers and the threats
 // (game/wanderers.h).

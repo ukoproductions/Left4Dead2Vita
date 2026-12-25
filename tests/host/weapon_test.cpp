@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 18: the pistol and shove rules (source/game/weapon.*), against the game's own
 // scripts/weapon_pistol.txt when the install is there.
 #include <cmath>

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // HUD drawing (task 24b): screen-space textured quads from the game's own HUD art (icon sheets
 // named in scripts/mod_textures.txt) and text in the game's own fonts (fonts/*.vfnt, rasterised
 // by tools/l4d2conv hudconv). Batched per texture; drawn with vitaGL's fixed function in
@@ -67,5 +70,7 @@ void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t rg
 // Returns the pen x after the text.
 float hud_text(const HudFont& f, float x, float y, uint32_t rgba, const char* utf8, bool shadow);
 void hud_end();
+// v0.66.4 the squares of 16 pixels drawn over since the last call (render/exposure_meter.h's rows, a bit each).
+void hud_take_cover(uint64_t rows[34]);
 
 }  // namespace render

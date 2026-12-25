@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The front end: the main menu, the single player game settings and the pause menu, after the
 // game's own 360 UI ([Data] resource/ui/l4d360ui/mainmenu.res, gamesettings.res,
 // ingamemainmenu.res, dropdowndifficulty.res, dropdowncharacters.res; strings from
@@ -117,13 +120,18 @@ enum class Screen { None, Main, Solo, Pause, Browse, Lobby };
 enum class Action {
     None, StartMap, Resume, ExitToMain, Quit,
     // v0.59.0 multiplayer: the app acts on these.
+    QuickMatch,     // v0.67.0 look for a public game of this mode and join it, or host one
+    LobbyKick,      // v0.67.0 the host sends a player away (kick_slot())
     CreateLobby,    // Custom Match's settings: host a game (access(): LAN or Public)
     Browse,         // look for games (browse_access() says where); also when that changes
     Join,           // join games[browse_game()]
     JoinByAddress,  // ask for an address (the Vita's text dialog), then join it
     LobbyChanged,   // the player changed their character or ready flag
     LobbyStart,     // the host starts the game
+    LobbySettings,  // v1.0.0 the host changed the lobby's mission, chapter or difficulty (start_map(), difficulty())
+    LobbyAccess,    // v1.0.0 the host changed who may join (access())
     LeaveLobby,     // leave (or close) the lobby; the menu is back on the main menu
+    FrameRate,      // v0.67.0 the player changed lock30()
 };
 // v0.51.6 [SDK] the menu's interface sounds (Alien Swarm's CBaseModPanel::PlayUISound, the
 // same L4D360UI code; [Bin] gameui.dll holds these wave names): focus moved, accepted, back,
@@ -148,13 +156,15 @@ constexpr int kRowAccess = kSoloRows + 1;  // v0.59.0: Custom Match's settings o
 enum ModeFlyoutItem { kFlyQuickMatch, kFlySinglePlayer, kFlyCustomMatch, kFlyFriends, kFlyItems };
 extern const char* const kModeFlyoutLabels[kFlyItems];
 extern const char* const kModeFlyoutTips[kFlyItems];
-// [Ours] Quick Match needs a matchmaking service; there is none yet.
-inline bool mode_flyout_item_works(int i) { return i != kFlyQuickMatch; }
+// v0.67.0 Quick Match too: public games are found over the internet (net/online.h).
+inline bool mode_flyout_item_works(int) { return true; }
 
 // v0.59.0 [Data] DropDownGameAccess.res: of its choices, the local network one (System Link on
 // the 360, "LAN Game" on the PC: the PC's words, by the user's choice) is ad hoc, and Public is
-// Direct IP. Invite Only and Friends Only need a service and are left out.
-enum Access { kAccessLan, kAccessPublic, kAccessCount };
+// Direct IP. Friends Only needs a service and is left out. v1.0.0 Private: the lobby is on nobody's list, and who has
+// the host's address joins by it.
+enum Access { kAccessLan, kAccessPublic, kAccessPrivate, kAccessCount };
+constexpr int kBrowseCount = kAccessPublic + 1;  // where games are looked for: LAN, Public
 extern const char* const kAccessLabels[kAccessCount];
 extern const char* const kAccessTips[kAccessCount];
 
@@ -163,10 +173,11 @@ struct FoundGame {
     std::string host, mode, map;
     int players = 0, max_players = 4, difficulty = 1;
     bool in_game = false, compatible = true;
+    int ping = 0;  // v0.67.0 milliseconds
 };
 // v0.59.0: the lobby as the app sees it (names are PSN names).
 struct LobbyView {
-    enum class State { Joining, Failed, In } state = State::Joining;
+    enum class State { Searching, Joining, Failed, In } state = State::Joining;  // v0.67.0 Searching: Quick Match
     std::string failure;  // why joining failed or the lobby ended
     bool host = false;
     int you = -1;  // your slot
@@ -190,9 +201,18 @@ struct LobbyView {
 // DrpInviteFriends, DrpGameAccess, BtnStartGame; Circle leaves, as the 360 has no Leave row). A
 // joined player's start row is the game's BtnRequestStart, kept as our Ready toggle [Ours].
 enum LobbyRow { kLobbySettings, kLobbyCharacter, kLobbyInvite, kLobbyAccess, kLobbyStart, kLobbyRows };
-// [Ours] the lobby rows that work: changing settings, inviting and permissions need what the
-// Vita build does not have yet (a lobby's settings are fixed when it is made; no invite service).
-inline bool lobby_row_works(int row) { return row == kLobbyCharacter || row == kLobbyStart; }
+// The lobby rows that work. v1.0.0 the settings and the permissions are the leader's, and a LAN game's access stays as it
+// is ([Data] their "disabled" tips). [Ours] inviting needs a service that the Vita build does not have.
+inline bool lobby_row_works(int row, const LobbyView& v) {
+    if (row == kLobbySettings) return v.host;
+    if (row == kLobbyAccess) return v.host && v.access != kAccessLan;
+    return row == kLobbyCharacter || row == kLobbyStart;
+}
+// v1.0.0 [Data] gamelobby.res: the row's tip, or why it does not work (tokens).
+const char* lobby_row_tip(int row, const LobbyView& v);
+// v1.0.0 [Data] DropDownLobbyGameAccess.res: Private, (Friends Only), Public.
+constexpr int kLobbyAccesses = 2;
+constexpr int lobby_access(int item) { return item == 0 ? kAccessPrivate : kAccessPublic; }
 
 // Pause rows ([Data] ingamemainmenu.res; the vote, invite, leaderboard and idle rows are for
 // games with other players and are left out offline).
@@ -204,6 +224,8 @@ public:
     std::vector<Mutation> mutations;  // v0.57.1: Mutation's choices (the app fills it)
     std::vector<FoundGame> games;     // v0.59.0: the found games (the app fills it)
     LobbyView lobby;                  // v0.59.0: the lobby (the app fills it)
+    std::string net_line;             // v0.67.0: how it goes with the internet (the app fills it)
+    bool none_found = false;          // v0.67.0: looked long enough to say that there are no games now
 
     void open(Screen s);
     Screen screen() const { return screen_; }
@@ -251,6 +273,8 @@ public:
     bool mode_flyout_open() const { return mode_fly_; }
     int mode_flyout_item() const { return mode_fly_item_; }
     bool creating() const { return create_; }  // the settings screen is Custom Match's
+    // v1.0.0 [Data] gamesettings_coopedit.res: the settings screen is the lobby's. Its last row is BACK.
+    bool editing() const { return edit_; }
     int access() const { return access_; }
     int browse_access() const { return browse_access_; }
     int browse_game() const { return focus_ < static_cast<int>(games.size()) ? focus_ : -1; }
@@ -259,6 +283,17 @@ public:
     int browse_create_row() const { return static_cast<int>(games.size()); }
     int browse_rows() const { return static_cast<int>(games.size()) + 1 + (browse_access_ == kAccessPublic ? 1 : 0); }
     bool ready() const { return ready_; }
+    // v0.67.0 [Ours] public games are found through a network that shows this Vita's internet address to others, so
+    // the player is asked before the first public search or lobby. Yes holds until the app ends; after a No the
+    // public screens keep to this Wi-Fi, and the next one asks again.
+    bool asking() const { return ask_ != Action::None; }
+    bool ask_yes() const { return ask_yes_; }  // which button is chosen
+    // v0.67.0 [Data] gamelobby.res: right from the lobby's rows are the players, and a player opens a flyout. Of the
+    // leader's (DropDownLobbySteamPlayerLeader.res) only Kick Player works here, so only the host goes there.
+    int lobby_player() const { return player_; }   // the chosen player's slot; -1: the rows have the focus
+    bool kick_open() const { return kick_open_; }  // the flyout of that player
+    int kick_slot() const { return kick_slot_; }
+    bool online() const { return online_; }    // may go online
     // The lobby was opened by the app (hosting, or joining a game it was asked to).
     void open_lobby() { open(Screen::Lobby); }
     // The notice for the focused row (what was asked for can't be done now).
@@ -266,11 +301,17 @@ public:
     // A short-lived notice ("Coming soon") for the focused row, seconds left.
     float notice() const { return notice_; }
     // Whether a main or pause row is one of the placeholders.
-    static bool main_row_works(int row) { return row == kRowModes || row == kRowQuit; }
-    static bool pause_row_works(int row) { return row == kRowReturn || row == kRowExit; }
+    static bool main_row_works(int row) { return row == kRowModes || row == kRowOptions || row == kRowQuit; }
+    static bool pause_row_works(int row) { return row == kRowReturn || row == kRowPauseOptions || row == kRowExit; }
+    // v0.67.0 [Ours] by request: the frame rate, up to the screen's 60 or an even 30. The Options rows switch it (the
+    // game's own option screens are not here yet).
+    bool lock30() const { return lock30_; }
+    void set_lock30(bool on) { lock30_ = on; }
 
 private:
     void pick_first_available_chapter();
+    void settle();  // the mode's own maps, on a campaign that is there
+    Action ask_first(Action a);
     Action update_inner(const Input& in, float dt);
     UISound ui_sound_ = UISound::None;
     Screen screen_ = Screen::None;
@@ -286,10 +327,20 @@ private:
     int mutation_ = 0;
     std::string list_ = "coop";
     bool mode_fly_ = false;
-    int mode_fly_item_ = kFlySinglePlayer;
+    int mode_fly_item_ = kFlyQuickMatch;
     bool create_ = false;
-    int access_ = kAccessLan, browse_access_ = kAccessLan;
+    bool edit_ = false;
+    int kept_[4] = {};  // v1.0.0 the lobby's mission, chapter, difficulty and mutation while they are edited
+    // v0.67.0 Public first: it finds games on this Wi-Fi and, if the player agrees, on the internet.
+    int access_ = kAccessPublic, browse_access_ = kAccessPublic;
     bool ready_ = false;
+    Action ask_ = Action::None;  // what goes on once the question is answered
+    bool ask_yes_ = true, online_ = false, answered_ = false;
+    float ask_age_ = 0;
+    int player_ = -1, kick_slot_ = -1;
+    bool kick_open_ = false;
+    std::string kick_name_;
+    bool lock30_ = false;
 };
 
 }  // namespace menu

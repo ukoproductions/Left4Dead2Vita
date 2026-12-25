@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0 A speaking character's face, as the game moves it ([SDK] C_BaseFlex): the scene's
 // expressions and the spoken wave's phonemes set the model's flex controllers, its flex rules
 // turn those into flex weights, and the weights move its vertices. Data: shared/vface_format.h.

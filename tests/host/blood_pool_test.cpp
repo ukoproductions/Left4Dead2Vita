@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0: when blood spreads under a survivor (game/blood_pool.h).
 #include "game/blood_pool.h"
 

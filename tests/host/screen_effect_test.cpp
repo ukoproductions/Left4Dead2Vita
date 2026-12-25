@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0: which screen effect plays and how it changes (game/screen_effect.h).
 #include "game/screen_effect.h"
 

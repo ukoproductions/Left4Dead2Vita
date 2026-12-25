@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // See menu.h.
 #include "menu.h"
 
@@ -48,8 +51,21 @@ const char* const kModeFlyoutTips[kFlyItems] = {"#L4D360UI_QuickMatch_Tip", "#L4
                                                 "#L4D360UI_MainMenu_PlayCoopWithAnyone_Tip",
                                                 "#L4D360UI_MainMenu_PlayCoopWithFriends_Tip"};
 // v0.59.0 [Data] DropDownGameAccess.res (read with Strings::get_pc).
-const char* const kAccessLabels[kAccessCount] = {"#L4D360UI_Access_LAN", "#L4D360UI_Access_Public"};
-const char* const kAccessTips[kAccessCount] = {"#L4D360UI_Access_Tooltip_LAN", "#L4D360UI_Access_Tooltip_Public"};
+const char* const kAccessLabels[kAccessCount] = {"#L4D360UI_Access_LAN", "#L4D360UI_Access_Public", "#L4D360UI_Access_Private"};
+const char* const kAccessTips[kAccessCount] = {"#L4D360UI_Access_Tooltip_LAN", "#L4D360UI_Access_Tooltip_Public", "#L4D360UI_Access_Tooltip_Invite"};
+
+const char* lobby_row_tip(int row, const LobbyView& v) {
+    switch (row) {
+        case kLobbySettings: return v.host ? "#L4D360UI_Lobby_Change_GameSettings_Tip" : "#L4D360UI_Lobby_Change_GameSettings_DisabledTip";
+        case kLobbyCharacter: return "#L4D360UI_GameSettings_Tooltip_Character";
+        case kLobbyInvite: return "#L4D360UI_Lobby_InviteFriends_Tip";
+        case kLobbyAccess:
+            return v.access == kAccessLan ? "#L4D360UI_Lobby_Change_GameAccess_Disabled_Syslink_Tip"
+                   : v.host               ? "#L4D360UI_Lobby_Change_GameAccess_Tip"
+                                          : "#L4D360UI_Lobby_Change_GameAccess_Disabled_Tip";
+        default: return v.host ? "#L4D360UI_Lobby_StartMatchmacking_Tip" : "#L4D360UI_Lobby_RequestStartMatchmacking_Tip";
+    }
+}
 
 namespace {
 
@@ -360,22 +376,42 @@ void Menu::open(Screen s) {
     flyout_ = -1;
     notice_ = 0;
     mode_fly_ = false;
+    player_ = -1;
+    kick_open_ = false;
+    edit_ = false;
     if (s == Screen::Lobby) ready_ = false;
     // v0.56.1: the main menu stays on the mode last chosen (Single Player at first).
     if (s == Screen::Solo) {
-        use_mode_list();  // v0.57.1: the mode's own maps
-        if (mode_ == kChallengeMode) focus_ = kRowMutation;
         // Focus starts on the first dropdown ([Ours]: the file names no initial focus); its $X360
         // navigation wraps from it up to START GAME and back, as update() does.
-        if (campaign_ >= static_cast<int>(campaigns.size()) || !campaigns[static_cast<size_t>(campaign_)].available()) {
-            for (size_t c = 0; c < campaigns.size(); ++c)
-                if (campaigns[c].available()) {
-                    campaign_ = static_cast<int>(c);
-                    break;
-                }
-            pick_first_available_chapter();
-        }
+        if (mode_ == kChallengeMode) focus_ = kRowMutation;
+        settle();
     }
+}
+
+void Menu::settle() {
+    use_mode_list();  // v0.57.1: the mode's own maps
+    if (campaign_ < static_cast<int>(campaigns.size()) && campaigns[static_cast<size_t>(campaign_)].available()) return;
+    for (size_t c = 0; c < campaigns.size(); ++c)
+        if (campaigns[c].available()) {
+            campaign_ = static_cast<int>(c);
+            break;
+        }
+    pick_first_available_chapter();
+}
+
+// v0.67.0 what needs the internet waits until the player has said yes or no.
+Action Menu::ask_first(Action a) {
+    if (answered_) {
+        answered_ = false;
+        return a;
+    }
+    const bool net = a == Action::QuickMatch || (a == Action::Browse && browse_access_ == kAccessPublic) || ((a == Action::CreateLobby || a == Action::LobbyAccess) && access_ == kAccessPublic);
+    if (!net || online_) return a;
+    ask_ = a;
+    ask_yes_ = true;
+    ask_age_ = 0;
+    return Action::None;
 }
 
 void Menu::pick_first_available_chapter() {
@@ -427,10 +463,10 @@ Action Menu::update(const Input& in, float dt) {
     // a screen or dropdown a back.
     const Screen s0 = screen_;
     const int st0[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
-                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_};
-    const Action a = update_inner(in, dt);
+                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_};
+    const Action a = ask_first(update_inner(in, dt));
     const int st1[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
-                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_};
+                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_};
     bool changed = screen_ != s0;
     for (size_t k = 0; k < sizeof st0 / sizeof st0[0]; ++k) changed |= st0[k] != st1[k];
     ui_sound_ = UISound::None;
@@ -447,13 +483,23 @@ Action Menu::update_inner(const Input& in, float dt) {
     const int vert = (in.down ? 1 : 0) - (in.up ? 1 : 0);
     const int horiz = (in.right ? 1 : 0) - (in.left ? 1 : 0);
     if (vert || horiz) notice_ = 0;
+    if (ask_ != Action::None) {  // v0.67.0 may it go online? Circle is no, as on the game's own question dialogs
+        if (vert) ask_yes_ = !ask_yes_;
+        ask_age_ += dt;
+        // [Ours] not before it can have been read: a second press of the button that led here is no answer.
+        if ((!in.confirm && !in.back) || ask_age_ < 0.6f) return Action::None;
+        online_ = in.confirm && ask_yes_;
+        const Action a = ask_;
+        ask_ = Action::None;
+        answered_ = true;
+        return a;
+    }
     switch (screen_) {
         case Screen::None: return Action::None;
         case Screen::Main:
             // v0.59.0 [Data] a mode's flyout (CampaignFlyout.res ...): Quick Match, Single
             // Player, Play Online (Custom Match's create screen), Play With Friends (the found
-            // games). [Ours] it opens on Single Player: Quick Match, the file's first focus, has
-            // no service behind it yet.
+            // games). It opens on Quick Match, the file's first focus.
             if (mode_fly_) {
                 if (vert) mode_fly_item_ = step(mode_fly_item_, vert, kFlyItems);
                 if (in.back) {
@@ -471,9 +517,16 @@ Action Menu::update_inner(const Input& in, float dt) {
                         case kFlyFriends:
                             open(Screen::Browse);
                             return Action::Browse;
-                        default:
-                            notice_ = 2.f;  // Quick Match
-                            break;
+                        default:  // v0.67.0 Quick Match
+                            create_ = true;
+                            access_ = kAccessPublic;
+                            settle();
+                            if (!*start_map()) {
+                                notice_ = 2.f;
+                                break;
+                            }
+                            open(Screen::Lobby);
+                            return Action::QuickMatch;
                     }
                 }
                 return Action::None;
@@ -488,10 +541,13 @@ Action Menu::update_inner(const Input& in, float dt) {
                         open(Screen::Solo);
                     } else {
                         mode_fly_ = true;
-                        mode_fly_item_ = kFlySinglePlayer;
+                        mode_fly_item_ = kFlyQuickMatch;
                     }
                 } else if (focus_ == kRowQuit) {
                     return Action::Quit;
+                } else if (focus_ == kRowOptions) {
+                    lock30_ = !lock30_;
+                    return Action::FrameRate;
                 } else {
                     notice_ = 2.f;
                 }
@@ -536,7 +592,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                 order[n++] = kRowMission;
                 order[n++] = kRowChapter;
                 order[n++] = kRowDifficulty;
-                order[n++] = create_ ? kRowAccess : kRowCharacter;
+                if (!edit_) order[n++] = create_ ? kRowAccess : kRowCharacter;
                 order[n++] = kRowStart;
                 int at = 0;
                 for (int k = 0; k < n; ++k)
@@ -560,18 +616,38 @@ Action Menu::update_inner(const Input& in, float dt) {
                     default: break;
                 }
             }
+            const char* m = start_map();
+            bool ok = false;
+            if (campaign_ >= 0 && campaign_ < static_cast<int>(campaigns.size())) {
+                const Campaign& c = campaigns[static_cast<size_t>(campaign_)];
+                ok = *m && chapter_ < static_cast<int>(c.chapters.size()) && c.chapters[static_cast<size_t>(chapter_)].available;
+            }
+            if (edit_ && (in.back || (in.confirm && focus_ == kRowStart))) {  // v1.0.0 back to the lobby, with what was chosen
+                if (!ok && in.confirm) {
+                    notice_ = 2.f;  // that chapter is not on the memory card
+                    return Action::None;
+                }
+                if (!ok) {  // [Ours] and left all the same: the lobby keeps what it had
+                    if (mutation_ != kept_[3]) {
+                        mutation_ = kept_[3];
+                        use_mode_list();
+                    }
+                    campaign_ = kept_[0];
+                    chapter_ = kept_[1];
+                    difficulty_ = kept_[2];
+                }
+                edit_ = false;
+                screen_ = Screen::Lobby;  // not open(): the lobby goes on
+                focus_ = kLobbySettings;
+                const bool changed = campaign_ != kept_[0] || chapter_ != kept_[1] || difficulty_ != kept_[2] || mutation_ != kept_[3];
+                return changed ? Action::LobbySettings : Action::None;
+            }
             if (in.back) {
                 open(Screen::Main);
                 return Action::None;
             }
             if (in.confirm) {
                 if (focus_ == kRowStart) {
-                    const char* m = start_map();
-                    bool ok = false;
-                    if (campaign_ >= 0 && campaign_ < static_cast<int>(campaigns.size())) {
-                        const Campaign& c = campaigns[static_cast<size_t>(campaign_)];
-                        ok = *m && chapter_ < static_cast<int>(c.chapters.size()) && c.chapters[static_cast<size_t>(chapter_)].available;
-                    }
                     if (ok && create_) {  // v0.59.0: Custom Match's CREATE LOBBY
                         open(Screen::Lobby);
                         return Action::CreateLobby;
@@ -605,7 +681,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                 return Action::LeaveLobby;  // the app stops looking
             }
             if (horiz) {
-                browse_access_ = step(browse_access_, horiz, kAccessCount);
+                browse_access_ = step(browse_access_, horiz, kBrowseCount);
                 focus_ = 0;
                 return Action::Browse;
             }
@@ -634,6 +710,19 @@ Action Menu::update_inner(const Input& in, float dt) {
             return Action::None;
         }
         case Screen::Lobby: {
+            if (flyout_ == kRowAccess) {  // v1.0.0 the permissions
+                if (vert) fly_item_ = step(fly_item_, vert, kLobbyAccesses);
+                if (in.back) {
+                    flyout_ = -1;
+                } else if (in.confirm) {
+                    flyout_ = -1;
+                    const int to = lobby_access(fly_item_);
+                    if (to == access_) return Action::None;
+                    access_ = to;
+                    return Action::LobbyAccess;
+                }
+                return Action::None;
+            }
             if (flyout_ >= 0) {  // the character dropdown
                 if (vert) fly_item_ = step(fly_item_, vert, kCharacterCount);
                 if (in.back) flyout_ = -1;
@@ -647,12 +736,42 @@ Action Menu::update_inner(const Input& in, float dt) {
                 }
                 return Action::None;
             }
+            const bool in_lobby = lobby.state == LobbyView::State::In;
+            if (player_ >= 0) {  // v0.67.0 among the players
+                const LobbyView::Player* const ps = lobby.players;
+                if (!in_lobby || !lobby.host || !ps[player_].present || ps[player_].name != kick_name_) {
+                    player_ = -1;  // they left
+                    kick_open_ = false;
+                } else if (kick_open_) {
+                    if (in.confirm) {
+                        kick_slot_ = player_;
+                        player_ = -1;
+                        kick_open_ = false;
+                        return Action::LobbyKick;
+                    }
+                    if (in.back || in.left) kick_open_ = false;
+                } else if (in.back || in.left) {
+                    player_ = -1;
+                } else if (in.confirm) {
+                    kick_open_ = true;
+                } else if (vert) {
+                    do player_ = step(player_, vert, 4);
+                    while (player_ == lobby.you || !ps[player_].present);  // ends at the one it came from
+                    kick_name_ = ps[player_].name;
+                }
+                return Action::None;
+            }
+            if (in.right && focus_ != kLobbyCharacter && in_lobby && lobby.host) {
+                for (int i = 0; i < 4 && player_ < 0; ++i)
+                    if (i != lobby.you && lobby.players[i].present) player_ = i;
+                if (player_ >= 0) kick_name_ = lobby.players[player_].name;
+                return Action::None;
+            }
             if (vert) focus_ = step(focus_, vert, kLobbyRows);
             if (in.back) {
                 open(Screen::Main);
                 return Action::LeaveLobby;
             }
-            const bool in_lobby = lobby.state == LobbyView::State::In;
             if (in_lobby && lobby.taken(character_)) {  // v0.62.8 another player had it first
                 const int mine = lobby.you >= 0 ? lobby.players[lobby.you].character : kCharacterCount - 1;
                 character_ = lobby.taken(mine) ? kCharacterCount - 1 : mine;
@@ -664,11 +783,22 @@ Action Menu::update_inner(const Input& in, float dt) {
                 return Action::LobbyChanged;
             }
             if (in.confirm) {
-                if (!in_lobby || !lobby_row_works(focus_)) {
+                if (!in_lobby || !lobby_row_works(focus_, lobby)) {
                     notice_ = 2.f;
                 } else if (focus_ == kLobbyCharacter) {
                     flyout_ = kRowCharacter;
                     fly_item_ = character_;
+                } else if (focus_ == kLobbySettings) {  // v1.0.0 the lobby goes on while they are changed
+                    edit_ = true;
+                    kept_[0] = campaign_;
+                    kept_[1] = chapter_;
+                    kept_[2] = difficulty_;
+                    kept_[3] = mutation_;
+                    screen_ = Screen::Solo;
+                    focus_ = mode_ == kChallengeMode ? kRowMutation : kRowMission;
+                } else if (focus_ == kLobbyAccess) {
+                    flyout_ = kRowAccess;
+                    fly_item_ = access_ == lobby_access(0) ? 0 : 1;
                 } else if (lobby.host) {
                     return Action::LobbyStart;
                 } else {
@@ -692,6 +822,10 @@ Action Menu::update_inner(const Input& in, float dt) {
                 if (focus_ == kRowExit) {
                     open(Screen::Main);
                     return Action::ExitToMain;
+                }
+                if (focus_ == kRowPauseOptions) {
+                    lock30_ = !lock30_;
+                    return Action::FrameRate;
                 }
                 notice_ = 2.f;
             }

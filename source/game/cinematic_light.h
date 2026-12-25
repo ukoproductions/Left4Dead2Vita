@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the light the game throws on the survivor you watch while a Special Infected holds them
 // or they hang from an edge, and how it darkens everything else meanwhile (its "cinematic
 // light"). Clean-room from client.dll 0x102708b0 and its settings' defaults.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Places studio-model props from a VMF into a mesh::Mesh as world-space triangles
 // (FaceKind::Prop), so they flow through the same chunking, materials and textures as brushes.
 // Each prop is baked at its placed position and orientation: dynamic, physics and door props
@@ -85,9 +88,11 @@ struct Instance {
     vmf::Vec3 origin;
     vmf::Bounds bounds;  // world space
     std::vector<std::array<uint8_t, 4>> colors;  // per model vertex, RGBA8 at half brightness
+    std::map<int, std::vector<std::array<uint8_t, 3>>> style_colors;  // v0.66.4 per light style: what its lamps add
     std::vector<uint16_t> clusters;  // sorted; empty = always drawn
     float fade_min = -1, fade_max = 0, fade_scale = 1;
-    int render_alpha = 255;  // 0.55.13: a static prop's alpha modulation (the lump's diffuse alpha)
+    int render_alpha = 255;  // 0.55.13: a static prop's alpha modulation (the lump's diffuse alpha); v0.66.4 an entity's by its render mode
+    std::array<uint8_t, 3> paint{{255, 255, 255}};  // v0.66.4 "rendercolor"
     int entity = -1;               // task 24: entity index in the lump (-1 = static prop)
     bool start_disabled = false;   // task 24: StartDisabled 1 (kept so Enable can show it)
     int health = 0;                // task 19: prop_data health (entity props), 0 = unbreakable
@@ -129,6 +134,7 @@ struct CollisionHull {
 
 struct Stats {
     size_t breakable = 0;  // entity props with health (task 19: prop_data / "health")
+    size_t unseen = 0, lit_elsewhere = 0;  // v0.66.4 never drawn (render mode); lit from their "lightingorigin"
     size_t break_pieces = 0;      // pieces placed for breakable props (v11)
     size_t door_stages = 0;       // v0.62.8 damaged door models placed
     size_t break_pieces_failed = 0;  // pieces whose model could not be loaded, or ragdolls

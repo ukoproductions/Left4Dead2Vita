@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 25: particle systems. The game's .pcf particle system definitions (binary DMX), converted
 // by tools/l4d2conv pcfconv into one .vpcf file for the Vita: the systems, their children,
 // their operators (emitters, initializers, operators, renderers) with every parameter resolved
@@ -18,15 +21,17 @@ namespace vpcf {
 using vmapfmt::Section;
 constexpr uint32_t kNone = vmapfmt::kNone;
 constexpr char kMagic[4] = {'V', 'P', 'C', 'F'};
-constexpr uint32_t kVersion = 5;  // 5 (0.55.11): the renderers' visibility inputs
-constexpr int kMaxControlPoints = 16;  // [Ours] c1m1 uses up to 9; [SDK] allows 64
+// 5 (0.55.11): the renderers' visibility inputs. 6 (0.66.2): forces and constraints, the parent's
+// particles, the ground, sharp-edged and refracting materials (MaterialLook), initial particles.
+constexpr uint32_t kVersion = 6;
+constexpr int kMaxControlPoints = 64;  // [SDK] (0.66.2; 16 before): a spreading fire has one a flame
 constexpr int kMaxParams = 24;
 
 struct Header {
     char magic[4];
     uint32_t version;
     uint32_t file_size;
-    uint32_t reserved;
+    uint32_t looks;     // v0.66.2 (6) file offset of a MaterialLook per material, 0: none
     Section strings;    // bytes
     Section systems;    // System
     Section children;   // Child
@@ -54,7 +59,9 @@ struct System {
 enum SystemFlags : uint32_t {
     SYS_VIEW_MODEL = 1u << 0,  // "view model effect": drawn with the viewmodel
     SYS_SORT = 1u << 1,        // "Sort particles" ([SDK] default on): drawn back to front
+    // v0.66.2 the upper 16 bits: "initial_particles", there from the first moment.
 };
+inline uint32_t initial_particles(const System& s) { return s.flags >> 16; }
 
 struct Child {
     uint32_t system;           // into systems
@@ -62,7 +69,7 @@ struct Child {
 };
 
 // Operator kinds and types; params per type are listed in pcf_ops (tools) and particles.cpp.
-enum Kind : uint16_t { KIND_EMITTER, KIND_INIT, KIND_OP, KIND_RENDER };
+enum Kind : uint16_t { KIND_EMITTER, KIND_INIT, KIND_OP, KIND_RENDER, KIND_FORCE, KIND_CONSTRAINT };
 enum OpType : uint16_t {
     // emitters
     EMIT_INSTANT, EMIT_CONTINUOUS,
@@ -78,6 +85,9 @@ enum OpType : uint16_t {
     RENDER_SPRITES, RENDER_TRAIL, RENDER_SCREEN_VEL_ROTATE,
     // v0.62.8, after the others so files already converted keep their numbers
     INIT_PATH, OP_PATH, OP_NOISE_SCALAR, OP_REMAP_DISTANCE, OP_REMAP_CP_DISTANCE, RENDER_ROPE,
+    // v0.66.2
+    INIT_PARENT, INIT_GROUND, OP_REMAP_SPEED, OP_MATCH_VELOCITY, OP_MAX_VELOCITY,
+    FORCE_RANDOM, FORCE_PULL, CONSTRAINT_PLANE,
     OP_TYPE_COUNT
 };
 
@@ -97,6 +107,8 @@ enum VisParam {
     VIS_CP,                            // "Visibility Proxy Input Control Point Number"
     VIS_COUNT
 };
+// v0.66.2 render_animated_sprites, after them: "orientation control point" (-1: the world).
+constexpr int kOrientCp = kVisFirst + VIS_COUNT;
 
 struct Op {
     uint16_t kind;             // Kind
@@ -111,7 +123,7 @@ struct Op {
     uint32_t seed[3];          // "operator time offset seed", "time scale seed", "strength scale seed"
 };
 
-enum Blend : uint32_t { BLEND_ALPHA, BLEND_ADDITIVE, BLEND_ADDSELF };
+enum Blend : uint32_t { BLEND_ALPHA, BLEND_ADDITIVE, BLEND_ADDSELF, BLEND_MOD2X };  // MOD2X v0.66.2: brightens what is behind
 struct Material {
     uint32_t name;             // string: the .vmt
     uint32_t texture;          // string: textures/<texture>.vtex
@@ -125,6 +137,19 @@ struct Material {
                                // the centred share of the frame it shows
     uint32_t blendframes;      // $blendframes (1)
     uint32_t seq_first, seq_count;  // sheet sequences (0: the whole texture)
+};
+// v0.66.2 (version 6) what a material needs besides: [Bin] spritecard_ps20b's distance alpha and
+// outline, and the Refract shader with $spitternoisetexture (the goo of the Spitter's acid).
+enum Look : uint32_t { LOOK_CARD, LOOK_CUT, LOOK_REFRACT };
+struct MaterialLook {
+    uint32_t look;
+    uint32_t outline;          // LOOK_CUT: $outline
+    float    outline_color[4]; // $outlinecolor (as shown), $outlinealpha
+    float    outline_at[4];    // $outlinestart0, $outlinestart1, $outlineend0, $outlineend1
+    uint32_t outline_own;      // $perparticleoutline: times the particle's own outline colour
+    uint32_t noise;            // LOOK_REFRACT: string, textures/<noise>.vtex
+    float    refract;          // $refractamount
+    uint32_t reserved;
 };
 struct Sequence {
     uint32_t frame_first, frame_count;
@@ -142,6 +167,7 @@ struct View {
     const Child* children = nullptr;
     const Op* ops = nullptr;
     const Material* materials = nullptr;
+    const MaterialLook* looks = nullptr;  // null: every material a plain card
     const Sequence* sequences = nullptr;
     const Frame* frames = nullptr;
     const char* strings = nullptr;
@@ -149,6 +175,8 @@ struct View {
     const char* str(uint32_t o) const { return o < strings_size ? strings + o : ""; }
     // The renderers carry their visibility inputs (version 5 on; kVisFirst).
     bool has_visibility() const { return header && header->version >= 5; }
+    // v0.66.2 The parameters version 6 added are there (else they are 0, whatever their default).
+    bool v6() const { return header && header->version >= 6; }
     // System by name, or -1.
     int find(const char* name) const {
         for (uint32_t i = 0; header && i < header->systems.count; ++i)
@@ -185,8 +213,8 @@ inline bool parse(const void* data, size_t size, View* v, const char** err) {
     if (size < sizeof(Header)) return (*err = "vpcf: too small", false);
     const Header* h = reinterpret_cast<const Header*>(b);
     if (memcmp(h->magic, kMagic, 4) != 0) return (*err = "vpcf: bad magic", false);
-    // Version 4 is the same file without the visibility inputs (View::has_visibility()). [Ours]
-    if (h->version != kVersion && h->version != 4) return (*err = "vpcf: unsupported version (reconvert with pcfconv)", false);
+    // Versions 4 and 5 are the same file without the newer parameters (has_visibility, v6). [Ours]
+    if (h->version != kVersion && h->version != 5 && h->version != 4) return (*err = "vpcf: unsupported version (reconvert with pcfconv)", false);
     if (h->file_size != size) return (*err = "vpcf: size mismatch", false);
     const char* sp = nullptr;
     if (!detail::sec(b, size, h->strings, &sp) || !detail::sec(b, size, h->systems, &v->systems) ||
@@ -195,6 +223,12 @@ inline bool parse(const void* data, size_t size, View* v, const char** err) {
         !detail::sec(b, size, h->frames, &v->frames))
         return (*err = "vpcf: section out of range", false);
     if (h->strings.count == 0 || sp[h->strings.count - 1] != 0) return (*err = "vpcf: strings not terminated", false);
+    if (h->version >= 6 && h->looks) {
+        const Section ls{h->looks, h->materials.count};
+        if (h->looks % 4 || !detail::sec(b, size, ls, &v->looks)) return (*err = "vpcf: section out of range", false);
+        for (uint32_t i = 0; i < h->materials.count; ++i)
+            if (v->looks[i].look > LOOK_REFRACT || v->looks[i].noise >= h->strings.count) return (*err = "vpcf: bad material", false);
+    }
     v->header = h;
     v->strings = sp;
     v->strings_size = h->strings.count;
@@ -208,7 +242,7 @@ inline bool parse(const void* data, size_t size, View* v, const char** err) {
     for (uint32_t i = 0; i < h->children.count; ++i)
         if (v->children[i].system >= h->systems.count) return (*err = "vpcf: bad child", false);
     for (uint32_t i = 0; i < h->ops.count; ++i)
-        if (v->ops[i].type >= OP_TYPE_COUNT || v->ops[i].kind > KIND_RENDER) return (*err = "vpcf: bad op", false);
+        if (v->ops[i].type >= OP_TYPE_COUNT || v->ops[i].kind > KIND_CONSTRAINT) return (*err = "vpcf: bad op", false);
     for (uint32_t i = 0; i < h->materials.count; ++i) {
         const Material& m = v->materials[i];
         if (m.texture >= v->strings_size || m.seq_first > h->sequences.count || m.seq_count > h->sequences.count - m.seq_first)

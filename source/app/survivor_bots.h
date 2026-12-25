@@ -1,10 +1,15 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.45: the survivor bots, the other three survivors. Their models and animations are the
 // game's (chrconv --survivors); their decisions follow game/survivor_bot (the [Bin] sb_* rules).
 // Each bot is a player::Player: the same hull, movement, health, incapacitation and death as
 // the player's survivor.
 #pragma once
 
+#include "infected_crowd.h"  // v0.66.1 PinInfo
 #include "../game/entities.h"  // v0.65.0 ent::Runner
+#include "../game/bot_feet.h"  // v0.66.3
 #include "../game/face.h"
 #include "../net/interp.h"  // v0.62.5
 #include "../net/game_msgs.h"
@@ -30,6 +35,9 @@ class InfectedCrowd;
 }
 namespace ent {
 class System;
+}
+namespace areas {
+class State;
 }
 class Pickups;
 
@@ -74,9 +82,9 @@ public:
         bool hold = false;  // v0.47: held in place (a map's intro)
         items::Inventory* human_inv = nullptr;  // v0.49: for a bot to hand the player pills
         bool tank_alive = false;                // v0.49: [Bin] no healing while a Tank is up
-        // v0.56.1: burning flames (fire::Inferno), for a bot standing in fire to walk out.
-        const float (*flames)[3] = nullptr;
-        int flame_count = 0;
+        // v0.56.1: what burns, for a bot standing in fire to walk out.
+        const fire::Inferno* fires = nullptr;
+        int fire_count = 0;
         // v0.57.1 [Bin] L4D1SurvivorBehavior / L4D1SurvivorLegsBattleStations: a team that holds
         // where it was put and fights from there (the L4D1 survivors of The Passing). No
         // revives, items, following or bringing back; the crowd's claws and pins (indexed by
@@ -90,6 +98,16 @@ public:
         bool human_healing = false;     // the player is using a kit on themselves
         bool left_safe = true;          // someone has left the starting safe area
         const float* pipe_bomb = nullptr;  // a live pipe bomb, to back off from
+        bool gauntlet = false;          // v0.66.1 a gauntlet finale is on
+        // v0.66.3 what a way over the nav mesh costs them (bpath::Cost), and where the round stands.
+        const uint8_t* area_light = nullptr;   // each area's brightness, 255 = 1 (null: not known)
+        const areas::State* areas = nullptr;   // which areas each survivor sees (null: not known)
+        int human_character = 0;        // character_number of the player's survivor
+        bool event = false;             // [Bin] the director's event is not "none": a finale, a scripted panic
+        bool panic = false;             // a panic event runs
+        bool vehicle_comes = false;     // [Bin] 0x103bad80: the finale's stage is its last horde
+        bool escaping = false;          // [Bin] 0x10261da0: the rescue is there and has not left
+        bool versus = false, scavenge = false, survival = false;  // what the mode is based on
     };
 
     bool init();  // the skinning program; false (logged) on error
@@ -112,6 +130,10 @@ public:
     int count() const { return count_; }
     // v0.66.0 the map's end was worked out again.
     void new_way() { goal_nav_ = nullptr; }
+    // v0.66.3 how many ways over the nav mesh they have worked out, and how often one was put on because it was
+    // stuck, since the last call; for the log.
+    struct WayCount { int ways = 0, put_on = 0; };
+    WayCount take_ways() { const WayCount w = ways_; ways_ = WayCount(); return w; }
     // v0.66.0 [Bin] is a survivor of the team in combat ([0] the player, 1 + k bot k)?
     bool fighting(int slot) const { return slot >= 0 && slot <= count_ && team_[slot].here && team_[slot].fighting(clock_); }
     // v0.57.1: a bot in the world or not; put at `feet` facing `yaw` (a survivor position),
@@ -134,6 +156,14 @@ public:
         player::Life life = player::Life::Alive;
         float health = 100.f, temp_health = 0, incap_health = 0;
         int incap_count = 0;
+    };
+    // v0.66.1 a body that does not move by itself: `act` empty when it does.
+    struct Hold {
+        char act[48] = {};
+        bool faces = false;   // the body faces `yaw`, whichever way it looks
+        float yaw = 0;
+        float cycle = -1;     // where the clip of what holds it is, which its own keeps step with (-1: its own time)
+        bool armed = false;   // what it has in hand stays there
     };
     // v0.62.8 what bot i's body is doing (healing, reviving, pouring), and the activity for it.
     net::BodyAction action(int i) const;
@@ -174,7 +204,7 @@ public:
     // v0.65.0 the map's way out (its end saferoom, a finale's rescue), once the bots know it.
     const float* way_out() const { return goal_area_ >= 0 ? goal_pos_ : nullptr; }
     void log_state() const;  // a line for each bot: what it does, how it stands (app/play_script.h)
-    bool held(int i) const { return i >= 0 && i < count_ && bots_[i].pin_act[0] != 0; }
+    bool held(int i) const { return i >= 0 && i < count_ && bots_[i].held_as.act[0] != 0; }
     Control control(int i) const { return i >= 0 && i < count_ ? bots_[i].control : Control::Brain; }
     // v0.62.4 a survivor played on another Vita fired: its body plays the gun's firing gesture
     // (ACT_PRIMARYATTACK_<gun>, the same one a bot's own shot plays).
@@ -294,7 +324,7 @@ public:
     // after spawn() (kept while the model stays the same), posed from the player each frame it
     // is shown with `act` (nullptr: what the bots would play), drawn by draw() while shown.
     bool load_self(const char* model);
-    void pose_self(const player::Player& p, const items::Inventory& inv, const char* act, float dt);
+    void pose_self(const player::Player& p, const items::Inventory& inv, const Hold& hold, float dt);
     void hide_self() { self_shown_ = false; }
     // v0.65.0 in first person: the player's own survivor's animation runs on (not drawn), for
     // its footstep events.
@@ -307,12 +337,16 @@ public:
     static constexpr int kPlayerBody = kMax;
     // The length (s) of a clip for `act` on the player's survivor (else a bot's), 0 if none.
     float act_length(const char* act);
-    // v0.51.1 [Data] the survivor's activity while held ([Ours] the choice among a pin's clips:
-    // the Smoker's victim is dragged while pulled, choked standing once there, hanging when off
-    // the ground); `act` empty when not held.
-    static void held_activity(infected::Pin pin, bool moving, bool on_ground, char* act, size_t n);
-    // v0.51.1 a Tank's punch flight and landing ([Data] the survivor clips), or empty.
-    static void flung_activity(const player::Player& p, char* act, size_t n);
+    // v0.66.1 how one who is held (`by`, else null), thrown or getting up looks ([Bin] game/held.h; [Ours] the choice
+    // among a tongue's clips: dragged while pulled, choked standing once there, hanging when off the ground).
+    static void hold_of(const player::Player& p, const demo::InfectedCrowd::PinInfo* by, Hold* h);
+    // Before its step, once: what a hold that has just ended leaves, two seconds of protection and getting up.
+    void let_go(player::Player& p, const demo::InfectedCrowd::PinInfo* by);
+    // What a Charger did to it besides holding it: thrown aside or slammed.
+    player::Result take_knock(player::Player& p, const demo::InfectedCrowd::Knock& k, const coll::World& w);
+    // Survivor `i` (kPlayerBody: the player's own) stumbles, pushed along `push` with `in_hand` (null: it does not):
+    // its velocity over this step and its clip. [Bin] The clip moves it, and its body stays turned as it was.
+    bool stumble(int i, player::Player& p, const items::Kind* in_hand, const float* push, float dt, float vel[2], Hold* h);
 
     // v0.54.2: where update()'s time goes, by phase: summed since the last take_phase_ms (ms),
     // which hands the sums over and clears them.
@@ -390,7 +424,17 @@ private:
     };
     // What the mind wants of the body until the next thought.
     struct Order {
-        const float* goal = nullptr;  // where to go; null: stand
+        bpath::Errand way;            // v0.66.3 where to go; nowhere: it stands
+        // [Bin] what it does when it gets stuck: nothing, give up what it is doing, or be put on (0x1038cdb0).
+        enum Stuck : uint8_t { Ignore, GiveUp, PutOn } stuck = Ignore;
+        void go_to(const float at[3], int whom = 0, int area = -1) {
+            way = bpath::Errand();
+            way.go = true;
+            memcpy(way.to, at, sizeof way.to);
+            way.whom = whom;
+            way.area = area;
+        }
+        void pause() { way.paused = way.paused || way.go, way.go = false; }  // it stands, and goes on that way later
         bool walk = false, crouch = false;
         bool busy = false;     // both hands taken: no firing, no moving
         bool shove = false;    // now
@@ -404,6 +448,7 @@ private:
         bool hanging = false;  // v0.65.0 from an edge (down too); `feet` is then where it will stand
         float feet[3] = {0, 0, 0}, eye[3] = {0, 0, 0}, fwd[3] = {1, 0, 0};
         int area = -1;
+        int platform = -1;     // v0.66.3 the lift or train it stands on (ent::System::platform)
         float flow = navm::NavMesh::kNoFlow, area_at[3] = {0, 0, 0};
         special::Class by = special::Class::None;  // what holds it
         int by_agent = -1;
@@ -414,8 +459,12 @@ private:
         float hp_was = 0, hp_lost = -1000.f;  // a client's only word of a wound: health lost
         float rescuer_until = -1000.f;
         int lifted_by = sbot::kNobody;
+        float alone_since = -1;        // v0.66.3 since when no teammate was in sight within sb_neighbor_range, -1: one is
         bool fighting(float now) const { return by == special::Class::Jockey || combat.in(now); }
     };
+    // v0.66.3 whom somebody's way leads to, by a number (bpath::Errand): a survivor (-1 the player), an infected.
+    static int whom(int survivor) { return survivor + 2; }
+    static int whom_infected(uint32_t uid) { return static_cast<int>((uid & 0x3FFFFFFFu) | 0x40000000u); }
     Survivor team_[kMax + 1];
     int standing_ = 1;
     bool net_lifted_[kMax + 1] = {};
@@ -447,7 +496,6 @@ private:
         bool shown = true;          // v0.57.1: in the world (the L4D1 survivors wait for SpawnSurvivor)
         bool hide_gun = false;      // v0.57.1 [Data] info_survivor_position "HideWeapons": no gun, no firing
         float seen_mate_at = 0;     // clock_ when a teammate was last in sight
-        float legs_goal[3] = {0, 0, 0};
         // v0.65.0 the mind and what it last asked for, 10 times a second ([Bin] nb_update_frequency 0.1).
         Mind mind;
         Order order;
@@ -457,7 +505,11 @@ private:
         float use_next = 0;
         ent::Runner runner;         // what its own movement breaks
         float step = 0;             // seconds since the last one
-        float goal[3] = {0, 0, 0};  // order.goal's point, kept
+        // v0.66.3 how it gets there (game/bot_feet), when it was last burnt ([Bin] for what lies one step ahead of it),
+        // and the platform it rides ([Bin] SurvivorElevatorRide): its legs wait meanwhile.
+        bpath::Feet feet;
+        float burnt_at = -1000.f;
+        bool riding = false;
         // Saferooms and doors (SPEC section 10).
         uint8_t leaving = 0;        // the start room: 0 not begun, 1 in it, 2 done
         float calm_from = 0;        // ... and nothing before this
@@ -476,21 +528,14 @@ private:
         int stare_who = sbot::kNobody;
         bool look_set = false;      // v0.57.1: looking at look_at (set_look) when not fighting
         float look_at[3] = {};
-        float mate_look = 0;        // the next look for a teammate in sight
+        float mate_look = 0;        // the next look for teammates in sight; those that were (a bit by team_'s index)
+        uint8_t mates_seen = 0;
         int station = -1;           // v0.48: its battle-station nav area, -1 none
         float station_next = 0;     // clock_ of the next station choice
-        float lonely_since = -1;    // v0.48: clock_ since no other survivor was near, -1 when one is
         sbot::Legs legs_was = sbot::Legs::StayClose;
-        navm::Path path;
-        int path_next = 0;
-        float repath_in = 0;
-        bool backing = false;           // v0.65.0 `path` is a retreat's (sbot::retreat_path): kept
-        float backed_from[3] = {0, 0, 0};
-        int ahead = 0;                  // the waypoint steered at, looked for ten times a second
-        float ahead_in = 0;
-        bool climbing = false;          // v0.62.8 on (or getting onto) a ladder: it looks along it
-        float climb_yaw = 0, climb_pitch = 0;
-        float climb_for = 0;
+        bool backing = false;           // v0.65.0 a retreat (sbot::retreat_path): from what, and where to
+        float backed_from[3] = {0, 0, 0}, back_to[3] = {0, 0, 0};
+        int back_area = -1;
         int target = -1;          // infected index it fights (mind.target), -1 none
         float aim_yaw = 0, aim_pitch = 0;
         float next_shot = 0, next_shove = 0, reload_left = -1;
@@ -521,10 +566,7 @@ private:
         int heal_who = -2;        // -1 the player, -3 itself, 0.. a bot (v0.65.0)
         float help_for = 0;       // reviving / defibrillating: seconds so far
         int help_who = -2;        // -1 the player, 0.. a bot, -2 none
-        float stuck_for = 0, unseen_far_for = 0;
-        int elev_state = 0;  // v0.51.6: 0 none, 1 approaching the leader's elevator, 2 on it (for the log)
-        float blocked_for = 0, progress_t = 0, progress_d = 1e30f;  // v0.47: headway toward the goal
-        float last_pos[3] = {0, 0, 0};
+        float unseen_far_for = 0;
         player::Life was = player::Life::Alive;
         uint32_t rng = 1;
         float skin[render::kMaxSkinBones * 12];
@@ -538,7 +580,10 @@ private:
         const void* merge_body = nullptr;
         int16_t merge_map[render::kMaxSkinBones];
         float world_m[12];  // v0.54.4: the body's model matrix for pose_bot (set by advance_anim)
-        char pin_act[48] = {};    // v0.51.1: held or flung: this activity instead (see held_activity)
+        Hold held_as;             // v0.51.1: held, thrown, stumbling: this instead (hold_of, stumble)
+        anim::SeqRef stumbles;    // v0.66.1 the clip of its stumble, its name and for how long it runs
+        char stumble_act[48] = {};
+        float stumble_t = 0;
         // v0.65.0 pulled up over an edge: how far the clip has moved it; and a client's survivor
         // put somewhere by the host: it stays until the client has it there too.
         bool climbs = false;
@@ -567,6 +612,7 @@ private:
     const char* ledge_act(int i);  // v0.65.0 hanging, being pulled up, falling after it; null: none of these
     bool net_at(const Bot& b, NetState* out) const;  // v0.62.5 the state at b.net_show  // v0.61.0 Remote: the client's movement, checked
     void place(Bot& b, const float feet[3], float yaw, const coll::World& w);
+    void light_body(const Bot& b, const float feet[3]);  // v0.66.4
     items::Held& gun(Bot& b);  // the gun in hand: the primary while it has ammo, else the pistol
     int gun_model(const items::Kind* k);  // index in guns_ (loaded on first use), -1 if none
     float seq_time(Bot& b, anim::SeqRef s);  // the sequence's length (s), 0 if none
@@ -596,10 +642,10 @@ private:
     void finish(int i, const char* why);
     bool wants(const Bot& b, const items::Kind* kd, bool ammo) const;
     void scavenge(int i, const Context& c);
-    void decide(int i, const Context& c, std::vector<Event>* ev);
+    void decide(int i, const Context& c, std::vector<Event>* ev, bool collects = true);
     bool healing_whom(int who) const;
     void take_pills(int i, std::vector<Event>* ev);
-    bool use_at(int i, const float at[3], float range, Order* o);
+    bool use_at(int i, const float at[3], float range, Order* o, int whom = 0, int area = -1);
     void act_help(int i, float dt, const Context& c, std::vector<Event>* ev, Order* o);
     void act_heal(int i, float dt, const Context& c, std::vector<Event>* ev, Order* o);
     void act_give(int i, const Context& c, std::vector<Event>* ev, Order* o);
@@ -607,11 +653,11 @@ private:
     void act_ambush(int i, const Context& c, Order* o);
     bool escape(int i, const Context& c, Order* o);
     void look_around(int i, const Context& c);
+    void aim(int i, const Context& c);
     void fight(int i, const Context& c, std::vector<Event>* ev, Order* o);
     void stared_at(int i, const Context& c, std::vector<Event>* ev);
     void move_legs(int i, const Context& c, std::vector<Event>* ev, Order* o);
-    bool elevator_duty(int i, const Context& c, Order* o);
-    void start_room(int i, const Context& c, std::vector<Event>* ev, Order* o);
+    void start_room(int i, const Context& c, Order* o);
     bool end_room(int i, const Context& c, std::vector<Event>* ev, Order* o);
     bool close_door(int i, const Context& c, std::vector<Event>* ev, Order* o);
     void decide_all(int i, float dt, const Context& c, std::vector<Event>* ev);
@@ -625,7 +671,28 @@ private:
     std::vector<Foot> feet_;
     void pose_bot(int i, int worker);
     static void pose_job(void* self, int index, int worker);
-    void steer(Bot& b, const Context& c, const float goal[3], float dt, bool look, player::Input* in);
+    // v0.66.3 the way over the nav mesh.
+    void walk_thought(int i, const Context& c, float dt);
+    const bpath::Cost& cost_of(int i) {
+        way_cost_.who = i + 2;
+        way_cost_.taste = static_cast<size_t>(i) < taste_.size() ? taste_[static_cast<size_t>(i)].data() : nullptr;
+        return way_cost_;
+    }
+    std::vector<std::vector<float>> taste_;    // v0.67.0 by bot, by area: how it likes going there
+    float fire_lo_[3] = {0, 0, 0}, fire_hi_[3] = {0, 0, 0};  // round all that burns
+    void put_on(int i, const Context& c);
+    void give_up_on(Bot& b, int pickup);
+    bool burns(int area) const;
+    void look_ahead(Bot& b, const Context& c);
+    void ways_of_the_map(const Context& c);
+    bpath::World way_world_;
+    bpath::Shape way_shape_;
+    bpath::Cost way_cost_;
+    std::vector<uint8_t> wet_;  // each area's water depth, units (empty: no water)
+    bool wet_known_ = false;
+    uint8_t humans_ = 0;        // the living humans, a bit by team_'s index
+    WayCount ways_;
+    const Context* now_ = nullptr;  // (while update() runs)
     void ran_into(Bot& b, const Context& c);  // v0.65.0
     void track(int i, const Context& c, float dt);  // v0.65.0 the head follows what it looks at
     void forget(Bot& b, float yaw);                 // v0.65.0 a fresh mind, facing `yaw`
@@ -658,10 +725,15 @@ private:
     const navm::NavMesh* goal_nav_ = nullptr;
     int goal_area_ = -1;
     float goal_pos_[3] = {0, 0, 0};
+    int exit_area_ = -1;  // v0.67.0 the end saferoom's largest area (NavMesh::exit), -1: a finale
+    float exit_pos_[3] = {0, 0, 0};
     // v0.48: the human held in place (battle stations) and cut off from the team (orphans).
     float human_still_since_ = 0;
     float human_anchor_[3] = {0, 0, 0};
-    float human_lonely_since_ = -1;
+    float alone_look_ = 0;      // v0.66.3 the next look at who is on their own
+    // v0.66.3 the finale's rescue: where it is boarded and where it is waited for ([Bin] navm::rescue_area).
+    int rescue_area_ = -1, meet_area_ = -1;
+    float rescue_pos_[3] = {0, 0, 0}, meet_pos_[3] = {0, 0, 0};
     int orphan_of_[kMax] = {-2, -2, -2};  // per bot: the orphan it is closest to (-1 the human, 0.. a bot, -2 none)
     void pick_station(int i, const navm::NavMesh& nav, const float human[3]);
     void find_goal(const navm::NavMesh& nav);

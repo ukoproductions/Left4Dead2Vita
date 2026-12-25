@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Map scripting (task 24, source/game/entities.*): entity I/O on hand-written entity lumps,
 // and c1m1_hotel's real elevator sequence (button, relays, director query, case, template,
 // elevator, bottom doors) on the converted map when the game is installed.
@@ -1230,6 +1233,7 @@ TEST(c1m1_elevator_runs_its_script_and_carries_the_player_down) {
     const float dt = 1.f / 60.f;
     bool pressed = false;
     float z_min = ms.pos[2];
+    const float feet_z0 = ms.pos[2];
     auto step = [&](bool use) {
         ent::PlayerView pv;
         pv.present = true;
@@ -1292,9 +1296,9 @@ TEST(c1m1_elevator_runs_its_script_and_carries_the_player_down) {
     const float car_z = s.offset(car)[2];
     std::printf("  t %.1f: car offset z %.1f (was %.1f), player feet z %.1f (lowest %.1f), on ground %d model %d\n", t, car_z, car_z0, ms.pos[2],
                 z_min, ms.on_ground, ms.ground_model);
-    // stop1's marker is at z 1184 and the car floor started at 2464: down 1280.
-    CHECK(std::fabs(car_z - (1184.f - 2464.f)) < 1.f);
-    CHECK(std::fabs(ms.pos[2] - 1184.f) < 4.f);
+    // v0.67.0 [Bin] its own origin (z 2460) comes to stand at stop1's (1184), so its floor is 4 above the hotel's.
+    CHECK_NEAR(car_z, 1184.f - 2460.f, 0.01f);
+    CHECK_NEAR(ms.pos[2], feet_z0 - 1276.f, 0.1f);
     CHECK(ms.on_ground);
     // OnReachedBottom -> relay: unlocks the bottom button after 4 s and presses it after 60 s,
     // which opens the bottom doors to 0.9 and disables elevator_clip. At 4 s the doors glow and
@@ -1375,6 +1379,11 @@ TEST(c1m1_door_turns_on_use_with_its_hull_and_hint) {
     std::printf("  %d prop_door_rotating, %d with a hull model; testing entity %d (model %d)\n", doors, with_hull, door, door_m);
     CHECK(door >= 0);
     if (door < 0) return;
+    // v0.67.0 The intro's helicopter: its collision hangs on a bone that is far from its origin, and stands in this
+    // door's swing if nobody says where that bone is (in the game source/app/prop_anims.cpp does).
+    const int chopper = s.find("rescue_chopper");
+    CHECK(chopper >= 0 && s.model_of(chopper) >= 0);
+    s.set_follower(chopper, nullptr);
     float mn[3], mx[3];
     world.model_bounds(static_cast<uint32_t>(door_m), mn, mx);
     const float c[3] = {(mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, (mn[2] + mx[2]) * 0.5f};
@@ -1401,10 +1410,14 @@ TEST(c1m1_door_turns_on_use_with_its_hull_and_hint) {
     };
     CHECK(blocked());
     const float dt = 1.f / 60.f;
+    ent::Body body;
     auto tick = [&](bool use) {
         pv.use = use;
         ent::Effects fx;
         s.update(dt, pv, &fx);
+        for (int a = 0; a < 3; ++a) pv.feet[a] += fx.carry[a], pv.eye[a] += fx.carry[a];  // v0.67.0 a door takes along whoever is in its way
+        for (const ent::Effects::Other& o : fx.others)
+            for (int a = 0; a < 3; ++a) body.feet[a] += o.carry[a];
         if (have_ins) {
             map_events(ins, hw);
             std::memcpy(hw.eye_at, pv.eye, sizeof hw.eye_at);
@@ -1453,68 +1466,71 @@ TEST(c1m1_door_turns_on_use_with_its_hull_and_hint) {
     CHECK(s.door_angle(door) == 0.f);
     CHECK(blocked());
 
-    // Open it again, step into its swing (the doorway's far side) and close it: the prop door
-    // is held by the player ([SDK] StartBlocked) and never closes into them; once they step
-    // back out it closes.
-    for (int a = 0; a < 3; ++a) pv.fwd[a] = 0;
-    pv.fwd[thin] = -1.f;
-    fx = tick(true);
-    for (int i = 0; i < 60 * 2; ++i) tick(false);
-    const float open_ang = s.door_angle(door);
-    CHECK(std::fabs(std::fabs(open_ang) - 90.f) < 0.5f);
-    const float stand[3] = {pv.feet[0], pv.feet[1], pv.feet[2]};
-    pv.feet[thin] = c[thin] - 22.f;
-    float held = open_ang;
-    bool overlapped = false;
-    for (int a = 0; a < 3; ++a) pv.fwd[a] = mid3[a] / l;  // look at the open door again and use it
-    fx = tick(true);
-    CHECK_EQ(fx.used, door);
-    for (int i = 0; i < 60 * 2; ++i) {
-        tick(false);
-        overlapped = overlapped || world.box_in_model(static_cast<uint32_t>(door_m), pv.feet, pv.mins, pv.maxs);
-        held = s.door_angle(door);
-    }
-    std::printf("  closed onto the player: held at %.1f degrees, overlapped %d\n", held, overlapped ? 1 : 0);
-    CHECK(!overlapped);
-    CHECK(std::fabs(held) > 1.f);
-    for (int a = 0; a < 3; ++a) pv.feet[a] = stand[a];
-    for (int i = 0; i < 60 * 2; ++i) tick(false);
-    std::printf("  stepped back: angle %.1f\n", s.door_angle(door));
-    CHECK(s.door_angle(door) == 0.f);
-
-    // v0.65.0 a bot, or an infected, in its swing holds it just the same.
-    float other[3] = {pv.feet[0], pv.feet[1], pv.feet[2]};
-    other[thin] = c[thin] - 22.f;
-    for (const bool mate : {true, false}) {
-        for (int a = 0; a < 3; ++a) pv.fwd[a] = 0;
-        pv.fwd[thin] = -1.f;
-        tick(true);
+    // v0.67.0 [Bin] Somebody stands in the doorway as it shuts: the door takes him along as far as there is room, then he
+    // holds it up; after a second it opens again, away from him: here back to where it was. It never goes into him. The
+    // player, a bot and an infected alike.
+    const float stand[3] = {pv.feet[0], pv.feet[1], pv.feet[2]}, eye[3] = {pv.eye[0], pv.eye[1], pv.eye[2]};
+    float in_way[3] = {stand[0], stand[1], stand[2]};
+    in_way[thin] = c[thin] - 22.f;
+    const auto look = [&](bool along) {  // through the doorway, or at the leaf that is open
+        float at[3], a0[3], a1[3];
+        world.model_bounds(static_cast<uint32_t>(door_m), a0, a1);
+        for (int a = 0; a < 3; ++a) at[a] = along ? c[a] - pv.eye[a] : (a0[a] + a1[a]) * 0.5f - pv.eye[a];
+        const float n = std::sqrt(at[0] * at[0] + at[1] * at[1] + at[2] * at[2]);
+        for (int a = 0; a < 3; ++a) pv.fwd[a] = at[a] / n;
+    };
+    const auto back = [&](float far) {
+        std::memcpy(pv.feet, stand, sizeof stand);
+        std::memcpy(pv.eye, eye, sizeof eye);
+        pv.feet[thin] = pv.eye[thin] = c[thin] + far;
+    };
+    for (int who = 0; who < 3; ++who) {
+        const char* const name = who == 0 ? "the player" : who == 1 ? "a bot" : "an infected";
+        back(50.f);
+        look(true);
+        fx = tick(true);
+        CHECK_EQ(fx.used, door);
         for (int i = 0; i < 60 * 2; ++i) tick(false);
-        CHECK(std::fabs(std::fabs(s.door_angle(door)) - 90.f) < 0.5f);
-        ent::Body body;
-        body.id = mate ? ent::mate_entity(0) : ent::infected_entity(1);
-        body.team = mate ? 2 : 3;
-        body.player = mate;
-        body.radius = mate ? 16.f : 13.f;
-        memcpy(body.feet, other, sizeof body.feet);
-        pv.others = &body;
-        pv.other_count = 1;
-        for (int a = 0; a < 3; ++a) pv.fwd[a] = mid3[a] / l;
-        tick(true);
-        overlapped = false;
-        for (int i = 0; i < 60 * 2; ++i) {
-            tick(false);
-            overlapped = overlapped || world.box_in_model(static_cast<uint32_t>(door_m), other, pv.mins, pv.maxs);
+        const float open_ang = s.door_angle(door);
+        CHECK(std::fabs(std::fabs(open_ang) - 90.f) < 0.5f);
+        if (who == 0) {
+            std::memcpy(pv.feet, in_way, sizeof pv.feet);
+        } else {
+            body.id = who == 1 ? ent::mate_entity(0) : ent::infected_entity(1);
+            body.team = who == 1 ? 2 : 3;
+            body.player = who == 1;
+            body.radius = who == 1 ? 16.f : 13.f;
+            std::memcpy(body.feet, in_way, sizeof body.feet);
+            pv.others = &body;
+            pv.other_count = 1;
         }
-        std::printf("  closed onto %s: held at %.1f degrees, overlapped %d\n", mate ? "a bot" : "an infected", s.door_angle(door), overlapped ? 1 : 0);
-        CHECK((!mate || !overlapped) && std::fabs(s.door_angle(door)) > 1.f);
+        look(false);
+        fx = tick(true);
+        CHECK_EQ(fx.used, door);
+        const float mn[3] = {-body.radius, -body.radius, 0}, mx[3] = {body.radius, body.radius, body.height};
+        bool overlapped = false;
+        float held = 0;
+        for (int i = 0; i < 60 * 3; ++i) {
+            tick(false);
+            overlapped = overlapped || (who == 0 ? world.box_in_model(static_cast<uint32_t>(door_m), pv.feet, pv.mins, pv.maxs)
+                                                 : world.box_in_model(static_cast<uint32_t>(door_m), body.feet, mn, mx));
+            if (i == 50) held = s.door_angle(door);
+        }
+        const float* p = who == 0 ? pv.feet : body.feet;
+        std::printf("  shut onto %s: held up at %.1f degrees, he %.0f units further, then %.1f\n", name, held, std::sqrt((p[0] - in_way[0]) * (p[0] - in_way[0]) + (p[1] - in_way[1]) * (p[1] - in_way[1])),
+                    s.door_angle(door));
+        CHECK(!overlapped);
+        CHECK(held * open_ang > 0.f && std::fabs(held) < 89.f);
+        CHECK_NEAR(s.door_angle(door), open_ang, 0.5f);
         pv.other_count = 0;
+        back(76.f);  // out of its way
+        look(false);
+        fx = tick(true);
+        CHECK_EQ(fx.used, door);
         for (int i = 0; i < 60 * 2; ++i) tick(false);
         CHECK(s.door_angle(door) == 0.f);
     }
 }
-
-
 
 // Task 19: c1m1's hotel windows (prop_physics hotel_window_glass, [Data] prop_data base
 // Glass.CSWindow2: health 1) break when shot, and the bullet's path is then clear.
@@ -2079,13 +2095,13 @@ TEST(only_changed_entities_are_worked_out_again) {
 
 // v0.66.0 what a map says to its nav mesh and to the director: marking volumes, zombie borders, rescue
 // closets ([Data] c3m1's river has the game's only two borders: the east bank's holds until the ferry is
-// called, the west bank's is off).
+// called, the west bank's is off). v0.67.0 three of c3m1's 24 volumes wait in the templates of Survival and Scavenge.
 TEST(maps_mark_areas_borders_and_closets) {
     struct Case {
         const char* map;
         size_t regions, borders;
     };
-    for (const Case& k : {Case{"c1m2_streets", 22, 0}, Case{"c3m1_plankcountry", 24, 1}}) {
+    for (const Case& k : {Case{"c1m2_streets", 22, 0}, Case{"c3m1_plankcountry", 21, 1}}) {
         RealMap m(k.map);
         if (!m.ok) continue;
         coll::World world;

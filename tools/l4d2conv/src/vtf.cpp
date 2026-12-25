@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "vtf.h"
 
 #include <cstring>
@@ -82,6 +85,23 @@ size_t Texture::mip_offset(int level) const {
         off += image_size(format, mip_width(l), mip_height(l)) * static_cast<size_t>(frames) * faces *
                static_cast<size_t>(depth > (1 << l) ? depth >> l : 1);
     return off;
+}
+
+Texture Texture::frame(int f) const {
+    Texture o = *this;
+    if (f < 0 || f >= frames) return o;
+    // The file holds the smallest mip first, and in a mip the frames one after the other.
+    o.frames = 1;
+    o.bytes.clear();
+    o.hires_offset = 0;
+    for (int l = mip_count - 1; l >= 0; --l) {
+        const size_t each = mip_size(l), at = mip_offset(l) + static_cast<size_t>(f) * static_cast<size_t>(faces) * each;
+        o.bytes.insert(o.bytes.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + each));
+    }
+    o.faces = 1;
+    o.depth = 1;
+    o.sheet_offset = o.sheet_size = 0;
+    return o;
 }
 
 int Texture::pick_mip(int max_dim) const {

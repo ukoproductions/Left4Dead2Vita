@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Monotonic time and rolling frame statistics.
 #pragma once
 
@@ -12,6 +15,15 @@ namespace plat {
 
 #ifdef __vita__
 inline uint64_t now_us() { return sceKernelGetProcessTimeWide(); }
+// v0.67.0 After some time without a button the Vita dims its screen and goes to standby. To be called for as long as
+// that must not happen though nobody presses anything (loading, a cutscene, a lobby); it asks the system every 5 s.
+inline void stay_awake() {
+    static uint64_t next = 0;
+    const uint64_t now = now_us();
+    if (now < next) return;
+    next = now + 5000000;
+    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+}
 #endif
 
 // Frame timing averaged over a reporting window (default 0.5 s).

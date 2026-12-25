@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.49: reading a .vmap without its GPU-only sections (source/shared/vmap_compact.h). On
 // real converted maps (skipped when assets/converted/maps is absent): the compact buffer
 // parses in streamed mode, every kept section holds the same bytes as the whole file, and the
@@ -60,6 +63,7 @@ void check_map(const std::string& path) {
     CHECK(same(fv.draws, cv.draws, h.draws.count * sizeof(vmapfmt::Draw)));
     CHECK(same(fv.chunks, cv.chunks, h.chunks.count * sizeof(vmapfmt::Chunk)));
     CHECK(same(fv.coll_planes, cv.coll_planes, h.coll_planes.count * sizeof(vmapfmt::Plane)));
+    CHECK(same(fv.ladder_sides, cv.ladder_sides, h.ladder_sides.count * sizeof(uint32_t)));  // v0.66.3
     CHECK(same(fv.prop_instances, cv.prop_instances, h.prop_instances.count * sizeof(vmapfmt::PropInstance)));
     CHECK(same(fv.prop_breaks, cv.prop_breaks, h.prop_breaks.count * sizeof(vmapfmt::PropBreak)));
     CHECK(same(fv.entities, cv.entities, fv.entities_size));
@@ -71,18 +75,52 @@ void check_map(const std::string& path) {
 }  // namespace
 
 TEST(compact_vmap_keeps_every_cpu_section) {
-    const std::string dir = std::string(L4D2VITA_ROOT) + "/assets/converted/maps";
-    if (!std::filesystem::exists(dir)) {
-        std::printf("  (no converted maps: skipped)\n");
-        return;
-    }
-    int n = 0;
-    for (const auto& e : std::filesystem::directory_iterator(dir))
-        if (e.path().extension() == ".vmap") {
-            check_map(e.path().string());
-            ++n;
+    for (const char* at : {"/assets/converted/maps", "/build/conv_066/maps"}) {
+        const std::string dir = std::string(L4D2VITA_ROOT) + at;
+        if (!std::filesystem::exists(dir)) {
+            std::printf("  (%s: no converted maps: skipped)\n", at);
+            continue;
         }
-    CHECK(n > 0);
+        int n = 0;
+        for (const auto& e : std::filesystem::directory_iterator(dir))
+            if (e.path().extension() == ".vmap") {
+                check_map(e.path().string());
+                ++n;
+            }
+        CHECK(n > 0);
+    }
+}
+
+// v0.66.3 every section moves up with what is kept before it, the infected-only ladder sides (v0.66.0) too:
+// a header alone, its sections one after another.
+TEST(every_section_of_the_header_is_moved) {
+    vmapfmt::VmapHeader h{};
+    memcpy(h.magic, vmapfmt::kVmapMagic, 4);
+    h.version = vmapfmt::kVmapVersion;
+    vmapfmt::Section* all[32];
+    vmapfmt::Section* gpu[5];
+    const int n = vmapfmt::all_sections(&h, all);
+    vmapfmt::gpu_sections(&h, gpu);
+    uint32_t at = sizeof h;
+    for (int i = 0; i < n; ++i) {
+        all[i]->offset = at;
+        all[i]->count = 1;
+        at += 64;
+    }
+    h.file_size = at;
+    vmapfmt::CompactPlan plan;
+    CHECK(vmapfmt::plan_compact(h, &plan));
+    CHECK_EQ(plan.size, at - 5u * 64u);
+    CHECK(plan.header.ladder_sides.offset + 4u <= plan.size);
+    vmapfmt::Section* moved[32];
+    vmapfmt::all_sections(&plan.header, moved);
+    uint32_t expected = sizeof h;
+    for (int i = 0; i < n; ++i) {
+        bool streamed = false;
+        for (const vmapfmt::Section* g : gpu) streamed = streamed || all[i] == g;
+        CHECK_EQ(moved[i]->offset, streamed ? 0u : expected);
+        if (!streamed) expected += 64;
+    }
 }
 
 TEST_MAIN()

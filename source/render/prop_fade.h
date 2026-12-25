@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Prop fading: the game's distance and screen-size fade of props (0.55.12).
 //
 // [Bin] L4D2's client leaf system fades every renderable that has an alpha property (static props

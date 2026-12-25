@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Studio model reader (mdl.h) and prop placement (props.h).
 #include <algorithm>
 #include <cmath>

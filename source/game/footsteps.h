@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Footsteps of the survivors and the infected (v0.65.0).
 //
 // [Bin client.dll] read from the function both share (the players' and the NextBots'):

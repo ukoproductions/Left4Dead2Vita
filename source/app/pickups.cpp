@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "pickups.h"
 #include "../anim/animator.h"
 
@@ -95,6 +98,7 @@ void Pickups::clear() {
     for (int i = 0; i < model_count_; ++i) models_[i].body.unload();
     model_count_ = 0;
     items_.clear();
+    back_.clear();  // v0.67.0
     recorded_.clear();
 }
 
@@ -193,6 +197,7 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
                     void (*log)(const char*, ...)) {
     log_ = log;
     items_.clear();  // the models stay loaded across rounds of the same map
+    back_.clear();   // v0.67.0
     uint32_t rng = seed ? seed : 0x9E3779B9u;
     int unknown = 0;
     char cls[64];
@@ -539,10 +544,12 @@ bool Pickups::take(int i, items::Inventory& inv, ent::System& ents, const char* 
         if (!inv.take(it.kind, &dropped)) return false;
         if (before.kind != it.kind || it.kind->slot != items::kSecondary) h.state = it.held.state;
         h.glows = it.held.glows;
+        h.spawner = it.held.spawner;
     } else if (!inv.take(it.kind, &dropped)) {
         return false;
     } else if (it.scavenge) {
         inv.slot(it.kind->slot).glows = ents.spawn_glows(it.entity);  // v0.66.0
+        inv.slot(it.kind->slot).spawner = it.entity;                  // v0.67.0
     }
     // v0.51.5 [SDK] a weapon spawn fires OnItemPickedUp when taken from ([Data] c1m4's gas
     // can spawns call the finale's GasCanTouched()). A can put down again has no spawn.
@@ -602,6 +609,7 @@ bool Pickups::take_for(int i, const items::Held& give_back, bool same_gun, ent::
     }
     if (it.has_held) got->state = it.held.state;
     got->glows = it.has_held ? it.held.glows : it.scavenge && ents.spawn_glows(it.entity);  // v0.66.0
+    got->spawner = it.has_held ? it.held.spawner : it.scavenge ? it.entity : -1;             // v0.67.0
     if (it.entity >= 0 && !it.has_held && !it.carry_prop) ents.fire_output(it.entity, "OnItemPickedUp");
     float at[3];
     where(it, ents, at);
@@ -807,6 +815,7 @@ int Pickups::throw_item(const items::Held& h, const float from[3], const float v
     it.has_held = true;
     memcpy(it.pos, from, sizeof it.pos);
     memcpy(it.vel, vel, sizeof it.vel);
+    memcpy(it.thrown, vel, sizeof it.thrown);
     it.flying = true;
     it.live = live;
     it.spin = live ? 540.f : 180.f;
@@ -840,6 +849,12 @@ int Pickups::throw_item(const items::Held& h, const float from[3], const float v
 void Pickups::update(float dt, const coll::World& world, ent::System& ents, std::vector<Event>* events) {
     (void)ents;
     const float mins[3] = {-2, -2, -2}, maxs[3] = {2, 2, 2};
+    for (size_t k = back_.size(); k-- > 0;) {  // v0.67.0
+        if ((back_[k].left -= dt) > 0) continue;
+        const int from = back_[k].spawner;
+        back_.erase(back_.begin() + static_cast<long>(k));
+        bring_back(from);
+    }
     for (Item& it : items_) {
         if (it.gone) continue;
         if (it.fuse >= 0) {
@@ -887,7 +902,14 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
         if (t.fraction >= 1.f) continue;
         const bool breaks = it.live && (it.kind->cls == "weapon_molotov" || it.kind->cls == "weapon_vomitjar");
         if (breaks) {
-            events->push_back({Event::Burst, it.kind, {it.pos[0], it.pos[1], it.pos[2]}, 0, it.by});
+            // v0.66.2 [Bin] 0x103da0f0: what its fire is pushed by: its speed now, the way it was thrown.
+            Event e{Event::Burst, it.kind, {it.pos[0], it.pos[1], it.pos[2]}, 0, it.by};
+            memcpy(e.normal, t.normal, sizeof e.normal);
+            float v2 = 0, u2 = 0;
+            for (int k = 0; k < 3; ++k) v2 += it.vel[k] * it.vel[k], u2 += it.thrown[k] * it.thrown[k];
+            const float f = u2 > 0 ? sqrtf(v2 / u2) : 0.f;
+            for (int k = 0; k < 3; ++k) e.push[k] = it.thrown[k] * f;
+            events->push_back(e);
             it.gone = true;
             continue;
         }
@@ -976,6 +998,30 @@ void Pickups::destroy(int i, ent::System& ents, float pos[3]) {
     if (it.carry_prop) ents.kill_entity(it.entity);
     it.gone = true;
     note_gone(i);
+    // v0.67.0 [Bin] server.dll 0x103cda00 (CGasCan killed): its spawner makes another after
+    // `scavenge_item_respawn_delay` 20 s. Without that a finale could run out of cans.
+    const int from = it.has_held ? it.held.spawner : it.scavenge ? it.entity : -1;
+    if (from >= 0) back_.push_back({from, 20.f});
+}
+
+void Pickups::bring_back(int spawner) {
+    for (size_t i = 0; i < items_.size(); ++i) {
+        Item& it = items_[i];
+        if (!it.scavenge || it.entity != spawner || !it.gone) continue;
+        it.gone = false;
+        it.count = 1;
+        it.health = 20.f;
+        it.by = kNobody;
+        if (log_) log_("pickups: the gas can of entity %d is back", spawner);
+        if (record_) {
+            Op o;
+            o.type = OpType::Count;
+            o.index = static_cast<int>(i);
+            o.count = 1;
+            recorded_.push_back(o);
+        }
+        return;
+    }
 }
 
 void Pickups::deploy_box(int type, const float pos[3], float yaw, const char* data_dir, render::TexFilter filter) {

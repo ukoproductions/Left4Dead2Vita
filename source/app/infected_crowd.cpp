@@ -1,3 +1,7 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "uncommon.h"
 #include "../game/inferno.h"
 #include "infected_crowd.h"
 
@@ -14,6 +18,7 @@
 #include "../game/blast.h"
 #include "../game/damage.h"
 #include "../game/entities.h"
+#include "../game/inferno_ground.h"
 #include "../game/navmesh.h"
 #include "../game/uncommon.h"
 #include "../platform/file.h"
@@ -204,6 +209,9 @@ int InfectedCrowd::load_model(const char* name, int slot) {
     for (Part* p : parts_) p->rebind[mi].clear();  // v0.50.2: another model in this slot
     if (!m.load(data_dir_, name, filter_)) return -1;
     female_[mi] = strstr(name, "female") != nullptr;
+    forward_[mi] = -1;
+    for (uint32_t k = 0; k < m.view.header->attachments.count; ++k)
+        if (strcasecmp(m.view.str(m.view.attachments[k].name), "forward") == 0 && m.view.attachments[k].bone >= 0) forward_[mi] = static_cast<int16_t>(k);
     // v0.50.2: the common's wound list ([Ours] L4D1 models are the ones built on the L4D1
     // expression animations).
     {
@@ -510,14 +518,56 @@ void InfectedCrowd::release_unused_libs() {
     if (freed) LOGI("infected: %d animation librar%s no longer used, freed", freed, freed == 1 ? "y" : "ies");
 }
 
+namespace {
+
+// A sphere around an infected is at least partly inside the view frustum of `vp` (planes from
+// the clip-space rows, Gribb-Hartmann). [SDK] the engine sets up bones only for models it draws.
+bool in_view(const rmath::Mat4& vp, const float c[3], float r) {
+    for (int k = 0; k < 6; ++k) {
+        const int row = k / 2;
+        const float sg = (k & 1) ? -1.f : 1.f;
+        const float a = vp.at(3, 0) + sg * vp.at(row, 0), b = vp.at(3, 1) + sg * vp.at(row, 1), cc = vp.at(3, 2) + sg * vp.at(row, 2),
+                    d = vp.at(3, 3) + sg * vp.at(row, 3);
+        if (a * c[0] + b * c[1] + cc * c[2] + d < -r * sqrtf(a * a + b * b + cc * cc)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 bool InfectedCrowd::retire_corpse() {
     int oldest = -1;
-    auto runs = [&](int i) { return agents_[i].burn_run > 0; };  // v0.66.0 one that still runs on fire goes last
+    auto turn = [&](int i) { return body_left_[i] < 1.f ? 0 : agents_[i].burn_run > 0 ? 2 : 1; };  // v0.66.0 one that still runs on fire goes last
     for (int i = 0; i < agent_count_; ++i)
-        if (!infected::alive(&agents_[i]) && (oldest < 0 || runs(oldest) > runs(i) || (runs(oldest) == runs(i) && died_at_[i] < died_at_[oldest]))) oldest = i;
+        if (!infected::alive(&agents_[i]) && (oldest < 0 || turn(i) < turn(oldest) || (turn(i) == turn(oldest) && died_at_[i] < died_at_[oldest]))) oldest = i;
     if (oldest < 0) return false;
     remove(oldest);
     return true;
+}
+
+// v0.67.0 [Bin] (game/body_limit.h) at most eight dead ones lie about, as on the console; one that goes fades out.
+void InfectedCrowd::trim_bodies(float dt, const rmath::Mat4* vp) {
+    body_rate_.frame(dt);
+    bodies::Body b[kMaxAgents];
+    int who[kMaxAgents], n = 0;
+    for (int i = 0; i < agent_count_;) {
+        if (body_left_[i] < 1.f && (body_left_[i] -= dt * bodies::kFadePerSecond) <= 0) {
+            remove(i);
+            continue;
+        }
+        if (rag_on_[i] && body_left_[i] >= 1.f) {
+            float at[3];
+            ragdoll::root_origin(rag_[i], at);
+            b[n].kind = special::boss(agents_[i].cls) ? bodies::Boss : agents_[i].cls == special::Class::None ? bodies::Common : bodies::Special;
+            b[n].in_view = !vp || in_view(*vp, at, 60.f);
+            b[n].asleep = rag_[i].asleep;
+            b[n].order = died_at_[i];
+            who[n++] = i;
+        }
+        ++i;
+    }
+    const int k = bodies::pick(b, n, body_rate_);
+    if (k >= 0) body_left_[who[k]] = 0.999f;
 }
 
 infected::Agent* InfectedCrowd::new_agent(int model, const float spot[3], float yaw_deg, uint32_t seed) {
@@ -530,12 +580,14 @@ infected::Agent* InfectedCrowd::new_agent(int model, const float spot[3], float 
     rag_on_[i] = false;
     if (!infected::spawn(&a, &rigs_[model], spot, yaw_deg, seed, tuning_)) return nullptr;
     a.model = model;
+    a.mind.traits = uncommon::traits_of(models_[model].name);
     visible_[i] = false;
     burn_left_[i] = biled_left_[i] = 0;
     mood_[i] = infected::Mood::Calm;
     sees_[i] = false;
     lured_[i] = lure_heard_[i] = false;
     died_at_[i] = 0;
+    body_left_[i] = 1.f;
     stay_[i] = Stay();
     uid_[i] = next_uid_++;
     ++agent_count_;
@@ -900,6 +952,14 @@ void InfectedCrowd::cover(int slot) {
         told_[vomited_++] = n;
     }
     surv_bile_[slot] = tuning_.sp.bile_time;
+    float at[3];
+    survivor_feet(slot, at);
+    for (int j = 0; j < agent_count_; ++j) {  // [Bin] z_notice_it_range
+        infected::Agent& b = agents_[j];
+        if (!infected::alive(&b) || b.cls != special::Class::None) continue;
+        const float o[3] = {at[0] - b.pos[0], at[1] - b.pos[1], at[2] - b.pos[2]};
+        if (o[0] * o[0] + o[1] * o[1] + o[2] * o[2] <= 1500.f * 1500.f) cmind::attack(&b, cmind::Prey::survivor(slot), tuning_);
+    }
     last_biled_ = slot;
 }
 
@@ -930,6 +990,7 @@ void InfectedCrowd::remove(int i) {
         uid_[i] = uid_[agent_count_];
         rag_on_[i] = rag_on_[agent_count_];
         died_at_[i] = died_at_[agent_count_];
+        body_left_[i] = body_left_[agent_count_];
         memcpy(trail_[i], trail_[agent_count_], sizeof trail_[i]);  // v0.63.5
         memcpy(trail_t_[i], trail_t_[agent_count_], sizeof trail_t_[i]);
         trail_n_[i] = trail_n_[agent_count_], trail_head_[i] = trail_head_[agent_count_], trail_uid_[i] = trail_uid_[agent_count_];
@@ -942,29 +1003,13 @@ void InfectedCrowd::clear() {
     snaps_.clear();  // v0.62.5
     gib_count_ = gib_next_ = 0;  // v0.50.2
     // v0.50: nothing holds anyone; no bile, spit or acid left.
-    for (int k = 0; k < kSurvivors; ++k) surv_slot_pinned_[k] = 0, surv_bile_[k] = surv_damage_[k] = surv_acid_t_[k] = stagger_t_[k] = 0;
-    spit_count_ = acid_count_ = 0;
+    for (int k = 0; k < kSurvivors; ++k) surv_slot_pinned_[k] = 0, surv_bile_[k] = surv_damage_[k] = surv_acid_t_[k] = surv_acid_[k] = stagger_t_[k] = 0, knock_[k] = Knock();
+    led_ = 0;  // v0.66.1
+    spit_count_ = acid_count_ = bounce_count_ = dying_count_ = 0;
     vomited_ = special_kill_count_ = deaths_n_ = 0;
     last_biled_ = -1;
     rock_count_ = 0;  // v0.51
 }
-
-namespace {
-
-// A sphere around an infected is at least partly inside the view frustum of `vp` (planes from
-// the clip-space rows, Gribb-Hartmann). [SDK] the engine sets up bones only for models it draws.
-bool in_view(const rmath::Mat4& vp, const float c[3], float r) {
-    for (int k = 0; k < 6; ++k) {
-        const int row = k / 2;
-        const float sg = (k & 1) ? -1.f : 1.f;
-        const float a = vp.at(3, 0) + sg * vp.at(row, 0), b = vp.at(3, 1) + sg * vp.at(row, 1), cc = vp.at(3, 2) + sg * vp.at(row, 2),
-                    d = vp.at(3, 3) + sg * vp.at(row, 3);
-        if (a * c[0] + b * c[1] + cc * c[2] + d < -r * sqrtf(a * a + b * b + cc * cc)) return false;
-    }
-    return true;
-}
-
-}  // namespace
 
 void InfectedCrowd::pose_job(void* self, int index, int worker) {
     InfectedCrowd* c = static_cast<InfectedCrowd*>(self);
@@ -991,7 +1036,7 @@ void InfectedCrowd::think_job(void* self, int i, int) {
     const uint64_t tr = plat::now_us();
     if (pl.mode == Plan::RagStep)
         ragdoll::step(&c->rag_[i], c->models_[a.model].view, c->think_dt_, *c->think_world_, c->rag_params_);
-    else if (pl.mode == Plan::Think) {
+    else if (pl.mode == Plan::Think && !pl.led) {
         a.burning = c->burn_left_[i] > 0;  // v0.51.3: on fire, for its behaviour
         infected::update(&a, c->think_dt_, pl.ctx, c->tuning_);
     }
@@ -1074,11 +1119,196 @@ void InfectedCrowd::start_ragdoll(int i) {
     rag_on_[i] = ragdoll::start(&rag_[i], body, prev, now, back, rag_ref_[a.model]);
 }
 
+// The survivors as a Charger meets them: slot 0 the player.
+void InfectedCrowd::line_up(infected::Context* ctx) {
+    infected::Context::Body& me = team_[0];
+    memcpy(me.feet, last_player_, sizeof me.feet);
+    me.height = player_height_;
+    me.up = !player_dead_ && !player_down_;
+    me.character = player_character_;
+    for (int k = 0; k < other_count_; ++k) {
+        infected::Context::Body& b = team_[k + 1];
+        memcpy(b.feet, others_[k].feet, sizeof b.feet);
+        b.height = others_[k].height;
+        b.up = !others_[k].dead && !others_[k].down;
+        b.character = others_[k].character;
+    }
+    // v0.66.6 what the commons see and hear of them.
+    me.alive = !player_dead_;
+    me.held = surv_slot_pinned_[0] != 0;
+    me.on_ladder = scene_.player_on_ladder;
+    me.eye = player_eye_;
+    me.flashlight = flashlight_;
+    if (have_look_) memcpy(me.look, player_look_, sizeof me.look);
+    memcpy(me.vel, player_vel_, sizeof me.vel);
+    shot_ago_[0] = fminf(shot_ago_[0], fired_ago_);
+    for (int k = 0; k < other_count_; ++k) {
+        infected::Context::Body& b = team_[k + 1];
+        const Other& o = others_[k];
+        b.alive = !o.dead;
+        b.held = surv_slot_pinned_[k + 1] != 0;
+        b.on_ladder = o.on_ladder;
+        b.eye = o.eye_height;
+        b.flashlight = o.flashlight;
+        memcpy(b.look, o.look, sizeof b.look);
+        memcpy(b.vel, o.vel, sizeof b.vel);
+    }
+    for (int k = 0; k <= other_count_; ++k) {
+        infected::Context::Body& b = team_[k];
+        b.biled = surv_bile_[k] > 0;
+        b.fired_ago = shot_ago_[k];
+        b.ran_for = ran_for_[k];
+        b.area = nav_now_ && nav_now_->ok() ? nav_now_->nearest_area(b.feet, 120.f) : -1;
+        b.flow = b.area >= 0 && nav_now_->has_flow(b.area) ? nav_now_->flow(b.area) : -1e30f;
+    }
+    ctx->team = team_;
+    ctx->team_n = 1 + other_count_;
+}
+
+void InfectedCrowd::lead(float dt, const coll::World& world, const navm::NavMesh* nav) {
+    if (led_ || puppet_) return;
+    for (Knock& k : knock_) k = Knock();  // they count for one frame
+    if (!surv_slot_pinned_[0]) return;
+    for (int i = 0; i < agent_count_; ++i) {
+        infected::Agent& a = agents_[i];
+        if (static_cast<int>(uid_[i]) != surv_slot_pinned_[0]) continue;
+        if (a.cls != special::Class::Charger || a.state != infected::State::Ability || !infected::alive(&a) || rag_on_[i]) return;
+        infected::Context ctx;
+        ctx.world = &world;
+        ctx.nav = nav;
+        ctx.player = last_player_;
+        ctx.player_eye_height = player_eye_;
+        ctx.player_down = player_down_;
+        ctx.obstacle = obstacle;
+        line_up(&ctx);
+        note_trail(i, clock_);
+        a.burning = burn_left_[i] > 0;
+        infected::update(&a, dt, ctx, tuning_);
+        led_ = uid_[i];
+        settle_charge(i);  // a slam is the survivor's in the same frame
+        return;
+    }
+}
+
+void InfectedCrowd::look_up_eyes(int i) {
+    infected::Agent& a = agents_[i];
+    const vchrfmt::VchrView& body = models_[a.model].view;
+    if (forward_[a.model] < 0) {
+        a.mind.eye_in = 1e9f;
+        return;
+    }
+    const vchrfmt::VchrAttachment& at = body.attachments[forward_[a.model]];
+    static float skin[render::kMaxSkinBones * 12];
+    float m[12], w[12];
+    a.model_matrix(m);
+    a.anim.pose(&pose_[0], &scratch_[0]);
+    anim::skin_matrices(body, pose_[0], m, skin, &scratch_[0]);
+    anim::mul34(scratch_[0].world + at.bone * 12, at.local, w);
+    const float eye[3] = {w[3] - a.pos[0], w[7] - a.pos[1], w[11] - a.pos[2]}, look[3] = {w[0], w[4], w[8]};
+    cmind::set_eyes(&a, eye, look);
+}
+
+int InfectedCrowd::by_uid(uint32_t uid) const {
+    for (int j = 0; j < agent_count_; ++j)
+        if (uid_[j] == uid) return j;
+    return -1;
+}
+
+// v0.66.6 What is round the commons this frame (cmind::Around).
+void InfectedCrowd::gather(const coll::World& world, const navm::NavMesh* nav, float dt, infected::Context* ctx) {
+    way_.solid = &world;
+    way_.nav = nav;
+    if (thing && !way_.thing) way_.thing = thing;
+    in_area_.assign(nav && nav->ok() ? nav->area_count() : 0u, 0);
+    around_.other_n = 0;
+    for (int i = 0; i < agent_count_; ++i) {
+        const infected::Agent& a = agents_[i];
+        if (!infected::alive(&a)) continue;
+        const bool common = a.cls == special::Class::None;
+        const cmind::Mind& m = a.mind;
+        if (common && m.area >= 0 && static_cast<size_t>(m.area) < in_area_.size() && in_area_[static_cast<size_t>(m.area)] < 255) ++in_area_[static_cast<size_t>(m.area)];
+        if (around_.other_n >= cmind::kMaxOthers) continue;
+        cmind::Other& o = near_[around_.other_n++];
+        o = cmind::Other();
+        memcpy(o.feet, a.pos, sizeof o.feet);
+        o.uid = uid_[i];
+        o.half = common ? 0.5f * zloco::kWidth : 16.f;
+        o.height = common ? m.legs.height() : 72.f;
+        o.standing = !common || m.legs.posture == zloco::Posture::Stand;
+        o.special = !common && a.cls != special::Class::Witch;
+        o.witch = a.cls == special::Class::Witch;
+        o.enraged = common ? m.arousal == 2 || burn_left_[i] > 0 : a.startled;
+        o.biled = biled_left_[i] > 0;
+        o.moving = a.anim.ground_speed() > 50.f;
+    }
+    around_.way = &way_;
+    around_.crowd = in_area_.empty() ? nullptr : in_area_.data();
+    around_.areas = scene_.areas;
+    around_.others = near_;
+    around_.panic = scene_.panic;
+    around_.daylight = scene_.daylight;
+    around_.ready = scene_.ready;
+    around_.fog_end = scene_.fog_end;
+    around_.lure[cmind::kBeeping] = lure_on_;
+    memcpy(around_.lure_at[cmind::kBeeping], lure_pos_, sizeof lure_pos_);
+    // [Bin] the bile on the floor calls them from anywhere, twice a second (info_goal_infected_chase).
+    puddle_left_ = fmaxf(puddle_left_ - dt, 0.f);
+    around_.lure[cmind::kBile] = puddle_left_ > 0;
+    memcpy(around_.lure_at[cmind::kBile], puddle_, sizeof puddle_);
+    bool calls = false;
+    if (puddle_left_ > 0 && (puddle_in_ -= dt) <= 0) puddle_in_ += 0.5f, calls = true;
+    // [Bin] v5c4: who runs, standing, is heard. Our survivors walk at 100.
+    for (int k = 0; k <= other_count_; ++k) {
+        const infected::Context::Body& b = team_[k];
+        const bool runs = b.up && !b.held && b.height > 60.f && b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] > 101.f * 101.f;
+        ran_for_[k] = runs ? ran_for_[k] + dt : 0.f;
+        shot_ago_[k] += dt;
+        if (runs) heard_ |= static_cast<uint8_t>(1u << k);
+    }
+    for (int i = 0; i < agent_count_; ++i) {
+        infected::Agent& a = agents_[i];
+        if (a.cls != special::Class::None) continue;
+        a.mind.heard |= heard_;
+        if (calls) a.mind.lured |= 1u << cmind::kBile;
+        if (a.mind.eye_in <= 0 && a.mind.begun && infected::alive(&a) && !rag_on_[i]) look_up_eyes(i);
+    }
+    heard_ = 0;
+    ctx->around = &around_;
+}
+
+// v0.66.6 Its blows on survivors and on its own kind, and whom it knocked aside.
+void InfectedCrowd::hand_over(int i) {
+    infected::Agent& a = agents_[i];
+    cmind::Mind& m = a.mind;
+    for (int k = 0; k < kSurvivors; ++k)
+        for (; m.hits[k] > 0; --m.hits[k]) {
+            if (k == 0) {
+                ++a.hits_on_player;
+            } else if (other_hit_count_ < 64) {
+                other_hits_[other_hit_count_].who = k - 1;
+                other_hits_[other_hit_count_].cls = special::Class::None;
+                memcpy(other_hits_[other_hit_count_++].from, a.pos, 12);
+            }
+        }
+    if (m.hits_it) {
+        const int j = by_uid(m.hit_uid);
+        for (; m.hits_it > 0; --m.hits_it)
+            if (j >= 0 && infected::alive(&agents_[j])) damage(j, 10.f, false, a.pos, 0, true, uid_[i]);  // [Bin] z_attack_infected_it_damage
+    }
+    if (m.push.slot >= 0 && m.push.slot < kSurvivors) run_aside_[m.push.slot] = m.push;
+    m.push.slot = -1;
+    for (; m.knock_told < m.knock_n; ++m.knock_told) {
+        const int j = by_uid(m.knocks[m.knock_told]);
+        if (j >= 0 && infected::alive(&agents_[j]) && agents_[j].cls == special::Class::None) cmind::shove(&agents_[j], a.pos, false, tuning_);
+    }
+}
+
 void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMesh* nav, const float player_feet[3],
                            float player_eye_height, bool player_down, const rmath::Mat4* vp) {
     step_gibs(dt, world);  // v0.50.2
     step_rocks(dt, world);  // v0.51
     clock_ += dt;      // v0.63.5
+    nav_now_ = nav;    // v0.66.2
     infected::Context ctx;
     ctx.world = &world;
     ctx.nav = nav;
@@ -1117,10 +1347,17 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
     ctx.player_flashlight = flashlight_;
     ctx.player_fired_ago = fired_ago_;
     ctx.obstacle = obstacle;  // v0.65.0
+    player_down_ = player_down;  // v0.66.1
+    player_eye_ = player_eye_height;
+    line_up(&ctx);
+    gather(world, nav, dt, &ctx);
+    const uint32_t led = led_;
+    led_ = 0;
     CrowdStats s;
     rag_awake_ = rag_count_ = 0;
     rag_params_.mask = vmapfmt::MASK_SOLID;
     const uint64_t t0 = plat::now_us();
+    trim_bodies(dt, vp);  // v0.67.0
     // v0.49 (phase 10): three passes. 1, main thread: removals, burning, and each infected's
     // target, with the target's position copied (no worker reads another infected while it
     // moves). 2, every core (think_job): each infected's behaviour or ragdoll step; they share
@@ -1157,7 +1394,8 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         Plan& pl = plan_[i];
         pl = Plan();
         pl.ctx = ctx;
-        if (!rag_on_[i]) note_trail(i, clock_ - dt);  // v0.63.5 where it starts this frame
+        pl.led = led && uid_[i] == led;
+        if (!rag_on_[i] && !pl.led) note_trail(i, clock_ - dt);  // v0.63.5 where it starts this frame
         if (rag_on_[i]) {
             a.dead_for += dt;
             pl.mode = rag_[i].asleep ? Plan::RagAsleep : Plan::RagStep;
@@ -1186,8 +1424,21 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         }
         if (biled_left_[i] > 0) biled_left_[i] -= dt;
         // v0.44: a lure (pipe bomb) or a biled common: the target instead of the survivor.
+        if (a.cls == special::Class::None) {  // v0.66.6 whom it goes for is its own affair (common_mind.h)
+            if (!dead && a.mind.begone) {  // [Bin] stuck for over three seconds where no survivor could see it
+                remove(i);
+                continue;
+            }
+            const cmind::Prey v = cmind::prey(a.mind);
+            pl.who = !dead && v.kind == cmind::Prey::Survivor ? v.slot - 1 : -1;
+            pl.lured = !dead && v.kind != cmind::Prey::Survivor && v.kind != cmind::Prey::Nobody;
+            pl.ctx.self = uid_[i];
+            ++i;
+            continue;
+        }
         bool target = false;
-        if (!dead && biled_left_[i] <= 0 && !special::boss(a.cls)) {  // v0.51: bosses ignore lures
+        // (v0.66.1 nor does a special that is at it turn away)
+        if (!dead && biled_left_[i] <= 0 && !special::boss(a.cls) && !(a.cls != special::Class::None && a.victim != -2)) {  // v0.51: bosses ignore lures
             float best = 1e30f;
             if (lure_on_ && lure_heard_[i]) {
                 memcpy(pl.target, lure_pos_, 12);
@@ -1220,7 +1471,9 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
             // v0.50: a special keeps the survivor it went for until its ability ends.
             lured_[i] = false;
             pl.who = a.victim;
-            if (!survivor_alive(a.victim + 1)) {
+            // (v0.66.1 a charge goes on without the one it was meant for)
+            const bool charging = a.cls == special::Class::Charger && a.phase == infected::Phase::Fly && a.pin == infected::Pin::None;
+            if (!survivor_alive(a.victim + 1) && !charging) {
                 infected::release(&a, false, tuning_);
                 pl.who = -1;
                 if (a.cls == special::Class::Witch) {
@@ -1283,6 +1536,7 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         }
         if (a.cls != special::Class::None) {
             const int sl = pl.who + 1;
+            pl.ctx.slot = sl;  // v0.66.1
             pl.ctx.player_pinned = surv_slot_pinned_[sl] != 0 && surv_slot_pinned_[sl] != static_cast<int>(uid_[i]);
             if (pl.who == -1 && player_dead_) pl.ctx.player = nullptr;
             // [Ours] the Jockey steers its rider away from the other survivors.
@@ -1350,7 +1604,9 @@ void InfectedCrowd::update(float dt, const coll::World& world, const navm::NavMe
         for (int k = 0; k < a.blow_count; ++k)  // v0.65.0
             if (blow) blow(a.blows[k].model, a.blows[k].who, a.blows[k].count, a.pos);
         a.blow_count = 0;
-        if (pl.lured) {
+        if (a.cls == special::Class::None) {
+            if (!pl.dead) hand_over(i);
+        } else if (pl.lured) {
             // Their swipes land on the lure, not the survivor; on a biled ("IT") common they hurt:
             // [Bin] z_attack_infected_it_damage 10 a hit.
             if (pl.victim >= 0)
@@ -1435,6 +1691,7 @@ void InfectedCrowd::pose_visible(const rmath::Mat4* vp, CrowdStats& s) {
     s.posed = n;
     s.pose_threads = jobs_.active();
     s.agents = agent_count_;
+    for (int i = 0; i < agent_count_; ++i) s.living += infected::alive(&agents_[i]);
     s.ragdolls = rag_count_;
     s.ragdolls_awake = rag_awake_;
     s.pose_ms = (plat::now_us() - t1) / 1000.f;
@@ -1447,6 +1704,8 @@ int InfectedCrowd::export_net(NetAgent* out, int max) const {
     int n = 0;
     for (int i = 0; i < agent_count_ && n < max; ++i) {
         const infected::Agent& a = agents_[i];
+        // v0.67.0 [Bin] a body belongs to each player's own game: a second after it fell the others are not told of it any more.
+        if (rag_on_[i] && a.dead_for > 1.f) continue;
         NetAgent& o = out[n++];
         o.uid = uid_[i];
         memcpy(o.pos, a.pos, sizeof o.pos);
@@ -1502,7 +1761,7 @@ bool InfectedCrowd::puppet_spawn(uint32_t uid, const char* model, uint8_t cls, u
 void InfectedCrowd::puppet_apply(const NetAgent* in, int n) {
     // Gone from the host's list: gone here.
     for (int i = 0; i < agent_count_;) {
-        bool kept = false;
+        bool kept = rag_on_[i];  // v0.67.0 a body here stays until trim_bodies takes it
         for (int k = 0; k < n && !kept; ++k) kept = in[k].uid == uid_[i];
         if (!kept) remove(i);
         else ++i;
@@ -1517,7 +1776,8 @@ void InfectedCrowd::puppet_apply(const NetAgent* in, int n) {
             const PuppetSpawn* look = nullptr;
             for (const PuppetSpawn& p : puppet_looks_)
                 if (p.uid == na.uid) look = &p;
-            if (!look || agent_count_ == kMaxAgents) continue;
+            if (!look || na.fallen) continue;  // v0.67.0 (a body gone here already)
+            if (agent_count_ == kMaxAgents && !retire_corpse()) continue;
             i = agent_count_;
             infected::Agent& a = agents_[i];
             a = infected::Agent();
@@ -1532,6 +1792,7 @@ void InfectedCrowd::puppet_apply(const NetAgent* in, int n) {
             burn_left_[i] = biled_left_[i] = 0;
             lured_[i] = lure_heard_[i] = false;
             died_at_[i] = 0;
+            body_left_[i] = 1.f;
             uid_[i] = na.uid;
             ++agent_count_;
         }
@@ -1632,9 +1893,11 @@ void InfectedCrowd::update_puppets(float dt, const coll::World& world, const rma
         if (!rag_on_[i]) note_trail(i, clock_ - dt);
     puppet_place();
     step_gibs(dt, world);
+    step_spit(dt, world);  // v0.66.2
     CrowdStats s;
     rag_awake_ = rag_count_ = 0;
     rag_params_.mask = vmapfmt::MASK_SOLID;
+    trim_bodies(dt, vp);  // v0.67.0
     for (int i = 0; i < agent_count_; ++i) {
         infected::Agent& a = agents_[i];
         if (rag_on_[i]) {
@@ -1643,7 +1906,10 @@ void InfectedCrowd::update_puppets(float dt, const coll::World& world, const rma
             continue;
         }
         a.anim.advance(dt, nullptr);
-        if (!infected::alive(&a) && (!a.death_clip || a.anim.finished())) start_ragdoll(i);
+        if (!infected::alive(&a) && (!a.death_clip || a.anim.finished())) {
+            if (!died_at_[i]) died_at_[i] = ++deaths_;
+            start_ragdoll(i);
+        }
         ++s.by_state[static_cast<int>(a.state)];
     }
     s.agents = agent_count_;
@@ -1670,14 +1936,22 @@ void InfectedCrowd::burst_at(uint32_t uid, const float from[3]) {
 }
 
 void InfectedCrowd::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats) {
-    if (agent_count_ == 0 && gib_count_ == 0) return;
+    if (agent_count_ == 0 && gib_count_ == 0 && spit_count_ == 0 && rock_count_ == 0) return;
     renderer_.begin(vp, fog, fog_color);
-    for (int i = 0; i < agent_count_; ++i)
-        if (visible_[i]) {
-            // v0.50 [Ours] lit at the middle of the body (half the 72-unit hull up).
-            const float c[3] = {agents_[i].pos[0], agents_[i].pos[1], agents_[i].pos[2] + 36.f};
-            renderer_.light_at(c);
+    // v0.67.0 the bodies that fade out last, over the others.
+    int order[kMaxAgents], shown = 0;
+    for (const bool fading : {false, true})
+        for (int i = 0; i < agent_count_; ++i)
+            if (visible_[i] && (body_left_[i] < 1.f) == fading) order[shown++] = i;
+    for (int k = 0; k < shown; ++k) {
+            const int i = order[k];
+            renderer_.set_opacity(fminf(body_left_[i], 1.f));
             const infected::Agent& ag = agents_[i];
+            // v0.66.4 where the game takes its light (it was the body's middle, [Ours]: still where that is a wall).
+            const float middle[3] = {ag.pos[0], ag.pos[1], ag.pos[2] + 36.f};
+            float lit[3];
+            special::light_point(ag.cls, ag.yaw_deg, ag.pos, lit);
+            renderer_.light_at(lit, ag.cls != special::Class::None, middle);
             const int list = cut_list_[ag.model];
             if (list >= 0 && ag.wound[0] >= 0) {
                 // v0.50.2: the wounds' ellipsoids cut the body away; each wound's model fills
@@ -1703,7 +1977,8 @@ void InfectedCrowd::draw(const rmath::Mat4& vp, const float fog[3], const float 
                 continue;
             }
             renderer_.draw(models_[ag.model], skin_[i], ag.variant, stats, ag.body);
-        }
+    }
+    renderer_.set_opacity(1.f);
     draw_wounds_and_gibs(stats);
     renderer_.end();
 }
@@ -1727,9 +2002,14 @@ int InfectedCrowd::take_hits(float (*from)[3], int max, special::Class* cls) {
 // infected's upright cylinder after moving, which keeps them apart without sweeping.
 bool InfectedCrowd::push_out(float feet[3], float r, float height) const {
     bool moved = false;
+    // v0.66.1 a Charger's survivor is where the Charger is, and nothing pushes it from there; nor does any
+    // other special push away the one it holds.
+    PinInfo pin;
+    const bool held = pin_of(-1, &pin);
+    if (held && (pin.pin == infected::Pin::Carry || pin.pin == infected::Pin::Pound || pin.pin == infected::Pin::Slam)) return false;
     for (int i = 0; i < agent_count_; ++i) {
         const infected::Agent& a = agents_[i];
-        if (!infected::alive(&a)) continue;  // corpses do not block
+        if (!infected::alive(&a) || (held && i == pin.agent)) continue;  // corpses do not block
         if (a.pos[2] > feet[2] + height || a.pos[2] + tuning_.hull_height < feet[2]) continue;
         const float dx = feet[0] - a.pos[0], dy = feet[1] - a.pos[1], min = r + tuning_.hull_radius;
         const float d2 = dx * dx + dy * dy;
@@ -1774,7 +2054,7 @@ int InfectedCrowd::trace(const float a[3], const float b[3], float* frac, int* g
     return best;
 }
 
-bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[3], int group, bool short_pain) {
+bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[3], int group, bool short_pain, uint32_t by_infected) {
     if (i < 0 || i >= agent_count_) return false;
     if (puppet_) {  // v0.61.0 a client: the host does the damage
         const bool runs = !infected::alive(&agents_[i]) && agents_[i].burning && !rag_on_[i];  // on fire, still on its feet
@@ -1791,12 +2071,17 @@ bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[
     const int victim = plan_[i].who;  // the survivor it goes for (-1 the player)
     const float health_before = agents_[i].health;
     const bool was_alive = infected::alive(&agents_[i]);
-    const bool died = alight_ ? infected::catch_fire(&agents_[i], tuning_) : infected::damage(&agents_[i], amount, headshot, from, tuning_, group, short_pain);
+    const bool died = alight_ ? infected::catch_fire(&agents_[i], tuning_) : infected::damage(&agents_[i], amount, headshot, from, tuning_, group, short_pain, by_infected);
+    if (died && !by_infected && agents_[i].cls == special::Class::None)  // [Bin] the alert ones turn to where one was killed
+        for (int j = 0; j < agent_count_; ++j)
+            if (j != i && agents_[j].cls == special::Class::None && infected::alive(&agents_[j]) && plan_[j].ctx.world)
+                cmind::other_killed(&agents_[j], agents_[i].pos, club_, plan_[j].ctx, tuning_);
     if (on_hurt && was_alive) on_hurt(uid_[i], agents_[i].cls, attacker_, amount, group, died);
-    // v0.66.0 [Bin] 0x10414ff0: buckshot fired from less than 250 units away shoves a common it leaves standing.
+    // v0.66.0 [Bin] 0x10414ff0: buckshot fired from less than 250 units away makes a common it leaves standing stagger;
+    // v0.66.6 that is none of the shoves it can take.
     if ((round_ & kBuckshot) && was_alive && !died && agents_[i].cls == special::Class::None) {
         const float d[3] = {agents_[i].pos[0] - from[0], agents_[i].pos[1] - from[1], agents_[i].pos[2] + 64.f - from[2]};
-        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 62500.f) infected::shove(&agents_[i], from, tuning_);
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 62500.f) cmind::stagger(&agents_[i], from, tuning_);
     }
     if (attacker_ >= -1 && attacker_ + 1 < kTallies) {
         Tally& t = tally_[attacker_ + 1];
@@ -1831,6 +2116,10 @@ bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[
             const float mid[3] = {a.pos[0], a.pos[1], a.pos[2] + 36.f};
             add_fx("boomer_explode", mid, a.yaw_deg);
         }
+        if (a.cls == special::Class::Spitter && dying_count_ < 8) {  // v0.66.2 step_spit
+            memcpy(dying_at_[dying_count_], a.pos, 12);
+            dying_at_[dying_count_++][2] += tuning_.hull_height * 0.5f;
+        }
         if (a.cls == special::Class::Smoker) {  // [Data] smoker_fx: the cloud it leaves
             const float mid[3] = {a.pos[0], a.pos[1], a.pos[2] + 40.f};
             add_fx("smoker_smokecloud", mid, a.yaw_deg);
@@ -1843,9 +2132,8 @@ bool InfectedCrowd::damage(int i, float amount, bool headshot, const float from[
                 const float dx = f[0] - a.pos[0], dy = f[1] - a.pos[1], dz = f[2] - a.pos[2];
                 if (dx * dx + dy * dy + dz * dz > tuning_.sp.splat_radius * tuning_.sp.splat_radius) continue;
                 cover(sl);
-                // [Bin] z_exploding_inner_radius 130: the ones that close are staggered; [Ours]
-                // a push of 175 units/s fading over 1 s.
-                if (dx * dx + dy * dy + dz * dz < 130.f * 130.f) stagger(sl, a.pos, 175.f, 1.f);
+                // [Bin] z_exploding_inner_radius 130: the ones that close stumble.
+                if (dx * dx + dy * dy + dz * dz < 130.f * 130.f) stagger(sl, a.pos);
             }
     }
     return died;
@@ -1895,7 +2183,18 @@ int InfectedCrowd::shove(const float eye[3], const float fwd[3], float range, fl
         const float dist = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (dist > range + tuning_.hull_radius) continue;
         if (dist > tuning_.hull_radius && (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]) / dist < cone_cos) continue;
-        if (!puppet_) infected::shove(&ag, eye, tuning_);
+        if (!puppet_ && ag.cls == special::Class::None) {  // v0.66.6 [Bin] it may be the one that kills it
+            if (cmind::shove(&ag, eye, true, tuning_) == cmind::Shove::Dies) {
+                const auto shot = round_;
+                round_ = 0;
+                club_ = true;
+                damage(i, ag.health + 1.f, false, eye, 0);
+                club_ = false;
+                round_ = shot;
+            }
+        } else if (!puppet_) {
+            infected::shove(&ag, eye, tuning_);
+        }
         if (on_shove) on_shove(uid_[i], ag.cls, attacker_ < -1 ? -1 : attacker_);
         ++n;
     }
@@ -1969,24 +2268,25 @@ int InfectedCrowd::hear_lure(const float pos[3], float range) {
     int n = 0;
     if (puppet_) return 0;  // v0.62.0 a client: the host does it to its infected
     for (int i = 0; i < agent_count_; ++i) {
-        const infected::Agent& a = agents_[i];
-        if (!infected::alive(&a) || lure_heard_[i]) continue;
+        infected::Agent& a = agents_[i];
+        if (!infected::alive(&a) || a.cls != special::Class::None) continue;  // [Bin] the commons, at every beep
         const float d[3] = {a.pos[0] - pos[0], a.pos[1] - pos[1], a.pos[2] - pos[2]};
         if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > range * range) continue;
-        lure_heard_[i] = true;
+        a.mind.lured |= 1u << cmind::kBeeping;
         ++n;
     }
     return n;
 }
 
-int InfectedCrowd::alert_within(const float src[3], float range) {
+int InfectedCrowd::alert_within(const float src[3], float range, int slot) {
     int n = 0;
     for (int i = 0; i < agent_count_; ++i) {
         infected::Agent& a = agents_[i];
-        if (!infected::alive(&a) || !infected::is_calm(a.state)) continue;
+        if (!infected::alive(&a) || (a.cls != special::Class::None && !infected::is_calm(a.state))) continue;
         const float d[3] = {a.pos[0] - src[0], a.pos[1] - src[1], a.pos[2] - src[2]};
         if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > range * range) continue;
-        infected::rush(&a, tuning_);
+        if (a.cls == special::Class::None) cmind::attack(&a, cmind::Prey::survivor(slot), tuning_);
+        else infected::rush(&a, tuning_);
         ++n;
     }
     return n;
@@ -1996,11 +2296,21 @@ int InfectedCrowd::bile(const float pos[3], float radius, float seconds, float r
     int n = 0;
     if (puppet_) return 0;  // v0.62.0 a client: the host does it to its infected
     bile_range_ = range;
+    memcpy(puddle_, pos, sizeof puddle_);
+    puddle_left_ = seconds;
+    puddle_in_ = 0;
     for (int i = 0; i < agent_count_; ++i) {
         const infected::Agent& a = agents_[i];
         if (!infected::alive(&a)) continue;
         const float d[3] = {a.pos[0] - pos[0], a.pos[1] - pos[1], a.pos[2] + 36.f - pos[2]};
         if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > radius * radius) continue;
+        if (biled_left_[i] <= 0)  // [Bin] 0x10403150: whoever is near is told to go for it
+            for (int j = 0; j < agent_count_; ++j) {
+                infected::Agent& b = agents_[j];
+                if (j == i || !infected::alive(&b) || b.cls != special::Class::None) continue;
+                const float o[3] = {a.pos[0] - b.pos[0], a.pos[1] - b.pos[1], a.pos[2] - b.pos[2]};
+                if (o[0] * o[0] + o[1] * o[1] + o[2] * o[2] <= 1500.f * 1500.f) cmind::attack(&b, cmind::Prey::infected(uid_[i]), tuning_);
+            }
         biled_left_[i] = seconds;
         ++n;
     }
@@ -2180,17 +2490,14 @@ void InfectedCrowd::throw_rock(const float from[3], const float* to, const float
     r.damage = damage;
 }
 
-namespace {
-// [Ours] acid: a pool this wide lasts this long; standing in it hurts more the longer one stays.
-constexpr float kAcidRadius = 100.f, kAcidLife = 7.f;
-}
-
 int InfectedCrowd::clear_spit(const float mins[3], const float maxs[3]) {
     int n = 0;
     for (int k = acid_count_ - 1; k >= 0; --k) {
-        const float* p = acid_[k].pos;
-        const float r = kAcidRadius;
-        if (p[0] + r < mins[0] || p[0] - r > maxs[0] || p[1] + r < mins[1] || p[1] - r > maxs[1] || p[2] + 20.f < mins[2] || p[2] > maxs[2]) continue;
+        float lo[3], hi[3];
+        if (!acid_[k].pieces.box(lo, hi)) continue;
+        bool apart = false;
+        for (int c = 0; c < 3; ++c) apart = apart || lo[c] > maxs[c] || hi[c] < mins[c];
+        if (apart) continue;
         acid_[k] = acid_[--acid_count_];
         ++n;
     }
@@ -2247,6 +2554,19 @@ float InfectedCrowd::take_special_damage(int who) {
     return d;
 }
 
+bool InfectedCrowd::take_run_aside(int who, float push[3]) {
+    if (who < -1 || who + 1 >= kSurvivors || run_aside_[who + 1].slot < 0) return false;
+    memcpy(push, run_aside_[who + 1].dir, 12);
+    run_aside_[who + 1].slot = -1;
+    return true;
+}
+
+float InfectedCrowd::take_acid_damage(int who) {
+    const float d = surv_acid_[who + 1];
+    surv_acid_[who + 1] = 0;
+    return d;
+}
+
 bool InfectedCrowd::pin_of(int who, PinInfo* out) const {
     const int sl = who + 1;
     if (sl < 0 || sl >= kSurvivors || !surv_slot_pinned_[sl]) return false;
@@ -2271,13 +2591,15 @@ bool InfectedCrowd::pin_of(int who, PinInfo* out) const {
             p.dir[1] = a.ride_dir[1];
             p.least = tuning_.sp.ride_speed;  // v0.65.0 [Bin] z_jockey_min_mounted_speed: player::ridden_speed
             p.speed = 220.f * p.least;
-        } else if (a.pin == infected::Pin::Carry || a.pin == infected::Pin::Pound) {
-            // [Ours] carried in front of the Charger's chest; pounded on the ground in front.
-            const float yr = a.yaw_deg * 3.14159265f / 180.f;
-            p.at[0] = a.pos[0] + cosf(yr) * 40.f;
-            p.at[1] = a.pos[1] + sinf(yr) * 40.f;
-            p.at[2] = a.pos[2];
         }
+        // v0.66.1 [Bin] both stand on one spot, face to face, a Jockey behind its victim's back (until now a
+        // Charger's stood 40 units before it and faced as it looked).
+        p.since = a.pin_t;
+        p.yaw = a.yaw_deg + (a.pin == infected::Pin::Ride ? 0.f : 180.f);
+        p.cycle = a.anim.cycle();
+        p.rate = a.anim.cycle_rate();
+        p.pound = a.pound;
+        p.carried = a.slam_carried;
         if (out) *out = p;
         return true;
     }
@@ -2316,15 +2638,19 @@ int InfectedCrowd::tongues(float (*from)[3], float (*to)[3], int max) const {
     return n;
 }
 
-int InfectedCrowd::spit_blobs(float (*out)[3], int max) const {
+int InfectedCrowd::spit_blobs(float (*out)[3], int max, uint32_t* ids) const {
     int n = 0;
-    for (int k = 0; k < spit_count_ && n < max; ++k) memcpy(out[n++], spit_[k].pos, 12);
+    for (int k = 0; k < spit_count_ && n < max; ++k) {
+        if (ids) ids[n] = spit_[k].id;
+        memcpy(out[n++], spit_[k].pos, 12);
+    }
     return n;
 }
 
-int InfectedCrowd::spit_ids(uint32_t* out, int max) const {
-    int n = 0;
-    for (int k = 0; k < spit_count_ && n < max; ++k) out[n++] = spit_[k].id;
+int InfectedCrowd::take_bounces(float (*out)[3], int max) {
+    const int n = bounce_count_ < max ? bounce_count_ : max;
+    memcpy(out, bounce_, sizeof bounce_[0] * static_cast<size_t>(n));
+    bounce_count_ = 0;
     return n;
 }
 
@@ -2339,25 +2665,99 @@ int InfectedCrowd::acid_pools(float (*out)[3], int max, uint32_t* ids) const {
     int n = 0;
     for (int k = 0; k < acid_count_ && n < max; ++k) {
         if (ids) ids[n] = acid_[k].id;
-        memcpy(out[n++], acid_[k].pos, 12);
+        memcpy(out[n++], acid_[k].pieces.origin(), 12);
     }
     return n;
 }
 
-namespace {
-float acid_dps(float t_in) { return t_in < 1.5f ? 2.f + 4.f * t_in : 8.f; }
-}  // namespace
+bool InfectedCrowd::near_acid(const float at[3], float pad) const {
+    const float r = 16.f + pad;
+    const float mn[3] = {at[0] - r, at[1] - r, at[2]}, mx[3] = {at[0] + r, at[1] + r, at[2] + 72.f};
+    for (int k = 0; k < acid_count_; ++k)
+        if (acid_[k].pieces.touches(mn, mx)) return true;
+    return false;
+}
 
-void InfectedCrowd::stagger(int sl, const float from[3], float speed, float len) {
+// v0.66.1 [Bin] 0x1032cf90: it stumbles away from there, as long as it stands (held.h).
+void InfectedCrowd::stagger(int sl, const float from[3]) {
+    if (sl == 0 ? player_dead_ || player_down_ : sl > other_count_ || others_[sl - 1].dead || others_[sl - 1].down) return;
     float f[3];
     survivor_feet(sl, f);
     float dx = f[0] - from[0], dy = f[1] - from[1];
     const float d = sqrtf(dx * dx + dy * dy);
     if (d < 1.f) dx = 1.f, dy = 0.f;
     else dx /= d, dy /= d;
-    stagger_vel_[sl][0] = dx * speed;
-    stagger_vel_[sl][1] = dy * speed;
-    stagger_t_[sl] = stagger_len_[sl] = len;
+    stagger_dir_[sl][0] = dx;
+    stagger_dir_[sl][1] = dy;
+    stagger_t_[sl] = held::kStumbleTime;
+}
+
+bool InfectedCrowd::take_knock(int who, Knock* out) {
+    const int sl = who + 1;
+    if (sl < 0 || sl >= kSurvivors || knock_[sl].kind == Knock::None) return false;
+    *out = knock_[sl];
+    knock_[sl] = Knock();
+    return true;
+}
+
+// v0.66.1 [Bin] what a charge did in this step (server.dll CCharge; infected::Agent::struck, crashed).
+void InfectedCrowd::settle_charge(int i) {
+    infected::Agent& a = agents_[i];
+    if (a.struck_n || a.crashed) hit_by_charge(a, uid_[i]);
+    a.struck_n = 0;
+    a.crashed = false;
+}
+
+void InfectedCrowd::hit_by_charge(infected::Agent& a, uint32_t uid) {
+    using K = infected::Agent::Struck;
+    const infected::Tuning::Special& sp = tuning_.sp;
+    bool wall = a.crashed;
+    for (int k = 0; k < a.struck_n; ++k) {
+        const K& s = a.struck[k];
+        const int sl = s.slot;
+        if (sl < 0 || sl >= kSurvivors) continue;
+        stagger_t_[sl] = 0;
+        if (s.kind != K::Flung) {  // it takes them from whatever else has them
+            for (int o = 0; o < agent_count_; ++o)
+                if (uid_[o] != uid && infected::alive(&agents_[o]) && agents_[o].pin != infected::Pin::None && agents_[o].victim == sl - 1)
+                    infected::release(&agents_[o], false, tuning_);
+        }
+        if (s.kind == K::Grabbed) continue;
+        Knock& n = knock_[sl];
+        n = Knock();
+        memcpy(n.from, a.pos, sizeof n.from);
+        n.type = dmg::kClub;
+        if (s.kind == K::Flung) {  // 0x10361990: the way it runs, and nearly as much up
+            n.kind = Knock::Thrown;
+            const float l = sqrtf(1.f + 0.9f * 0.9f);
+            n.dir[0] = s.dir[0] / l, n.dir[1] = s.dir[1] / l, n.dir[2] = 0.9f / l;
+            n.force = fmaxf(sp.charge_force[0], sp.charge_force[1] * s.share);
+            n.damage = sp.charge_damage;
+        } else {  // 0x10331690
+            n.kind = Knock::Slammed;
+            n.wall = a.wall_slam;
+            n.carried = a.slam_carried;
+            n.yaw = a.yaw_deg + 180.f;
+            n.damage = sp.slam_damage;
+            if (s.drop) n.type |= dmg::kDowns;
+            wall = wall || a.wall_slam;
+        }
+    }
+    if (!wall) return;
+    if (a.crashed) {
+        const float mid[3] = {a.pos[0], a.pos[1], a.pos[2] + 36.f};
+        add_fx("charger_wall_impact", mid, a.yaw_deg);
+    }
+    // 0x10361400: whoever stands near and was not hit stumbles.
+    for (int o = 0; o < kSurvivors; ++o) {
+        if ((a.charge_met & (1u << o)) || o > other_count_ || !team_[o].up) continue;
+        float f[3];
+        survivor_feet(o, f);
+        const float d[3] = {f[0] - a.pos[0], f[1] - a.pos[1], f[2] + team_[o].height * 0.5f - a.pos[2] - 36.f};
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > sp.charge_impact_radius * sp.charge_impact_radius) continue;
+        surv_damage_[o] += sp.charge_impact_damage;
+        stagger(o, a.pos);
+    }
 }
 
 void InfectedCrowd::specials_step(float dt, const coll::World& world) {
@@ -2367,6 +2767,8 @@ void InfectedCrowd::specials_step(float dt, const coll::World& world) {
         if (stagger_t_[sl] > 0) stagger_t_[sl] -= dt;
     }
     int pinned[kSurvivors] = {};
+    for (int i = 0; i < agent_count_; ++i)
+        settle_charge(i);  // v0.66.1
     for (int i = 0; i < agent_count_; ++i) {
         infected::Agent& a = agents_[i];
         if (a.cls == special::Class::None || !infected::alive(&a)) continue;
@@ -2388,21 +2790,11 @@ void InfectedCrowd::specials_step(float dt, const coll::World& world) {
         }
         float vf[3];
         survivor_feet(sl, vf);
-        if (a.shots & 1) {  // spit: [Bin] z_spit_velocity, lofted to land at the survivor's feet
-            if (spit_count_ < 8) {
-                Spit& s = spit_[spit_count_++];
-                s.pos[0] = a.pos[0];
-                s.pos[1] = a.pos[1];
-                s.pos[2] = a.pos[2] + 60.f;
-                const float dx = a.aim[0] - s.pos[0], dy = a.aim[1] - s.pos[1], dz = a.aim[2] - s.pos[2];
-                const float d = sqrtf(dx * dx + dy * dy);
-                const float time = d > 1.f ? d / sp.spit_velocity : 0.1f;
-                s.vel[0] = d > 1.f ? dx / d * sp.spit_velocity : 0.f;
-                s.vel[1] = d > 1.f ? dy / d * sp.spit_velocity : 0.f;
-                s.vel[2] = (dz + 0.5f * sp.gravity * time * time) / time;
-                s.age = 0;
-                s.id = next_acid_++;
-            }
+        if ((a.shots & 1) && spit_count_ < 8) {  // v0.66.2 the spit leaves her (game/spit.h)
+            spit::Blob& s = spit_[spit_count_++];
+            s.id = next_acid_++;
+            const float eye[3] = {a.pos[0], a.pos[1], a.pos[2] + tuning_.eye_height}, rnd[2] = {random01(), random01()};
+            spit::launch(&s, eye, a.aim, world, rnd, sp.spit_velocity);
         }
         if (a.shots & 2) {  // vomit: [Bin] survivors within z_vomit_range inside the hit cone, in sight
             const float eye[3] = {a.pos[0], a.pos[1], a.pos[2] + 56.f};
@@ -2426,55 +2818,107 @@ void InfectedCrowd::specials_step(float dt, const coll::World& world) {
                 cover(o);
             }
         }
-        if (a.shots & 4) {  // the Charger grabbed someone: [Bin] the others within z_charge_impact_radius are hit
-            for (int o = 0; o < kSurvivors; ++o) {
-                if (o == sl || !survivor_alive(o)) continue;
-                float f[3];
-                survivor_feet(o, f);
-                const float dx = f[0] - a.pos[0], dy = f[1] - a.pos[1], dz = f[2] - a.pos[2];
-                if (dx * dx + dy * dy + dz * dz < sp.charge_impact_radius * sp.charge_impact_radius) {
-                    surv_damage_[o] += sp.charge_impact_damage;
-                    // [Bin] z_charge_min_force 550 knocks them aside; [Ours] as a push of that
-                    // speed fading over 1.5 s, no control meanwhile (the game throws them to the
-                    // ground and they get up).
-                    stagger(o, a.pos, 550.f, 1.5f);
-                }
-            }
-        }
     }
     for (int sl = 0; sl < kSurvivors; ++sl) surv_slot_pinned_[sl] = pinned[sl];
-    // Spit in flight, then the acid it leaves.
-    for (int k = 0; k < spit_count_;) {
-        Spit& s = spit_[k];
-        s.age += dt;
-        s.vel[2] -= sp.gravity * dt;
-        const float to[3] = {s.pos[0] + s.vel[0] * dt, s.pos[1] + s.vel[1] * dt, s.pos[2] + s.vel[2] * dt};
-        coll::Trace tr;
-        const float zero[3] = {0, 0, 0};
-        world.trace(s.pos, to, zero, zero, vmapfmt::MASK_SOLID, &tr);
-        if (tr.start_solid || tr.fraction < 1.f || s.age > 4.f) {
-            float at[3];
-            memcpy(at, tr.start_solid ? s.pos : tr.end, 12);
-            const float down[3] = {at[0], at[1], at[2] - 256.f};
-            coll::Trace g;
-            world.trace(at, down, zero, zero, vmapfmt::MASK_SOLID, &g);
-            if (!g.start_solid && g.fraction < 1.f) memcpy(at, g.end, 12);
-            if (acid_count_ == 8) acid_[0] = acid_[--acid_count_];
-            Acid& p = acid_[acid_count_++];
-            memcpy(p.pos, at, 12);
-            p.age = 0;
-            p.id = next_acid_++;
-            add_fx("spitter_projectile_explode", at, 0);
+    step_spit(dt, world);
+}
+
+// ---- v0.66.2 the Spitter's spit and its acid -------------------------------------------------
+
+// The nearest survivor whose box the spit's own meets from a to b.
+float InfectedCrowd::body_in_way(void* self, const float a[3], const float b[3], float feet[3]) {
+    const InfectedCrowd& c = *static_cast<const InfectedCrowd*>(self);
+    float best = 2.f;
+    for (int sl = 0; sl < kSurvivors; ++sl) {
+        if (!c.survivor_alive(sl)) continue;
+        float f[3];
+        c.survivor_feet(sl, f);
+        const float r = 16.f + spit::kHalf, h = sl == 0 ? c.player_height_ : c.others_[sl - 1].height;
+        const float lo[3] = {f[0] - r, f[1] - r, f[2] - spit::kHalf}, hi[3] = {f[0] + r, f[1] + r, f[2] + h + spit::kHalf};
+        float in = 0, out = 1;
+        for (int k = 0; k < 3 && in <= out; ++k) {
+            const float d = b[k] - a[k];
+            if (fabsf(d) < 1e-6f) {
+                if (a[k] < lo[k] || a[k] > hi[k]) in = 2.f;
+                continue;
+            }
+            float t0 = (lo[k] - a[k]) / d, t1 = (hi[k] - a[k]) / d;
+            if (t0 > t1) std::swap(t0, t1);
+            if (t0 > in) in = t0;
+            if (t1 < out) out = t1;
+        }
+        if (in <= out && in < best) {
+            best = in;
+            memcpy(feet, f, 12);
+        }
+    }
+    return best;
+}
+
+void InfectedCrowd::pour(const float at[3], const float normal[3], int most, fire::MapGround* g) {
+    if (acid_count_ == 8) acid_[0] = acid_[--acid_count_];  // [Ours] 8 at once
+    Acid& p = acid_[acid_count_];
+    const uint32_t seed = static_cast<uint32_t>(random01() * 16777215.f) + 1;
+    if (!p.pieces.start(fire::kAcid, at, normal, nullptr, seed, fire::ground(g), most)) return;
+    p.id = next_acid_++;
+    ++acid_count_;
+}
+
+void InfectedCrowd::puppet_spit(const spit::Blob& b) {
+    int k = 0;
+    while (k < spit_count_ && spit_[k].id != b.id) ++k;
+    if (k == 8) return;
+    if (k == spit_count_) ++spit_count_;
+    spit_[k] = b;
+}
+
+void InfectedCrowd::puppet_spit_gone(uint32_t id) {
+    for (int k = 0; k < spit_count_; ++k)
+        if (spit_[k].id == id) {
             spit_[k] = spit_[--spit_count_];
+            return;
+        }
+}
+
+void InfectedCrowd::puppet_pool(uint32_t id, float age, const float (*at)[3], int n) {
+    int k = 0;
+    while (k < acid_count_ && acid_[k].id != id) ++k;
+    if (k == 8) return;
+    if (k == acid_count_) ++acid_count_;
+    acid_[k].id = id;
+    acid_[k].pieces.show(fire::kAcid, at, n, age);
+}
+
+void InfectedCrowd::step_spit(float dt, const coll::World& world) {
+    fire::MapGround g{&world, nav_now_, small_acid_};
+    for (int k = 0; k < spit_count_;) {
+        spit::Event ev;
+        spit::fly(&spit_[k], dt, tuning_.sp.gravity, world, puppet_ ? nullptr : body_in_way, this, &ev);
+        if (ev.bounced && bounce_count_ < 8) memcpy(bounce_[bounce_count_++], spit_[k].pos, 12);
+        if (!ev.burst) {
+            ++k;
             continue;
         }
-        memcpy(s.pos, to, 12);
-        ++k;
+        spit_[k] = spit_[--spit_count_];
+        if (puppet_) continue;  // its pool comes from the host
+        // [Bin] two pieces on something that may move, or in a saferoom once somebody has left the start.
+        const bool few = ev.model >= 0 || fire::map_saferoom(&g, ev.at);
+        if (ev.pool) pour(ev.at, ev.normal, few ? fire::kFewPieces : 0, &g);
     }
+    if (puppet_) dying_count_ = 0;
+    // [Bin] 0x10338581: a Spitter that dies leaves a little under her.
+    for (int k = 0; k < dying_count_; ++k) {
+        const float zero[3] = {0, 0, 0}, up[3] = {0, 0, 1}, down[3] = {dying_at_[k][0], dying_at_[k][1], dying_at_[k][2] - 240.f};
+        coll::Trace t;
+        world.trace(dying_at_[k], down, zero, zero, vmapfmt::MASK_SOLID, &t);
+        pour(t.all_solid ? dying_at_[k] : t.end, up, fire::kFewPieces, &g);
+    }
+    dying_count_ = 0;
     bool in_acid[kSurvivors] = {};
     for (int k = 0; k < acid_count_;) {
-        Acid& p = acid_[k];
-        if ((p.age += dt) > kAcidLife) {
+        fire::Inferno& p = acid_[k].pieces;
+        p.update(dt, fire::ground(&g));
+        if (!p.active()) {
             acid_[k] = acid_[--acid_count_];
             continue;
         }
@@ -2482,19 +2926,15 @@ void InfectedCrowd::specials_step(float dt, const coll::World& world) {
             if (!survivor_alive(sl)) continue;
             float f[3];
             survivor_feet(sl, f);
-            const float dx = f[0] - p.pos[0], dy = f[1] - p.pos[1];
-            if (dx * dx + dy * dy < kAcidRadius * kAcidRadius && fabsf(f[2] - p.pos[2]) < 48.f) in_acid[sl] = true;
+            const float h = sl == 0 ? player_height_ : others_[sl - 1].height;
+            const float mn[3] = {f[0] - 16.f, f[1] - 16.f, f[2]}, mx[3] = {f[0] + 16.f, f[1] + 16.f, f[2] + h};
+            if (!p.touches(mn, mx, p.bites() ? fire::map_clear : nullptr, &g)) continue;
+            in_acid[sl] = true;
+            if (p.bites()) surv_acid_[sl] += tune::acid_dps(p.age(), static_cast<tune::Difficulty>(difficulty_)) * tune::kAcidTick;
         }
         ++k;
     }
-    for (int sl = 0; sl < kSurvivors; ++sl) {
-        if (!in_acid[sl]) {
-            surv_acid_t_[sl] = 0;
-            continue;
-        }
-        surv_acid_t_[sl] += dt;
-        surv_damage_[sl] += acid_dps(surv_acid_t_[sl]) * dt;
-    }
+    for (int sl = 0; sl < kSurvivors; ++sl) surv_acid_t_[sl] = in_acid[sl] ? surv_acid_t_[sl] + dt : 0.f;
 }
 
 // ---- v0.50.2 wounds and gibs ------------------------------------------------------------
@@ -2682,6 +3122,18 @@ void InfectedCrowd::draw_wounds_and_gibs(render::CharacterDrawStats* stats) {
         renderer_.light_at(g.pos);
         renderer_.draw(m, tmp, 0, stats);
     }
+    // v0.66.2 [Bin] what the spit is made of: a chunk of a Boomer.
+    if (spit_count_ > 0 && blob_part_ == -2) blob_part_ = part("exploded_boomer_steak1");
+    for (int k = 0; k < spit_count_ && blob_part_ >= 0; ++k) {
+        const spit::Blob& q = spit_[k];
+        const render::CharacterModel& m = parts_[static_cast<size_t>(blob_part_)]->m;
+        const float p = q.ang[0] * 0.01745329f, y = q.ang[1] * 0.01745329f, sp = sinf(p), cp = cosf(p), sy = sinf(y), cy = cosf(y);
+        const float M[12] = {cp * cy, -sy, sp * cy, q.pos[0], cp * sy, cy, sp * sy, q.pos[1], -sp, 0, cp, q.pos[2]};
+        for (uint32_t b = 0; b < m.view.header->bones.count && b < render::kMaxSkinBones; ++b)
+            mul34(M, m.view.bones[b].pose_to_bone, tmp + b * 12);
+        renderer_.light_at(q.pos);
+        renderer_.draw(m, tmp, 0, stats);
+    }
     // v0.51 the Tank's rocks, tumbling.
     if (rock_count_ > 0 && rock_part_ == -2) rock_part_ = part("concrete_chunk01a");
     for (int k = 0; k < rock_count_ && rock_part_ >= 0; ++k) {
@@ -2705,6 +3157,12 @@ void InfectedCrowd::set_difficulty(int d) {
     static const float tank[4] = {0.75f, 1.f, 2.f, 2.f};
     tuning_.sp.tank_health_scale = tank[difficulty_];
     tuning_.sp.witch_easy_factor = difficulty_ == 0 ? 0.5f : 1.f;
+    // v0.66.1 [Bin] the Charger's: how soon it goes (0x1043aff0), throwing someone aside, a slam.
+    static const float react[4][2] = {{0.2f, 0.66f}, {0.1f, 0.33f}, {0.1f, 0.1f}, {0.1f, 0.1f}};
+    static const float aside[4] = {5.f, 10.f, 15.f, 20.f}, slam[4] = {10.f, 10.f, 15.f, 20.f};
+    memcpy(tuning_.sp.charge_react, react[difficulty_], sizeof tuning_.sp.charge_react);
+    tuning_.sp.charge_damage = aside[difficulty_];
+    tuning_.sp.slam_damage = slam[difficulty_];
 }
 
 uint32_t InfectedCrowd::spawn_witch_at(const float feet[3], float yaw_deg) {

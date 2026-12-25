@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.45: the survivor bots' rules (source/game/survivor_bot.*) and the [SDK] toss
 // (weapon::check_toss) the thrown carried props use.
 #include <cmath>

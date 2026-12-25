@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the music (source/game/music.h): the tracks over a make-believe mixer whose clock the test
 // turns, a survivor's music over made-up surroundings, and the table over the install's own scripts.
 #include <cmath>

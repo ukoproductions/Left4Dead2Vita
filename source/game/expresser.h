@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0: who speaks when. The response rules (talker.h) say what a character would answer; this
 // says whether they may, what it cuts off and who answers next. [SDK] ai_speech.cpp (CAI_Expresser),
 // ai_expresserfollowup.cpp and ai_speechqueue.cpp (the Alien Swarm SDK), re-implemented:

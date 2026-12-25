@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.9: a bullet going through the world. [Bin] server.dll's rules, written anew:
 // - Each surface or body hit uses one of the weapon's PenetrationNumLayers; on the last one the
 //   bullet stops. Glass in and glass out uses none.

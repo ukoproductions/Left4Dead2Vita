@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.49: the plan for reading a .vmap without its GPU-only sections (see parse_vmap's
 // gpu_streamed). The runtime reads the kept byte ranges back to back into one buffer, writes
 // the rewritten header over its start, and streams the GPU sections from their file offsets.

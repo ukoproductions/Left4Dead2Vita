@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Our multiplayer protocol: packet kinds, the handshake, discovery and lobby messages. [Ours]
 //
 // Everything here is our own design (docs/PLAN_multiplayer.md). Source's layout was read as a
@@ -21,8 +24,9 @@ constexpr uint32_t kMagic = 0x564E344Cu;  // "L4NV" on the wire
 // speech (4); v0.62.5 timestamped snapshots and commands (5); v0.62.8 body actions, melee
 // weapons by their own names (6); v0.63.0 the host has every survivor's lines, clients ask (8);
 // v0.65.0 survivors hanging from ledges, and being lifted (9); v0.66.0 buttons held down, gas cans
-// that glow (10).
-constexpr uint16_t kProtocolVersion = 10;
+// that glow (10); v0.66.2 the Spitters' spit and acid (11); v0.67.0 online games: Knock, and Info says which lobby
+// it is (12).
+constexpr uint16_t kProtocolVersion = 13;
 // [SDK] Source's default game port (hostport 27015). Ours listens there too, so a LAN search
 // can find hosts by broadcasting to one port.
 constexpr uint16_t kDefaultPort = 27015;
@@ -42,9 +46,10 @@ enum class Oob : uint8_t {
     Reject,              // host -> client: nonce, reason
     Query,               // anyone -> host (LAN broadcast): protocol (padded)
     Info,                // host -> asker: the game's summary
+    Knock,               // v0.67.0 host -> somebody looking for a game: opens the host's router for their Query
 };
 
-enum class RejectReason : uint8_t { None, Version, Full, InGame, BadChallenge, Shutdown, kCount };
+enum class RejectReason : uint8_t { None, Version, Full, InGame, BadChallenge, Shutdown, Kicked, kCount };
 enum class DisconnectReason : uint8_t { None, Left, TimedOut, Kicked, HostQuit, Protocol, kCount };
 
 // Messages on a connection.
@@ -103,6 +108,12 @@ struct Info {
     // [Ours] Without an ad hoc link the Vita's ad hoc sockets reach Wi-Fi askers too, so the
     // browser keeps only the network it is looking on.
     uint8_t network = 0;
+    // v0.67.0 which lobby this is (random): one that answers at two addresses is listed once.
+    uint32_t lobby = 0;
+};
+// v0.67.0 as small as can be: it may go to somebody who is long gone (net/online.h).
+struct Knock {
+    uint16_t protocol = kProtocolVersion;
 };
 
 struct LobbyPlayer {
@@ -116,6 +127,7 @@ struct Lobby {
     char map[kMapMax + 1] = {};
     uint8_t difficulty = 1;
     LobbyState state = LobbyState::Lobby;
+    bool listed = true;  // v1.0.0 a private game's is not: its host answers nobody who looks for games
     LobbyPlayer players[kMaxPlayers];
     int count() const {
         int n = 0;
@@ -147,6 +159,7 @@ size_t write_oob(uint8_t* out, size_t cap, const Accept& m);
 size_t write_oob(uint8_t* out, size_t cap, const Reject& m);
 size_t write_oob(uint8_t* out, size_t cap, const Query& m);
 size_t write_oob(uint8_t* out, size_t cap, const Info& m);
+size_t write_oob(uint8_t* out, size_t cap, const Knock& m);
 
 // The packet's kind, after the magic; false if it is not ours.
 bool read_kind(Reader& r, Kind* kind);
@@ -159,6 +172,7 @@ bool read(Reader& r, Accept* m);
 bool read(Reader& r, Reject* m);
 bool read(Reader& r, Query* m);
 bool read(Reader& r, Info* m);
+bool read(Reader& r, Knock* m);
 
 // Message bodies (inside a connected packet).
 void write(Writer& w, const Lobby& m);

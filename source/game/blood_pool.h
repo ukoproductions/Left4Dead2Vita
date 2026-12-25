@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the blood that spreads under a survivor who is down or dead. Clean-room from
 // [Bin] server.dll 0x1034a3a0 (down: "blood_incapacitated") and 0x10336120 (killed:
 // "blood_bleedout"); the effects are [Data] particles/blood_fx.pcf (each grows for 20 s and is

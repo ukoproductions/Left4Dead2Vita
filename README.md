@@ -1,35 +1,60 @@
 # Left 4 Dead 2 Vita
 
-A native PlayStation Vita port for Left 4 Dead 2.
+A native PlayStation Vita port for Left 4 Dead 2. **You need your own copy of the game** (Steam, PC) and a Vita that runs homebrew.
 
 It is built with VitaSDK and vitaGL, in its own code, and reads the data of your own copy of the game:
 - the campaigns from the main menu, chapter by chapter, with the game's director, scripts and finales;
-- the survivors, played alone with bots or together over the network (made for 2 to 4 Vitas, played with two);
+- the survivors, played alone with bots or together with up to three others, over the internet or in the same room;
 - the common infected and all eight special infected, weapons, items, hints, speech, sound and music;
 - the other modes start as well; in Versus and Scavenge the infected stay computer-controlled.
 
-`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. Version 0.66.0 has not been run on a Vita yet.
+`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 0.66.5 has run on a Vita; 1.0.0 has only run on a PC, in the Vita3K emulator.
+In Vita3K, choose the Vulkan renderer: with OpenGL it crashes and draws stray triangles.
 
-Game assets are **not** included and must never be committed. The converter reads them from
-your own L4D2 install.
+Nothing of the game's is included, and nothing of it must ever be committed: no maps, models, sounds or pictures. The converter reads them from
+your own copy, and makes the app's icon and start screen from it too.
+
+This is a fan project. It is not made, supported or endorsed by Valve. Left 4 Dead 2 and its characters are Valve's.
+
+## Installing
+
+1. Download `Left4Dead2Vita-1.0.0.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
+2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.0.vpk`.
+3. Copy the folder to `ux0:data/` on the Vita. Copy the `.vpk` over too and install it with VitaShell (press Cross on it).
+4. The Vita needs `libshacccg.suprx` in `ur0:data/`, Sony's shader compiler (see below). Many homebrew games need it, so it may be there already.
 
 ## Converting your game (Windows)
 
-`dist/L4D2VitaConverter.zip`, made by `tools/package_converter.sh`, holds
-`L4D2VitaConverter.exe` and the converter tools it runs. Unzip it and run the program:
+`L4D2VitaConverter.zip` holds `L4D2VitaConverter.exe` and the converter tools it runs. Unzip it and run the program:
 
 1. The **Left 4 Dead 2 folder** is found through Steam when it can be. Otherwise click Browse,
    or drag the folder that holds `left4dead2.exe` onto the window or onto the program's icon.
 2. Choose an **output folder** the same way.
-3. Tick the maps you want.
-4. Click **Convert** (about 15 minutes for all 62 maps on the development PC), then copy the `l4d2vita`
-   folder it writes to `ux0:data/` on the Vita.
-5. Install `l4d2vita.vpk` with VitaShell. The Vita needs `libshacccg.suprx` in `ur0:data/` (see below).
+3. All maps are ticked. Untick the campaigns you don't want.
+4. Click **Convert** (about 15 minutes for all 62 maps on a fast PC). The log ends with what to copy where.
+
+All 62 maps with everything else take about 8.5 GB, on the PC and on the Vita's memory card. A single campaign takes about 4.5 GB, because the voices and most of
+the music are the same for all of them.
 
 **After an update,** use the same output folder and press Convert again. Only what the new version changed is
-converted; copy the folder to the Vita again. Every Vita that plays together needs the same version.
+converted. Copy the folder to the Vita again and install the new `.vpk`. Every Vita that plays together needs the same version.
 
 The same steps from WSL or Linux are the tools in `build/host` (see Host tools below).
+
+## Playing together
+
+Every player needs the same version, and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
+
+- **Open a lobby:** Campaign (or another mode) > **Play Online** > Create Lobby. Everyone who looks for a public game can see it. **LAN Game** under Game Access keeps it to Vitas in the
+  same room.
+- **Find one:** Campaign > **Play With Friends** lists the games found, with their ping. Left and right switch between public and LAN games. **Join by address** takes a host's address.
+- **Quick Match** joins the best game of that mode it finds, or opens one for others to find.
+- **In the lobby** the leader starts the game. **Edit Game Settings** changes the campaign, chapter and difficulty. **Permissions** makes the lobby private (on nobody's list; friends use Join by address) or public again. To send a
+  player away, the leader presses right, chooses them and presses Cross twice.
+
+There is no server behind this. The Vitas find each other through a public network that anyone can read (BitTorrent's address table), then talk to each other directly. **So your internet address can be seen
+there for up to about an hour after you play online, and the players you meet can see it too.** The game asks before the first use; "No, only this Wi-Fi" keeps it at home.
+No files or scripts go from one Vita to another. How it works: `docs/PLAN_multiplayer.md`.
 
 ## Layout
 
@@ -42,6 +67,7 @@ The same steps from WSL or Linux are the tools in `build/host` (see Host tools b
 | `source/` | Vita runtime |
 | `third_party/` | Git submodules: vitaGL, vitaShaRK, math-neon, SceShaccCgExt, taiHEN; the Squirrel script language |
 | `third_party/vita-prefix/` | Built Vita libraries and headers (generated, git-ignored) |
+| `licenses/` | The licence texts of the libraries |
 | `docs/` | `SPEC_*`: how the game works, in our own words; `PLAN_*`, `DESIGN_*` and `AUDIT_*`: plans, designs, measurements |
 
 ## Setup
@@ -87,9 +113,9 @@ build/host/vmapinfo assets/converted/maps/c1m1_rooftop.vmap --materials
 `tools/convert_test_maps.sh` converts the three test regions. The game dir defaults to the
 CMake variable `L4D2_GAME_DIR`; override it with `--game-dir` or `$L4D2_GAME_DIR`.
 
-To build the Windows converter, install `g++-mingw-w64-x86-64-posix` and run
-`tools/package_converter.sh`. It cross-builds into `build/win` and writes
-`dist/L4D2VitaConverter.zip`.
+To build the Windows converter, build the Vita app first (below), install `g++-mingw-w64-x86-64-posix` and run
+`tools/package_converter.sh`. It cross-builds into `build/win` and writes `dist/L4D2VitaConverter.zip`, with the app
+(without pictures) in it.
 
 `vmfinfo` and `vmf2obj` still read Hammer `.vmf` sources (for example a mod's own), and
 `vmf2obj` renders PNG previews.
@@ -98,11 +124,13 @@ To build the Windows converter, install `g++-mingw-w64-x86-64-posix` and run
 
 ```bash
 cmake -S source -B build/vita && cmake --build build/vita -j
+build/host/appconv --app build/vita/l4d2vita.vpk -o build/vita/l4d2vita-full.vpk
 tools/deploy_vita3k.sh
 ```
 
-`deploy_vita3k.sh` copies `assets/converted/` into Vita3K's `ux0:data/l4d2vita/`, then installs
-and launches `build/vita/l4d2vita.vpk`.
+`build/vita/l4d2vita.vpk` is the app without its pictures. `appconv` adds them from your own copy of the game (icon, start
+screen, LiveArea); the result is the one to install. `deploy_vita3k.sh` copies `assets/converted/` into Vita3K's
+`ux0:data/l4d2vita/`, then installs and launches it.
 
 For a real Vita, start FTP in VitaShell (SELECT), then run:
 
@@ -118,41 +146,61 @@ After that:
 
 ## Controls
 
-| Input | Action |
+The layout is the game's own for the Xbox 360 controller (`cfg/360controller.cfg`):
+
+| Vita | Xbox 360 | Action |
+|---|---|---|
+| Left stick / right stick | the same | Move / look |
+| R | RT | Fire |
+| L | LT | Shove; with a first aid kit in hand, heal the survivor in front of you |
+| Cross | A | Jump; hold it while falling to not catch a ledge |
+| Circle | B | Reload |
+| Square | X | Use, pick up, open; hold to help a survivor up |
+| Triangle | Y | Back to the last weapon |
+| D-pad up | the same | Flashlight |
+| D-pad left / right / down | the same | Throwable / first aid / pills |
+| Screen, upper left corner | LB | Crouch; touch it again to stand up |
+| Screen, upper right corner | RB | Turn around |
+| Screen, lower left corner | Left stick pressed | Speak about what you look at (not in yet) |
+| Screen, lower right corner | Right stick pressed | Zoom of the scoped rifles (not in yet) |
+| START | START | Pause menu |
+| SELECT | BACK | Scores (not in yet) |
+
+The Vita has no LB and RB, and its sticks can't be pressed, so the corners of its screen stand in for those four.
+
+**Test builds** (`cmake -S source -B build/vita_test -DL4D2VITA_TEST_DISPLAY=ON`) also have a test display and test keys. Releases don't.
+SELECT goes through the display: off, compact, full. While it is on, and you have not joined somebody's game, SELECT works together with:
+
+| With SELECT | Action |
 |---|---|
-| Left stick / right stick | Move / look |
-| R | Fire |
-| L | Shove; with a first aid kit in hand, heal the survivor in front of you |
-| Cross | Jump; hold it while falling to not catch a ledge |
-| D-pad down (hold) | Crouch |
-| Square | Reload |
-| Circle | Use, pick up, open; hold to help a survivor up. When dead: start again |
-| D-pad left / right | Previous / next weapon or item |
-| D-pad up | Flashlight |
-| START | Pause menu |
-| START + SELECT | Exit |
+| Triangle | Walk or fly (flying: R / L up and down, Square 3x speed) |
+| Circle | Start the round again |
+| Square / Cross | Four infected ahead / remove all infected |
+| D-pad left | The director, or a basic spawner |
+| D-pad right / up / down | Shading and fog / vsync / visibility culling |
+| L | Player clips on or off |
+| R | Measure where the GPU time goes |
+| Lower left corner of the screen | Before/after picture (particles, or the flashlight when it is on) |
+| START | Leave the game |
 
-For testing:
-
-| Input | Action |
-|---|---|
-| SELECT | Full / compact overlay |
-| Triangle | Walk or fly (flying: R / L up and down, Square 3× speed) |
-| SELECT + Circle | Start the round again |
-| SELECT + Square / Cross | Four infected ahead / remove all infected |
-| SELECT + D-pad left | The director, or a basic spawner |
-| SELECT + D-pad right / up / down | Shading and fog / vsync / visibility culling |
-| SELECT + L | Player clips on or off |
-| SELECT + R | Measure where the GPU time goes |
-| SELECT + Triangle | Before/after picture (particles, or the flashlight when it is on) |
-
-Vita3K keyboard defaults on this PC: Enter = START, Right Shift = SELECT, X/C/V = Cross/Circle/
+Vita3K's keyboard: Enter = START, Right Shift = SELECT, X/C/V = Cross/Circle/
 Triangle, WASD = left stick.
 
-## Paths on the development machine
+## Licence
 
-- L4D2 install: `/mnt/g/SteamLibrary/steamapps/common/Left 4 Dead 2`
-- Vita3K: `K:\Emulators\vita 3k` (`/mnt/k/Emulators/vita 3k`)
-- Hardware: PS Vita 1000 with HENkaku/Enso
+Copyright (C) 2026 UKO_Productions
 
-See `docs/AUDIT_001_environment.md` for the first audit of the machine, and `docs/PLAN_faithful_port.md` for the plan.
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version (`GPL-3.0-or-later`). It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. The text is in `LICENSE`.
+
+This covers the project's own code. It does not cover Left 4 Dead 2: the game, its characters, names and files are Valve's, and none of them are here. The app contains libraries under
+the LGPL and other licences: `THIRD_PARTY.md` names them, and their texts are in `licenses/`.
+
+## Other people's code
+
+vitaGL and vitaShaRK by Rinnegatamante, SceShaccCgExt by bythos14, math-neon by Lachlan Tychsen-Smith, taiHEN by Yifan Lu and Squirrel by Alberto Demichelis. `THIRD_PARTY.md` has the details.
+
+## More to read
+
+`docs/PLAN_faithful_port.md` is the plan, `docs/AUDIT_001_environment.md` the first look at the tools and the game's files, and the `docs/SPEC_*` files say how the game works, with a source for every rule.

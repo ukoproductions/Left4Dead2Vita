@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Typed model of a Hammer VMF (as written by Hammer or BSPSource).
 //
 // Geometry is stored exactly as in the file: each brush side is a plane given by three

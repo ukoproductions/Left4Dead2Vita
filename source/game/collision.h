@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Box-sweep collision against the convex brushes of a .vmap (Source CONTENTS_* bits, planes
 // including bevels). Platform-independent: used by the Vita viewer and the host tests.
 //
@@ -5,6 +8,8 @@
 // [mins, maxs] around the moving origin, each brush plane is pushed out by the box's support
 // distance, then the swept origin segment is clipped against the brush's half-spaces.
 // Bevel planes in the data make box corners stop correctly at brush edges.
+// v0.66.3: the terrain (displacements) is triangles, not brushes ([SDK] dispcoll_common.cpp): see
+// trace_triangle.
 #pragma once
 
 #include "thread_slot.h"
@@ -40,6 +45,25 @@ public:
     void trace(const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
                Trace* tr) const;
 
+    // v0.66.6 many short lines in one small place (the corners of a falling piece): what stands in a box, looked up
+    // once, and then lines that stay inside that box against that alone. The same as trace() without a size, but
+    // for which of two brushes met at the very same place counts.
+    struct Near {
+        float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+        std::vector<uint32_t> brushes, movers;
+        bool boxes = false;
+        bool holds(const float a[3], const float b[3]) const {  // a box lies in it
+            return a[0] >= lo[0] && a[1] >= lo[1] && a[2] >= lo[2] && b[0] <= hi[0] && b[1] <= hi[1] && b[2] <= hi[2];
+        }
+        bool empty() const { return brushes.empty() && movers.empty() && !boxes; }
+    };
+    void gather(const float lo[3], const float hi[3], uint32_t mask, Near* out) const;
+    void trace_near(const Near& near, const float start[3], const float end[3], uint32_t mask, Trace* tr) const;
+    // v0.67.0 with a size; and of what was looked up, the part that stands in a smaller box.
+    void trace_near(const Near& near, const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
+                    Trace* tr) const;
+    void narrow(const Near& from, const float lo[3], const float hi[3], Near* out) const;
+
     uint32_t brush_count() const { return brush_count_; }
     // v0.50.2: brush `b`'s planes (the static world's position), for clipping decals to its sides.
     const vmapfmt::Plane* brush_planes(int b, uint32_t* count) const {
@@ -56,10 +80,20 @@ public:
     void set_model(uint32_t m, const float xf[12], bool solid);
     // v0.66.0 traces go through it for now (a mover looking whether there is room for what it pushes).
     void set_hidden(uint32_t m, bool on) { if (m < models_.size()) models_[m].hidden = on; }
+    // v0.66.3 this thread's traces pass through these models (up to kMaxSkip) until told otherwise: what a
+    // walker looking ahead does not count as in its way.
+    static constexpr int kMaxSkip = 12;
+    void skip(const int* models, int n) const {
+        Skip& k = skip_[par::slot()];
+        k.n = 0;
+        for (int i = 0; i < n && k.n < kMaxSkip; ++i) k.model[k.n++] = models[i];
+    }
     // v0.53.4: boxes made at run time (the game scripts' env_physics_blocker, anv_mapfixes'
     // clips), world-space, with the contents they block. Returns its index.
     int add_box(const float mn[3], const float mx[3], uint32_t contents, bool enabled);
     void set_box_enabled(int i, bool on);
+    // v0.67.0 box i, from mn to mx, where `xf` ({R | t} rows) puts it: turned, or along with what it hangs on.
+    void place_box(int i, const float xf[12], const float mn[3], const float mx[3]);
     void clear_boxes() { boxes_.clear(); }
     // v0.53.5: trigger volumes made by scripts (not solid to any trace), e.g. trigger_auto_crouch.
     int add_trigger(const float mn[3], const float mx[3], uint32_t kind);
@@ -86,6 +120,11 @@ public:
     void trace_one(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
     void brush_bounds(uint32_t b, float mn[3], float mx[3]) const;
     bool model_solid(uint32_t m) const { return m < models_.size() && models_[m].solid && !models_[m].trigger; }
+    uint32_t terrain_triangles() const { return terrain_count_; }  // v0.66.3
+    // v0.66.3 is brush b of the static world a prop_physics or prop_dynamic that the converter laid down with
+    // it (one without a name that nothing breaks)? To the game it is an entity still: bots climb over it.
+    bool loose_prop(int b) const { return b >= 0 && static_cast<size_t>(b) < loose_.size() && loose_[static_cast<size_t>(b)]; }
+    uint32_t loose_props() const { return loose_count_; }
     // Number of brush tests done by the last trace (broadphase effectiveness, for stats).
     uint32_t last_tests() const { return last_tests_[par::slot()]; }
     // v0.63.3: tests only. Line traces normally visit only the cells and brushes the line can
@@ -99,18 +138,38 @@ private:
                    const int c1[3], Trace* tr) const;
     void trace_brush(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3],
                      Trace* tr) const;
+    // v0.66.3 brush b is a triangle of the terrain: the same against its surface alone.
+    void trace_triangle(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3],
+                        Trace* tr) const;
+    void find_terrain();
+    void find_loose_props(const vmapfmt::VmapView& v);
     // The same against explicit planes (a moved model's world-space copy).
+    bool before(uint32_t bi, const Trace& tr) const;  // of the two at the same place, this one is met
     void trace_planes(const vmapfmt::Plane* planes, uint32_t count, uint32_t contents, uint32_t brush, const float start[3],
                       const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
+    void trace_box(size_t i, const float start[3], const float end[3], const float mins[3], const float maxs[3], const float lo[3],
+                   const float hi[3], uint32_t mask, Trace* tr) const;  // v0.66.6 boxes_[i]
+    void ended(const float start[3], const float end[3], Trace* tr) const;  // v0.66.6 what follows from fraction and brush
     void trace_moved(uint32_t m, const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
                      bool any_contents, Trace* tr) const;
 
+    struct Skip {
+        int n = 0, model[kMaxSkip];
+        bool has(int m) const {
+            for (int i = 0; i < n; ++i)
+                if (model[i] == m) return true;
+            return false;
+        }
+    };
+    mutable Skip skip_[par::kSlots];  // v0.66.3
     struct Model {
         uint32_t first = 0, count = 0;
         float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};  // spawn bounds of its brushes
         bool solid = true, trigger = false, moved = false, hidden = false;
-        // While moved: world-space planes (brush by brush, same order) and bounds.
+        // While moved: world-space planes (brush by brush, same order; turned, each brush has the six of its box after
+        // its own) and bounds.
         std::vector<vmapfmt::Plane> planes;
+        uint32_t box_planes = 0;
         std::vector<uint32_t> first_plane;  // per brush, into planes
         std::vector<float> bmn, bmx;        // per brush, 3 floats each
         float wmn[3] = {0, 0, 0}, wmx[3] = {0, 0, 0};
@@ -122,6 +181,12 @@ private:
     const vmapfmt::CollisionBrush* brushes_ = nullptr;
     const vmapfmt::Plane* planes_ = nullptr;
     uint32_t brush_count_ = 0;
+    // v0.66.3 the terrain's triangles among the brushes (one run of them), with their corners.
+    struct Triangle { float v[3][3]; };
+    std::vector<Triangle> terrain_;
+    uint32_t terrain_first_ = 0, terrain_count_ = 0;
+    std::vector<bool> loose_;  // v0.66.3 per brush: loose_prop
+    uint32_t loose_count_ = 0;
     bool has_water_ = false;
     std::vector<uint32_t> ladders_;        // v0.66.0 ladder_brushes
     std::vector<uint32_t> ladder_sides_;   // their planes only the infected climb
@@ -140,7 +205,8 @@ private:
     mutable std::vector<float> slabs_[par::kSlots];     // v0.63.3: scan_line's x columns
     bool reference_ = false;
     struct Box {
-        vmapfmt::Plane planes[6];
+        vmapfmt::Plane planes[12];  // its sides, and for a turned one those of the box round it
+        uint32_t plane_count = 6;
         float mn[3], mx[3];
         uint32_t contents;
         bool enabled;

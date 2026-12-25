@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // [Ours] See protocol.h.
 #include "protocol.h"
 
@@ -93,6 +96,13 @@ size_t write_oob(uint8_t* out, size_t cap, const Info& m) {
     w.u8(m.difficulty);
     w.u8(static_cast<uint8_t>(m.state));
     w.u8(m.network);
+    w.u32(m.lobby);
+    return w.ok() ? w.size() : 0;
+}
+size_t write_oob(uint8_t* out, size_t cap, const Knock& m) {
+    Writer w(out, cap);
+    header(w, Oob::Knock);
+    w.u16(m.protocol);
     return w.ok() ? w.size() : 0;
 }
 
@@ -105,7 +115,7 @@ bool read_kind(Reader& r, Kind* kind) {
 }
 bool read_oob_type(Reader& r, Oob* type) {
     const uint8_t t = r.u8();
-    if (!r.ok() || t < static_cast<uint8_t>(Oob::ConnectRequest) || t > static_cast<uint8_t>(Oob::Info)) return false;
+    if (!r.ok() || t < static_cast<uint8_t>(Oob::ConnectRequest) || t > static_cast<uint8_t>(Oob::Knock)) return false;
     *type = static_cast<Oob>(t);
     return true;
 }
@@ -158,7 +168,12 @@ bool read(Reader& r, Info* m) {
     m->difficulty = r.u8_max(kDifficultyCount - 1);
     m->state = static_cast<LobbyState>(r.u8_max(static_cast<uint8_t>(LobbyState::kCount) - 1));
     m->network = r.u8_max(1);
+    m->lobby = r.u32();
     if (m->players > m->max_players) r.fail();
+    return r.at_end();
+}
+bool read(Reader& r, Knock* m) {
+    m->protocol = r.u16();
     return r.at_end();
 }
 
@@ -167,6 +182,7 @@ void write(Writer& w, const Lobby& m) {
     w.str(m.map, kMapMax);
     w.u8(m.difficulty);
     w.u8(static_cast<uint8_t>(m.state));
+    w.u8(m.listed ? 1 : 0);
     uint8_t present = 0;
     for (int i = 0; i < kMaxPlayers; ++i)
         if (m.players[i].present) present |= static_cast<uint8_t>(1u << i);
@@ -184,6 +200,7 @@ bool read(Reader& r, Lobby* m) {
     r.str(m->map, sizeof m->map, kMapMax);
     m->difficulty = r.u8_max(kDifficultyCount - 1);
     m->state = static_cast<LobbyState>(r.u8_max(static_cast<uint8_t>(LobbyState::kCount) - 1));
+    m->listed = r.boolean();
     const uint8_t present = r.u8_max((1u << kMaxPlayers) - 1);
     for (int i = 0; i < kMaxPlayers && r.ok(); ++i) {
         if (!(present & (1u << i))) continue;
@@ -319,6 +336,18 @@ bool parse_address(const char* text, uint16_t default_port, Address* out) {
     if (!a.valid()) return false;
     *out = a;
     return true;
+}
+
+bool on_internet(const Address& a) {
+    if (a.adhoc || a.port < 1024) return false;
+    const uint8_t p = static_cast<uint8_t>(a.ip >> 24), q = static_cast<uint8_t>(a.ip >> 16), r = static_cast<uint8_t>(a.ip >> 8);
+    if (p == 0 || p == 10 || p == 127 || p >= 224) return false;       // this net, private, the machine itself, many at once, reserved
+    if (p == 100 && q >= 64 && q < 128) return false;                  // shared by a provider's customers
+    if (p == 169 && q == 254) return false;                            // given to itself
+    if (p == 172 && q >= 16 && q < 32) return false;                   // private
+    if (p == 192 && (q == 168 || (q == 0 && (r == 0 || r == 2)))) return false;  // private; protocols, examples
+    if (p == 198 && (q == 18 || q == 19 || (q == 51 && r == 100))) return false;  // measurements, examples
+    return !(p == 203 && q == 0 && r == 113);                          // examples
 }
 
 void format_address(const Address& a, char* out, size_t cap) {

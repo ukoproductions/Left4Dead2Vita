@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Before/after comparison of two frame captures (0.55.6).
 
 The game's SELECT+TRIANGLE capture writes the same frozen frame as PPMs:

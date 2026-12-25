@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Host tests: v0.65.0 footsteps (source/game/footsteps.h) over a small version 2 .vsurf.
 #include <cmath>
 #include <cstdio>

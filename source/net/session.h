@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Hosting, joining and finding games. [Ours]
 //
 // Joining (docs/PLAN_multiplayer.md):
@@ -36,6 +39,7 @@ struct GameMessage {
 };
 constexpr size_t kMaxGameInbox = 512;  // [Ours] waiting messages; past this the sender floods
 constexpr double kGameTimeout = 60.0;  // [Ours] in a game: a map can take this long to load
+constexpr double kStillHere = 1.0;     // v0.67.0 [Ours] how often one that is loading sends a sign of life
 
 struct HostConfig {
     uint32_t build = 0;                 // must match the clients' exactly
@@ -44,6 +48,7 @@ struct HostConfig {
     uint8_t character = 4;              // Random
     uint64_t secret[2] = {};            // the cookie key: random per run
     uint8_t network = 0;                // v0.59.2: Info::network
+    uint32_t lobby = 0;                 // v0.67.0: Info::lobby: random per lobby
 };
 
 class Host {
@@ -58,6 +63,10 @@ public:
     bool running() const { return socket_ != nullptr; }
     // Reads every waiting packet, then sends what is due.
     void update(double now);
+    // v0.67.0 for one that is busy loading a map and cannot update(): a packet to everybody, once a second, and nothing
+    // is read. So nobody takes it for gone, the routers in between keep the way open, and what was not answered yet
+    // (the start of the game was a single packet) goes again.
+    void still_here(double now);
     // Tells everyone the game is over (sent at once), and stops.
     void stop(double now);
 
@@ -65,6 +74,7 @@ public:
     Lobby& lobby() { return lobby_; }
     void lobby_changed() { lobby_dirty_ = true; }
     void start_game(const Start& start);
+    // v0.67.0 whoever was kicked stays out of this lobby ([Ours] told by the address, whatever the port).
     void kick(int slot, double now);
 
     bool poll_event(Event* e);
@@ -92,6 +102,7 @@ private:
     };
     void on_oob(const Address& from, Reader& r, Oob type, double now);
     bool survivor_free(int slot, int character) const;
+    bool kicked(const Address& a) const;
     void on_connected(const Address& from, Reader& r, double now);
     bool allow_oob(const Address& from, double now);
     void drop(int slot, DisconnectReason why, double now, bool tell);
@@ -114,11 +125,13 @@ private:
         double t = -1;
     };
     Bucket buckets_[32];
+    std::vector<Address> kicked_;
     uint64_t salt_state_ = 0;
     uint32_t dropped_ = 0, rate_limited_ = 0;
     std::vector<GameMessage> inbox_;  // v0.61.0
     size_t inbox_read_ = 0;
     double timeout_ = kTimeout;
+    double sign_at_ = 0;  // v0.67.0 the next sign of life
 };
 
 struct ClientConfig {
@@ -134,6 +147,7 @@ public:
 
     bool connect(Socket* socket, const Address& host, const ClientConfig& config, double now);
     void update(double now);
+    void still_here(double now);  // v0.67.0 (see Host)
     // Tells the host (sent at once) and stops.
     void disconnect(double now);
 
@@ -179,23 +193,37 @@ private:
     std::vector<GameMessage> inbox_;  // v0.61.0
     size_t inbox_read_ = 0;
     double timeout_ = kTimeout;
+    double sign_at_ = 0;  // v0.67.0
 };
 
-// Finds games on the local link.
+// Finds games: on the local link by asking everybody there, elsewhere (v0.67.0) by asking the addresses it is given
+// (net/online.h).
 class Browser {
 public:
     struct Game {
         Address addr;
         Info info;
         double seen = 0;
+        float ping = 0;  // v0.67.0 seconds from the question to the answer
     };
     // v0.59.2: only games made on `network` (Info::network) are listed.
     void start(Socket* socket, uint16_t port, double now, uint8_t network = 0);
     void stop() { socket_ = nullptr; }
     void update(double now);  // asks again every second; forgets games not heard from in 4
     const std::vector<Game>& games() const { return games_; }
+    // v0.67.0 there may be a game at `a`: it is asked itself, again and again but ever less often while nothing
+    // comes back.
+    void ask(const Address& a, double now);
+    size_t asked() const { return asked_.size(); }
 
 private:
+    struct Asked {
+        Address addr;
+        double first = 0, next = 0, last = -1, answered = -1;
+    };
+    void question(const Address& to);
+    std::vector<Asked> asked_;
+    double broadcast_ = -1;
     Socket* socket_ = nullptr;
     uint16_t port_ = kDefaultPort;
     uint8_t network_ = 0;

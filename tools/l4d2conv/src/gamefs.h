@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Read-only view of a Source game install: the gameinfo.txt search paths, each mounted
 // as a loose directory plus its pak01_dir.vpk (if present), and the add-ons in front of them.
 // First match wins, in gameinfo order (for L4D2: update, dlc3, dlc2, dlc1, left4dead2, hl2).

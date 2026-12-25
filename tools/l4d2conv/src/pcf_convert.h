@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 25: the game's particle systems (.pcf, listed in particles/particles_manifest.txt) to
 // one .vpcf (source/shared/vpcf_format.h). Takes the named systems and all their children;
 // each operator's parameters are the file's values, else the operator's defaults ([SDK] the

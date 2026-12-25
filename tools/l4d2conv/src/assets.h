@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Resolves a mesh's materials against the game install: VMT -> $basetexture -> VTF,
 // decoding one mip of each base texture to RGBA for previews / OBJ export.
 #pragma once
@@ -7,6 +10,7 @@
 #include <vector>
 
 #include "gamefs.h"
+#include "look.h"
 #include "mesh.h"
 #include "vmt.h"
 #include "vtf.h"
@@ -20,6 +24,8 @@ struct TextureImage {
     std::string source;   // where the VTF came from
     int full_w = 0, full_h = 0;  // mip 0 size (used for UV generation)
     int32_t format = vtf::FMT_NONE;
+    int frame_count = 1;  // v0.66.4 of the file
+    bool alpha = false;   // v0.66.4 the file says it has one
     int mip_count = 0;
     int mip = 0;          // decoded level
     int w = 0, h = 0;     // decoded size
@@ -44,6 +50,12 @@ struct MaterialEntry {
     // (0-based within the clothing half).
     int palette = -1;
     int tint_skin = 0, tint_cloth = 0;
+    // v0.66.4 what its own keys do (look.h); texture2 then holds the glow's mask or the second picture, and
+    // `frames` the pictures after the first.
+    look::Picture picture;
+    vlampfmt::Look look{};
+    bool has_look = false;
+    std::vector<int> frames;
 };
 
 struct Library {

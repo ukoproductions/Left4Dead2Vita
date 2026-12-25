@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "entities.h"
 
 #include <ctype.h>
@@ -9,6 +12,7 @@
 
 #include <algorithm>
 
+#include "bot_path.h"
 #include "damage.h"
 #include "entity_util.h"
 
@@ -20,6 +24,12 @@ namespace {
 // v0.66.0 [Bin] client.dll 0x102732e0: what glows by itself shows in its "glowcolor", else in the far
 // colour; anything else only while one looks at it (`looked`, look_at).
 uint32_t glow_colour(bool glows, uint32_t own, uint32_t looked) { return !glows ? looked : own ? own : kGlowFar; }
+// v0.66.4 "r g b" as PropState::paint.
+uint32_t paint_of(const char* text) {
+    int v[3] = {0, 0, 0};
+    sscanf(text, "%d %d %d", &v[0], &v[1], &v[2]);
+    return PropState::kPainted | uint32_t(v[0] & 255) | uint32_t(v[1] & 255) << 8 | uint32_t(v[2] & 255) << 16;
+}
 }  // namespace
 
 // ---- setup ----------------------------------------------------------------------------
@@ -62,6 +72,7 @@ void System::clear() {
     prop_glow_.clear();
     prop_glows_ = 0;
     model_entity_.clear();
+    followers_.clear();
     window_of_.clear();  // v0.63.3 (a new map with as many brush models took the last map's)
     window_bg_.clear();
     changed_flag_.clear();  // v0.63.3
@@ -80,6 +91,7 @@ void System::clear() {
     script_cmds_.clear();
     view_cmds_.clear();
     survivor_cmds_.clear();
+    scavenge_ = Scavenge();  // v0.67.0
     director_cmds_.clear();  // v0.66.0 (a new round kept these of the last)
     talk_cmds_.clear();
     anim_cmds_.clear();
@@ -94,7 +106,9 @@ void System::clear() {
     holds_.clear();
     boxes_.clear();
     small_.clear();
+    reset_lamps();  // v0.66.4
     blockers_.clear();
+    shuffles_.clear();
     hangs_.clear();
     looked_ = -1;
     escaping_ = false;
@@ -212,7 +226,16 @@ int System::spawn(const char* cls, const char* kv_text) {
     if (ieq(ne.classname, "weapon_scavenge_item_spawn")) ne.glow_type = keyi(e, "glowstate", 0);  // v0.66.0
     add_outputs(e);
     stats_.outputs = static_cast<uint32_t>(outputs_.size());
-    runtime_spawned_.push_back(e);
+    // v0.67.0 What the map fixes put in people's way is an entity like the map's own: they name it, switch it, take it
+    // away and hang it on things. Before it was a nameless box that stayed where it was: the one under the floor of No
+    // Mercy 4's lift filled the whole shaft once the lift had come down, and nobody got in.
+    if (ieq(ne.classname, "env_physics_blocker") || ieq(ne.classname, "env_player_blocker")) {
+        ne.cls = Cls::Blocker;
+        ne.visible = ne.solid = false;
+        set_up_small(e);
+    } else {
+        runtime_spawned_.push_back(e);
+    }
     changed(e);  // v0.63.3
     record(e, "_spawn", std::string());  // v0.62.0 the host sends it whole (keys_of)
     return e;
@@ -296,6 +319,9 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
         {"env_physics_blocker", Cls::Blocker}, {"func_platrot", Cls::Plat}, {"script_trigger_multiple", Cls::TriggerMultiple},
         {"script_trigger_once", Cls::TriggerOnce}, {"script_trigger_hurt", Cls::TriggerHurt}, {"script_trigger_push", Cls::TriggerPush},
         {"script_func_button", Cls::Button}, {"script_nav_blocker", Cls::NavBlocker},
+        // v0.66.4 entities_lamps.cpp
+        {"light", Cls::Light}, {"light_spot", Cls::Light}, {"env_sprite", Cls::Sprite}, {"beam_spotlight", Cls::Spotlight},
+        {"point_spotlight", Cls::Spotlight}, {"env_tonemap_controller", Cls::ToneMap},
     };
     for (size_t i = 0; i < ents_.size(); ++i) {
         const int e = static_cast<int>(i);
@@ -377,6 +403,8 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
     const uint32_t np = v.header->prop_instances.count;
     pinst_ = v.prop_instances;
     pmodels_ = v.prop_models;
+    vis_ = v;
+    viewer_on_ = false;
     breakables_.clear();
     props_.assign(np, PropState());
     for (uint32_t i = 0; i < np; ++i)
@@ -470,6 +498,10 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
                 en.wait = keyf(e, "RefireTime", 0);
                 break;
             case Cls::NavBlocker:
+                // v0.67.0 [Bin] CFuncNavBlocker::Spawn (0x1048c840), CScriptNavBlocker's (0x1048c930): open until BlockNav.
+                // (The SDK's shuts at the start unless "StartDisabled"; this game's has no such key. 331 of them in 43
+                // maps were shut from the start: nobody could walk into C1M1's lift.)
+                en.enabled = false;
                 en.visible = en.solid = false;
                 nav_blocks_changed_ = true;
                 break;
@@ -574,9 +606,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
                 en.bottom_z = nb >= 3 ? b[2] : b[0];
                 en.speed = keyf(e, "speed", 100);
                 en.accel = keyf(e, "acceleration", 0);
-                // The car's floor surface: its top above the origin (c1m1: "top" = origin z + 4,
-                // the platform's top face). [Obs] from the map data.
-                if (en.model >= 0) en.top_extent = bm_[en.model].bounds_max[2] - en.origin[2];
+                if (en.accel <= 0) en.accel = en.speed;  // [Bin] 0x100e4840
                 movers_.push_back(e);
                 break;
             }
@@ -639,9 +669,11 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
                 if (en.model >= 0) changelevels_.push_back(e);
                 break;
             }
-            case Cls::NavRegion:  // v0.66.0 [Bin] applied as the map starts, whatever its name
+            case Cls::NavRegion:  // v0.66.0 [Bin] applied as it comes into the world (0x102e8c20), whatever its name
                 en.visible = en.solid = false;
-                nav_regions_.push_back(e);
+                // v0.67.0 one that a point_template keeps is not there yet: those of Scavenge and Survival marked
+                // battlefields and saferooms in about 30 maps of the campaign.
+                if (en.spawned) nav_regions_.push_back(e);
                 break;
             case Cls::ZombieBorder:
                 borders_.push_back(e);
@@ -758,7 +790,9 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
                     if (en.spawnflags & 2) en.distance = -en.distance;  // [SDK] reverse direction
                     en.opendir = (en.spawnflags & 16) ? 1 : 0;           // [SDK] one-way
                     en.wait = keyf(e, "wait", -1);
-                    if (en.spawnflags & 1) en.angle = en.target_angle = en.distance;  // starts open
+                    // [SDK] CRotDoor::Spawn: it stands open at the start. [Data] c3m3's drawbridge, which a lever lets
+                    // down, a refrigerator in c8m1, gates in c1m3 and c1m4 (v0.66.4: "spawnpos" was not read here).
+                    if ((en.spawnflags & 1) || keyi(e, "spawnpos", 0) == 1) en.angle = en.target_angle = en.distance;
                     if (en.spawnflags & 256) usables_.push_back(e);  // [SDK] SF_DOOR_PUSE
                 }
                 movers_.push_back(e);
@@ -804,6 +838,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
     for (const Output& o : outputs_)  // v0.65.0
         if (ieq(o.input, "DisableLedgeHang") && ieq(o.target, "!activator") && (ents_[static_cast<size_t>(o.owner)].model >= 0 || ents_[static_cast<size_t>(o.owner)].box >= 0)) no_ledges_.push_back(o.owner);
     set_up_rides();
+    set_up_rests();
     settle_props();
     update_world_offsets();
     say("entities: %u (%u outputs, %u in templates), %u brush models, %u prop instances owned, %u triggers, %u movers, %u usable",
@@ -1006,12 +1041,30 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
         en.glow_type = ieq(in, "TurnGlowsOn") ? 3 : 0;
         return true;
     }
+    // v0.67.0 [Bin] CScavengeProgressDisplay: the counter of the cans. (Its SetTotalItems does nothing in a mode based on
+    // scavenge, whose rules set the goal; that mode's rules are not here yet.)
+    if (ieq(en.classname, "game_scavenge_progress_display") &&
+        (ieq(in, "TurnOn") || ieq(in, "TurnOff") || ieq(in, "SetTotalItems"))) {
+        if (ieq(in, "SetTotalItems")) {
+            scavenge_.goal = param ? atoi(param) : 0;
+        } else {
+            scavenge_.on = ieq(in, "TurnOn");
+            if (scavenge_.goal <= 0) scavenge_.goal = keyi(e, "max", 0);
+        }
+        note_scavenge(e);
+        return true;
+    }
     // v0.57.1 [SDK] info_l4d1_survivor_spawn: its character comes into the world (the app).
     if (ieq(in, "SpawnSurvivor") && ieq(en.classname, "info_l4d1_survivor_spawn")) {
         SurvivorCommand sc;
         sc.input = "SpawnSurvivor";
         sc.entity = e;
         survivor_cmds_.push_back(sc);
+        return true;
+    }
+    // v0.66.4 [SDK] CBaseEntity: its render colour. [Data] the maps draw lots for the paint of the cars in the streets.
+    if (ieq(in, "Color") && (en.prop_count || en.stage_count)) {
+        en.paint = paint_of(param ? param : "");
         return true;
     }
     if (ieq(in, "Kill") || ieq(in, "KillHierarchy")) {
@@ -1153,19 +1206,46 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
                 return true;
             }
             if (ieq(in, "PickRandom") || ieq(in, "PickRandomShuffle")) {
-                // Shuffle without repeats is not kept yet: both pick at random. [Ours] debt
-                int cases[16], n = 0;
+                uint8_t cases[16];  // those that lead anywhere
+                int n = 0;
                 for (int c = 1; c <= 16; ++c) {
                     char k[16];
                     snprintf(k, sizeof k, "OnCase%02d", c);
                     for (const Output& o : outputs_)
-                        if (o.owner == e && ieq(o.name, k)) { cases[n++] = c; break; }
+                        if (o.owner == e && ieq(o.name, k)) { cases[n++] = static_cast<uint8_t>(c); break; }
                 }
-                if (n) {
-                    char k[16];
-                    snprintf(k, sizeof k, "OnCase%02d", cases[rand() % n]);
-                    fire(e, k, activator);
+                if (!n) return true;
+                int pick;
+                if (ieq(in, "PickRandom")) {
+                    pick = cases[rand() % n];
+                } else {
+                    // v0.67.0 [Bin] 0x10112150, [SDK] CLogicCase::InputPickRandomShuffle: none twice before all have been
+                    // picked, nor the last one of a round again as the first of the next. (Until now it was PickRandom:
+                    // C1M4 needs 13 gas cans and got about nine.)
+                    Shuffle* s = nullptr;
+                    for (Shuffle& q : shuffles_)
+                        if (q.entity == e) s = &q;
+                    if (!s) shuffles_.push_back(Shuffle()), s = &shuffles_.back(), s->entity = e;
+                    int free = s->n;
+                    if (s->n == 0) {
+                        memcpy(s->left, cases, sizeof s->left);
+                        s->n = free = n;
+                        if (n > 1 && s->last)
+                            for (int k = 0; k < n; ++k)
+                                if (s->left[k] == s->last) {
+                                    std::swap(s->left[k], s->left[n - 1]);
+                                    --free;
+                                    break;
+                                }
+                    }
+                    const int at = rand() % free;
+                    pick = s->left[at];
+                    s->left[at] = s->left[--s->n];
+                    s->last = static_cast<uint8_t>(pick);
                 }
+                char k[16];
+                snprintf(k, sizeof k, "OnCase%02d", pick);
+                fire(e, k, activator);
                 return true;
             }
             break;
@@ -1319,7 +1399,7 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
         case Cls::BranchListener:
             if (ieq(in, "Test")) { branch_changed(-1 - e, activator); return true; }
             break;
-        case Cls::NavBlocker:  // [SDK] CFuncNavBlocker
+        case Cls::NavBlocker:  // [Bin] 0x1048bd70, 0x1048c520
             if (ieq(in, "BlockNav") || ieq(in, "UnblockNav")) {
                 en.enabled = ieq(in, "BlockNav");
                 nav_blocks_changed_ = true;
@@ -1413,23 +1493,30 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
             if (turn_input(e, in, param)) return true;
             break;
         case Cls::Elevator:
+            // v0.67.0 [Bin] 0x100e5310: "top" and "bottom" are its own keys, any other name is that entity's place. Its
+            // origin goes there. (Until now only info_elevator_floors were looked for, which The Sewers' and the hospital's
+            // have none of: they never moved. And the car's highest point went there, not its origin: right for a flat
+            // platform, wrong for a car with walls and for the drawbridges.)
             if (ieq(in, "MoveToFloor")) {
-                int floor = -1;
-                for (size_t j = 0; j < ents_.size(); ++j)
-                    if (ieq(ents_[j].targetname, param) && ieq(ents_[j].classname, "info_elevator_floor")) floor = static_cast<int>(j);
-                if (floor < 0) {
+                if (!en.enabled) return true;
+                const bool top = en.has_top && strcasecmp(param, "top") == 0, bottom = en.has_bottom && strcasecmp(param, "bottom") == 0;
+                const int floor = top || bottom ? -1 : find(param);
+                if (!top && !bottom && floor < 0) {
                     say("entities: %s MoveToFloor %s: no such floor", str(en.targetname).c_str(), param);
                     return true;
                 }
-                // The car's floor surface stops at the marker. [Obs] (DESIGN_entity_io.md 2)
-                const float parent_z = en.world[2] - en.pos[2];
-                en.dest_z = ents_[static_cast<size_t>(floor)].origin[2] - en.top_extent - en.origin[2] - parent_z;
-                en.start_at = time_ + kElevatorMoveDelay;
-                en.vel = 0;
-                en.moving = true;
+                float at[3] = {0, 0, top ? en.top_z : en.bottom_z};
+                if (floor >= 0) own_origin(floor, at);
+                en.floor = floor;
+                send_lift(e, at[2]);
                 return true;
             }
             if (ieq(in, "SetMaxSpeed")) { en.speed = static_cast<float>(atof(param)); return true; }
+            if (ieq(in, "Disable")) {  // [Bin] 0x100e56c0: where it is it stays, for good
+                if (en.enabled && en.vel != 0) send_lift(e, en.origin[2] + en.world[2]);
+                en.enabled = false;
+                return true;
+            }
             break;
         case Cls::AreaPortalWindow:  // [SDK] InputSetFadeStartDistance, InputSetFadeEndDistance
             if (ieq(in, "SetFadeStartDistance")) { en.fade_start = static_cast<float>(atof(param)); return true; }
@@ -1506,7 +1593,7 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
                 if (from >= 0) {
                     float p[3];
                     position(from, p);
-                    open_away(e, p);
+                    open_away(e, p, false);
                 } else {
                     open_door(e, en.opendir != 2);
                 }
@@ -1762,7 +1849,9 @@ bool System::take_nav_blockers(std::vector<float>* boxes) {
         volume_bounds(en, lo, hi);  // v0.66.0 where it is now, and the update's boxes
         for (float v : lo) boxes->push_back(v);
         for (float v : hi) boxes->push_back(v);
-        boxes->push_back(static_cast<float>(keyi(static_cast<int>(i), "teamToBlock", -1)));
+        const int team = keyi(static_cast<int>(i), "teamToBlock", -1);
+        boxes->push_back(static_cast<float>(team ? team : -1));  // [Bin] 0 is anybody
+        boxes->push_back(static_cast<float>(keyi(static_cast<int>(i), "affectsFlow", 0) != 0));
     }
     return true;
 }
@@ -1771,7 +1860,7 @@ bool System::take_nav_regions(std::vector<NavRegion>* out) {
     out->clear();
     for (int e : nav_regions_) {
         const Entity& en = ents_[static_cast<size_t>(e)];
-        if (en.killed || en.model < 0) continue;
+        if (en.killed || !en.spawned || en.model < 0) continue;
         NavRegion r{};
         r.model = en.model;
         const vmapfmt::BrushModel& b = bm_[en.model];
@@ -1831,7 +1920,7 @@ void System::level_changes(std::vector<float>* middles) const {
 
 int System::find_class(const char* cls, int after) const {
     for (size_t i = static_cast<size_t>(after + 1); i < ents_.size(); ++i)
-        if (!ents_[i].killed && ieq(ents_[i].classname, cls)) return static_cast<int>(i);
+        if (!ents_[i].killed && ents_[i].spawned && ieq(ents_[i].classname, cls)) return static_cast<int>(i);
     return -1;
 }
 
@@ -2010,20 +2099,25 @@ void System::bot_use_door(int model, const float from[3]) {
     }
 }
 
-void System::open_away(int e, const float from[3]) {
+void System::open_away(int e, const float from[3], bool by_a_player) {
     Entity& en = ents_[static_cast<size_t>(e)];
     if (en.opendir == 1) { open_door(e, true); return; }
     if (en.opendir == 2) { open_door(e, false); return; }
     if (en.cls == Cls::PropDoor && en.model >= 0) {
-        // [SDK] CPropDoorRotating::BeginOpening: the activator's side of the line from the
+        // [Bin] 0x101a3050 (CPropDoorRotating::BeginOpening): the activator's side of the line from the
         // hinge to the door's centre (2D cross product) against the side open-forward turns
-        // to; on the same side the door opens back.
-        const float c[2] = {(bm_[en.model].bounds_min[0] + bm_[en.model].bounds_max[0]) * 0.5f - en.origin[0],
-                            (bm_[en.model].bounds_min[1] + bm_[en.model].bounds_max[1]) * 0.5f - en.origin[1]};
+        // to; on the same side the door opens back. v0.67.0 the leaf as it stands: one held up half way goes back.
+        const float shut[2] = {(bm_[en.model].bounds_min[0] + bm_[en.model].bounds_max[0]) * 0.5f - en.origin[0],
+                               (bm_[en.model].bounds_min[1] + bm_[en.model].bounds_max[1]) * 0.5f - en.origin[1]};
+        const float turn = en.angle * 0.01745329252f, co = cosf(turn), si = sinf(turn);
+        const float c[2] = {shut[0] * co - shut[1] * si, shut[0] * si + shut[1] * co};
         const float t[2] = {from[0] - en.origin[0] - en.world[0], from[1] - en.origin[1] - en.world[1]};
         const bool activator_left = c[0] * t[1] - c[1] * t[0] >= 0;
-        const bool forward_left = en.distance >= 0;  // forward yaw change >= 0
-        open_door(e, activator_left != forward_left);
+        const bool forward_left = remainderf(en.distance - en.angle, 360.f) >= 0;  // forward yaw change >= 0
+        bool forward = activator_left != forward_left;
+        // v0.67.0 [Bin] a player who opens it onto somebody, or something, opens it towards himself if that side is free.
+        if (by_a_player && en.held_by == kNoBody && !swing_clear(e, forward, from) && swing_clear(e, !forward, from)) forward = !forward;
+        open_door(e, forward);
         return;
     }
     // Both ways: the way that takes the door's middle away from the user. [Ours] rule
@@ -2154,6 +2248,12 @@ bool System::apply_net(int e, const char* input, const char* param) {
             for (size_t i = holds_.size(); i-- > 0;)
                 if (holds_[i].entity == e) holds_.erase(holds_.begin() + static_cast<long>(i));
             if (keyi(e, "auto_disable", 0)) en.enabled = false;
+        } else if (!strcmp(input, "_scavenge")) {  // v0.67.0 the counter of the cans
+            int on = 0, score = 0, goal = 0;
+            if (sscanf(param ? param : "", "%d %d %d", &on, &score, &goal) != 3 || score < 0 || score > 999 || goal < 0 || goal > 999) return false;
+            scavenge_.on = on != 0;
+            scavenge_.score = score;
+            scavenge_.goal = goal;
         } else if (!strcmp(input, "_cabinet")) {
             if (en.cls != Cls::Cabinet) return false;
             open_cabinet(e);
@@ -2441,6 +2541,20 @@ void System::set_up_rides() {
     };
     for (Ride& r : rides_) hang(r.entity, &r.parts);
     for (Turn& t : turns_) hang(t.entity, &t.parts);
+    door_parts_.clear();
+    for (int e : movers_) {
+        const Entity& en = ents_[static_cast<size_t>(e)];
+        if (en.model < 0 || (en.cls != Cls::Door && en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating)) continue;
+        door_parts_.push_back({e, {}});
+        hang(e, &door_parts_.back().second);
+    }
+}
+
+const std::vector<int>& System::door_parts(int e) {
+    for (const auto& d : door_parts_)
+        if (d.first == e) return d.second;
+    only_part_.assign(1, ents_[static_cast<size_t>(e)].model);  // made while the map runs
+    return only_part_;
 }
 
 bool System::train_input(int e, const Str& in, const char* param) {
@@ -2556,9 +2670,10 @@ void System::step_turns(float dt, const PlayerView& pv, Effects* fx) {
 // as far as there is room; one who then is still inside something holds it up. `by`: the mover's step,
 // as a movement of the world; `turned`: by so many degrees (pitch, yaw), null when it does not turn.
 // `unblockable` (a train's spawnflag 512): the players go the whole way, through anything. False: held
-// up, and nobody has moved; the one who does it takes `hurt`, or an infected `crush`.
+// up, and nobody has moved; the one who does it (`holds`: its number in pv.others, -1 the player) takes `hurt`,
+// or an infected `crush`.
 bool System::clear_way(int mover, const std::vector<int>& parts, const Xf& by, const float* turned, bool unblockable, float hurt, float crush,
-                       const PlayerView& pv, Effects* fx) {
+                       const PlayerView& pv, Effects* fx, int* holds) {
     if (!world_) return true;
     // Everything solid it is made of, before and after.
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
@@ -2586,13 +2701,31 @@ bool System::clear_way(int mover, const std::vector<int>& parts, const Xf& by, c
         uint32_t mask;
         float crush;  // what it takes when it holds the mover up
     };
-    // Is it inside one of the parts, where they will be? Taking the body back by the step is the same as
-    // taking the parts on. [Ours] when they turn, its box turns with them.
+    // v0.67.0 those that turn are put where they will be, while this looks (before, a body's box was turned back
+    // instead, and a door cut up to a unit into whoever it passed).
+    struct Ahead {
+        const System& s;
+        const std::vector<int>& parts;
+        bool on = false;
+        void place(const Xf& by) {
+            on = true;
+            for (int m : parts) {
+                const ModelState& ms = s.models_[static_cast<size_t>(m)];
+                if (ms.solid) s.world_->set_model(static_cast<uint32_t>(m), compose(by, ms.xf).m, true);
+            }
+        }
+        ~Ahead() {
+            for (size_t k = 0; on && k < parts.size(); ++k) {
+                const ModelState& ms = s.models_[static_cast<size_t>(parts[k])];
+                if (ms.solid) s.world_->set_model(static_cast<uint32_t>(parts[k]), ms.xf.m, true);
+            }
+        }
+    } ahead{*this, parts};
+    // Is it inside one of the parts, where they will be? For those that only slide, taking the body back by the
+    // step is the same as taking the parts on.
     auto in_parts = [&](const Pushed& b, const float f[3]) {
-        const float c[3] = {f[0] + (b.mn[0] + b.mx[0]) * 0.5f, f[1] + (b.mn[1] + b.mx[1]) * 0.5f, f[2] + (b.mn[2] + b.mx[2]) * 0.5f};
-        float q[3], at[3];
-        by.apply_inverse(c, q);
-        for (int k = 0; k < 3; ++k) at[k] = f[k] + q[k] - c[k];
+        float at[3] = {f[0], f[1], f[2]};
+        for (int k = 0; k < 3 && !turned; ++k) at[k] -= by.m[k * 4 + 3];
         for (int m : parts) {
             if (!models_[static_cast<size_t>(m)].solid) continue;
             float mn[3], mx[3];
@@ -2621,7 +2754,7 @@ bool System::clear_way(int mover, const std::vector<int>& parts, const Xf& by, c
         world_->model_bounds(static_cast<uint32_t>(m), mn, mx);
         for (int k = 0; k < 3; ++k) c[k] = (mn[k] + mx[k]) * 0.5f;
         memcpy(q, c, sizeof q);
-        if (std::find(parts.begin(), parts.end(), m) != parts.end()) by.apply(c, q);
+        if (!turned && std::find(parts.begin(), parts.end(), m) != parts.end()) by.apply(c, q);
         out[0] = f[0] + (b.mn[0] + b.mx[0]) * 0.5f - q[0];
         out[1] = f[1] + (b.mn[1] + b.mx[1]) * 0.5f - q[1];
         out[2] = 0;
@@ -2638,6 +2771,7 @@ bool System::clear_way(int mover, const std::vector<int>& parts, const Xf& by, c
         const float* f = b.f;
         for (int k = 0; k < 3; ++k)
             if (f[k] + b.mn[k] > hi[k] + 2.f || f[k] + b.mx[k] < lo[k]) return;
+        if (turned && !ahead.on) ahead.place(by);
         const bool rides = b.ground >= 0 && std::find(parts.begin(), parts.end(), b.ground) != parts.end();
         if (!rides && !in_parts(b, f)) return;
         const bool goes = unblockable && b.is_player;
@@ -2703,6 +2837,7 @@ bool System::clear_way(int mover, const std::vector<int>& parts, const Xf& by, c
         o.who = b.who;
         if (!ok) {
             free = false;
+            if (holds) *holds = b.who;
             o.damage = b.crush;
             o.damage_type = kDmgCrush;
             if (o.damage <= 0) return;
@@ -2745,39 +2880,64 @@ bool System::clear_way(int mover, const std::vector<int>& parts, const Xf& by, c
     return true;
 }
 
+// v0.67.0 [Bin] 0x100e5f70: where a lift is `t` seconds after it set out: it gathers speed evenly, runs at `most`, and brakes
+// as evenly, but is there with a small jolt once it would have been without braking.
+static float lift_place(float t, float from, float to, float v0, float most, float accel, float* speed) {
+    *speed = 0;
+    if (t <= 0 || most <= 0 || accel <= 0) return from;
+    const float v = from > to ? -most : most, gather = most / accel;
+    if (t <= gather) {
+        *speed = t / gather * v;
+        return from + (v0 + *speed) * 0.5f * t;
+    }
+    const float first = from + (v0 + v) * 0.5f * gather, z = first + v * (t - gather), brake = v * 0.5f * gather;
+    if (v > 0 ? z >= to : z <= to) return to;
+    if (fabsf(to - z) >= fabsf(brake)) {
+        *speed = v;
+        return z;
+    }
+    const float at = to - brake, since = t - gather - (at - first) / v;
+    if (since >= gather) return to;
+    *speed = (1.f - since / gather) * v;
+    return at + (v + *speed) * 0.5f * since;
+}
+
+// [Bin] 0x100e4fc0.
+void System::send_lift(int e, float z) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    en.from_z = en.pos[2];
+    en.dest_z = z - en.origin[2] - (en.world[2] - en.pos[2]);
+    en.from_vel = en.vel;
+    en.start_at = time_ + kElevatorMoveDelay;
+    en.there_at = -1;
+    if (!en.moving) move_sound(e, true);
+    en.moving = true;
+}
+
 void System::step_movers(float dt, const PlayerView& pv, Effects* fx) {
     for (int e : movers_) {
         Entity& en = ents_[static_cast<size_t>(e)];
         if (!en.moving || en.killed) continue;
         changed(e);  // v0.63.3 it moves
-        if (en.cls == Cls::Elevator) {
+        if (en.cls == Cls::Elevator) {  // v0.67.0 [Bin] 0x100e4090
             if (time_ < en.start_at) continue;
-            if (en.vel == 0) move_sound(e, true);
-            const float rem = en.dest_z - en.pos[2];
-            const float dist = fabsf(rem);
-            // Accelerate to the speed, and brake so as to stop at the floor. [Ours] profile
-            float vmax = en.speed;
-            if (en.accel > 0) {
-                const float brake = sqrtf(2.f * en.accel * dist);
-                if (brake < vmax) vmax = brake;
-                en.vel += en.accel * dt;
-                if (en.vel > vmax) en.vel = vmax;
-            } else {
-                en.vel = vmax;
-            }
-            float step = en.vel * dt;
-            if (step >= dist || dist < 0.01f) {
-                en.pos[2] = en.dest_z;
-                en.moving = false;
+            float z = lift_place(static_cast<float>(time_ - en.start_at), en.from_z, en.dest_z, en.from_vel, en.speed, en.accel, &en.vel);
+            if (en.from_z == en.dest_z || (en.from_z > en.dest_z ? z <= en.dest_z : z >= en.dest_z)) {
+                z = en.dest_z;
                 en.vel = 0;
-                const float surface = en.origin[2] + en.world[2] - en.pos[2] + en.dest_z + en.top_extent;
-                move_sound(e, false);
-                fire(e, "OnReachedFloor", kWorld);
-                if (en.has_bottom && surface <= en.bottom_z + 0.5f) fire(e, "OnReachedBottom", kWorld);
-                if (en.has_top && surface >= en.top_z - 0.5f) fire(e, "OnReachedTop", kWorld);
-            } else {
-                en.pos[2] += rem > 0 ? step : -step;
+                if (en.there_at < 0) en.there_at = time_;
             }
+            const float base = en.world[2] - en.pos[2];  // what it hangs on has moved so far
+            en.pos[2] = z;
+            if (en.there_at < 0 || time_ < en.there_at + kElevatorMoveDelay) continue;
+            // It says so as long after it stands as it waited before it went (0x100e5750).
+            en.moving = false;
+            en.there_at = -1;
+            move_sound(e, false);
+            const float at = en.origin[2] + base + z;
+            if (en.has_top && at >= en.top_z - 0.01f) fire(e, "OnReachedTop", kWorld);
+            else if (en.has_bottom && at <= en.bottom_z + 0.01f) fire(e, "OnReachedBottom", kWorld);
+            else if (en.floor >= 0) fire(en.floor, "OnReachedFloor", kWorld);
             continue;
         }
         if (en.cls == Cls::PropDoor || en.cls == Cls::DoorRotating) {
@@ -2789,6 +2949,9 @@ void System::step_movers(float dt, const PlayerView& pv, Effects* fx) {
             if (arrive) {
                 en.angle = en.target_angle;
                 en.moving = false;
+                if (en.forcing) changed(e);
+                en.forcing = false;
+                en.close_tries = 0;
                 move_sound(e, false);
                 fire(e, en.angle == 0 ? "OnFullyClosed" : "OnFullyOpen", kWorld);
                 const float delay = en.cls == Cls::PropDoor ? en.return_delay : ((en.spawnflags & 32) ? -1.f : en.wait);
@@ -2855,91 +3018,161 @@ Xf System::local_xf(const Entity& en) const {
     } else {
         for (int r = 0; r < 3; ++r) l.m[r * 4 + 3] = en.pos[r];
     }
-    return l;
+    return en.rest >= 0 ? compose(rests_[static_cast<size_t>(en.rest)], l) : l;
 }
 
+// v0.66.4 A physics prop's instance in the map file is where the converter let it come to rest (settle.h). What
+// is attached to it goes with it, as when it falls in the game: a car's glass, light bar, sprites and beams.
+void System::set_up_rests() {
+    rests_.clear();
+    std::vector<int> of(ents_.size(), -1);
+    for (Entity& en : ents_) {
+        en.rest = -1;
+        const size_t p = static_cast<size_t>(en.parent);
+        if (en.parent < 0 || !ents_[p].prop_count || key(en.parent, "_settled").empty()) continue;
+        if (of[p] < 0) {
+            Xf now;
+            memcpy(now.m, pinst_[prop_index_[ents_[p].first_prop]].xform, sizeof now.m);
+            of[p] = static_cast<int>(rests_.size());
+            rests_.push_back(compose(now, inverse(spawn_place(ents_[p]))));
+        }
+        en.rest = of[p];
+    }
+}
+
+// v0.67.0 [Bin] server.dll: how long a prop door that is held up waits before it turns back (z_door_retry_interval),
+// how often it tries to shut before it does so through everybody (sv_prop_door_max_close_attempts), and what a common
+// takes that is caught in a saferoom door.
+constexpr float kDoorRetry = 1.f, kDoorCrush = 25.f;
+constexpr int kDoorTries = 8;
+
+// [Bin] Every door is a pusher, a prop door too (0x101a079d sets the move type), so it takes along whoever is in its
+// way, as far as there is room (clear_way). When there is none it is held up. A brush door (0x100a61c0) then hurts by
+// its "dmg" and turns back at once, with every door of its name, if it has a wait of 0 or more and is not
+// "forceclosed"; else it stays. A prop door (0x1019bdb0, 0x101ab1b0) stays for a second and then goes the other way:
+// open again, away from whoever is there, or shut; at the eighth try to shut it stops being solid until it is.
+// Before v0.67.0 a door stopped at the bots and the infected but went through one it had touched, into the wall with it.
 bool System::door_blocked(int e, float angle, float frac, const PlayerView& pv, Effects* fx) {
     Entity& en = ents_[static_cast<size_t>(e)];
-    if (!world_ || en.model < 0 || !en.solid) return false;
-    const bool by_player = pv.present && pv.alive && pv.ground_model != en.model;
-    // v0.65.0 a prop door is held back by the bots and the infected too (it swung through them and
-    // shut them in). [Ours] a func_door still passes them: it would push them along.
-    const bool by_others = en.cls == Cls::PropDoor && !en.force_closed && pv.other_count > 0;
-    if (!by_player && !by_others) return false;
-    const uint32_t m = static_cast<uint32_t>(en.model);
-    const ModelState& ms = models_[m];
-    if (!ms.solid) return false;
-    // Where the door would be.
+    if (!world_ || en.model < 0 || !en.solid || en.forcing) return false;
+    const bool prop = en.cls == Cls::PropDoor, slides = en.cls == Cls::Door;
+    const bool closing = slides ? en.target_frac < en.frac : en.target_angle == 0.f;
+    // Where it would be.
     const float a0 = en.angle, f0 = en.frac, p0[3] = {en.pos[0], en.pos[1], en.pos[2]};
     en.angle = angle;
     en.frac = frac;
-    for (int a = 0; a < 3; ++a) en.pos[a] = en.pos1[a] + (en.pos2[a] - en.pos1[a]) * frac;
-    const Xf after = placed(en, local_xf(en));
+    for (int a = 0; a < 3 && slides; ++a) en.pos[a] = en.pos1[a] + (en.pos2[a] - en.pos1[a]) * frac;
+    const Xf by = compose(placed(en, local_xf(en)), inverse(en.xf));
     en.angle = a0;
     en.frac = f0;
     for (int a = 0; a < 3; ++a) en.pos[a] = p0[a];
-    float feet[3];
-    for (int a = 0; a < 3; ++a) feet[a] = pv.feet[a] + fx->carry[a];
-    world_->set_model(m, after.m, true);
-    const bool hits = by_player && world_->box_in_model(m, feet, pv.mins, pv.maxs);
-    bool blocked = false;
-    if (by_others) {
-        float lo[3], hi[3];
-        world_->model_bounds(m, lo, hi);
-        for (int i = 0; i < pv.other_count && !blocked; ++i) {
-            const Body& b = pv.others[i];
-            const float *f = b.feet, mn[3] = {-b.radius, -b.radius, 0}, mx[3] = {b.radius, b.radius, b.height};
-            if (f[0] + mn[0] > hi[0] || f[0] + mx[0] < lo[0] || f[1] + mn[1] > hi[1] || f[1] + mx[1] < lo[1] || f[2] > hi[2] || f[2] + mx[2] < lo[2]) continue;
-            if (!world_->box_in_model(m, f, mn, mx)) continue;
-            world_->set_model(m, ms.xf.m, true);
-            blocked = !world_->box_in_model(m, f, mn, mx);  // not one that is in it already
-            world_->set_model(m, after.m, true);
+    const float around[2] = {en.axis[1] * (angle - a0), en.axis[2] * (angle - a0)};
+    int who = kNoBody;
+    const bool free = clear_way(e, door_parts(e), by, slides ? nullptr : around, false, 0, 0, pv, fx, &who);
+    const int id = who == kNoBody ? kNoBody : who < 0 ? kPlayer : pv.others[who].id;
+    if (en.held_by != id) {
+        if (en.held_by != kNoBody) fire(e, closing ? "OnUnblockedClosing" : "OnUnblockedOpening", kWorld);  // [SDK] EndBlocked
+        if (id != kNoBody) {                                                                               // [SDK] StartBlocked
+            fire(e, closing ? "OnBlockedClosing" : "OnBlockedOpening", id);
+            en.retry_at = time_ + kDoorRetry;
         }
+        en.held_by = id;
     }
-    if (hits) {
-        world_->set_model(m, ms.xf.m, true);
-        const bool was_in = world_->box_in_model(m, feet, pv.mins, pv.maxs);
-        if (!was_in && !en.force_closed) {
-            blocked = true;
-            // [SDK] func_door / func_door_rotating move as pushers: the player is carried along
-            // with the door's movement at its centre, if there is room there. A prop door is a
-            // physics door that the player holds back.
-            if (en.cls != Cls::PropDoor) {
-                const float c[3] = {feet[0] + (pv.mins[0] + pv.maxs[0]) * 0.5f, feet[1] + (pv.mins[1] + pv.maxs[1]) * 0.5f,
-                                    feet[2] + (pv.mins[2] + pv.maxs[2]) * 0.5f};
-                float local[3], moved[3];
-                ms.xf.apply_inverse(c, local);
-                after.apply(local, moved);
-                float to[3];
-                for (int a = 0; a < 3; ++a) to[a] = feet[a] + moved[a] - c[a];
-                world_->set_model(m, after.m, true);
-                coll::Trace tr;
-                world_->trace(to, to, pv.mins, pv.maxs, vmapfmt::MASK_PLAYERSOLID, &tr);
-                if (!tr.start_solid && !tr.all_solid) {
-                    for (int a = 0; a < 3; ++a) fx->carry[a] += moved[a] - c[a];
-                    blocked = false;
-                }
-            }
-        }
-    }
-    world_->set_model(m, ms.xf.m, ms.solid);
-    const bool closing = en.cls == Cls::Door ? en.target_frac < en.frac : fabsf(en.target_angle) < fabsf(en.angle);
-    if (!blocked) {
-        if (en.blocked) fire(e, closing ? "OnUnblockedClosing" : "OnUnblockedOpening", kPlayer);  // [SDK] EndBlocked
-        en.blocked = false;
-        return false;
-    }
-    if (!en.blocked) fire(e, closing ? "OnBlockedClosing" : "OnBlockedOpening", kPlayer);  // [SDK] StartBlocked
-    en.blocked = true;
-    // [SDK] CBaseDoor::Blocked: a door with a wait (>= 0) turns back; a prop door holds.
-    if (en.cls != Cls::PropDoor && en.wait >= 0) {
-        if (en.cls == Cls::Door) {
-            en.target_frac = closing ? 1.f : 0.f;
+    if (free) return false;
+    if (follower_) return true;  // the host turns it back
+    const Body* const b = who < 0 ? nullptr : &pv.others[who];
+    const float hurts = !prop ? keyf(e, "dmg", 0) : closing && b && b->team == 3 && !b->player && ieq(en.classname, "prop_door_rotating_checkpoint") ? kDoorCrush : 0.f;
+    if (hurts > 0) {
+        if (b) {
+            Effects::Other o;
+            o.who = who;
+            o.damage = hurts;
+            o.damage_type = kDmgCrush;
+            fx->others.push_back(o);
         } else {
-            en.target_angle = closing ? (en.angle >= 0 ? fabsf(en.distance) : -fabsf(en.distance)) : 0.f;
-            if (closing && en.angle == 0) en.target_angle = 0;
+            fx->damage += hurts;
+            fx->damage_type |= kDmgCrush;
         }
-        if (en.target_angle == en.angle && en.target_frac == en.frac) en.moving = false;
+    }
+    if (!prop) {
+        if (!en.force_closed && en.wait >= 0) turn_back(e);
+        if (!en.force_closed && !en.targetname.empty())
+            for (int d : movers_) {
+                const Entity& o = ents_[static_cast<size_t>(d)];
+                if (d != e && (o.cls == Cls::Door || o.cls == Cls::DoorRotating) && o.spawned && !o.killed && o.wait >= 0 && names_match(en.targetname, o.targetname)) turn_back(d);
+            }
+        return true;
+    }
+    if (time_ < en.retry_at) return true;
+    en.retry_at = time_ + kDoorRetry;
+    if (!closing) {
+        close_door(e, kWorld);
+    } else if (++en.close_tries >= kDoorTries) {
+        en.forcing = true;
+        changed(e);
+        say("entities: door %d shuts through whoever holds it", e);
+    } else {
+        open_away(e, b ? b->feet : pv.feet, b ? b->player : true);
+    }
+    return true;
+}
+
+// [SDK] CBaseDoor: one that goes down goes up again; any other goes down.
+void System::turn_back(int e) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.cls == Cls::Door) {
+        start_move(e, en.moving && en.target_frac < en.frac ? 1.f : 0.f);
+    } else if (en.moving && en.target_angle == 0.f) {
+        open_door(e, (en.angle >= 0) == (en.distance >= 0));  // to the side it is on
+    } else if (en.angle != 0) {
+        close_door(e, kWorld);
+    }
+}
+
+void System::close_door(int e, int activator) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    record(e, "_close", std::string());  // v0.61.0
+    en.target_angle = 0;
+    en.moving = true;
+    move_sound(e, true);
+    fire(e, "OnClose", activator);
+}
+
+// [Bin] 0x101a2b90 (CheckDoorClear): is anybody but its opener, or anything solid that is no part of the world itself,
+// in the box round the leaf shut and the leaf open that way?
+bool System::swing_clear(int e, bool forward, const float opener[3]) const {
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    float R[9], lo[3], hi[3];
+    axis_rotation(en.axis, forward ? en.distance : -en.distance, R);
+    memcpy(lo, bm_[en.model].bounds_min, sizeof lo);
+    memcpy(hi, bm_[en.model].bounds_max, sizeof hi);
+    float open[2][3] = {{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+    for (int c = 0; c < 8; ++c) {
+        const float p[3] = {(c & 1 ? hi : lo)[0] - en.origin[0], (c & 2 ? hi : lo)[1] - en.origin[1], (c & 4 ? hi : lo)[2] - en.origin[2]};
+        for (int r = 0; r < 3; ++r) {
+            const float q = en.origin[r] + R[r * 3] * p[0] + R[r * 3 + 1] * p[1] + R[r * 3 + 2] * p[2];
+            open[0][r] = fminf(open[0][r], q);
+            open[1][r] = fmaxf(open[1][r], q);
+        }
+    }
+    for (int a = 0; a < 3; ++a) {
+        lo[a] = fminf(lo[a], open[0][a]) + en.world[a];
+        hi[a] = fmaxf(hi[a], open[1][a]) + en.world[a];
+    }
+    for (const Hull& n : about_) {
+        if (fabsf(n.feet[0] - opener[0]) < 1.f && fabsf(n.feet[1] - opener[1]) < 1.f && fabsf(n.feet[2] - opener[2]) < 1.f) continue;
+        if (n.lo[0] < hi[0] && n.hi[0] > lo[0] && n.lo[1] < hi[1] && n.hi[1] > lo[1] && n.lo[2] < hi[2] && n.hi[2] > lo[2]) return false;
+    }
+    const float at[3] = {0, 0, 0};
+    for (size_t m = 0; world_ && m < models_.size(); ++m) {
+        if (!models_[m].solid || !world_->model_solid(static_cast<uint32_t>(m))) continue;  // (no fog, no rain)
+        int o = model_entity_[m];
+        for (int guard = 0; o >= 0 && o != e && guard < 16; ++guard) o = ents_[static_cast<size_t>(o)].parent;
+        if (o == e) continue;
+        float a[3], b[3];
+        world_->model_bounds(static_cast<uint32_t>(m), a, b);
+        if (a[0] > hi[0] || b[0] < lo[0] || a[1] > hi[1] || b[1] < lo[1] || a[2] > hi[2] || b[2] < lo[2]) continue;
+        if (world_->box_in_model(static_cast<uint32_t>(m), at, lo, hi, vmapfmt::MASK_SOLID)) return false;
     }
     return true;
 }
@@ -3095,6 +3328,7 @@ void System::update_world_offsets() {
         changed_list_.clear();
         offsets_full_ = false;
         offsets_done_ = static_cast<uint32_t>(ents_.size());
+        step_blockers();
         return;
     }
     // v0.63.3 only what changed, and the children of what changed; the same sums as above,
@@ -3132,6 +3366,7 @@ void System::update_world_offsets() {
         offsets_done_ = static_cast<uint32_t>(changed_list_.size());
         for (int e : changed_list_) changed_flag_[static_cast<size_t>(e)] = 0;
         changed_list_.clear();
+        step_blockers();
     }
     // A few entities a tick against the full sums (every entity within a few seconds): one
     // that changed without being marked means a path that does not mark; then every entity is
@@ -3165,12 +3400,17 @@ ModelState System::want_model(size_t m) const {
         const bool live = en.spawned && !en.killed;
         ms.xf = en.xf;
         ms.visible = live && en.visible;
-        ms.solid = live && en.solid;
+        ms.solid = live && en.solid && !en.forcing;
         if (en.stage_count) {  // v0.62.8 a damaged door has that model's hulls
             const DoorStage* d = en.stage ? &door_stages_[en.first_stage + static_cast<uint32_t>(en.stage) - 1] : nullptr;
             const int now = d && d->model >= 0 ? d->model : en.model;
             if (static_cast<int>(m) != now) ms.solid = false;
         }
+        for (const Follower& f : followers_)
+            if (f.model == static_cast<int>(m)) {
+                if (f.none) ms.solid = false;
+                else ms.xf = compose(ms.xf, f.xf);
+            }
     }
     // v0.62.8 [SDK] CFuncAreaPortalWindow::Activate takes its target's brush model (and the
     // target is no longer drawn by itself: EF_NODRAW) and draws it faded; its background
@@ -3211,6 +3451,7 @@ void System::set_prop_states(const Entity& en) {
         const bool live = en.spawned && !en.killed && en.visible;
         ps.visible = live && !en.render_none && !en.anim_drawn && !en.stage;
         ps.glow = live ? glow_colour(en.glow, en.glow_rgb, en.looked) : 0u;
+        ps.paint = en.paint;
         note_prop(i);
     }
     for (uint32_t k = 0; k < en.stage_count; ++k) {  // v0.62.8 a damaged door is drawn as that model
@@ -3219,6 +3460,7 @@ void System::set_prop_states(const Entity& en) {
         ps.xf = en.xf;
         ps.visible = en.spawned && !en.killed && en.visible && en.stage == static_cast<int>(k) + 1;
         ps.glow = 0;
+        ps.paint = en.paint;
         note_prop(i);
     }
 }
@@ -3262,12 +3504,13 @@ bool System::offsets_right(size_t e) const {
     for (uint32_t k = 0; k < en.prop_count; ++k) {
         const PropState& ps = props_[static_cast<size_t>(prop_index_[en.first_prop + k])];
         if (memcmp(ps.xf.m, x.m, sizeof x.m) != 0 || ps.visible != (live && !en.render_none && !en.anim_drawn && !en.stage) ||
-            ps.glow != (live ? glow_colour(en.glow, en.glow_rgb, en.looked) : 0u))
+            ps.glow != (live ? glow_colour(en.glow, en.glow_rgb, en.looked) : 0u) || ps.paint != en.paint)
             return false;
     }
     for (uint32_t k = 0; k < en.stage_count; ++k) {
         const PropState& ps = props_[door_stages_[en.first_stage + k].inst];
-        if (memcmp(ps.xf.m, x.m, sizeof x.m) != 0 || ps.visible != (live && en.stage == static_cast<int>(k) + 1) || ps.glow) return false;
+        if (memcmp(ps.xf.m, x.m, sizeof x.m) != 0 || ps.visible != (live && en.stage == static_cast<int>(k) + 1) || ps.glow || ps.paint != en.paint)
+            return false;
     }
     return true;
 }
@@ -3311,6 +3554,8 @@ void System::update_glows(const PlayerView& pv) {
 void System::update(float dt, const PlayerView& pv, Effects* fx) {
     *fx = Effects();
     if (ents_.empty()) return;
+    viewer_on_ = pv.present;
+    memcpy(viewer_, pv.eye, sizeof viewer_);
     auto part = [&](const char* n) {  // v0.63.3 times each part (the app's frame laps)
         if (lap) lap(n);
     };
@@ -3365,6 +3610,18 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
         }
     }
     time_ += dt;
+    about_.clear();  // v0.67.0
+    auto about = [&](const float f[3], const float mn[3], const float mx[3]) {
+        Hull n;
+        for (int a = 0; a < 3; ++a) n.feet[a] = f[a], n.lo[a] = f[a] + mn[a], n.hi[a] = f[a] + mx[a];
+        about_.push_back(n);
+    };
+    if (pv.present && pv.alive) about(pv.feet, pv.mins, pv.maxs);
+    for (int i = 0; i < pv.other_count; ++i) {
+        const Body& b = pv.others[i];
+        const float mn[3] = {-b.radius, -b.radius, 0}, mx[3] = {b.radius, b.radius, b.height};
+        about(b.feet, mn, mx);
+    }
     models_before_.resize(models_.size());
     for (size_t i = 0; i < models_.size(); ++i) models_before_[i] = models_[i].xf;
     const bool on_model = pv.ground_model >= 0 && pv.ground_model < static_cast<int>(models_.size());
@@ -3376,6 +3633,7 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
     part("ent use");
     touch(dt, pv, fx);
     step_small(dt);  // v0.66.0
+    step_lamps();    // v0.66.4
     part("ent touch");
     update_cars(pv);
     if (!follower_) check_level_change(pv, dt);  // v0.61.0 a client: the host ends the chapter
@@ -3564,6 +3822,54 @@ bool System::smashable(int e, obst::By by, uint32_t type) const {
     if (ieq(only, "tank") && by != obst::By::Tank) return false;
     if (ieq(only, "mob") && by == obst::By::Survivor) return false;
     return !type || passes_damage(en.damage_filter, type);
+}
+
+bool System::usable_model(int model) const {
+    const int e = model_entity(model);
+    return e >= 0 && std::find(usables_.begin(), usables_.end(), e) != usables_.end() && usable(e);
+}
+
+// [SDK] ILocomotion::IsEntityTraversable ([Bin] 0x104ae900), SurvivorBot's IsAbleToBreak ([Bin] 0x1038d4c0, 0x104add30),
+// IsAbleToClimbOnto and [Bin] 0x104bc030.
+void System::way_thing(int model, bpath::Thing* out) const {
+    *out = bpath::Thing();
+    const int e = model_entity(model);
+    if (e < 0) return;
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    const Str& c = en.classname;
+    const bool leaf = istarts(c, "prop_door"), door = leaf || istarts(c, "func_door");
+    if (leaf && en.target_angle != 0 && en.angle == en.target_angle) {  // it stands open: round its far edge
+        const float left[3] = {0, 1, 0};
+        float at[3], R[9];
+        turned_axis(key(e, "angles"), left, at);
+        axis_rotation(en.axis, en.angle, R);
+        out->leaf = true;
+        for (int k = 0; k < 2; ++k) out->round[k] = en.origin[k] + en.world[k] + 100.f * (R[k * 3] * at[0] + R[k * 3 + 1] * at[1] + R[k * 3 + 2] * at[2]);
+    } else if (door) {
+        out->open = true;
+    } else if (ieq(c, "func_brush")) {
+        out->open = keyi(e, "Solidity", 0) != 2;  // [SDK] BRUSHSOLID_ALWAYS
+    }
+    const bool car = istarts(c, "prop_car"), prop = car || istarts(c, "prop_dynamic") || istarts(c, "prop_physics");
+    out->climb = !door && key(e, "_nowalk").empty();
+    out->loose = prop;
+    out->breaks = en.health > 0 && !car && (prop || istarts(c, "func_breakable")) && !(en.spawnflags & 0x3000u);
+}
+
+int System::platform(int model) const {
+    const int e = model_entity(model);
+    if (e < 0) return -1;
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    return en.spawned && !en.killed && (en.cls == Cls::Elevator || en.cls == Cls::Train) ? e : -1;
+}
+
+bool System::under_way(int e) const {
+    if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return false;
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.cls == Cls::Elevator) return en.moving && en.vel != 0;
+    for (const Ride& r : rides_)
+        if (r.entity == e) return r.run.vel[0] != 0 || r.run.vel[1] != 0 || r.run.vel[2] != 0;
+    return false;
 }
 
 bool System::obstacle(int model, obst::By by, obst::Obstacle* out) const {
@@ -3853,6 +4159,11 @@ void System::position(int e, float out[3]) const {
     for (int a = 0; a < 3; ++a) out[a] = en.origin[a] + en.world[a];
 }
 
+void System::own_origin(int e, float out[3]) const {
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    for (int a = 0; a < 3; ++a) out[a] = en.origin[a] + en.world[a];
+}
+
 bool System::sound_place(int e, float out[3]) const {
     if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return false;
     int at = e;
@@ -3966,7 +4277,16 @@ void System::fire_output(int e, const char* output) {
         if (follower_outputs_.size() < 64) follower_outputs_.push_back({e, output ? output : ""});
         return;
     }
+    if (output && !strcmp(output, "OnTeamScored")) {  // v0.67.0 [Bin] 0x1025dab0: a can poured is a point for the team
+        ++scavenge_.score;
+        note_scavenge(e);
+    }
     fire(e, output, kPlayer);
+}
+
+void System::note_scavenge(int e) {
+    say("scavenge: %d of %d, the counter %s", scavenge_.score, scavenge_.goal, scavenge_.on ? "on" : "off");
+    record(e, "_scavenge", std::to_string(scavenge_.on ? 1 : 0) + " " + std::to_string(scavenge_.score) + " " + std::to_string(scavenge_.goal));
 }
 
 void System::keys_of(int e, std::vector<std::pair<std::string, std::string>>* out) const {
@@ -4315,8 +4635,25 @@ void System::piece_state(const BreakPiece& p) {
     note_prop(p.inst);  // v0.63.4
 }
 
+bool System::viewer_hears(const float at[3]) const {
+    return !viewer_on_ || vmapfmt::vis_heard(vis_, vmapfmt::vis_cluster(vis_, at), vmapfmt::vis_cluster(vis_, viewer_));
+}
+
 void System::break_pieces(int e) {
     bool sounded = false;
+    {   // v0.66.6 [SDK] CBreakableProp::Break: each player's own game makes the pieces, and only those are told to whose
+        // eyes are where the prop's middle could be heard (te->PhysicsProp through a CPASFilter). What a map breaks far
+        // away leaves none. Nor what it breaks as it begins ([SDK] logic_auto, 0.2 s into it), when nobody's game has
+        // finished loading it: c4m3 does away with its 27 windows and cups like that, 231 pieces. [Est] a second.
+        // Not a fuel barrel's: those are things of the map's own.
+        const Entity& en = ents_[static_cast<size_t>(e)];
+        float lo[3], hi[3];
+        if (viewer_on_ && time_ < 1.f && en.cls != Cls::FuelBarrel) return;
+        if (en.cls != Cls::FuelBarrel && world_box(en, lo, hi)) {
+            const float mid[3] = {0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2])};
+            if (!viewer_hears(mid)) return;
+        }
+    }
     for (BreakPiece& p : pieces_) {
         if (p.active || pinst_[p.parent].entity != static_cast<uint32_t>(e)) continue;
         const Entity& en = ents_[static_cast<size_t>(e)];
@@ -4361,6 +4698,7 @@ void System::break_pieces(int e) {
         p.age = 0;
         p.alpha = 1;
         p.still = 0;
+        props_[p.inst].paint = en.paint;  // v0.66.4 [Bin] client.dll 0x10176bb0: the colour its owner has now
         piece_state(p);
         // [SDK] PhysBreakSound: the prop's surface "break" sound, once.
         if (!sounded && p.sound[0]) {
@@ -4413,6 +4751,7 @@ void System::step_pieces(float dt) {
         if (!p.resting && world_) {
             const int steps = dt > 1.f / 50.f ? 2 : 1;
             const float h = dt / static_cast<float>(steps);
+            bool looked = false;  // v0.66.6 near_ is this piece's
             for (int sstep = 0; sstep < steps; ++sstep) {
                 p.vel[2] -= kGravity * h;
                 float np[3], R[9], nq[9];
@@ -4421,21 +4760,35 @@ void System::step_pieces(float dt) {
                 mat_mul(R, p.q, nq);
                 // The corner that hits first, swept from its old place to its new one.
                 float best = 2.f, hit_n[3] = {0, 0, 0}, hit_p[3] = {0, 0, 0};
-                const float zero[3] = {0, 0, 0};
                 // Its eight corners and its centre (corners that start inside the wall it was set
                 // in are skipped; the centre keeps it from passing through anything).
+                float from[9][3], to[9][3], lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
                 for (int k = 0; k < 9; ++k) {
                     float lc[3] = {(k & 1) ? p.ext[0] : -p.ext[0], (k & 2) ? p.ext[1] : -p.ext[1], (k & 4) ? p.ext[2] : -p.ext[2]};
                     if (k == 8) lc[0] = lc[1] = lc[2] = 0.f;
-                    float a0[3], a1[3];
-                    mat_vec(p.q, lc, a0);
-                    mat_vec(nq, lc, a1);
+                    mat_vec(p.q, lc, from[k]);
+                    mat_vec(nq, lc, to[k]);
                     for (int a = 0; a < 3; ++a) {
-                        a0[a] += p.pos[a];
-                        a1[a] += np[a];
+                        from[k][a] += p.pos[a];
+                        to[k][a] += np[a];
+                        lo[a] = fminf(lo[a], fminf(from[k][a], to[k][a]));
+                        hi[a] = fmaxf(hi[a], fmaxf(from[k][a], to[k][a]));
                     }
+                }
+                // v0.66.6 what is there is looked up once for all nine, and for the frame's second step if that stays
+                // in the same place: nine traces through the map's grid each step were 10 ms of a frame for a broken door.
+                if (!looked || !near_.holds(lo, hi)) {
+                    for (int a = 0; a < 3 && sstep + 1 < steps; ++a) {
+                        const float on = fabsf(p.vel[a]) * h + 2.f;
+                        lo[a] -= on;
+                        hi[a] += on;
+                    }
+                    world_->gather(lo, hi, vmapfmt::MASK_SOLID, &near_);
+                    looked = true;
+                }
+                for (int k = 0; k < 9 && !near_.empty(); ++k) {
                     coll::Trace tr;
-                    world_->trace(a0, a1, zero, zero, vmapfmt::MASK_SOLID, &tr);
+                    world_->trace_near(near_, from[k], to[k], vmapfmt::MASK_SOLID, &tr);
                     if (tr.start_solid || tr.fraction >= 1.f || tr.fraction >= best) continue;
                     best = tr.fraction;
                     memcpy(hit_n, tr.normal, sizeof hit_n);
@@ -4585,6 +4938,32 @@ std::vector<int> System::animated_props() const {
         if (want) out.push_back(static_cast<int>(i));
     }
     return out;
+}
+
+uint32_t System::paint(int e) const {
+    if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return 0;
+    const Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.paint) return en.paint;
+    const Str rgb = key(e, "rendercolor");
+    if (rgb.empty()) return 0;
+    const uint32_t c = paint_of(str(rgb).c_str());
+    return c == (PropState::kPainted | 0xFFFFFFu) ? 0 : c;
+}
+
+void System::set_follower(int e, const float* xf) {
+    const int m = model_of(e);
+    if (m < 0) return;
+    Follower* f = nullptr;
+    for (Follower& k : followers_)
+        if (k.model == m) f = &k;
+    if (!f) {
+        followers_.push_back(Follower());
+        f = &followers_.back();
+        f->model = m;
+    }
+    f->none = !xf;
+    if (xf) memcpy(f->xf.m, xf, sizeof f->xf.m);
+    changed(e);
 }
 
 void System::set_anim_drawn(int e, bool on) {

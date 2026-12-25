@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // vmfinfo: parse a VMF and print geometry / entity / material statistics.
 //
 //   vmfinfo <file.vmf> [--bbox x0,y0,z0,x1,y1,z1] [--materials] [--classes N] [--warnings]

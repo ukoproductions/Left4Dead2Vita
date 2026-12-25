@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Runtime asset formats shared by the host converter (tools/l4d2conv) and the Vita viewer.
 //
 // Both files are little-endian (x86 host and ARM Vita are both LE), made of fixed-size POD
@@ -120,6 +123,7 @@ struct VmapHeader {
 
 enum VmapFlags : uint32_t {
     VMAP_LADDER_SIDES = 1u << 0,  // v0.66.0 `ladder_sides` was written (it may be empty)
+    VMAP_LAMPS_APART = 1u << 1,   // v0.66.4 the baked light is without the lamps that change (<name>.vlamp has them, if any)
 };
 
 enum BrushModelFlags : uint32_t {
@@ -284,6 +288,10 @@ enum MaterialFlags : uint32_t {
     // bReceiveFlashlight = bVertexLitGeneric, so on the PC an unlit surface is never lit by the
     // flashlight. Maps converted before 0.64.1 don't set it.
     MAT_UNLIT       = 1u << 7,
+    // v0.66.6 a DecalModulate material: [SDK] decalmodulate_dx9.cpp blends with DST_COLOR, SRC_COLOR, so what is
+    // behind it becomes twice itself times the picture (grey changes nothing), without light and with the fog going
+    // to that grey. Maps converted before 0.66.6 don't set it (render/world_renderer.cpp knows theirs).
+    MAT_MOD2X       = 1u << 8,
 };
 
 struct Material {

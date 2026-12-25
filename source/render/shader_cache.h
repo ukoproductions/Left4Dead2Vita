@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 every shader of the renderers is compiled here: from its Cg text by the console's
 // compiler the first time, and from the program kept on the memory card after that
 // (shared/shader_store.h). [Ours]

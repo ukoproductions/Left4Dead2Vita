@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // One end of a connection: packet sequence numbers and acks, round-trip time, a reliable
 // ordered message stream, and unreliable messages. [Ours]
 //

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Reader for Source .phy collision models (VPHY header + IVP compact surface, as compiled by
 // studiomdl for L4D2), plus conversion of a convex piece into box-trace planes.
 //

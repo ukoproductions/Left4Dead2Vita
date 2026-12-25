@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 [Bin] what the common infected say, and when (server.dll: the behaviours InfectedWander
 // 0x104198f0, InfectedAlert 0x1040ef30, InfectedAttack 0x10412470, ChaseVictim 0x10412910, PunchVictim
 // 0x10413530, InfectedBurn 0x10414c70, InfectedShoved 0x1040ebd0, InfectedDying 0x104165c0, and the

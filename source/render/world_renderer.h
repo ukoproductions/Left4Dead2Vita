@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Draws a loaded .vmap: one static VBO per chunk + one static IBO (all indices),
 // chunk-level frustum culling, one glDrawElements per material draw.
 // Passes: opaque, then alpha-tested (separate discard programs), then translucent materials
@@ -20,6 +23,7 @@
 #include "prop_cull.h"
 #include "prop_fade.h"
 #include "texture_cache.h"
+#include "vlamp_format.h"
 #include "vmap_reader.h"
 
 namespace render {
@@ -84,6 +88,12 @@ public:
     // v0.49: cube map reflections for the loaded map (call after load(); none without it).
     // Returns the cube maps' GPU bytes.
     uint32_t load_envmaps(const venvfmt::View& v, const char* data_dir);
+    // v0.66.4 the map's time, before each draw: what slides, pulses and changes pictures (vlampfmt::Look).
+    void set_time(double seconds);
+    // v0.66.4 the light the map's lightmaps were brightened by (0: not known, converted before 0.66.4), and the colour
+    // its fog has at that exposure and this frame's g_scene, for everything drawn in it (render/tone.h fog).
+    float exposure() const { return exposure_; }
+    void shown_fog(float out[3]) const;
     bool loaded() const { return vbo_ != 0; }
 
     void draw(const rmath::Mat4& view_proj, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* stats);
@@ -179,6 +189,10 @@ private:
     struct DrawInfo {
         uint32_t material, lightmap, first_index, index_count;
     };
+    // v0.66.4 what draws a material besides picture x light.
+    enum class Kind : uint8_t { Plain, Unlit, UnlitTwo, SelfLit, Painted, Sliding };
+    enum FogUse : uint8_t { kFogMap, kFogNone, kFogBlack, kFogGrey };
+    enum Blend : uint8_t { kOver, kAdding, kDoubling };  // v0.66.6 the last: MAT_MOD2X
     struct MatInfo {
         float color[4];
         uint32_t texture;   // vmap texture index or kNone
@@ -186,6 +200,17 @@ private:
         uint32_t flags;    // vmapfmt::MaterialFlags
         float tint[4];     // v0.49: MAT_TINTED: tintfmt::shader_tint constants
         int32_t env;       // v0.49: index into envs_, or -1 (no reflection)
+        // v0.66.4 its own keys (vlampfmt::Look), as they are now.
+        uint32_t look;     // LookFlag
+        uint32_t picture;  // the texture shown now (texture, or a later picture of an animated one)
+        Kind kind;
+        uint8_t fog;       // FogUse
+        float cut;         // cut out below this alpha
+        float raw[3];      // $color x $color2
+        float tone[3];     // the factor that is on display values (unlit: x the exposure)
+        float glow[4];     // the light of its own, linear, x the exposure; w 1: its mask is texture2's colour
+        float uv[4];       // scale, offset
+        bool look_coloured() const { return raw[0] != 1.f || raw[1] != 1.f || raw[2] != 1.f; }
     };
     // v0.49: a reflecting material's cube map and envmap parameters (maps/<name>.venv).
     struct EnvInfo {
@@ -207,6 +232,7 @@ private:
         int flash_far = -1;  // v0.64.0 the same-pass flashlight programs: 1 / (0.4 x far)
         int flash_rgb = -1;  // v0.66.0 the light on a held survivor: its colour
         int blend2 = -1;     // v0.64.1 the added flashlight pass: uBlend2 (1 for a two-layer blend)
+        int cut = -1, uv = -1, glow = -1, paint = -1, flash_tone = -1;  // v0.66.4
     };
 
     enum class Pass { Opaque, AlphaTest, Translucent };
@@ -217,12 +243,15 @@ private:
            kLitEnv, kLitEnvAlpha,  // v0.49: lightmapped with a cube map reflection
            kBaseFade, kLitFade,    // v0.62.8 brush models drawn faded by an areaportal window
            kWindow,                // v0.62.8 [SDK] WindowImposter: the cube map along the eye ray
+           // v0.66.4 materials' own keys: unlit pictures (the last: two of them multiplied), a light of their own on
+           // lightmapped surfaces and on props, props painted by their picture's alpha, a sliding picture on a prop.
+           kUnlit, kUnlitAlpha, kUnlitFade, kUnlitTwo, kSelfLit, kSelfVcol, kPaintVcol, kMoveVcol,
            // v0.64.0 kLitBase, kLitBlend, kLitEnv and kVcolBase with the flashlight's term added
            // in the same pass (one program each, with the fog code, in both sets).
-           kFlLit, kFlLitBlend, kFlLitEnv, kFlVcol,
+           kFlLit, kFlLitBlend, kFlLitEnv, kFlVcol, kFlPaint,
            // v0.66.0 the same for the light on a held or hanging survivor (flashlight.h
            // `cinematic`), each opaque and alpha-tested, and the tinted props.
-           kCiLit, kCiLitAlpha, kCiLitBlend, kCiLitBlendAlpha, kCiLitEnv, kCiLitEnvAlpha, kCiVcol, kCiVcolAlpha, kCiTint,
+           kCiLit, kCiLitAlpha, kCiLitBlend, kCiLitBlendAlpha, kCiLitEnv, kCiLitEnvAlpha, kCiVcol, kCiVcolAlpha, kCiTint, kCiPaint,
            kProgramCount };
 
     // How draw_pass draws one of a chunk's draws (v0.64.0: also asked by draw_flashlight, so
@@ -230,6 +259,7 @@ private:
     struct Pick {
         int pi;  // the program without the flashlight
         bool is_trans, is_alpha, wfade, two, lit, imposter, env, fade_prog, black;
+        uint32_t second;  // v0.66.4 the texture on unit 1, kNone for none
     };
     Pick pick(uint32_t c, const DrawInfo& dr, const MatInfo& m, ShadeMode mode) const;
     // The same-pass flashlight program for an opaque chunk draw this frame, or -1 (the
@@ -240,17 +270,56 @@ private:
             const int c = k.pi == kLitBase ? kCiLit : k.pi == kLitBaseAlpha ? kCiLitAlpha
                         : k.pi == kLitBlend ? kCiLitBlend : k.pi == kLitBlendAlpha ? kCiLitBlendAlpha
                         : k.pi == kLitEnv ? kCiLitEnv : k.pi == kLitEnvAlpha ? kCiLitEnvAlpha
-                        : k.pi == kVcolBase ? kCiVcol : k.pi == kVcolBaseAlpha ? kCiVcolAlpha : -1;
+                        : k.pi == kVcolBase ? kCiVcol : k.pi == kVcolBaseAlpha ? kCiVcolAlpha
+                        : k.pi == kPaintVcol ? kCiPaint : -1;
             return c >= 0 && prog_[set_][c].id ? c : -1;
         }
         if (k.is_alpha) return -1;
         const int f = k.pi == kLitBase ? kFlLit : k.pi == kLitBlend ? kFlLitBlend : k.pi == kLitEnv ? kFlLitEnv
-                    : k.pi == kVcolBase ? kFlVcol : -1;
+                    : k.pi == kVcolBase ? kFlVcol : k.pi == kPaintVcol ? kFlPaint : -1;
         return f >= 0 && prog_[set_][f].id ? f : -1;
     }
-    // Sets a program's uMVP to the view-projection (and a same-pass flashlight program's uModel
-    // to the identity), as mvp_state_ -1 means.
-    void reset_mvp(const Program& p, const rmath::Mat4& vp);
+    // v0.66.4 the same for a prop's draw, and the program its material's own keys ask for (-1: none).
+    int prop_flash_program(int pi) const {
+        const int c = flash_cine_ ? (pi == kVcolBase ? kCiVcol : pi == kVcolBaseAlpha ? kCiVcolAlpha : pi == kVcolTint ? kCiTint
+                                     : pi == kPaintVcol ? kCiPaint : -1)
+                                  : (pi == kVcolBase ? kFlVcol : pi == kPaintVcol ? kFlPaint : -1);
+        return c >= 0 && prog_[set_][c].id ? c : -1;
+    }
+    struct Colours {  // of a draw: its material's and its prop's together
+        float raw[3];    // as written
+        float shown[3];  // the factor on display values
+        bool any = false;
+    };
+    int prop_program(const MatInfo& m, const Colours& c, bool fading, bool is_alpha) const {
+        int pi = -1;
+        switch (m.kind) {
+            case Kind::Plain: return -1;
+            case Kind::Unlit: pi = fading ? kUnlitFade : is_alpha ? kUnlitAlpha : kUnlit; break;
+            case Kind::UnlitTwo: pi = kUnlitTwo; break;
+            case Kind::SelfLit: pi = is_alpha ? -1 : kSelfVcol; break;
+            case Kind::Painted: pi = c.any && !is_alpha ? kPaintVcol : -1; break;
+            case Kind::Sliding: pi = fading || is_alpha ? -1 : kMoveVcol; break;
+        }
+        return pi >= 0 && prog_[set_][pi].id ? pi : -1;
+    }
+    static constexpr uint32_t kPainted = ent::PropState::kPainted;  // over 0xBBGGRR: a prop has a colour of its own
+    uint32_t prop_paint(uint32_t instance) const {
+        const uint32_t now = pstate_ && instance < pstate_n_ ? pstate_[instance].paint : 0;  // the input Color
+        return now ? now : pinst_[instance].paint;
+    }
+    Colours colours(const MatInfo& m, uint32_t paint) const;
+    void set_colours(int pi, const Program& p, const MatInfo& m, const Colours& c);
+    void set_cut(int pi, const Program& p, float cut);
+    void set_fade(int pi, const Program& p, float alpha, float own);
+    void set_fog(int pi, const Program& p, uint8_t want);
+    void prepare(int pi, const Program& p);
+    static void blend(Blend& now, Blend want);
+    void plain_look(MatInfo& m, bool known);
+    static bool is_mod2x(const char* name);  // v0.66.6
+    void load_looks(const vlampfmt::View& v, const vmapfmt::VmapHeader& h);
+    std::vector<vlampfmt::Look> moving_;  // those set_time has work with
+    float exposure_ = 0.f;
 
     bool link(const char* vs, const char* fs, const char* name, Program& p);
     void draw_pass(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s);
@@ -290,7 +359,7 @@ private:
     void draw_props(Pass pass, ShadeMode mode, const TextureCache& tex, const rmath::Mat4& vp, DrawStats& s);
 
     Program glow_;                    // flat colour, position only
-    Program flashp_[2];               // v0.51.1 the flashlight pass: [0] opaque, [1] alpha-tested
+    Program flashp_[3];               // v0.51.1 the flashlight pass: [0] opaque, [1] alpha-tested, v0.66.4 [2] painted by alpha
     void draw_flashlight(const TextureCache& tex, const rmath::Mat4& vp, const float fog[3], DrawStats& s);
     // v0.64.0 this frame: the flashlight is on (flash_lit_) and the opaque passes light what they
     // can themselves (flash_merge_); which visible chunks (by visible_ index) and props (by pvis_
@@ -311,16 +380,26 @@ private:
     uint32_t mstate_n_ = 0;
     const ent::PropState* pstate_ = nullptr;
     uint32_t pstate_n_ = 0;
-    int mvp_state_[kProgramCount] = {};  // per program: which uMVP it holds (-1 = view-projection, else chunk)
+    int mvp_state_[kProgramCount] = {};  // per program: which uMVP it holds (-1 = view-projection, else chunk; kStale: neither)
+    static constexpr int kStale = -3;
+    // v0.66.4 this frame, for the programs (prepare), and which have heard of it.
+    struct FrameState {
+        float light[3], mode, eye[3], fog_u[12], fog_rgb[3];
+        rmath::Mat4 flash_tex;
+    };
+    FrameState frame_{};
+    bool ready_[kProgramCount] = {};
+    uint8_t fog_state_[kProgramCount] = {};  // per program: FogUse it holds
     // v0.54.2: the values each program holds for its per-draw uniforms. vitaGL re-uploads a
     // program's whole uniform buffer at the next draw after any glUniform call, even one that
     // sets the value it already holds [vitaGL source: custom_shaders.c vgl_fill_uniform_data,
-    // upload_uniforms], so a call that would set an equal value is skipped. Cleared each frame.
+    // upload_uniforms], so a call that would set an equal value is skipped. Cleared by prepare.
     struct UniformCache {
         float color[4], env_tint[4], env_params[4], tint[4], fade[2];
-        bool has_color, has_env_tint, has_env_params, has_tint, has_fade;
+        float uv[4], glow[4], paint[4], flash[4], cut;  // v0.66.4 (flash: uFlashTone or uFlashColor)
+        bool has_color, has_env_tint, has_env_params, has_tint, has_fade, has_uv, has_glow, has_paint, has_flash, has_cut;
     };
-    UniformCache ucache_[2][kProgramCount] = {};
+    UniformCache ucache_[kProgramCount] = {};
     void set_vec4(int pi, int loc, const float v[4], float (UniformCache::*val)[4], bool UniformCache::*has);
     uint32_t* visible_ = nullptr;  // visible chunk indices this frame (sorted if front_to_back)
     float* calpha_ = nullptr;      // v0.62.8 per chunk, this frame's areaportal window blend (1 = not faded)
@@ -362,6 +441,7 @@ private:
         bool color_shared;  // v0.49: color_vbo belongs to an earlier instance with the same colours
         uint32_t first_cluster, cluster_count, flags;
         propfade::Range fade;  // 0.55.12: its SetFade range
+        uint32_t paint;        // v0.66.4 "rendercolor" 0xBBGGRR with kPainted, 0 white
     };
     PropModelInfo* pmodels_ = nullptr;
     uint32_t pmodel_count_ = 0;
@@ -385,7 +465,7 @@ private:
     // those an entity can hide, move or fade (they always take the full test) and this frame's
     // candidates. The first frames of a map also run the full test on everything and log whether
     // the quick look ever dropped one it should not have (then it is turned off).
-    Box4* pbox4_ = nullptr;
+    BoxGroups pboxes_;
     uint32_t* pdyn_ = nullptr;
     uint32_t* pcand_ = nullptr;
     uint32_t pcull_frames_ = 0, pcull_checks_ = 0, pcull_skipped_ = 0;

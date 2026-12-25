@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.49: Infected-shader colouring done by the GPU, shared by the converter and the runtime.
 //
 // [Data] An Infected-shader base texture is not a colour texture: its alpha is a greyscale

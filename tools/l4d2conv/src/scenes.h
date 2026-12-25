@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0: scenes/scenes.image ([SDK] SceneImageFile.h, CChoreoScene::RestoreFromBinaryBuffer):
 // the game's scenes compiled into one file, each "bvcd" (most of them LZMA-compressed).
 #pragma once

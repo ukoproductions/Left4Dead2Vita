@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // VTF (Valve texture) reader, versions 7.0-7.5. Gives access to the raw bytes of any mip
 // level (frame 0, face 0, slice 0) and decodes the common formats to RGBA8.
 //
@@ -42,6 +45,8 @@ struct Texture {
     int mip_height(int level) const { int h = height >> level; return h < 1 ? 1 : h; }
     // Offset/size of frame 0, face 0, slice 0 of `level` within `bytes`.
     size_t mip_offset(int level) const;
+    // v0.66.4 frame `f` alone, with its mips (0..frames - 1).
+    Texture frame(int f) const;
     size_t mip_size(int level) const { return image_size(format, mip_width(level), mip_height(level)); }
     // Largest mip whose width and height are both <= max_dim (0 = no limit).
     int pick_mip(int max_dim) const;

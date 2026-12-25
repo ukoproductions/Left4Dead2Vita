@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.5: net/interp.h, showing another Vita's survivors smoothly. A sender 30 times a second
 // over a link with uneven delays and losses, shown at an uneven 30-45 frames a second.
 #include <math.h>

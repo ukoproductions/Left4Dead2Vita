@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Host tests for the platform-independent parts of the Vita runtime (source/).
 #include <cmath>
 #include <cstring>
@@ -104,6 +107,17 @@ TEST(frame_times_median_and_tail) {
     CHECK_EQ(one.frames, uint32_t(1));
     CHECK_EQ(one.median, 12.5f);
     CHECK_EQ(one.p99, 12.5f);
+}
+
+// v1.0.0 the corners of the screen stand for the 360's bumpers and pressed sticks.
+TEST(the_corners_of_the_screen_are_buttons) {
+    CHECK_EQ(plat::touch_button(0.05f, 0.1f), plat::kTouchLB);
+    CHECK_EQ(plat::touch_button(0.05f, 0.9f), plat::kTouchLS);
+    CHECK_EQ(plat::touch_button(0.95f, 0.1f), plat::kTouchRB);
+    CHECK_EQ(plat::touch_button(0.95f, 0.9f), plat::kTouchRS);
+    for (float x : {0.25f, 0.5f, 0.75f}) CHECK_EQ(plat::touch_button(x, 0.1f), 0u);  // the middle is no button
+    for (float bad : {-0.1f, 1.1f, NAN}) CHECK_EQ(plat::touch_button(bad, 0.1f), 0u);
+    CHECK_EQ((plat::kTouchLB | plat::kTouchRB | plat::kTouchLS | plat::kTouchRS) & 0x40FFFFFFu, 0u);  // none is a SCE_CTRL_* bit
 }
 
 TEST_MAIN()

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Line-based logging to ux0:data/l4d2vita/log.txt and the debug console (sceClibPrintf,
 // visible in Vita3K's log). Lines are queued and written by a background thread every
 // ~100 ms, so a slow write never stalls a frame; a crash loses at most the last ~0.1 s.
@@ -30,6 +33,9 @@ struct LogStats {
 LogStats log_stats();
 void log_reset_max();
 int log_thread();  // v0.62.6 the writer thread's id (negative: none)
+// v0.66.4 In the emulator Vita3K? The writer may run on cores 1 and 2 only; there it is told that it is on
+// core 0 ([Obs]: sceKernelGetCpuId is not implemented). On a Vita: 1 or 2.
+bool emulated();
 
 }  // namespace plat
 

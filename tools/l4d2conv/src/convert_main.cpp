@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // l4d2vita-convert: one command over the user's own install. Mounts the game as it does
 // (gameinfo.txt search paths, add-ons per addonlist.txt), then writes the folder to copy to
 // ux0:data/ on the Vita, keeping the game's tree (docs/SPEC_filesystem.md section 3):

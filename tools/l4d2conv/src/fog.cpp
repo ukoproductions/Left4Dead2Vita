@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "fog.h"
 
 #include <algorithm>
@@ -22,9 +25,12 @@ vmapfmt::Fog from_controller(const vmf::Entity& e) {
     vmapfmt::Fog f{};
     int r = 0, g = 0, b = 0;
     if (std::sscanf(std::string(e.get("fogcolor")).c_str(), "%d %d %d", &r, &g, &b) != 3) r = g = b = 0;
-    f.color[0] = static_cast<float>(r / 255.0);
-    f.color[1] = static_cast<float>(g / 255.0);
-    f.color[2] = static_cast<float>(b / 255.0);
+    // v1.0.0 [Bin] client 0x101cd5a0: with HDR the colour's numbers times "HDRColorScale", then / 255 (before it
+    // becomes linear light). No Mercy, Crash Course, Death Toll and Dead Air have 0.4 to 0.6.
+    const double hdr = num(e, "HDRColorScale", 1);
+    f.color[0] = static_cast<float>(r * hdr / 255.0);
+    f.color[1] = static_cast<float>(g * hdr / 255.0);
+    f.color[2] = static_cast<float>(b * hdr / 255.0);
     f.start = static_cast<float>(num(e, "fogstart", 0));
     f.end = static_cast<float>(num(e, "fogend", 0));
     f.max_density = static_cast<float>(num(e, "fogmaxdensity", 1));

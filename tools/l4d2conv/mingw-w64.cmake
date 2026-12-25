@@ -1,3 +1,6 @@
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Cross-builds the converters and the converter window for 64-bit Windows from Linux/WSL
 # (needs g++-mingw-w64-x86-64-posix). See tools/package_converter.sh.
 set(CMAKE_SYSTEM_NAME Windows)

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.50.2: wounds and dismemberment of the common infected.
 //
 // [Data] scripts/damagecutout*.txt: "DamageCutout<n>" blocks ([Bin] n 1 to 50, gaps skipped),

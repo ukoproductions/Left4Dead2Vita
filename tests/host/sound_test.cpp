@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 26: the sound bank (tools/l4d2conv sound_convert) and the mixer (source/game/sound.cpp),
 // on the install's own scripts and waves.
 #include <cmath>
@@ -180,6 +183,43 @@ TEST(bank_opens_and_finds_gender_scripts) {
     const uint32_t game = s.precache(vsnd::kGameSounds, sizeof vsnd::kGameSounds / sizeof vsnd::kGameSounds[0]);
     std::printf("  the game's own sounds: %u KB\n", game / 1024u);
     CHECK(game < 8u * 1024u * 1024u);
+}
+
+// v0.66.6 when memory is short, what nobody plays goes, and is read again when it is played.
+TEST(sounds_give_memory_back) {
+    Fixture& f = fixture();
+    if (!f.ok) return;
+    snd::Sounds s;
+    CHECK(s.open(f.path.c_str(), nullptr));
+    const char* names[] = {"Pistol.Fire"};
+    const uint32_t kept = s.precache(names, 1);
+    CHECK(kept > 0);
+    bool busy = true;
+    snd::PlayParams p;
+    const int id = s.play("Pistol.Fire", p);
+    run(s, 256);
+    // The one being heard stays; every other wave of the script goes.
+    const size_t got = s.give_back(64u * 1024u * 1024u, &busy);
+    CHECK(!busy && got < kept);
+    CHECK_EQ(s.stats().resident_bytes, kept - static_cast<uint32_t>(got));
+    CHECK(s.stats().resident_bytes > 0 && s.playing(id));
+    float l = 0, r = 0;
+    run(s, 2048, &l, &r);
+    CHECK(l > 1000);
+    run(s, snd::kRate * 2);
+    CHECK(!s.playing(id));
+    CHECK(s.give_back(1, &busy) > 0);
+    CHECK_EQ(s.stats().resident_bytes, 0u);
+    CHECK_EQ(s.give_back(1, &busy), size_t(0));
+    // It is read from the file again.
+    CHECK(s.play("Pistol.Fire", p) > 0);
+    run(s, 4096, &l, &r);
+    CHECK(l > 1000);
+    // Between maps nothing stays that is not being played.
+    run(s, snd::kRate * 2);
+    CHECK(s.stats().cache_bytes > 0);
+    s.precache(nullptr, 0);
+    CHECK_EQ(s.stats().cache_bytes, 0u);
 }
 
 TEST(a_shot_is_heard_and_ends) {

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.60.0 the saferoom stats panel and the finale's stats crawl (see end_screens.h).
 #include "end_screens.h"
 
@@ -36,6 +39,14 @@ void text_centre(const render::HudFont& f, float cx, float y, uint32_t c, const 
     render::hud_text(f, roundf(cx - f.width(s) * 0.5f), roundf(y), c, s, false);
 }
 
+unsigned load_tex(const char* dir, const char* name, uint32_t* w = nullptr, uint32_t* h = nullptr) {
+    const unsigned t = render::acquire_vtex(dir, name, render::TexFilter::Bilinear, nullptr, nullptr, w, h, nullptr, true);
+    if (!t) LOGI("end screens: %s not converted (run hudconv)", name);
+    return t;
+}
+
+}  // namespace
+
 // [SDK] CScalableImagePanel: the texture's corners (src_corner texels) drawn draw_corner units
 // square, its edges and middle stretched between them.
 void scalable(unsigned tex, uint32_t tw, uint32_t th, float x, float y, float w, float h, float src_corner, float draw_corner, uint32_t rgba) {
@@ -49,14 +60,6 @@ void scalable(unsigned tex, uint32_t tw, uint32_t th, float x, float y, float w,
         for (int i = 0; i < 3; ++i)
             render::hud_image(tex, xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j], us[i], vs[j], us[i + 1], vs[j + 1], rgba);
 }
-
-unsigned load_tex(const char* dir, const char* name, uint32_t* w = nullptr, uint32_t* h = nullptr) {
-    const unsigned t = render::acquire_vtex(dir, name, render::TexFilter::Bilinear, nullptr, nullptr, w, h, nullptr, true);
-    if (!t) LOGI("end screens: %s not converted (run hudconv)", name);
-    return t;
-}
-
-}  // namespace
 
 bool Art::load(const char* dir) {
     if (loaded) return true;

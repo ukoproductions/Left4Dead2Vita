@@ -1,8 +1,14 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 14c: infected spawned around the player, animated by the runtime (anim::Animator) and
 // driven by the viewer's behaviour set (game/infected.h). Loads every converted model in
 // <data>/characters/ with its animation libraries once; instances share them.
 #pragma once
 
+#include "common_mind.h"
+#include "bot_path.h"
+#include "area_state.h"
 #include "../net/interp.h"  // v0.62.5
 #include <stdint.h>
 
@@ -11,18 +17,21 @@
 #include <utility>
 #include <vector>
 
+#include "../game/body_limit.h"
 #include "../game/collision.h"
 #include "../game/cutouts.h"
+#include "../game/inferno.h"
 #include "../game/infected.h"
 #include "../game/area_state.h"
 #include "../game/population.h"
 #include "../game/ragdoll.h"
+#include "../game/spit.h"
 #include "../render/character_renderer.h"
 #include "../platform/jobs.h"
 #include "../render/mat4.h"
 
 namespace fire {
-class Inferno;
+struct MapGround;
 }
 namespace ent {
 class System;
@@ -41,6 +50,7 @@ struct CrowdStats {
     float behaviour_ms = 0, pose_ms = 0; // last update
     float ragdoll_ms = 0;                // of behaviour_ms: stepping the awake ragdolls
     int ragdolls = 0, ragdolls_awake = 0;
+    int living = 0;                      // v0.67.0 of `agents`; the rest are bodies
     int posed = 0;                       // agents in view, posed and drawn
     int pvs_culled = 0;                  // in the frustum but outside the camera's PVS
     int pose_threads = 1;
@@ -112,6 +122,8 @@ public:
     bool place_common(const coll::World& world, const navm::NavMesh& nav, const float at[3], int area, bool mob);
     // A special infected, a Tank or a Witch, facing `yaw_deg`. False: the class has no model.
     bool place_special(special::Class c, const float at[3], float yaw_deg);
+    // [Ours] for test rounds (app/play_script.h) alone: the infected placed last has this much health.
+    void set_newest_health(float health) { if (agent_count_) agents_[agent_count_ - 1].health = health; }
     // [Bin] (0x10358b70) room for a hull `half` to each side and `height` high; infected do not count.
     static bool fits(const coll::World& world, const float at[3], float half, float height);
     // [Bin] what takes infected away again out of everyone's sight. A common (0x10400280): one that
@@ -221,7 +233,30 @@ public:
         bool down = false;   // incapacitated
         bool dead = false;
         float vel[3] = {0, 0, 0};  // v0.62.9 units/s, worked out by update()
+        float height = 72.f;       // v0.66.1 its hull, and the game's number for who it is (held.h)
+        int character = 0;
+        bool on_ladder = false, flashlight = false;  // v0.66.6
+        float look[3] = {1, 0, 0};
     };
+    // v0.66.6 what the commons go by besides the survivors (cmind::Around), before update().
+    struct Scene {
+        bool panic = false;        // the director's mob comes in waves, or survival runs: all of them are told
+        bool daylight = false;     // [Data] worldspawn "timeofday" 2 to 4
+        bool ready = true;         // the survivors have been set down
+        float fog_end = 0;         // 0: no fog
+        const areas::State* areas = nullptr;
+        bool player_on_ladder = false;
+    };
+    void set_scene(const Scene& s) { scene_ = s; }
+    bpath::Thing (*thing)(int model) = nullptr;  // beside `obstacle`: what their legs make of it
+    // Survivor `slot` (0 the player, 1 + k bot k) made a sound; `shot`: it was a gun's.
+    void survivor_sound(int slot, bool shot = false) {
+        if (slot < 0 || slot >= kSurvivors) return;
+        heard_ |= static_cast<uint8_t>(1u << slot);
+        if (shot) shot_ago_[slot] = 0;
+    }
+    void set_player_body(int character, float height) { player_character_ = character, player_height_ = height; }  // v0.66.1
+    void set_player_feet(const float at[3]) { memcpy(last_player_, at, sizeof last_player_); }  // v0.66.2 a client (update() does it)
     static constexpr int kMaxOthers = 3;
     // `player_dead`: the player is not a target (a dead player's body is left alone).
     void set_others(const Other* o, int n, bool player_dead);
@@ -236,7 +271,7 @@ public:
     int trace(const float a[3], const float b[3], float* frac, int* group, const int* skip = nullptr, int nskip = 0,
               int* hitbox = nullptr) const;
     // Damages infected `i` (see infected::damage; `group` the hitbox group hit); true if it died.
-    bool damage(int i, float amount, bool headshot, const float from[3], int group = 0, bool short_pain = true);
+    bool damage(int i, float amount, bool headshot, const float from[3], int group = 0, bool short_pain = true, uint32_t by_infected = 0);
     // v0.65.0 the agent's footstep events since the last call (1 left, 2 right).
     uint8_t take_steps(int i) {
         if (i < 0 || i >= agent_count_) return 0;
@@ -273,7 +308,7 @@ public:
     int hear_lure(const float pos[3], float range);
     // v0.44.1: a noise that draws every living common within `range` of `src` (the chainsaw:
     // [Bin] chainsaw_attract_distance). Returns how many.
-    int alert_within(const float src[3], float range);
+    int alert_within(const float src[3], float range, int slot = 0);  // v0.66.6 [Bin] they go for the one who saws
     // v0.44: a bile jar's splash: the commons within `radius` are covered for `seconds`; while
     // any are, the commons within `range` of them attack them instead of the survivor.
     int bile(const float pos[3], float radius, float seconds, float range);
@@ -311,7 +346,7 @@ public:
     // v0.66.0 spit pools that touch the box go away; how many.
     int clear_spit(const float mins[3], const float maxs[3]);
     // v0.66.0 survivor `who` (-1 the player, k bot k) stumbles away from `from`.
-    void stagger_survivor(int who, const float from[3]) { if (who >= -1 && who < kMaxOthers) stagger(who + 1, from, 175.f, 1.f); }
+    void stagger_survivor(int who, const float from[3]) { if (who >= -1 && who < kMaxOthers) stagger(who + 1, from); }
     int take_ignited() { const int n = ignited_; ignited_ = 0; return n; }
     // v0.66.0 a common that runs on fire (it is dead already).
     bool runs_on_fire(int i) const {
@@ -390,23 +425,49 @@ public:
         float dir[2] = {0, 0};   // Tongue: towards the Smoker; Ride: where the Jockey steers
         float speed = 0;         // Tongue / Ride: how fast the survivor is moved
         float least = 1.f;       // v0.65.0 Ride: at least this share of its own speed
+        // v0.66.1 the pair ([Bin] held.h): for how long, which way the held one's body faces, and the
+        // special's clip, with which the held one's keeps step: where it is, and its cycles a second.
+        float since = 0, yaw = 0, cycle = 0, rate = 0;
+        held::Pound pound = held::Pound::Down;
+        bool carried = false;    // Slam: it had carried it before
     };
     bool pin_of(int who, PinInfo* out) const;  // `out` may be null
+    // v0.66.1 a Charger that has the player takes its step before the player does: they move as one.
+    // Before the player's step, once a frame; update() then leaves it out.
+    void lead(float dt, const coll::World& world, const navm::NavMesh* nav);
+    // v0.66.1 what a Charger did to survivor `who` since the last call, besides holding it.
+    struct Knock {
+        enum Kind : uint8_t { None, Thrown, Slammed } kind = None;
+        bool wall = false;             // Slammed against a wall, not on the ground
+        float dir[3] = {0, 0, 0};      // Thrown: which way (unit length), and how hard
+        float force = 0;
+        float yaw = 0;                 // Slammed: the way its body lies, if it was carried
+        bool carried = false;
+        float damage = 0;
+        uint32_t type = 0;             // dmg::Type
+        float from[3] = {0, 0, 0};
+    };
+    // Once each; it counts until the next lead().
+    bool take_knock(int who, Knock* out);
     // v0.65.0 [Bin] survivor `who` caught hold of an edge: a tongue lets go of it and a Jockey is
     // thrown off (0x10320830).
     void let_go_of(int who);
-    // v0.50: survivor `who` (-1 the player, k bot k) is staggered or knocked aside: no control,
-    // pushed along `vel` (horizontal, fading out). False when not.
-    bool staggered(int who, float vel[2]) const {
+    // v0.50: survivor `who` (-1 the player, k bot k) stumbles, pushed along `dir` (horizontal, unit length):
+    // no control. False when not. (v0.66.1 its clip moves it: SurvivorBots::stumble.)
+    bool staggered(int who, float dir[2]) const {
         const int sl = who + 1;
         if (sl < 0 || sl >= kSurvivors || stagger_t_[sl] <= 0) return false;
-        const float k = stagger_t_[sl] / stagger_len_[sl];
-        vel[0] = stagger_vel_[sl][0] * k;
-        vel[1] = stagger_vel_[sl][1] * k;
+        dir[0] = stagger_dir_[sl][0];
+        dir[1] = stagger_dir_[sl][1];
         return true;
     }
+    void end_stagger(int who) { if (who >= -1 && who < kMaxOthers) stagger_t_[who + 1] = 0; }  // v0.66.1
     // Damage from specials (pins, spit, charge impacts) on survivor `who` since the last call.
     float take_special_damage(int who);
+    float take_acid_damage(int who);  // v0.66.1 what the acid it stands in dealt in this step (dmg::kAcid)
+    // v0.66.6 a common on its way to somebody covered in bile ran survivor `who` (-1 the player) aside since the last
+    // call: the push for player::run_aside.
+    bool take_run_aside(int who, float push[3]);
     // Seconds survivor `who` stays covered in a Boomer's bile (0: not).
     float bile_left(int who) const { return surv_bile_[who + 1]; }
     void put_bile(int who) { cover(who + 1); }  // v0.66.0 the test script's
@@ -425,9 +486,23 @@ public:
     // Smokers' tongues (mouth to the survivor or the tongue's tip), up to `max`.
     int tongues(float (*from)[3], float (*to)[3], int max) const;
     // Spit in flight and acid on the ground (centres), for their effects.
-    int spit_blobs(float (*out)[3], int max) const;
+    int spit_blobs(float (*out)[3], int max, uint32_t* ids = nullptr) const;
     int acid_pools(float (*out)[3], int max, uint32_t* ids = nullptr) const;
-    int spit_ids(uint32_t* out, int max) const;
+    // v0.66.2 pool k of acid_pools: its pieces.
+    int acid_count() const { return acid_count_; }
+    const fire::Inferno& acid(int k, uint32_t* id) const { return *id = acid_[k].id, acid_[k].pieces; }
+    int spit_count() const { return spit_count_; }
+    const spit::Blob& spit(int k) const { return spit_[k]; }
+    // A client: what the host says of them (net::SpitMsg). They fly on and grow old here, and hurt nobody.
+    void puppet_spit(const spit::Blob& b);
+    void puppet_spit_gone(uint32_t id);
+    void puppet_pool(uint32_t id, float age, const float (*at)[3], int n);
+    // Whether something at `at` stands within `pad` of what the acid reaches (the bots keep out of it).
+    bool near_acid(const float at[3], float pad) const;
+    // Where spit bounced off something since the last call.
+    int take_bounces(float (*out)[3], int max);
+    // [Bin] outside survival and scavenge, once a survivor has left the start: acid stays small in a saferoom.
+    void set_small_acid(bool in_saferooms) { small_acid_ = in_saferooms; }
     // One-off effects the specials set off since the last call ([Data] particles/*_fx.pcf names).
     struct FxEvent {
         const char* name;
@@ -448,24 +523,50 @@ private:
     int surv_slot_pinned_[kSurvivors] = {};  // agent uid holding each survivor (0 none), last step
     float surv_bile_[kSurvivors] = {};
     float surv_damage_[kSurvivors] = {};
-    float stagger_t_[kSurvivors] = {}, stagger_len_[kSurvivors] = {}, stagger_vel_[kSurvivors][2] = {};
-    void stagger(int sl, const float from[3], float speed, float len);
+    float stagger_t_[kSurvivors] = {}, stagger_dir_[kSurvivors][2] = {};
+    void stagger(int sl, const float from[3]);
+    // v0.66.1 the team as a charge sees it; the Charger that took its step already (its uid, 0 none).
+    infected::Context::Body team_[kSurvivors];
+    void line_up(infected::Context* ctx);
+    // v0.66.6 the commons' share of a frame: what is round them, and what they did.
+    void gather(const coll::World& world, const navm::NavMesh* nav, float dt, infected::Context* ctx);
+    void hand_over(int i);
+    int by_uid(uint32_t uid) const;
+    void look_up_eyes(int i);  // [Bin] by its model's "forward" point (cmind::set_eyes)
+    int16_t forward_[kMaxModels];              // that point of each model, -1: it has none
+    Scene scene_;
+    cmind::Around around_;
+    cmind::Other near_[cmind::kMaxOthers];
+    bpath::World way_;
+    std::vector<uint8_t> in_area_;            // how many of them are in each area
+    uint8_t heard_ = 0;                       // the survivors who made a sound since the last frame
+    float ran_for_[kSurvivors] = {};
+    float shot_ago_[kSurvivors] = {1e9f, 1e9f, 1e9f, 1e9f};
+    float puddle_[3] = {0, 0, 0}, puddle_left_ = 0, puddle_in_ = 0;  // a jar's bile on the floor
+    bool club_ = false;                       // the blow is a club's or a hand's
+    bool player_down_ = false;
+    float player_height_ = 72.f, player_eye_ = 64.f;
+    int player_character_ = 0;
+    uint32_t led_ = 0;
+    Knock knock_[kSurvivors];
+    void settle_charge(int i);
+    void hit_by_charge(infected::Agent& a, uint32_t uid);
     float surv_acid_t_[kSurvivors] = {};
+    float surv_acid_[kSurvivors] = {};  // v0.66.1
+    cmind::Mind::Push run_aside_[kSurvivors];  // v0.66.6 (slot: whom, -1 nobody)
     int vomited_ = 0, told_[kSurvivors] = {}, last_biled_ = -1;
     void cover(int slot);  // a Boomer's bile gets on it
     SpecialKill special_kills_[16];
     int special_kill_count_ = 0;
-    struct Spit {
-        float pos[3], vel[3];
-        float age;
-        uint32_t id;
-    };
     FxEvent fx_[16];
     int fx_count_ = 0;
     void add_fx(const char* name, const float pos[3], float yaw) {
         if (fx_count_ < 16) fx_[fx_count_++] = {name, {pos[0], pos[1], pos[2]}, yaw};
     }
-    Spit spit_[8];
+    spit::Blob spit_[8];
+    int blob_part_ = -2;  // v0.66.2 the Part with its model (as rock_part_)
+    float bounce_[8][3];
+    int bounce_count_ = 0;
     // v0.51 the Tank's rocks ([Data] tank_rock_throw_rock: models/props_debris/concrete_chunk01a).
     struct Rock {
         float pos[3], vel[3];
@@ -482,13 +583,19 @@ private:
     bool have_look_ = false;
     int spit_count_ = 0;
     struct Acid {
-        float pos[3];
-        float age;
-        uint32_t id;
+        fire::Inferno pieces;  // v0.66.2
+        uint32_t id = 0;
     };
     Acid acid_[8];
     int acid_count_ = 0;
     uint32_t next_acid_ = 1;
+    bool small_acid_ = false;
+    void pour(const float at[3], const float normal[3], int most, fire::MapGround* g);
+    void step_spit(float dt, const coll::World& world);
+    static float body_in_way(void* self, const float a[3], const float b[3], float feet[3]);
+    const navm::NavMesh* nav_now_ = nullptr;  // the last update's
+    float dying_at_[8][3];
+    int dying_count_ = 0;  // Spitters that died since the last step: they leave a little acid
     void survivor_feet(int slot, float out[3]) const;
     bool survivor_alive(int slot) const;
     void specials_step(float dt, const coll::World& world);  // pins, vomit, spit, impacts (main thread)
@@ -524,8 +631,9 @@ private:
     int part(const char* name);  // loads on first use; -1 when missing
     const std::vector<float>* rebind(int part, int body_model);
     void part_skin(int p, int body_model, const float* body_skin, float* out);
-    // [Bin] cl_ragdoll_maxcount_gib 30: the oldest gib goes first.
-    static constexpr int kMaxGibs = 30;
+    // The oldest gib goes first. v0.67.0 as many as bodies, as on the console (game/body_limit.h; until now the PC's
+    // cl_ragdoll_maxcount_gib 30).
+    static constexpr int kMaxGibs = bodies::kMost;
     struct Gib {
         int part = -1;
         float skin[16 * 12];  // [Ours] gibs of at most 16 bones
@@ -570,6 +678,10 @@ private:
     ragdoll::Ragdoll rag_[kMaxAgents];
     bool rag_on_[kMaxAgents] = {};
     uint32_t died_at_[kMaxAgents] = {};  // order of death (oldest corpse retired first)
+    // v0.67.0 (game/body_limit.h) below 1: a body that fades out.
+    float body_left_[kMaxAgents] = {};
+    bodies::Rate body_rate_;
+    void trim_bodies(float dt, const rmath::Mat4* vp);
     // v0.66.0 what the rules of removal go by.
     struct Stay {
         int area = -1;                   // the nav area it stands in, or stood in last
@@ -626,6 +738,7 @@ private:
         float target[3] = {0, 0, 0};  // a lure's or biled victim's position, copied
         int victim = -1, who = -1;    // biled victim, or the bot it goes for
         bool lured = false, dead = false, clip_done = false;
+        bool led = false;             // v0.66.1 it has taken this frame's step (lead)
     };
     Plan plan_[kMaxAgents];
     int attacker_ = -2;

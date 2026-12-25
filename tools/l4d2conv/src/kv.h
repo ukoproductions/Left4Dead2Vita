@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // KeyValues text parser (Valve "KeyValues1" text syntax as used by VMF / VMT / gameinfo).
 //
 //   key "value"            key/value pair (keys and values may be quoted or bare)

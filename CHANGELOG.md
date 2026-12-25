@@ -4279,7 +4279,7 @@ Not run on a Vita yet. Checked with the 56 host test suites and in Vita3K; "Chec
 
 ### The director and the infected (docs/SPEC_director.md, docs/SPEC_infected_behaviour.md)
 
-- **The director's pacing is the game's** ([Bin]): what wears a survivor down, the build-up, peak and rest, the size of a mob, where infected appear and which nav area sees which (new `.vvis` files), Tanks and Witches by the map's threat areas, panic events and finale stages. The mutations' own options are read.
+- **The director's pacing is the game's** ([Bin]): what wears a survivor down, the build-up, peak and rest, the size of a mob, where infected appear and which nav area sees which (new `.vvis` files), Tanks and Witches by the map's threat areas, panic events and finale stages. The limits that mutations set for the director are read (which of their other options are not: `KNOWN_ISSUES.md`).
 - **Infected and Tanks a map calls for** (`info_zombie_spawn`) appear.
 - **Burning commons** run on for 5 to 8 seconds. Shotguns shove, incendiary rounds set alight, and hazmat infected don't burn.
 
@@ -4299,3 +4299,401 @@ Not run on a Vita yet. Checked with the 56 host test suites and in Vita3K; "Chec
 - **Seen in Vita3K:** the ferry arriving and a player put on its deck, timed buttons held down, the red light, bile, the last life, a cabinet opening, a barrel, a body, and a 75-second round of c1m2 with the music running and no gap in the sound.
 - **Not seen in play yet:** horde and mega mob music, blasts and friendly fire on survivors, the maps' scenes, the barriers and movement areas, plain-brush ladders, the crane, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita. Nothing since 0.64.0 has been run on hardware.
+
+## 0.66.1 — the Charger and the survivor it holds, bots that back off properly
+
+Not run on a Vita yet.
+
+**To use it:** put the same build on every Vita that plays together. There is nothing to convert again if you have converted with the 0.66.0 converter.
+
+### The Charger ([Bin], [Data]; docs/SPEC_infected_behaviour.md, section 8)
+
+- **It and the survivor it holds are in one place.** Reported: "the charger model is nowhere near the survivor slamming them up and down". Both now stand on one spot, face to face, with their clips in step, as in the game. Before, the survivor was held 40 units in front of the Charger and faced wherever they looked, each played its clip in its own time, the Charger went on turning, and what keeps infected out of the player pushed the two apart in every frame.
+- **The whole charge follows the game's rules:** from how far it charges and how soon, how it speeds up, that it cannot steer, and what ends it. It takes a survivor from another special, slams at a wall or when its time is up, and pounds on the ground, against a ceiling or against a wall. Its next charge comes 12 s later, or almost at once after a pounding.
+- **Others in its way are thrown aside,** and a crash makes those near it stumble. Before, everybody within 120 units of a grab was pushed.
+- **A slam after a fall** of more than 360 units puts the survivor down.
+
+### Survivors
+
+- **Getting up:** once a Hunter or a Charger lets go, a survivor gets up with the game's clip (2.1 or 2.8 s), and for 2 s only a fall hurts them.
+- **Stumbling** plays the game's clip for the direction and for what is in hand, and that clip moves the survivor.
+- **Thrown, slammed or getting up,** nobody can shoot, shove, heal or change weapons, and the hands are empty. The view stands outside as in the game.
+- A Jockey and its survivor, and a Hunter's, face as in the game too.
+- **Hits in the back:** only a common's do half. Until now a Tank's punch, a Witch's slash and a Charger's slam did too, and on Easy the specials took a tenth from a downed survivor. A common's hit also does half while a chainsaw cuts in your hands ([Bin] 0x1032a010).
+- **Being slowed:** only a common's hit and a teammate's shot leave you a quarter of your speed. Until now every special's hit did too, and whoever stood in acid could hardly leave it ([Bin] 0x10331ae0).
+- **The Spitter's acid** takes what the game's does: nothing at first, then up to 30 health a second when the pool is 4 to 5 seconds old. It was 8 at most. Bots take half, the downed and pinned 1 at a time, and commons hurting you at the same time take the edge off it ([Bin] 0x10383050, 0x1032a504). The pool itself is still one round spot.
+
+### Bots
+
+- **Backing off:** a bot no longer flips between retreating and staying close several times a second. Each retreat has its own second out of sight.
+- Their shotguns shove a common they leave standing at close range, as the player's do.
+- **Catching up** with a human ends only with both feet on the ground, not on a ladder or in the air.
+
+### Checks
+
+- **Host:** 56 of 56 suites. With the game's own models and clips, carried and pounded, the Charger and its survivor are 0.000 units apart, and its hand is 8 to 9 units from the survivor's nearest bone on average. Each blow takes 15 health. The acid by its pool's age, by the difficulty, and for bots, the downed and the pinned.
+- **Seen in Vita3K** (c13m1, four rounds with a Charger placed in front of the player, one with a Spitter):
+  - it carried the player into a wall, slammed them and pounded them for 4 seconds. Carried and pounded, both stood on the same spot to a tenth of a unit, and in the picture the survivor hangs in its grip;
+  - it threw the player and two bots aside, and pounded a bot;
+  - a bot that was thrown got up again, and the game's Charger music and hints came at the right moments;
+  - a player who stood still in acid went from 100 health to the ground in 6 seconds, slowly at first. A bot in it began to walk out.
+- **Not seen in play yet:** getting up after a pounding, stumbling, a slam after a long fall, and any of it in co-op.
+- **Not measured:** the frame rate on a Vita. Nothing since 0.64.0 has been run on hardware.
+
+## 0.66.2 — the Spitter's spit and acid, fire that spreads, sprites by the game's rules
+
+Not run on a Vita yet.
+
+**To use it:**
+1. Install the package on every Vita that plays together: 0.66.2 only connects to 0.66.2.
+2. Run the new converter once more. It runs two short steps, "Particle effects" and "The Spitter's spit", and skips the rest. Copy the folder to the Vita again.
+   Without that everything runs, but the spit and the acid look wrong.
+
+The first start takes longer than usual, as it prepares the new drawing programs.
+
+### The Spitter ([Bin], [Data]; docs/SPEC_infected_behaviour.md, section 9)
+
+Reported: "the spitter almost completely stops you and thats not how the game actually has the spit behave and the animations arent correct either for the spit both projectile and on the ground".
+
+- **Acid doesn't slow you.** Fixed in 0.66.1, now measured: from a standing start, running through a pool takes the same time as running beside it.
+- **The spit in the air** flies as in the game: 0.3 s after she starts, at 900 units a second, straight, falling only after a second. It bounces off walls, bursts on
+  the ground or at the feet of whoever it meets, and passes through infected. It has the game's lump of flesh, its splashing sprites and its trail, which is even
+  now instead of one clump a frame.
+- **The pool spreads piece by piece.** Ten pieces come one after another within about a second. They follow the ground, climb steps and stop at walls. Before, it was one
+  round spot. Each piece hurts what is within 60 units of it with a clear line between, so acid no longer reaches through walls.
+- **It looks like the game's:** green goo that lies on the ground and bends what is behind it, glows a little in the dark, bubbles and steams, more so the more of it there is.
+- **A Spitter who dies** leaves a small pool under her. In a saferoom, once somebody has left the start, a pool stays small.
+- **Players who join** see the spit and the pools too. Until now they saw neither.
+
+### Fire ([Bin])
+
+- **A molotov's fire spreads by the same rules:** up to 32 flames over about 4 s, carried on in the direction of the throw, around corners but not through walls.
+- Acid and fire have their sounds: bursting, burning, every new flame, and dying out.
+
+### Every effect ([Bin], [Data]; docs/SPEC_particles.md)
+
+- **Colours and brightness follow the game's rule.** Flames were drawn about twice as bright as they should be, muzzle flashes six times; blood was too dark.
+- **Sprite sheets run at the game's speed.** 65 effects (fire, smoke, explosions, muzzle flashes) ran at the wrong one.
+- **The glow of fire brightens** what is around it, instead of laying a haze over it.
+- Blood pools and water rings lie flat on the ground, flames that should stand upright do, and splashing water has the game's sharp edge and pale outline.
+- Particles are set up in the game's order, so that offsets and sizes come out as in its files; more of the game's particle functions are in (forces, planes, places
+  taken from a parent effect, up to 64 control points).
+
+### Checks
+
+- **On the PC:** 57 of 57 test programs. New: the spit's flight, how a pool and a fire spread, whom they hurt, the effects from the game's own files, and the co-op message, also with
+  damaged data.
+- **The Windows converter:** its two steps ran on the real game, for 3 maps with the same result as the Linux tools. "Particle effects" takes 35 s for 58 campaign maps.
+- **Seen in Vita3K** (c13m1, c7m1):
+  - the spit in the air, the full pool over rocks and planks, and its end;
+  - from a standing start the player ran at 98, 158, 203 and 220 units a second in and out of the acid, and the same after the pool had gone;
+  - standing still in the middle of it, the player went from 100 health to the ground in about 6 seconds;
+  - a molotov's fire spreading along a wall, and a fuel barrel's explosion with the fire after it.
+- **One garbled picture:** in the first round after a new build, one frame at the first shots showed a missing wall and stray triangles. The same round again, with seven pictures, did not. The emulator
+  was compiling new shaders at about that moment; the map's own data isn't written after loading. Seen once, not explained for certain.
+- **Not seen in play yet:** a dying Spitter's small pool, a spit against a wall, and any of it in co-op on two Vitas.
+- **Not measured:** the frame rate on a Vita. A full pool needs a copy of the picture in every frame. Nothing since 0.64.0 has been run on hardware.
+
+## 0.66.3 — chapters go on again, bots that walk like the game's
+
+Not run on a Vita yet.
+
+**To use it:** install the package on every Vita that plays together: 0.66.3 only connects to 0.66.3. The converter does not have to run again.
+The VPK's name now carries its version (`l4d2vita-0.66.3.vpk`), so an upload can no longer be added on to the end of an older one.
+
+### Chapters ([Bin], [Data])
+
+Reported: "The levels didn't seem to transition from one to the next I got kicked back to the main menu after doing M1 of No Mercy."
+
+- **15 maps could not be loaded** with 0.66.0 to 0.66.2, c8m2 among them: c12m3, c14m1, c14m2, c1m3, c1m4, c2m3, c3m2, c5m1 to c5m4, c6m2, c7m1, c7m3 and c8m2.
+  The log said "INVALID ladder sides out of range". The maps were fine; the game left out one table (the ladders' sides) when it packed a map into memory.
+- A check at build time now makes sure that no table can be left out again. All 62 maps of a full conversion load.
+
+### Ground and walls ([Bin] engine.dll, server.dll; docs/SPEC_maps.md, docs/SPEC_player.md)
+
+- **Terrain no longer catches those who walk over it.** Each triangle of it was a thin wedge, and everybody stuck on the wedges' edges now and then: players, bots and infected. A body is
+  now moved against the triangles themselves, as in the game.
+- **Steps** follow the game's own rule: up to 18 units, never onto something too steep to stand on, and no more stopping at windows with low sills.
+- **Bots duck by themselves** under what a crouched survivor fits under. People do so only where the map asks for it, as in the game.
+- **Whoever ends up inside something** is moved to the nearest free place.
+
+### Bots ([Bin], [SDK]; docs/SPEC_survivor_bots.md, sections 12, 15 and 16)
+
+Reported: "the survivors still dont go onto a platform or into a room properly and it stops the flow of the game having to coax them onto a platform or elevator etc."
+
+- **Platforms:** a train the player stands on counts as a platform now, not only a lift. So the bots follow onto c3m1's ferry, ride it, and help each other on the way.
+- **The room at the end:** near it the bots no longer pause for being ahead of the player. They walk in by themselves.
+- **The rescue vehicle:** the bots go to a place close by while it comes, and get in when it is there.
+- **Finding a way:** what a way costs, how it is laid, and how it is walked are the game's: climbing over cars and fences, jumping gaps, stepping round corners, ladders, waiting before a fire, shoving
+  what is in the way.
+- **Stuck bots** are put on a little farther along their way after about 5 s, or behind a teammate, as the game does.
+- **A bot brought back to the player** keeps its health. It was healed to full by mistake.
+
+### Checks
+
+- **On the PC:** 58 of 58 test programs. New: 11 cases for finding and walking a way, a map's table left out, and the entities' platforms.
+- **Random walks** over 18 maps, 1080 ways, with the bots' own code:
+
+| | Arrive | Without a stop |
+|---|---|---|
+| 0.66.2 | 913 | 890 |
+| 0.66.2's bots on the new ground | 927 | 922 |
+| 0.66.3 | 1055 | 903 |
+
+  The new bots stop more often, as they climb over what stood in the old ones' way for good. What stops them follows the game's own rules (see KNOWN_ISSUES.md).
+- **c8m2 loads and plays in Vita3K**, converted as before. 0.66.0 to 0.66.2 refused that map.
+- **Seen in Vita3K** (c3m1): the player called the ferry, stood on it once it had docked, and set it off.
+  - Both living bots ran round to the gate and were aboard after 1 and 6 seconds ("the entire team is inside"). In the hardware log of 0.66.0 that took nearly two minutes.
+  - They rode it beside the player, standing still, until the round ended half a minute later.
+  - The third bot had slipped onto the bank in front of the dock. The ferry's own hurt zone killed it as it came in: the map does that to whoever stands there.
+- **Vita3K closed itself** in two of five rounds. For one of them Windows recorded damage to its own memory, the same as in a round with 0.66.2.
+- **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
+- **Not measured:** the frame rate on a Vita.
+
+## 1.0.0 — the first public release: online lobbies, working elevators, much less stutter, 30 fps lock
+
+Not run on a Vita yet. It was worked on as 0.67.0, so that number stands in the code's comments.
+
+**To use it:** run the converter with the same output folder as before. It makes the new app (`l4d2vita-1.0.0.vpk`, beside the `l4d2vita` folder), adds the gas can's picture and puts the fog of 17 maps right. That takes a few
+seconds; maps converted for 0.66.4 or later are not converted again. Copy the `l4d2vita` folder to the Vita again: what changed are the 17 `.vmap` files and the pictures. Install the app on every Vita that plays together: 1.0.0 only connects to 1.0.0.
+
+### The download holds none of the game's pictures
+
+- **The converter makes the app's package.** Its icon, start screen, loading screen and LiveArea come from your own copy of the game. Until now they were part of the download.
+- The pictures are gone from the source code as well.
+
+### Elevators ([Bin] server.dll, [Data])
+
+Reported: "The survivors wont go into any elevator now apparently. C1M1 is broken now because of this", "C1M4 is broken [...] the survivors dont go into the elevator".
+
+- **Walk blockers start open, as in the game.** The maps hold invisible boxes that close a piece of floor to the bots until something happens. We took their first state from the public SDK, where they start shut. This game's
+  own code starts them open. So 283 of them in 43 maps kept bots out of places they must enter: C1M1's and C1M4's elevators among them.
+- **Lifts stop where the map says.** They went by the marks on the floors; the game goes by the lift's own "top" and "bottom" and its own middle. The lifts in No Mercy 3 and 4 never moved, and bridges stopped at the wrong height.
+- **No Mercy 4's lift can be entered.** The game's own fix script hangs an invisible box under that lift's floor, down the whole shaft. We left the box where it was made, so once the lift had come down, the box filled it: nobody
+  could walk in, neither the bots nor the player. What the fix scripts put in people's way is now an entity like the map's own: it goes along with what it hangs on, and the scripts can switch it off or remove it. A sixth of
+  these boxes are turned; they are now met where they are, not by the bounds round them. Players who joined a game have them too.
+- **Doors and gates that hang on an animated part** have their collision where they are seen. It used to stay where the prop was placed. In Hard Rain 2 and 3 the lift's gates lay across its floor. It is the same for 13 models: the
+  tanker and awning in C1M2, the bridge trains, the rescue helicopter, the forklift and others.
+- After a blocker opens or shuts, the way to the end is worked out again three seconds later.
+
+### Speed
+
+Reported: "there is a tremendous amount of lag now", "The zombies count [...] stays at 32 [...] it never goes down even after killing a horde".
+
+- **Searches for a way that does not exist cost next to nothing now.** An infected or a bot that could not reach its goal looked through the whole map, again and again: 1 to 1.5 ms each time on a fast PC, several whole
+  frames on a Vita. Which parts of a map hang together is now known beforehand. In C3M1, on the PC: 1.44 ms before, 0.09 ms now for a common infected; other searches are 10 to 20% faster. 9,600 answers were compared with
+  the old search: 13 differ, all of them ways of equal cost.
+- **Sorting out which props are in view** looks at groups of 32 neighbours first. Looking at each one took 0.8 to 1.3 ms of every frame on a Vita (from the logs of 0.66.0); most of that should be gone. Not measured on a Vita yet.
+- **Falling bodies take much less time.** On the PC one takes 100 µs a frame at 30 frames a second (160 before) and 53 µs at 60 (145 before). What stands round a body is looked up once, not up to 200 times, and a second of
+  falling is worked out in the same number of steps at 30 and at 60. They fall as before. The logs of 0.66.0 have frames in which this alone took up to 85 ms on a Vita. Not measured on a Vita yet.
+- **Choosing what the survivors say takes a fraction of the time.** Every remark is picked from thousands of rules. In the logs of 0.66.0 that alone made single frames 28 to 266 ms long on a Vita. A fact is now looked up once per
+  question instead of once per rule. On the PC the dearest question takes 21 µs (300 before). 5,000 questions were compared with the old way: every answer is the same. Not measured on a Vita yet.
+- **At most 8 dead bodies stay**, as on the Xbox 360 ([Data] `cl_ragdoll_maxcount` 8), and they fade out one after the other. There used to be up to 32, and they were still being worked on.
+- **The number on the test display counts the living** (25 commons at most, and the specials). It used to count the dead as well, so it never went down. The bodies have their own number.
+- **Options switches between "up to 60" and "locked at 30"** frames a second, in the main menu and the pause menu. The game remembers it. Sixty stays the goal.
+- The host of a game no longer asks the system for its own address in every frame.
+
+### The gas cans ([Bin], [Data])
+
+Reported: "the gas cans are missing too and the hud menu showing how many cans are in the car arent showing either".
+
+- **All 13 cans are there** in C1M4's finale (8 alone). The random draw could pick the same place twice, so some cans never came. It now goes through all places before one comes again, and is different every time the game starts.
+- **The counter is on the screen**: how many cans are in the car and how many it takes. It is also there in the finales of The Passing and The Last Stand, and for players who joined.
+- **A can that burned or was shot comes back** where it was made, after 20 seconds.
+- **The survivors say how many are left** ("Ten to go", "One more").
+
+### Fog ([Bin] client.dll, [Data] `HDRColorScale`)
+
+- **No Mercy, Crash Course, Death Toll and Dead Air had fog that was far too bright.** Their maps give the fog a strength of 0.4 to 0.6, and the converter did not read it. In Death Toll's night the distance glowed bright blue.
+
+### Rules of other modes that Campaign used by mistake ([Data])
+
+- In about 30 maps the bots took marks of Scavenge and Survival for their own: they left the player for "battle stations" in the middle of a chapter. Survival's starting places could be picked in Campaign as well.
+- The place where the map ends was wrong in six finales.
+
+### Doors ([Bin])
+
+- A door that meets somebody takes them along or stops, tries again after a second, and after eight tries shuts all the same.
+- **A door you held up yourself turned back at once**, because "nobody" and "the player" had the same number inside the program.
+- A door that opens no longer counts fog or rain as an obstacle.
+
+### Playing together over the internet ([Ours]; docs/PLAN_multiplayer.md)
+
+Asked for: "get online multiplayer added in [...] with p2p servers so you can start an online lobby and have people see it and join".
+
+- **Play Online** opens a lobby that everybody who looks for a game can see. The player's own Vita is the server.
+- **Play With Friends** lists the public games found, with name, campaign, difficulty, players and ping. Left and right switch to the games in the same room.
+- **Quick Match** takes the best game of the mode it finds, or opens one for others to find.
+- **No server of ours is needed.** The Vitas find each other in BitTorrent's public address table, then talk to each other directly. Most home routers need no setting.
+- **The game asks first.** Whoever plays online shows their internet address to that table (up to about an hour) and to the players they meet. "No, only this Wi-Fi" keeps it at home.
+- **The leader can change the game in the lobby.** Edit Game Settings: campaign, chapter and difficulty. Permissions: Public Game or Private Game. A private lobby is on nobody's list; friends join it by the address it shows. As in
+  the game, only the leader can do this, and a LAN game's access stays as it is ([Data] gamelobby.res, gamesettings_coopedit.res, dropdownlobbygameaccess.res).
+- **Everybody plays at the leader's difficulty.** Whoever joined kept the one last chosen on their own Vita: on Expert they could be hurt as on Normal.
+- **When a joined game ends, the screen says why:** the connection was lost, the leader left, or the campaign isn't on this Vita. It used to end in the main menu without a word. A lobby is left as soon as its leader picks a campaign this Vita
+  doesn't have ([Data] "You were removed from the lobby because the host has selected a campaign that is not installed."), and Quick Match passes over such games.
+- Each row in the lobby now has the game's own tip.
+- **A line in the lobby and the list** says how it goes: going online, online, a strict router, or no internet.
+- **The host can send a player away** in the lobby: right, choose, Cross twice. Whoever was sent away can't come back to that lobby.
+- Leaving a test build with START + SELECT tells the other players at once.
+- While a map loads, each Vita says once a second that it is still there, so slow memory cards no longer end the game.
+- After a chapter change a player who had joined could stand outside the new map. That is repaired.
+- The Vita does not dim or go to standby in lobbies and cutscenes.
+- The protocol is version 13.
+
+### The start, for new players ([Ours])
+
+- **When something is missing, the game says so** in the system's own window: the converted files, or `libshacccg.suprx`. It used to stay on an empty screen.
+- **The test display and the test keys are only in test builds** (`-DL4D2VITA_TEST_DISPLAY=ON`). In a release nothing of them is left.
+- **The controls are the Xbox 360's** ([Data] `cfg/360controller.cfg`). Circle reloads, Square uses, Triangle goes back to the last weapon, and the D-pad takes the throwable, the first aid and the pills in hand.
+  Crouching is switched on and off (`toggle_duck`). New is the quick turn: half a turn in 0.35 s, the way you turned last ([Bin] client.dll 0x101364a4). The Vita has no LB, RB or pressed sticks, so the corners of its screen
+  stand in for them [Ours]. The hints show the new buttons.
+- **The project's own code is free software under the GNU GPL, version 3 or later** (`LICENSE`, and a notice in every source file). `THIRD_PARTY.md` lists the libraries; their licence texts are in `licenses/`.
+- **After throwing or using something, what was in hand before comes back.** It used to be the pistol, even with a rifle on the back.
+- **A lost round starts again by itself:** when nobody is standing, the picture goes black over 7 s and the round starts anew ([Bin] server.dll 0x102690e5). It used to wait for a button that only the test display named.
+
+### Bots
+
+- **In the opening room bots no longer jump from place to place** while nobody has left yet ([Bin] SurvivorCheckpointLeaving). Two rules pulled at them there: one lets them stroll, the other called them back to the player. After four
+  seconds of going to and fro they counted as stuck and were moved. In the game the second rule is off until somebody leaves.
+- **A bot that slips off an edge while it helps somebody up** catches hold of it, like anybody else. It used to fall to its death.
+- Bots cut corners at doorways less: only five of their behaviours look far ahead.
+
+### Checks
+
+- **On the PC:** all 65 test suites pass, with new ones for the lobby's settings, private games and the packing of the app. The converter writes the same VPK, byte for byte, on Windows and on Linux.
+- **In Vita3K**, on a PC:
+  - The whole team rode the elevators in C1M1, C1M4, both Sugar Mills, The Port and No Mercy 4. In No Mercy 3 the bots had already gone past the lift, so their ride is not shown.
+  - C1M4's counter went up as cans were poured, to 2 of 8.
+  - Two copies of the emulator played together: the leader changed chapter, difficulty and access, the other player saw it, and both then played the chosen chapter. Quick Match, sending a player away and a chapter change worked too.
+  - All 61 maps were loaded and played for at least ten seconds each, with the builds just before this one.
+- **Not done:** no Vita has run this version yet, and no lobby has been opened in the real public table.
+
+## 0.66.6 — the common infected think like the game's, rotors and glass can be seen through, steadier memory
+
+Not run on a Vita yet.
+
+**To use it:** install the package on every Vita that plays together: 0.66.6 only connects to 0.66.6. Maps converted for 0.66.4 or 0.66.5 stay as they are. The converter in this
+package is new as well, for those who convert for the first time; whoever has converted already does not have to run it again.
+
+### The common infected ([Bin] server.dll; docs/SPEC_infected_behaviour.md, sections 2 to 4)
+
+Reported: "I notice the zombies cant climb over all the stuff they should be able to", "Get all the AI behavior perfect survivors and infected".
+
+- **Their mind is the game's own set of behaviours now**, no longer rules of ours: wandering, sitting, lying, leaning on walls, turning towards what they noticed, chasing, punching, being shoved. The same goes
+  for their legs: they climb ledges and cars, jump gaps, use ladders, slide along what they meet and lean into turns.
+- **Who they notice:** a calm one ignores somebody who stands still more than 100 units away. It hears shots within 200 units (they used to come running from 750) and steps of somebody who runs. An alert one that
+  finds nobody calms down again.
+- **Whom a horde goes for:** whoever is covered in bile, else the survivor who is furthest on the way.
+- **They come by several ways:** a way that is full of them already costs more. Chasers keep apart, and queue at ladders and narrow places.
+- **Shoves:** a common dies from the third to sixth shove. A shoved one takes along those it bumps into. One that runs or burns knocks calm ones aside.
+- **One that is after somebody covered in bile** pushes other survivors out of its way.
+- They beat shut doors, planks and glass that are in their way.
+- Buckshot from close by makes them stagger; it no longer counts as a shove.
+- **Uncommon ones:** road crews ignore pipe bombs, mudmen run on all fours, riot police take any number of shoves.
+
+### Things you can see through ([Data] $translucent, $additive)
+
+Reported: the helicopters' propellers look wrong.
+
+- **Helicopter rotors, windscreens, bottles, visors and hair** were drawn as solid plates: the part of the renderer for characters and moving props never read the mark "see-through". The rotor's picture is a blurred disc,
+  nearly half of it invisible. No new conversion is needed.
+- **Four materials that only darken what lies behind them** were drawn as solid pictures: the shadow over The Port 1's harbour was a white sheet over the water, and the blood stains in The Last Stand 1 had white squares
+  around them ([Data] DecalModulate).
+
+### Rescue vehicles that were missing ([Data])
+
+- **The C-130 in Dead Air 1, the fishing boat in Death Toll 5, the tug in Hard Rain 1 and 5, and the rescue pilot in Cold Stream 4** were never drawn: a check when their files are loaded was too strict. No new conversion is needed.
+
+### Memory ([Est] for a Vita; measured in Vita3K)
+
+- **20 MB of graphics memory** that was reserved and never used is free now. The largest maps (The Last Stand 1) may have been short of it on a Vita, which shows as white textures.
+- **The place for a map's data** (16 MB) is reserved at the start, so it no longer depends on how the memory was cut up by earlier maps. The old map is left before the next one is read.
+- **When memory runs out**, sounds that are not playing are given back, and loaded again when needed, instead of a crash.
+- Whole campaigns in a row stay under the heap's 128 MB: 121 MB at most.
+
+### Broken pieces ([SDK] CBreakableProp::Break)
+
+- **Hard Rain 3** breaks 27 windows on purpose as a round begins: 231 pieces that nobody ever sees in the game, 10 ms a frame here. Pieces nobody could notice, and those of the first second, are no longer made.
+- Pieces that are made cost about half as much.
+
+### Checks
+
+- **On the PC:** 62 of 62 test programs. New: the infected's mind and legs, the memory given back, the pieces' lines.
+- **All 61 maps were loaded and played** for at least 10 s each in Vita3K, 23 of them in rounds of up to 7 maps without a restart. No crash and no file that could not be read.
+- **Pictures of 59 maps** were looked at. The harbour's white sheet was found that way.
+- **The commons' part of the frame** went from 2.64 to 1.95 ms in the same round of Dead Center 2 (Vita3K).
+- **Vita3K:** the crashes and frames full of stray triangles come from its OpenGL renderer; 0.66.5 has them too. With Vulkan (Configuration > Settings > GPU) none were seen. See KNOWN_ISSUES.md.
+- **Not seen in play yet:** pipe bombs and bile jars as lures with the new mind (tested on the PC only), and all of it in co-op.
+- **Not measured:** the frame rate on a Vita.
+
+## 0.66.5 — quicker look-ups on the navigation mesh
+
+No map has to be converted again if that was done for 0.66.4. Vitas that play together need the same version.
+Not tried on a Vita yet.
+
+- Bots and infected find the piece of the navigation mesh they stand on, or are nearest to, by a grid; before,
+  the whole mesh was gone through each time somebody stood on a box, was in the air or planned a way. The
+  answers are the same, only quicker.
+
+## 0.66.4 — the game's own light: props, lamps, sky, fog, exposure
+
+Not run on a Vita yet.
+
+**To use it:** convert every map once more with the new converter (about 20 minutes on a fast PC; the other steps are skipped), copy the `l4d2vita` folder to the Vita, and install the VPK
+with it. 0.66.3 cannot read the new light files, so do both. A map that is not converted again still plays, with its old look. Every Vita that plays together needs 0.66.4.
+
+### Reddish props ([Bin] the game's shaders; docs/SPEC_light.md, sections 2 and 3)
+
+Reported: "theres some textures that are redish for example in No Mercy theres a bedroom and the bed and tv and door are a slight reddish and thats not supposed to be like that."
+
+- **The baked light of props was read wrongly**, in every map. The file holds display values at half brightness; we took them for linear light. Dark props came out up to 20 times too bright, and a faint
+  warm light turned red.
+- Props without baked light and characters are lit as in the engine: the light around them, and the lamps they can see.
+- Boats, planes and some doors are lit from the place the map names for them (102 props), not from their own middle.
+
+### Lamps that switch, blink and glow ([Bin], [SDK], [Data]; sections 4, 5 and 9)
+
+Reported: "the light on the cars w/alarms isnt flashing either".
+
+- **Alarm cars:** their four lights and two headlight beams flash with the alarm, and a chirp shows the lights for half a second. The glass of the lights pulses by itself every 0.8 s.
+- **Lamps with a pattern or a switch** were missing on walls and floors, or always on. They now blink, fade and switch as the map says, on walls, props and characters.
+- **Glows and beams** over lamps and spotlights are drawn: 1,833 glows in 56 maps, 1,119 spotlights.
+- **Where the graphics chip cannot count pixels**, glows are now tested with a trace, as the game does on such machines. Vita3K is one: no glow was ever visible in it. The log says which way is used.
+- **Signs, windows and lamps with light of their own** keep it in the dark.
+
+### How bright the picture is ([Bin] client.dll; section 1)
+
+- **The exposure follows what you look at**, by the game's own rule and each map's own limits. It was fixed for a whole map: rooms of bright maps were too dark (c1m1), night maps too bright (c11m2 was shown at 32, the
+  game goes to 9 there).
+
+### Sky and fog ([Bin]; sections 6 and 7)
+
+- **The sky** has the game's brightness and colour. It was too bright, with false cyan in it.
+- **Fog** brightens and darkens with the exposure. It was too dark on night maps.
+
+### Colours and materials ([Bin], [SDK], [Data]; sections 8 to 12)
+
+- **Props' own colours:** 2,572 props in 58 maps (cars, doors, shutters, tents). Parked cars get the paint the map draws by lot at the start.
+- **Materials' own colours**, among them No Mercy's plaster and wallpaper (0.75) and dark brick in The Sacrifice, which was more than twice too bright.
+- **Fences and railings** are cut out, not blended. Light shafts add to what is behind them.
+- **Unlit pictures** (the moon, burning cities, clouds) no longer take a nearby prop's light.
+- **Moving pictures:** clouds and smoke drift, police cars' lights run, TVs show their static.
+- **32 props the game never draws** are gone.
+- **What is attached to a car goes with it** when the car has come to rest a little off its place in the map: 29 parts in 6 maps, among them the glass and light bar of c11m2's police car, which hung over
+  its doors.
+
+### Doors ([SDK] CRotDoor::Spawn, [Data])
+
+- **20 doors and gates stand open at the start as they should**: The Swamp 3's drawbridge (it lay down from the beginning, so its lever did nothing), gates in Dead Center 3 and 4, a refrigerator in No Mercy 1.
+
+### Checks
+
+- **On the PC:** 61 of 61 test programs. New: lamps (9 cases), materials' looks (15) and the exposure (6).
+- **Six maps converted** (c1m1, c2m5, c7m1, c8m1, c11m2, c14m2) and photographed from 31 places in Vita3K, among them the reddish bedroom of No Mercy 1. Its bed, TV and door are grey in the TV's light now.
+- **The colours are the game's formula:** the test card on that TV shows (246, 246, 147) where the formula gives (249, 247, 144).
+- **The alarm car of c8m1 flashes in Vita3K:** shot at, its headlights and beams are lit for half a second of every 0.75, and its glass pulses.
+- **The refrigerator of c8m1** stands open and lit.
+- **Vita3K closed itself or froze** in some rounds, as with earlier versions (0xc0000374, damage to its own memory). One trigger is found: the smallest levels of long, narrow textures. In Vita3K, and only there, the app leaves
+  those levels out now. At least one more trigger is left (The Last Stand 2).
+- **Not seen yet:** The Swamp 3's drawbridge standing up, the lamps in co-op, and the other maps after their new conversion.
+- **Not measured:** the frame rate on a Vita, what reading the exposure costs there (0.03 ms a frame on the PC), and whether the Vita counts pixels for glows. The log's line "pixel visibility" says so.

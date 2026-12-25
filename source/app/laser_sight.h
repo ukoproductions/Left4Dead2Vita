@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.8 A laser sight's beam and dot: where its control points go each frame.
 // [Bin] client.dll: the player's own ("weapon_laser_sight_FP"): the beam starts at the gun's
 // "flashlight" attachment and runs 32 units along it; the dot is where a line blended between the

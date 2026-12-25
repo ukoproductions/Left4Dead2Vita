@@ -19,35 +19,52 @@
   its own renderer (see the 3D skybox entry under Converter).
 
 ## Vita viewer
-- **What has run on a Vita:** 0.64.0 is the newest version that has. 0.64.1, 0.65.0 and 0.66.0 have not: what this list says about them comes from the code, the PC tests and Vita3K.
+- **What has run on a Vita:** 0.66.0 is the newest version we have a log of (c8m1, c3m1 and c4m1, one player). 0.66.5 was played on a Vita, without a log. For the versions since 0.66.1, what this list says comes from the code, the PC tests and Vita3K.
+- **0.66.6: the common infected's own rules** (docs/SPEC_infected_behaviour.md, sections 2 to 4; seen in Vita3K, not on a Vita). What isn't exact yet:
+  - They don't flee (the fallen survivor), are not blinded by fire, and don't follow a clown's squeaks. Voices and blows are not sounds they hear, only shots and running.
+  - The special infected and the Tank still find their way by older rules of our own (section 5). The Witch has the commons' legs, but not yet the game's speeds while she walks.
+  - Whether a common is outdoors is judged by what is above it [Ours]; that only changes how often it sits or lies.
+  - Rotors and glass are not lit by the flashlight [Ours].
+- **0.66.4: light, sky, fog, lamps, materials** (docs/SPEC_light.md; seen in Vita3K, not on a Vita). What isn't exact yet:
+  - **Ground grass is missing** in 37 maps (1,350 to 58,741 tufts each, the game's "detail props"). The converter does not read it yet. It will be a small step of its own, so the maps need not be converted again for it.
+  - **The flashlight** has the strength of the game without HDR and does not follow the exposure. In the game it is a quarter of it times the exposure, in linear light: weaker in bright places, stronger in dark ones.
+  - A brush entity's own colour (`rendercolor`) is not used. 86 breakable windows in the maps say black; whether the game darkens them was not checked.
+  - The light a turning spotlight throws on what it hits is left out (about 44 have it).
+  - One picture lies on 300 materials as a fine grain over their own (`$detail`): not drawn, because of its cost.
+  - Additive pictures (light shafts, some glows) are added on display values, the game's in linear light [Ours].
+  - The red light on a held survivor does not reach materials with a light of their own. The Swamp's insect lamp (bug_lamp01_lit) does not glow.
+  - The hair of the Witch, the bride and two of L4D1's special infected is drawn solid, not cut out.
+  - A conveyor belt whose picture fades does not run.
+  - The exposure is read after the screen effects (bile, the last life), in the game before them.
+  - Whether the Vita counts pixels for the glows over lamps is not known yet. The log's line "pixel visibility" says so; if it doesn't, a trace is used as in Vita3K.
 - **0.65.0 and 0.66.0.** Seen in Vita3K in part; "Checks" in the changelog says what. What isn't exact yet:
-  - **Map entities that do nothing here** (0.66.0; how many, in how many maps): `env_weaponfire` (4 in c7m1), `env_airstrike_indoors` (141 in c5m4), `point_deathfall_camera` (32 in 5), `trigger_remove` (c9m2), `func_rot_button` (8 in c2m2), `momentary_rot_button` (10 in 2), `info_ambient_mob` (6 maps), `phys_convert` and the other physics helpers, c2m2's shooting gallery, c2m4's strength tester and c1m3's mannequins. Not drawn: `beam_spotlight` (922 in 49), `point_spotlight` (197), `env_sprite` (1833 in 56, their switching too), ropes (`move_rope`, `keyframe_rope`), rain (`func_precipitation`, 23 maps), `env_spark`, `env_fire`, `env_steam`, `env_smokestack`, `infodecal`. Props ignore the inputs Color and Skin, and a VScript's ScreenShake shakes nothing.
+  - **Map entities that do nothing here** (0.66.0; how many, in how many maps): `env_weaponfire` (4 in c7m1), `env_airstrike_indoors` (141 in c5m4), `point_deathfall_camera` (32 in 5), `trigger_remove` (c9m2), `func_rot_button` (8 in c2m2), `momentary_rot_button` (10 in 2), `info_ambient_mob` (6 maps), `phys_convert` and the other physics helpers, c2m2's shooting gallery, c2m4's strength tester and c1m3's mannequins. Not drawn: ropes (`move_rope`, `keyframe_rope`), rain (`func_precipitation`, 23 maps), `env_spark`, `env_fire`, `env_steam`, `env_smokestack`, `infodecal`. Props ignore the input Skin (a lamp in c11m2, the traffic lights of c8m3, an alarm's base in c11m4, a refrigerator in c8m1), and a VScript's ScreenShake shakes nothing.
   - **Bodies, cabinets, radios and fuel barrels** are placed since 0.66.0. A body's skin number is not used, bullets don't push bodies, a moving platform leaves them behind, and four bodies of c7m2 are missing.
   - **The screen effects and the red light** are done (0.66.0). Item outlines are drawn under the effect; in the game they come after it. Not drawn, because of their cost (about 2 to 4 ms of GPU a frame [Est]): the game's constant colour correction, bloom and per-area post-processing. The small lights on the survivors and the Spitter's glow are missing. The first time the effect shows, the picture stops for a moment (0.4 s in Vita3K).
-  - **Ledges:** no blood under a survivor who lies down. Bots do not weigh a drop when they choose their way (the game refuses more than 200 units), so they can walk off an edge.
+  - **Ledges:** no blood under a survivor who lies down. Bots take no way that drops more than 200 units (0.66.3), but one that walks straight to somebody can still step off an edge and hang there.
   - **Breaking things:** the list is in docs/SPEC_breakables.md, section 9. Above all: brush breakables other than glass and wood break without a sound or pieces, and props that burn do not burn on. A joined player's survivor does not stumble in a blast on their own Vita.
-  - **Huts' walls and bots:** in c3m3 47 of the 84 walls stand across a way in the nav mesh, as they do in the game. A bot can walk up to a whole wall and stay there; it is brought back once it is far behind and out of sight. Not seen in play.
-  - **Bots:** no rescue closets, no mounted guns, no looking into the places infected may come from (the maps carry which area sees which since 0.66.0, but the bots do not use it yet), no step aside for a clear shot, no throwing, no flashlights, no answers to being shoved or called by a human. While following, a bot can switch between staying close and catching up twice within half a second; the cause is not known.
-  - **Bots backing off:** in a fight a bot can flip between retreating and staying close several times a second. The cause is known: the retreat ends on a timer that had often run out before it began, where the game gives each retreat its own.
-  - **Bots standing still:** seen on c1m2 at (1616 4168 534) and around (2300 4900 448) while catching up, and on c3m1 at (-11850 9425 168) for about 3 s. The cause was not found.
-  - **A Charger and the survivor it holds do not line up:** the place, the clips and the turn are our own. The game's rules are read; the change is being written.
-  - **Uncommon infected:** only the hazmat suit's fire resistance is in. The riot armour, the road crew's deafness to pipe bombs, the fallen survivor's loot and the mudmen's crouch are not.
+  - **Huts' walls and bots:** in c3m3 47 of the 84 walls stand across a way in the nav mesh, as they do in the game. Since 0.66.3 a bot looks at a wall it can break and shoves it, and is put on farther when it stays stuck. Not seen in play.
+  - **Bots:** no rescue closets, no mounted guns, no looking into the places infected may come from (the maps carry which area sees which since 0.66.0, but the bots do not use it yet), no step aside for a clear shot, no throwing, no flashlights, no answers to being shoved or called by a human. At the edge of its range a bot changes between staying close and catching up several times: the game tests the same distance both ways too ([Bin] 0x103c00d0, 0x103be740).
+  - **Bots standing still (0.66.3):** the main cause is fixed: terrain was stored as thin wedges whose edges caught everybody who walked over them. Bots now find and walk their way by the game's rules. In a PC test over 18 maps 1055 of 1080 random ways arrive (913 before), with 193 stops in all, about 6 s each. What is left follows the game's own rules: its nav mesh leads through some invisible walls for players and along cars higher than a jump. The game then puts the bot on a little farther, and so do we.
+  - **Chargers** (0.66.1; docs/SPEC_infected_behaviour.md, section 8): the barriers that stop a charge (`func_block_charge`, 36 in 8 maps) do nothing, and a Charger does not back off while the survivor it has just pounded gets up.
+  - **Uncommon infected:** the hazmat suits do not burn, road crews ignore pipe bombs, mudmen run on all fours, and riot police take shoves without dying of them (0.66.6). The riot armour against bullets, the fallen survivor's flight and loot, and the clown's squeaks are not in.
   - **Mutations:** these options do nothing yet: aggressive specials, hurried bots, headshots only, the Tank run, endless fuel, first man out, the healing gnome, no bots, VIP targets, escorting the humans, specials that retreat to cover, the commons' own attack damage, getting up by oneself after a special, no rescues, a single scavenge cluster, and whether kits may become pills. "Temporary health only" works in part.
   - **Music:** needs `sound/music.txt` and `sound/extra.vsnd` from the new converter; without them there is none. The quiet background pieces are a separate step (1 GB). Horde music has not been heard in a test round yet.
   - **c1m1:** a scripted walk fell into an empty lift shaft near (1598 6448 2656). Whether the lift car should stand there was not checked.
-  - **Vita3K** closes itself after the third or fourth picture of a test round (its own memory is damaged, 0xc0000374). Rounds without pictures run through. The cause was not found.
+  - **Collision of some large props (1.0.0):** props whose collision is made of several solids have none in the converted maps: the C-130 in Dead Air 4 and 5, the tanker's front in C1M2 and Cold Stream 3, a fence in Blood Harvest 5, the burger signs. The cage doors that never move in The Passing 2 and Cold Stream 2 have theirs a little beside the door.
+  - **Gas cans (1.0.0):** a can that is shot goes up at once; in the game it burns first. The Spitter's acid does not set cans alight yet.
+  - **Lifts (1.0.0):** loose props in a lift are not woken when it starts.
+  - **Vita3K with OpenGL** closes itself in some rounds (its own memory is damaged, 0xc0000374) and now and then draws stray triangles or a frame of one colour. It is its OpenGL renderer: the same rounds with Vulkan were clean and faster (0.66.5 and 0.66.6, December 2026). Choose Vulkan in Configuration > Settings > GPU. Not seen on a Vita.
 - **0.63.0.** What isn't exact yet:
   - Speech: no manual calls (the look-at-it vocalize lines, PlayerSpotWeapon), nor the bots' answers to them; PlayerWarnHearZombie and PlayerLookOut are not raised. The facts Coughing and OnFire are always 0. The attacker in a bot's pain line is only known while a special holds it; otherwise it counts as a common infected.
   - Faces: eyes do not turn to a target, and the lids do not follow the gaze. The wrinkle maps are not drawn. How a vertex's "speed" mixes the delayed weight is read from studio.h's comments [Est]. The two scenes with flex animation tracks play without them. The infected have no faces.
   - 14 scenes the rules name are not in the game's scene file, and a few of Louis's expressions are not in his expression file: they are left out, as the data has it.
 - **0.62.9.** What isn't exact yet:
   - Physics props come to rest in the converter with our own rigid-body solver (settle.h), not VPhysics: one at a time from the lowest up, so a pile can end up a little different. Once at rest they don't move: you can't push them, and props under 24 units tall still have no collision.
-  - "lightingorigin" is honoured for animated props only. The ones baked by mapconv (99 prop_dynamics in all campaigns have the key) are still lit from their own origin.
   - Lifts join the nav mesh for progress and the opening room, but find_path doesn't plan a ride.
 - **0.62.8.** What isn't exact yet:
   - Mounted guns: the gun turns with your view at once, not at 1000 degrees a second. The minigun's barrels don't turn. Bots don't use the guns. Others' tracers aren't drawn.
-  - Car alarms: the lights don't flash (env_sprite ShowSprite/HideSprite and beam_spotlight LightOn/LightOff aren't done). A Tank's hit doesn't disable a car.
-  - Cars and doors aren't tinted by their rendercolor (it needs the base texture's alpha as a mask, $blendtintbybasealpha).
+  - Car alarms: a Tank's hit doesn't disable a car.
   - Doors: the handle doesn't turn. A door's areaportal isn't closed when it is shut, so nothing changes when it is damaged. A blow to a locked door sounds the same as to an unlocked one.
   - Grenade launcher: no water effect and no screen shake. Incendiary grenades' fire is an estimate.
   - Laser sight: it isn't hidden when moving fast on a steep slope, and the dot shows on the sky.
@@ -59,7 +76,7 @@
   - Not counted yet: witch disturbances (0), bots' throws (bots don't throw). Damage taken is what take_damage applied. Special Infected killed leaves out the Tank and the Witch [Est]. A lost round counts as a restart [Est].
   - One player: CROSS returns to the menu after 8 s ("Return to Lobby", the 360's single-player text); with more players everyone has to vote. The button is drawn as our key cap with "X" [Ours], as the instructor hints do; the game's button font isn't converted.
   - RollCredits (the Credits map's Valve names) rolls the stats crawl [Ours].
-- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62; 0.65.0 and 0.66.0 not yet. Every Vita needs the same build (protocol 10 since 0.66.0). What is not exact yet:
+- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62; nothing since 0.65.0. Every Vita needs the same build (protocol 13 since 1.0.0). What is not exact yet:
   - The others' teammate panels on the HUD show their weapon in hand only, not their whole inventory.
   - A thrown item's trail (molotov flame, pipe bomb fuse) shows only on the Vita that threw it when it is the host. On a client, an item thrown by anyone flies without its trail (its beeps and burst still show).
   - A thrown item flies on each Vita with that Vita's frame times. It can land a little apart; the host's place counts.
@@ -67,19 +84,30 @@
   - The host does all the thinking (the director, every infected, the bots), so it runs slower than a client in the same place: about what playing alone costs. A Vita left at stock clocks (333/222/111/111) hosts at about half a client's frame rate. Heavy smoke at the stock GPU clock dropped one to 7 fps.
   - The others are shown about 85 ms behind on a steady link (more on an uneven one, at most 200 ms), the price of moving between real snapshots ([SDK] Source's default is 100 ms). The host doesn't rewind the infected to what a client saw when it fired (Source's lag compensation): a client's shot is checked where the client saw the infected, and the hit is sent as is.
   - The outro vote shows "Vote to Skip" but not the count of votes.
+  - The Spitter's spit and acid reach the Vitas that joined since 0.66.2, tested on the PC only. A molotov's flames spread on each Vita by themselves and can lie a little differently; the host's hurt.
   - A melee swing isn't shown to the others (only gunfire plays the firing gesture).
   - A survivor held by a special stands in its ordinary pose on the Vitas that joined; only the host shows the hold.
   - The ad hoc link has not been seen working between two Vitas. Its set-up calls (sceNetAdhocInit, then sceNetAdhocctlInit with our title id) are [Est].
   - Ad hoc and Wi-Fi may not work at the same time on the Vita: switching the found games list between LAN and Public changes the socket, not the Vita's network mode.
-  - Public games over the internet need the host to forward UDP port 27015 on their router. There's no lobby server yet, and Quick Match and the friends' invites stay off.
   - Joining a game already in progress is refused ("Game in progress" [Ours]: the game has no string for it).
   - Some words are ours, not the game's: "Join by address...", the keyboard's title, "Ready", "Friends join with:", "Game in progress", "Joining..." (Public) and the start-game notice.
+- **Online lobbies (1.0.0):** how they work is in docs/PLAN_multiplayer.md. **Tested on one PC only:** in a simulated internet, and with two copies of Vita3K that met through a small stand-in for the public table. Neither two
+  Vitas nor the real table have been tried.
+  - **Your internet address can be seen** in the public table for up to about an hour after playing online, and by the players you meet. The game asks before the first use after each start.
+  - **Strict routers:** two players whose routers both show a different port to everybody (some mobile, company and hostel networks) can't meet. There is no relay. The lobby says when your own router is strict.
+  - **A private game over the internet** needs a port forwarded on the leader's router (UDP 27015): the opening that public games get comes from the public table, and a private game isn't in it. On the same Wi-Fi it needs nothing.
+  - The lobby shows the leader's address on their own Wi-Fi. Friends elsewhere need the internet address of that home instead.
+  - Friends-Only Game and Invite Friends are missing: both need a friends service.
+  - Two players who press Quick Match at nearly the same moment can both end up hosting. One of them leaves and tries again.
+  - No friends list and no invites. A friend finds your lobby by its name in Public Game, or joins by address (for that the host's router must forward UDP port 27015).
+  - The host can send players away in the lobby, not during a game. That goes by address, so others in the same home are kept out of that lobby too.
+  - Nobody checks what a host's Vita says: whoever hosts decides about the game. No files, scripts or code go from one Vita to another.
 - **Multiplayer menus (0.59.2):**
   - LAN needs the system's ad hoc dialog to finish on every Vita.
   - The background video needs the menu data from hudconv 0.59.2 with FFmpeg; without it the still picture shows.
   - (0.63.4) The video plays only until the first map loads. Its decoder needs about 20 MB of contiguous memory of its own; from the first map on, that memory is vitaGL's (the textures need it: without it c1m2's survivors went white), so later visits to the main menu show the still picture until the game is restarted. Giving the memory back at the menu would mean changing vitaGL (it has no way to release that pool). The hardware logs of 0.63.4 and 0.64.0 show the video's first frames coming in before the first map.
-  - [Ours] EDIT GAME SETTINGS, INVITE FRIENDS and PERMISSIONS say "Coming soon": a lobby's settings are fixed when it is made, and there's no invite service. The 360's X-button prompt beside Create New Lobby is not drawn (no button-glyph font); the row is picked with Cross instead.
-  - [Ours] The found games list still has our "<  LAN Game  >" line to switch networks, which the game doesn't have.
+  - [Ours] INVITE FRIENDS says "Coming soon": there's no invite service. (The leader's game settings and permissions work since 1.0.0.) The 360's X-button prompt beside Create New Lobby is not drawn (no button-glyph font); the row is picked with Cross instead.
+  - [Ours] The found games list has our line to switch between "Public Game" and "LAN Game", which the game doesn't have. So are the question before going online and the line that says how the search goes [Ours].
   - The 360 footer (button hints) is not drawn, though the dialogs are placed above where it would be.
   - [SDK] The button fonts and the dialog's search text come from Alien Swarm's copy of the same UI code; the frame's numbers and the selected row were checked in L4D2's gameui.dll, but the fonts were not.
 - **Special infected and mobs (0.59.1):**
@@ -87,7 +115,7 @@
   - [Est] Recognize plays when a special turns alert (server.dll picks it by the mood; its caller isn't traced yet). The Jockey's Recognize isn't played while riding, and the loops (gurgle, tongue, ride) have no owner, so voice lines don't cut them.
   - [Est] Melee damage counts as a club for the pain line; slashing weapons should give Pain.
   - Not played yet: JockeyZombie.Pounce, ChargerZombie.Miss and HitWall, SmokerZombie.TongueStrain and TongueChoke (no server.dll caller found), AE_CHARGER_POUND_SOUND (its sound isn't traced).
-  - Still partly ours: a Charger's whole charge (when it starts, how fast it gets, what becomes of the survivor it grabs and of those beside it), how hard a Boomer's burst pushes, the Smoker's drag damage each second and its choke range (60). The bots' aim delays by difficulty before a tongue or vomit aren't done.
+  - Still partly ours: the Smoker's drag damage each second and its choke range (60). The Spitter's spit doesn't yet follow the game's rule for floors that break, and it leaves a pool on the sky, where the game's vanishes. The bots' aim delays by difficulty before a tongue or vomit aren't done.
 - **Game modes (0.58.0):** every mode starts, but:
   - Versus, Realism Versus and Versus Survival: you play a survivor and the infected stay AI. Playing as the infected and the team swap are not done.
   - Scavenge: the map's scavenge entities run, but not the round rules (the score, the round timer, the team swap).
@@ -96,7 +124,7 @@
   - Mutations get their convars and ChallengeScript. Those that need versus or a scripted mode's HUD work only as far as those parts do.
 - **Game scripts (0.57.0):**
   - The scripts' Update() is called once a second. How often server.dll calls it is not known yet.
-  - SpawnEntityFromTable makes only weapon spawns at run time (c14m2's gas cans). Other classes are left to the converter (props, decals) or are collision boxes (env_physics_blocker, trigger_auto_crouch).
+  - SpawnEntityFromTable makes weapon spawns (c14m2's gas cans) and blockers (env_physics_blocker, env_player_blocker) at run time. Other classes are left to the converter (props, decals); trigger_auto_crouch is a nameless box.
   - A weapon spawn's item is there from the moment it is spawned; we don't wait for its SpawnItem input.
   - The L4D1 survivors on c6m3 (0.58.0):
     - The infected don't go for them; they are not in the horde's victims.
@@ -107,10 +135,10 @@
     - The player walks through them.
     - When the chainsaw and M60 stop being offered is [Est].
   - The maps name some scripts the game doesn't ship: c9m2_nobosses and C1M2_reserved_wanderers. The game skips them, and so do we.
-- **The full debug overlay costs about 4.2 ms per frame on the PS Vita 1000** (5.71 ms vs
-  1.51 ms with the minimal overlay, vsync off). That is a quarter of a 60 fps frame. Before
-  geometry rendering competes for the budget, replace the per-pixel quads (about 25k vertices)
-  with a font texture and one quad per glyph, or keep the overlay minimal.
+- **Controls (1.0.0):** the buttons are the game's 360 layout. Three of them do nothing yet: the scores (BACK), speaking about what you look at (left stick pressed) and
+  the zoom of the scoped rifles (right stick pressed). The layout can't be changed. The look stick turns evenly with how far it is pushed [Ours]; the 360's curve, acceleration
+  and aim assist (`joy_response_look`, `joy_accelscale`, `joy_autoaimdampen`, `sk_autoaim_mode`) are not in. On a PS TV the screen's corners need its touch pointer.
+- **In test builds, the full test display costs about 4.2 ms a frame on the PS Vita 1000** (SELECT twice; 5.71 ms against 1.51 ms with the compact one, vsync off). Since 1.0.0 the game starts without it.
 - **The first start after an update is slow:** it compiles the shaders. Since 0.66.0 the result is kept on the
   card (`ux0:data/l4d2vita/shaders.bin`), and later starts load it. Seen in Vita3K, not timed on hardware.
 - The memory readout is meaningless in Vita3K (0 or about 4 GB). On hardware it reports real
@@ -133,38 +161,45 @@
   levels below 4×4.
 - Vita3K ignores `SCE_O_TRUNC`, so a shorter new `log.txt` leaves the tail of the previous one.
   Hardware truncates correctly.
-- **Prop render colour and mode (0.55.13):** static props carry their lump's diffuse alpha, but
-  not its RGB tint. Entity props (prop_dynamic, prop_physics) ignore their rendermode,
-  renderamt and rendercolor keys; only brush entities honour kRenderNone.
 - **Infected-only materials (0.55.13):** faces whose material the proxies hide from survivors
   (tools/climb_versus, tools/wrongway) are left out at conversion. Playing as the infected would
   need them back, drawn per team.
 
 ### Character flashlight (0.51.2; compiles since 0.63.2; in the characters' own pass since 0.64.1)
 - 0.64.1, not yet seen on hardware: lit characters take a twin of their program that adds the flashlight in the same draw. A twin that fails to compile falls back to the added pass (the log says which).
-- Vita3K (OpenGL, double-buffer mapping) at random draws the world as spikes when a frame has many world draws. It does so without the flashlight too (the opaque world drawn twice), so it is not the game's.
+- Vita3K's OpenGL renderer at random draws the world as spikes when a frame has many world draws. It does so without the flashlight too, and not with Vulkan, so it is not the game's.
 
 ### Particles (0.31.0, fire in 0.33.0)
-- **Operators not run** (skipped with a warning by pcfconv): Position on Model Random (c1m1's
-  `inferno_wall_low`, `_occlusion`, `_embers`, `awning_collapse`: their flames stay at the control
-  point instead of spreading over a model), Normal Align to CP, Position Along Path Random and
-  Set Control Point Positions (`inferno_wall_curved`, `inferno_door_explosion_screen`), Set
-  Control Point to Impact Point (debris, rain), Position Along Ring, Remap Speed to Scalar, emit
-  noise, Set child control points (plaster), Velocity Repulse from World, Position From Parent
-  Particles, Rotation Speed Random / Rotation Basic, render_rope, Cull when crossing plane,
-  Lifespan Minimum Velocity Decay.
+- **Operators not run** (skipped with a warning by pcfconv; counted over the standard effects and three maps, 0.66.2):
+  - Collision via traces (38), Velocity Repulse from World (18): sparks, blood and debris fall through the floor and walls
+    until they fade, instead of landing or bouncing.
+  - The forces "time varying" (19), "turbulent" (17), "twist around axis" (14) and "based on distance from plane" (6), and
+    "Constrain distance to control point" (4): smoke and fireballs swirl less than in the game.
+  - Position on Model Random (15; c1m1's `inferno_wall_low`, `_occlusion`, `_embers`, `awning_collapse`: their flames stay at
+    the control point instead of spreading over a model) and Movement Lock to Bone (9).
+  - Velocity Inherit from Control Point (10), Set Control Point Positions (6), Rotation Speed Random (5), Rotation Basic (4),
+    Remap Initial Distance to Control Point (4), emit noise, Set child control points from particle positions, Set Control
+    Point to Impact Point, Position Along Ring, Normal Align to CP (3 each), Position Along Path Random, Move Particles
+    Between 2 Control Points (2 each), Set Control Point To Player, Set Control Point To Particles' Center, Lifespan Minimum
+    Velocity Decay, Cull when crossing plane, Color Light from Control Point (1 each).
+  - Three materials that bend the picture (`warp_ripple3_noz`, `warp_rain`, `warp4_warp_noz`: water rings, rain, heat) are left
+    out. Only the Spitter's goo is drawn that way so far.
 - **Operator meanings not checked against the binary** are from memory of the Source SDK's
   particle library and marked so in `game/particles.cpp`: the Oscillate formulas, Alpha Fade In,
   Velocity Random, Position Within Box (keeps earlier initializers' velocity), Remap Distance,
-  the `$addself` shader terms, how "minimum rendered frames" holds a system back. Checked in
+  how "minimum rendered frames" holds a system back. Checked in
   client.dll [Bin]: operator strength, the continuous emitter, the sphere's control point choice,
   `render_screen_velocity_rotate`, every new operator's attribute names and defaults.
 - **The engine's per-particle random table is replaced by a hash** (the same kind of fixed
   random value per particle and per effect); noise initializers use uniform random values.
+- **Sprites are blended on display values, the PC's in linear light** (docs/SPEC_particles.md, section 4). Their colours follow the game's
+  rule since 0.66.2. What is faint and bright is lifted towards the PC's result, not exactly to it.
+- **The goo's cost on a Vita is not measured** (0.66.2). While acid lies there, the picture is copied once a frame and the
+  screen's depth is written out and read back; a full pool has up to about 200 puddles drawn twice, and about 1000 other sprites.
 - **`render_screen_velocity_rotate` ignores "rotate_rate(dps)"** (client.dll's renderer does not
   read it either) and is applied before drawing, not one frame late as when the file lists it
   after the sprite renderer.
-- **A gap in cpointN takes control point 0's position** [Ours]; control points past 15 are dropped.
+- **A gap in cpointN takes control point 0's position** [Ours]; control points past 63 are dropped (the game's own limit).
 - **Map effects sleep outside the PVS by control point 0's cluster** (the entity's origin), so a
   fire whose points reach into view while its origin is out of the PVS is not drawn.
 - `$dualsequence` draws only the first sequence; the smoke's "tint" and "Visibility" settings
@@ -216,9 +251,8 @@
   AE_OPTIONAL_END points where the game may hand over earlier; when it does was not found.
   The hit-location tag for a hit (head front or back, chest, back, shoulders, legs) is chosen
   by the tags' names [Ours]; the game's own mapping was not found.
-- **Corpses stay until 2000 units away or their slot is needed** ([Bin]
-  `z_ragdoll_discard_range`; the oldest goes first). The game keeps up to 45
-  (`sv_ragdoll_maxcount_generic`); here corpses share the 32 infected slots.
+- **At most 8 corpses stay**, as on the Xbox 360 ([Data] cfg/splitscreen_off.360.cfg `cl_ragdoll_maxcount`; 1.0.0). A PC
+  keeps up to 75. In a game with others each Vita keeps its own.
 - **The shove's cone (45 degrees), the red bar under 25 health, temporary health in white, the
   health number in white, and where the pistol's box sits inside HudWeaponSelection** are
   [Ours]; the game's client code was not read for them.
@@ -232,8 +266,7 @@
 - Region selection uses the average of each brush's plane points, not its true geometric centre.
   Brushes that straddle the box edge can be included or excluded somewhat arbitrarily.
 - **VMT details are simplified:**
-  - Platform conditionals (`[$X360]`) are dropped, not evaluated, so the first value of a key wins.
-  - Proxies, `$detail` and `$bumpmap` are ignored, but for the water's normal map (0.65.0).
+  - `$detail` and `$bumpmap` are ignored, but for the water's normal map (0.65.0). Of the proxies, those that slide, turn or change a picture and those that let a light pulse are done (0.66.4).
 - **Loose-file lookup is case-sensitive on Linux filesystems.** It works on `/mnt/<drive>`, which
   is case-insensitive.
 - **Displacement edges:** a few edges shared by neighbouring displacements don't coincide
@@ -248,15 +281,11 @@
   y 9088 on c2m1), you can see through to the sky; in the game the 3D skybox and props hide it.
   Per-displacement smooth normals could still show a faint lighting change at shared edges;
   not observed since the fix.
-- **Collision is approximate:**
-  - No swimming. Water slows a survivor as in the game (0.65.0), but deep water has no floor of
-    its own.
-  - Displacement collision is a 4-unit-thick shell per triangle, so a very fast fall could in
-    principle pass through it (not seen so far).
+- **Collision:** no swimming. Water slows a survivor as in the game (0.65.0), but deep water has no floor of
+  its own. (Terrain and brushes are met by the engine's own rules since 0.66.3.)
 - **Walking into or along a slope too steep to stand on (normal z under 0.7) can lift the player
-  off the ground for a frame or two** (v0.63.5). The walk now follows the SDK's WalkMove,
-  StepMove and StayOnGround, which do the same against such slopes; L4D2's own movement code
-  was not compared. Frame times that change from frame to frame (20 to 35 ms in the 0.63.4 log)
+  off the ground for a frame or two** (v0.63.5). The walk follows L4D2's own WalkMove, StepMove
+  and StayOnGround (compared for 0.66.3), which do the same against such slopes. Frame times that change from frame to frame (20 to 35 ms in the 0.63.4 log)
   still make any movement judder with vsync on; this only goes away as frame times steady.
 - **`vmfconv` and `vmf2obj`** (for a mod's own `.vmf` sources; the game's maps are read from their
   `.bsp`): no lightmaps, so previews use a fake directional light; faces are not T-junction-fixed, so
@@ -266,37 +295,24 @@
   lower-half colour.
 - **Only the last two launches' logs are kept:** since 0.64.1 the previous launch's log is
   renamed `log_prev.txt` at start-up (not yet run on hardware); a third launch loses it.
-- **Sky brightness is an approximation:** compressed-HDR texels are expanded with scale 16 and
-  clamped, with no tone mapping or exposure, so bright clouds near the sun may clip.
 - **Prop collision gaps:**
   - Ragdoll-style models such as dead bodies, and the few models without a `.phy`, have no
     collision either.
 - **Props use their highest-detail model (LOD0).** Most have no other; the rest would save 4 to 8 % of
   the triangles.
-- **Prop lighting is partly approximated:**
-  - Props without baked lighting (static props without a `.vhv`, and all physics, dynamic and
-    door props) get the ambient cube scaled by a per-region factor instead of the game's runtime
-    direct lights.
-  - Most of the c1m4 saferoom's props are in this group.
-  - Baked (`.vhv`) prop brightness is scaled per region to match the nearby lightmaps, because
-    the raw values read 2-3x brighter than the ground beside them for a reason not yet found.
 - **Fog is fixed per map:** the game switches fog controllers as the player moves between
   `fog_volume`s; mapconv picks one env_fog_controller for the whole map. The 3D
   skybox's own fog (`sky_camera`) is not drawn (no 3D skybox).
-- **Exposure is fixed per map,** not adaptive as in the game: rooms much darker or brighter
-  than the region's average can look too dark or washed out.
 - **Map scripting is partial (task 24, 0.25.0):**
-  - Trains and turning brushes move since 0.66.0 and carry whoever stands on them. Bots do not board the ferry of c3m1 by themselves, and their way there leads over the water.
+  - Trains and turning brushes move since 0.66.0 and carry whoever stands on them. Bots board the ferry of c3m1 behind the player since 0.66.3.
   - A `func_door` carries the player along but passes through bots and infected; prop doors stop
     for all of them (0.65.0). A train held up hurts infected only and a turning brush by
     the map's own figure (0.66.0); doors and lifts crush nobody.
   - Inputs that are not handled are accepted and listed in the log with counts.
 - **Hints and glows:**
-  - The use key shows as "O" on the key cap: the game's console button glyphs (the
-    `InstructorButtons` / `GameUIButtons` fonts) are not in the PC install's scheme.
+  - The hints show the Vita's buttons as our own drawings on the game's key cap [Ours]: the game's console button glyphs (the
+    `InstructorButtons` / `GameUIButtons` fonts) are not in the PC install's scheme. A small screen with one corner filled means: touch that corner.
   - An item's hint sits 4 units above the floor [Ours].
-- **Engine-lit props are matched to nearby baked props** (0.27.0 in the changelog): the engine-style
-  light alone is about 2.3x darker than baked props indoors in c1m1, for a reason not established.
 - **Flashlight albedo:** two-layer blends use both layers and UnlitGeneric surfaces are not lit since 0.64.1 (UnlitGeneric needs maps converted with 0.64.1's mapconv). Still open: [SDK] DrawFlashlight_dx90 binds TEXTURE_GREY as the albedo of a material with no base texture; its value is not in the public SDK, so ours lights such surfaces (MAT_NO_TEXTURE) with white.
 - **Sound (0.65.0):** the engine also lowers a sound the listener has no clear line to by 2.7 dB (its traces' details are not read yet), and has room effects (dsp), which are not done.
 - **Water (0.65.0):** the sky is reflected, not characters; no waves in what is seen through the water; water seen from below is not drawn (the camera never goes under). Splashes (bullets, walking) are not done. The bench pictures' two maps look right in Vita3K; the cost on hardware is not measured.

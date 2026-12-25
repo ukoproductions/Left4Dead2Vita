@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Displacement surface tessellation (Hammer "dispinfo" on a 4-sided brush face).
 //
 // Grid construction, as in Valve's displacement code: the base face's corners are taken in

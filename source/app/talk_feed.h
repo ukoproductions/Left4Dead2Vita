@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0: the survivors' lines (game/talker, game/expresser) in the running game: what each
 // speaker's rules are told, the game's events that make someone speak, and the idle talk,
 // remarks and warnings they come up with themselves. The events are the hints' own

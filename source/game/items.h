@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.44: the survivor's weapons and items. What each weapon and item is comes from the game's
 // own scripts (scripts/weapon_*.txt and scripts/melee/*.txt, copied by chrconv --weapons view):
 // [Data] "bucket" (the inventory slot), "WeaponType", "playermodel" (lying in the world),
@@ -77,6 +80,10 @@ struct Kind {
     void stance(Stance s, bool dual, char* out, size_t n) const;
     // The set's name ("RIFLE"), for ACT_IDLE_INCAP_<set>.
     const char* stance_set(bool dual = false) const;
+    // v0.66.1 [Bin] server.dll 0x103403f0: which of the stumbling clips goes with it: "" the rifles', "_CHAINSAW",
+    // "_MELEE" (a pistol's too), "_BAT"; [Data] a melee weapon's script says ("activity_shove").
+    const char* stumble_set() const;
+    std::string melee_shove;
     // ACT_PRIMARYATTACK_...; `left` for the second of a pair of pistols.
     const char* fire_act(bool dual, bool left) const;
     // ACT_RELOAD_...; a shotgun's come as _START, _LOOP and _END.
@@ -112,6 +119,7 @@ struct Held {
     // v0.66.0 [Bin] server.dll 0x103ce330, 0x103c87d0: a gas can that glowed where it was made (a scavenge
     // spawn's) does not in somebody's hands, and glows again once it is put down or thrown, now orange.
     bool glows = false;
+    int spawner = -1;  // v0.67.0 the weapon_scavenge_item_spawn a gas can came from: it makes another once this one is destroyed
 };
 
 class Inventory {
@@ -134,8 +142,9 @@ public:
     bool can_take(const Kind* k) const;
     // Makes slot `s` active if it holds something; carrying a prop drops it first (*dropped).
     bool select(int s, Held* dropped);
-    // The next / previous filled slot (not the carried one), as the weapon wheel steps.
-    int next_filled(int from, int dir) const;
+    // v1.0.0 "lastinv" ([Data] 360controller.cfg, the Y button: "swap pistol/rifle"): what was in hand before; when that is
+    // gone, the other of the two weapons. The active slot when there is nothing else.
+    int last() const;
     // Ammo pile: the primary's reserve to its maximum. False if nothing to refill.
     bool refill();
     // The active slot's item is used up (pills taken, kit applied, prop delivered).
@@ -144,7 +153,8 @@ public:
 private:
     Held slots_[kSlots];
     int active_ = kSecondary;
-    int last_weapon_ = kSecondary;
+    int last_weapon_ = kSecondary;  // the last one that is not a carried prop
+    int before_ = kPrimary;         // ... and the one before that
 };
 
 }  // namespace items

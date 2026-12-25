@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // sndconv (task 26): the game's sound scripts and their waves to <out>/sound/sounds.vsnd. Always
 // the sounds the viewer itself plays; with --map, also every sound the map's ambient_generic
 // entities name (their "message": a script name or a wave path).

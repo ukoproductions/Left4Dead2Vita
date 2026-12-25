@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0: a scene a map plays itself (logic_choreographed_scene): its spoken lines, and the points in
 // it that set off the map's outputs. [Bin] server.dll CSceneEntity (vtable 0x1063dcfc), facts only:
 //

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Loads the .vtex files referenced by a .vmap and uploads them as GL textures.
 // DXT1/3/5 blocks go straight to glCompressedTexImage2D (vitaGL swizzles linear BC data
 // itself, see utils/gpu_utils.c gpu_alloc_compressed_texture); RGBA8 uses glTexImage2D.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the compiled shaders kept between runs (render/shader_cache.cpp): the file's layout and
 // the lookup, without any graphics calls so that the host tests can run it. [Ours]
 //

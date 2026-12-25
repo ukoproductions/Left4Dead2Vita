@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // vmf2obj: polygonize VMF brushes and export an untextured OBJ (+ .mtl with flat colours),
 // optionally rendering a PNG preview with the built-in software rasterizer.
 //

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # L4D2 Vita environment viewer (Vita build). Requires tools/vita-deps/build_vita_deps.sh.
 #
 #   cmake -S source -B build/vita && cmake --build build/vita -j
@@ -18,7 +21,7 @@ endif()
 
 set(VITA_APP_NAME "Left 4 Dead 2 Vita")
 set(VITA_TITLEID  "LFDV00010")
-set(VITA_VERSION  "00.91")
+set(VITA_VERSION  "01.00")
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(VITA_PREFIX "${REPO_ROOT}/third_party/vita-prefix")
@@ -71,9 +74,15 @@ add_executable(l4d2vita
   game/items.cpp
   game/survivor_bot.cpp
   game/survivor_legs.cpp
+  game/bot_path.cpp
+  game/zombie_loco.cpp
+  game/infected_way.cpp
+  game/common_mind.cpp
+  game/bot_feet.cpp
   game/survivor_brain.cpp
   game/retreat.cpp
   game/inferno.cpp
+  game/spit.cpp
   game/infected.cpp
   game/ragdoll.cpp
   game/particles.cpp
@@ -103,8 +112,10 @@ add_executable(l4d2vita
   app/menu.cpp
   app/menu_draw.cpp
   app/end_screens.cpp
+  app/scavenge_hud.cpp
   app/multiplayer.cpp
   app/net_game.cpp
+  platform/message.cpp
   platform/text_input.cpp
   platform/menu_video.cpp
   game/collision.cpp
@@ -114,12 +125,18 @@ add_executable(l4d2vita
   game/flashlight_aim.cpp
   game/entities.cpp
   game/entities_small.cpp
+  game/entities_lamps.cpp
+  render/lamp_light.cpp
+  render/exposure_meter.cpp
+  app/lamp_glows.cpp
   game/weapon.cpp
   game/instructor.cpp
   game/locator.cpp
   net/protocol.cpp
   net/connection.cpp
   net/session.cpp
+  net/dht.cpp
+  net/online.cpp
   net/game_msgs.cpp
   net/socket_vita.cpp
 )
@@ -133,9 +150,14 @@ target_include_directories(l4d2vita PRIVATE ${VITA_PREFIX}/include ${CMAKE_CURRE
 target_link_directories(l4d2vita PRIVATE ${VITA_PREFIX}/lib)
 target_compile_options(l4d2vita PRIVATE -Wall -Wextra -O2 -mtune=cortex-a9 -mfpu=neon
   $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>)
+# v1.0.0 the test display (frame rate and more) and the test keys: for test builds only, never in a release.
+option(L4D2VITA_TEST_DISPLAY "SELECT shows the test display, and SELECT with other buttons are test keys" OFF)
+if(L4D2VITA_TEST_DISPLAY)
+  target_compile_definitions(l4d2vita PRIVATE L4D2VITA_TEST_DISPLAY)
+endif()
 target_link_libraries(l4d2vita
   squirrel3 vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
-  SceGxm_stub SceDisplay_stub SceCtrl_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
+  SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
   SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAppUtil_stub
   # 0.59.2: the menu's background video (platform/menu_video.cpp).
   SceAvPlayer_stub
@@ -174,25 +196,8 @@ else()
 endif()
 
 vita_create_self(eboot.bin l4d2vita)
-# The app's icon, boot image and LiveArea (tools/app_images/make_app_images.py, bg0.png and
-# frame1.png by hand), and the in-game loading screen. The boot image and the loading screen: the game's own start-up screen
-# (tools/make_boot_images_from_game.py, not committed) when it has been made, else the
-# project's own. The LiveArea has no gate: tapping the logo (frame1.png) starts the game.
-if(EXISTS ${REPO_ROOT}/assets/app/pic0.png)
-  set(LIVEAREA_PIC0 ${REPO_ROOT}/assets/app/pic0.png)
-else()
-  set(LIVEAREA_PIC0 ${REPO_ROOT}/sce_sys/pic0.png)
-endif()
-if(EXISTS ${REPO_ROOT}/assets/app/loading.rgba)
-  set(BOOT_LOADING FILE ${REPO_ROOT}/assets/app/loading.rgba loading.rgba)
-else()
-  set(BOOT_LOADING)
-endif()
+# The app without its pictures (icon, boot image, LiveArea, loading screen): they are the game's, so `appconv`
+# (tools/l4d2conv) adds them from the user's own copy of it and writes the VPK to install. The converter does that for
+# players. The LiveArea has no gate: tapping the logo (frame1.png) starts the game.
 vita_create_vpk(l4d2vita.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
-  FILE ${REPO_ROOT}/sce_sys/icon0.png sce_sys/icon0.png
-  FILE ${LIVEAREA_PIC0} sce_sys/pic0.png
-  FILE ${REPO_ROOT}/sce_sys/livearea/contents/bg0.png sce_sys/livearea/contents/bg0.png
-  FILE ${REPO_ROOT}/sce_sys/livearea/contents/frame1.png sce_sys/livearea/contents/frame1.png
-  FILE ${REPO_ROOT}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
-  FILE ${REPO_ROOT}/assets/app/loading.rgb565 loading.rgb565
-  ${BOOT_LOADING})
+  FILE ${REPO_ROOT}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml)

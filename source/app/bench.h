@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // On-device benchmark (task 10). If ux0:data/l4d2vita/bench.txt exists at startup, the viewer
 // renders fixed viewpoints under each listed renderer configuration with vsync off, logs the
 // frame times, renames the file to bench.txt.done and exits. Script format (one per line, '#'
@@ -9,9 +12,13 @@
 //          captures/bench_<view>_<config>.ppm)
 //   view <map> <x> <y> <z> <yaw> <pitch>            eye position, degrees
 //
-//   play <map> <seconds> [shots=<s>] [walk=<s>] [stand=<s>]
+//   play <map> <seconds> [shots=<s>] [walk=<s>] [stand=<s>] [look=<deg>] [run=<at>,<s>,<yaw>]
 //          v0.65.0 a round of the map with its bots and infected, the player walking to its end
 //          (app/play_script.h); a picture every `shots` seconds
+//
+//   keys <at s> <button>[:<s>] ...                  v0.67.0 the pad, by the clock from the first menu on: up down left
+//          right cross circle square triangle l r start select; fwd back stepl stepr (left stick), turnl turnr
+//          lookup lookdown (right stick); shot (a picture). "+<s>": after the one before. Ends the program after the last.
 //
 // Every view is measured under every config (views are grouped by map in file order), then the
 // rounds are played.
@@ -23,7 +30,7 @@
 
 namespace bench {
 
-constexpr int kMaxConfigs = 8, kMaxViews = 32, kMaxPlays = 8;
+constexpr int kMaxConfigs = 8, kMaxViews = 32, kMaxPlays = 8, kMaxKeys = 160;
 
 struct Config {
     char name[24] = "default";
@@ -52,14 +59,36 @@ struct Play {  // v0.65.0
     int drop_count = 0;
     // v0.66.0 "put=<what>,<at s>": the player, at that time, down (d), in a Boomer's bile (b), on the
     // last life (l) or healed again (h), to look at the screen effects; before the nearest cabinet (c),
-    // fuel barrel (e), dead body (r) or button to hold down (t), which it then uses. "put=t:<name>,<at s>":
+    // fuel barrel (e), dead body (r) or button to hold down (t), which it then uses; before a Charger (k) or a Spitter (s); before a molotov's fire (f); shooting for 2 s (u). "put=t:<name>,<at s>":
     // the button of that name. "put=g:<name>,<at s>": to the middle of the entity of that name, on its floor.
+    // v0.67.0 (also "t:@<entity number>") "put=p,<at s>": a gas can in hand before the map's nozzle, and poured.
     struct Put { char what = 0; char name[40] = {}; float at = 0; } puts[6];
     int put_count = 0;
+    // v0.67.0 "eye=<at s>,<x>,<y>,<z>,<yaw>,<pitch>": what is drawn is seen from there from then on; with ",<entity>" that
+    // far from it. "hud=1": the pictures show the screen's own display.
+    bool hud = false;
+    struct Eye { float at = 0, pos[3] = {0, 0, 0}, yaw = 0, pitch = 0; char entity[40] = {}; } eyes[6];  // entity: from where that one is
+    int eye_count = 0;
+    // v0.67.0 "do=<at s>,<entity>,<input>": that input to the entity of that name.
+    struct Do { float at = 0; char entity[40] = {}, input[24] = {}; } dos[4];
+    int do_count = 0;
+    // v0.66.2 "look=<degrees>": where they stand, the player looks this far down (up: negative).
+    // "run=<at s>,<s>,<yaw>": they run straight on that way, their speed in the log.
+    bool look_set = false;
+    float look = 0;
+    struct Run { float at = 0, seconds = 0, yaw = 0; } runs[4];
+    int run_count = 0;
+};
+
+struct Key {  // v0.67.0
+    float at = 0, seconds = 0.15f;
+    char what[12] = {};
 };
 
 struct Script {
     int warmup = 45, measured = 180;
+    Key keys[kMaxKeys];
+    int key_count = 0;
     Play plays[kMaxPlays];
     int play_count = 0;
     Config configs[kMaxConfigs];

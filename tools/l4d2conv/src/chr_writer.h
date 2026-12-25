@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Builds .vchr / .vanm character files (source/shared/vchr_format.h) and DXT1 .vtex textures
 // for baked character materials (task 14).
 #pragma once

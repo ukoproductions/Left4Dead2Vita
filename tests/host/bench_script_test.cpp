@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Parsing of the on-device benchmark script (source/app/bench.h).
 #include <cstring>
 
@@ -55,6 +58,22 @@ TEST(parses_rounds_to_play) {
     CHECK_EQ(s.plays[0].drop_count, 2);
     CHECK(s.plays[0].drops[0].who == 0 && s.plays[0].drops[0].pos[1] == 6268.f && s.plays[0].drops[0].yaw == 90.f);
     CHECK(s.plays[0].drops[1].who == 2 && s.plays[0].drops[1].at == 8.5f && s.plays[0].drops[1].yaw == -45.f);
+    const char* run = "play m 9 look=35 run=1,1.2,-90 run=5,2\n";
+    CHECK_EQ(bench::parse(run, std::strlen(run), &s), 1);
+    CHECK(s.plays[0].look_set && s.plays[0].look == 35.f);
+    CHECK_EQ(s.plays[0].run_count, 1);
+    CHECK(s.plays[0].runs[0].at == 1.f && s.plays[0].runs[0].seconds == 1.2f && s.plays[0].runs[0].yaw == -90.f);
+}
+
+// v0.67.0
+TEST(parses_the_pads_script) {
+    bench::Script s;
+    const char* t = "keys 4 right +1.5 cross +0.5 fwd:3\nkeys 20 shot +1 end\nkeys 9\n";
+    CHECK_EQ(bench::parse(t, std::strlen(t), &s), 5);
+    CHECK_EQ(s.key_count, 5);
+    CHECK(s.keys[0].at == 4.f && !std::strcmp(s.keys[0].what, "right") && s.keys[1].at == 5.5f);
+    CHECK(s.keys[2].at == 6.f && s.keys[2].seconds == 3.f && !std::strcmp(s.keys[2].what, "fwd"));
+    CHECK(s.keys[3].at == 20.f && s.keys[4].at == 21.f);
 }
 
 TEST(empty_script_has_nothing_to_run) {

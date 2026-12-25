@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0 one's own survivor seen from outside: how far behind the eyes the camera stands and how it
 // gets there ([Bin] client.dll 0x1026b4d0 the distances, 0x10256840 the movement; 0.51 to 0.64 had
 // 150 units at once, whatever the reason). Platform-independent and host-tested.
@@ -19,6 +22,8 @@ enum class Why : uint8_t {
     Held,       // under a Hunter, pummelled by a Charger
     Ridden,     // by a Jockey
     Carried,    // by a Charger
+    Slammed,    // v0.66.1 by a Charger, against a wall or on the ground
+    Thrown,     // v0.66.1 by a Tank or a Charger, stumbling, or getting up from a Charger
     Use,        // both hands on somebody or something else: healing, pouring, a defibrillator
     UseButton,  // ... holding a button down
     UseSelf,    // ... healing oneself
@@ -27,10 +32,10 @@ enum class Why : uint8_t {
 
 inline float distance(Why w) {
     switch (w) {
-        case Why::Ledge: case Why::UseSelf: case Why::Lift: return 64.f;
+        case Why::Ledge: case Why::Thrown: case Why::UseSelf: case Why::Lift: return 64.f;
         case Why::Tongue: case Why::Dragged: return 100.f;
         case Why::Held: case Why::Ridden: case Why::UseButton: return 86.f;
-        case Why::Carried: return 240.f;
+        case Why::Carried: case Why::Slammed: return 240.f;
         case Why::Use: return 128.f;
         default: return 0.f;
     }
@@ -49,7 +54,7 @@ struct View {
         if (use) want[0] = other[0] * 0.5f, want[1] = other[1] * 0.5f, want[2] = other[2] * 0.5f - 10.f;
         const bool shifted = fabsf(side[0]) >= 0.01f || fabsf(side[1]) >= 0.01f || fabsf(side[2]) >= 0.01f;
         const bool quick = use || shifted || w == Why::Dragged;
-        const float out = quick ? 512.f : 58.f, in = quick || w == Why::Ridden ? 512.f : w == Why::Carried ? 1024.f : 256.f;
+        const float out = quick ? 512.f : 58.f, in = quick || w == Why::Ridden ? 512.f : w == Why::Carried || w == Why::Slammed ? 1024.f : 256.f;
         const float to = distance(w);
         if (dist < to) dist = fminf(to, dist + out * dt);
         else dist = fmaxf(to, dist - in * dt);

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 func_rotating: what turns on the spot (fans, c2m2's carousel, c10m4's falling power pole,
 // c14m2's searchlight). Pure rules, no entity system: game/entities feeds it and turns the brushes.
 // Rules [SDK] CFuncRotating; checked against server.dll [Bin]: spawn 0x10085b60, a new speed asked for

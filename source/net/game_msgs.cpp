@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.61.0 the in-game messages (see game_msgs.h). [Ours]
 #include "game_msgs.h"
 
@@ -538,6 +541,47 @@ bool read(Reader& r, MusicMsg* m) {
     m->spawn = r.u8();
     m->stop = r.u8();
     m->scan = r.u8();
+    return done(r);
+}
+
+bool write(Writer& w, const SpitMsg& m) {
+    w.u8(static_cast<uint8_t>(m.what));
+    w.u32(m.id);
+    if (m.what == SpitWhat::Burst) return w.ok();
+    w.f32(m.age);
+    if (m.what == SpitWhat::Flies) {
+        vec(w, m.pos);
+        vec(w, m.vel);
+        w.f32(m.turn[0]);
+        w.f32(m.turn[1]);
+        w.u8(static_cast<uint8_t>((m.falls ? 1 : 0) | (m.slowed ? 2 : 0)));
+        return w.ok();
+    }
+    w.u8(m.count);
+    for (int k = 0; k < m.count && k < kNetMaxPieces; ++k) vec(w, m.at[k]);
+    return w.ok();
+}
+bool read(Reader& r, SpitMsg* m) {
+    m->what = static_cast<SpitWhat>(r.u8_max(static_cast<uint8_t>(SpitWhat::kCount) - 1));
+    m->id = r.u32();
+    if (m->what == SpitWhat::Burst) return done(r);
+    m->age = r.f32();
+    if (!(m->age >= 0.f && m->age <= kMaxSpitAge)) r.fail();
+    if (m->what == SpitWhat::Flies) {
+        pos(r, m->pos);
+        velocity(r, m->vel);
+        for (float& t : m->turn) {
+            t = r.f32();
+            if (!(fabsf(t) <= 360.f)) r.fail();
+        }
+        const uint8_t f = r.u8_max(3);
+        m->falls = f & 1;
+        m->slowed = (f & 2) != 0;
+        return done(r);
+    }
+    m->count = r.u8_max(kNetMaxPieces);
+    if (m->count == 0) r.fail();
+    for (int k = 0; k < m->count && r.ok(); ++k) pos(r, m->at[k]);
     return done(r);
 }
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The game instructor (task 24b; rewritten in v0.63.0): the on-screen hints ("Open/close door",
 // "Shove to help Nick"). The lessons are the game's own scripts/instructor_lessons.txt and the
 // captions its resource/left4dead2_english.txt, both copied byte for byte from the user's

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // hudconv (task 24b): the HUD's assets from the user's own install, for the game instructor's
 // hints first.
 //   - scripts/mod_textures.txt (icon names -> sheet rectangles), copied byte for byte;
@@ -169,7 +172,9 @@ int main(int argc, char** argv) {
                               "vgui/s_panel_namvet_incap", "vgui/s_panel_teenangst_incap", "vgui/s_panel_manager_incap",
                               "vgui/s_panel_biker_incap",
                               // v0.48: the teammates' panels (resource/ui/hud/teammatepanel.res BackgroundImage).
-                              "vgui/hud/healthbar_bg_1"}) {
+                              "vgui/hud/healthbar_bg_1",
+                              // v0.67.0: the counter's gas can (icon_gas_can) is on the second sheet.
+                              "vgui/hud/iconsheet2"}) {
         std::vector<uint8_t> vb, ob;
         vtf::Texture t;
         if (!fs.read(std::string("materials/") + sheet + ".vtf", vb) || !vtf::parse(vb, t, &err) || !vmapw::build_vtex(t, 0, ob, &err)) {
@@ -295,7 +300,8 @@ int main(int argc, char** argv) {
         };
         for (const char* m : {"vgui/checkpointclock", "vgui/tipgraphic", "vgui/hud/scalablepanel_bgblack50_outlinegrey", "vgui/hud/splatter1",
                               "vgui/hud/splatter2", "vgui/hud/splatter3", "vgui/hud/splatter_corner_upper_right", "vgui/hud/splatter_vertical_right",
-                              "vgui/hud/splatter_horizontal_bottom"})
+                              "vgui/hud/splatter_horizontal_bottom",
+                              "vgui/hud/scalablepanel_bgmidgrey_glow"})  // v0.67.0 the gas cans' counter
             material_texture(m);
         // v0.60.0 [Data] scripts/stats_crawl.txt: the finale's stats crawl (CStatsCrawl).
         {

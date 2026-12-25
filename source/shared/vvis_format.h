@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 .vvis: which nav areas can be seen from which, as Valve's .nav files carry it for the AI
 // Director ([SDK] CNavArea's potentially visible areas; [Data] the layout, docs/SPEC_maps.md), and how
 // bright each area is. Beside the .vnav it was made with; both name areas by the same indices.

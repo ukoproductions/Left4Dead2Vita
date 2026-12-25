@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0: the screen shake (game/screen_shake.h).
 #include "game/screen_shake.h"
 

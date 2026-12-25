@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.60.0 the ends of a chapter and of a campaign, as the game draws them.
 //
 // The saferoom ([Bin] server.dll CChangeLevel / client.dll CTransitionStatsPanel, [Data]
@@ -24,6 +27,10 @@
 #include "../render/hud_draw.h"
 
 namespace ends {
+
+// [SDK] CScalableImagePanel: the texture's corners (src_corner texels) drawn draw_corner units square, its edges and
+// middle stretched between them.
+void scalable(unsigned tex, uint32_t tw, uint32_t th, float x, float y, float w, float h, float src_corner, float draw_corner, uint32_t rgba);
 
 struct Art {
     // Fonts and images ([Data] as hudconv converts them); missing ones are logged and skipped.

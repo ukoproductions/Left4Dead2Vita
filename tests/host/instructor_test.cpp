@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0: the game instructor (source/game/instructor.*, locator.*) on the game's own lessons.
 #include <cmath>
 #include <cstdio>

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.60.0 the campaign's statistics and the stats crawl (see campaign_stats.h).
 #include "campaign_stats.h"
 

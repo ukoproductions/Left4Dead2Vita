@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.56.0: the game modes, from the game's own table ([Data] scripts/gamemodes.txt, in the
 // update folder: "GameModes" { "<name>" { "base" ... "maxplayers" ... "convar" { ... } } }).
 //

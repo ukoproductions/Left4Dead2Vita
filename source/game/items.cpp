@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "items.h"
 
 #include <stdio.h>
@@ -87,6 +90,12 @@ void Kind::stance(Stance s, bool dual, char* out, size_t n) const {
 }
 
 const char* Kind::stance_set(bool dual) const { return set_of(cls, dual).name; }
+
+const char* Kind::stumble_set() const {
+    constexpr size_t kPlain = sizeof "ACT_TERROR_SHOVED_FORWARD" - 1;
+    if (!melee.empty()) return melee_shove.size() > kPlain ? melee_shove.c_str() + kPlain : "_MELEE";
+    return cls == "weapon_chainsaw" ? "_CHAINSAW" : cls == "weapon_pistol" || cls == "weapon_pistol_magnum" ? "_MELEE" : "";
+}
 
 const char* Kind::fire_act(bool dual, bool left) const {
     const StanceSet* s = &set_of(cls, dual);
@@ -238,6 +247,7 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
         else if (!strcasecmp(key, "PlayerAnimationExtension")) k.anim_ext = lower(n.value);
         else if (!strcasecmp(key, "Tier")) k.tier = atoi(n.value.c_str());
         else if (!strcasecmp(key, "weight")) k.weight = atoi(n.value.c_str());
+        else if (melee && !strcasecmp(key, "activity_shove")) k.melee_shove = n.value;  // v0.66.1
         else if (melee && !strncasecmp(key, "activity_", 9)) {
             static const char* const kNames[Kind::kStances] = {"idle", "crouchidle", "crouchrun", "walk", "run", "idleinjured",
                                                                "walkinjured", "runinjured", "idlecalm", "walkcalm", "runcalm", "jump"};
@@ -328,6 +338,7 @@ void Inventory::reset(const Catalog& cat) {
     for (Held& h : slots_) h = Held();
     if (const Kind* p = cat.find("weapon_pistol")) slots_[kSecondary] = fresh(p);
     active_ = last_weapon_ = kSecondary;
+    before_ = kPrimary;
 }
 
 bool Inventory::take(const Kind* k, Held* dropped) {
@@ -350,7 +361,10 @@ bool Inventory::take(const Kind* k, Held* dropped) {
     const Kind* in_hand = k->slot == active_ ? nullptr : slots_[active_].kind;  // (dropped: not in hand)
     if (k->slot == kCarried || !in_hand || k->weight > in_hand->weight) {
         active_ = k->slot;
-        if (k->slot != kCarried) last_weapon_ = k->slot;
+        if (k->slot != kCarried && last_weapon_ != k->slot) {
+            before_ = last_weapon_;
+            last_weapon_ = k->slot;
+        }
     }
     return true;
 }
@@ -374,16 +388,19 @@ bool Inventory::select(int s, Held* dropped) {
         slots_[kCarried] = Held();
     }
     active_ = s;
-    if (s != kCarried) last_weapon_ = s;
+    if (s != kCarried && last_weapon_ != s) {
+        before_ = last_weapon_;
+        last_weapon_ = s;
+    }
     return true;
 }
 
-int Inventory::next_filled(int from, int dir) const {
-    for (int k = 1; k <= kCarried; ++k) {
-        const int s = ((from + dir * k) % kCarried + kCarried) % kCarried;
-        if (slots_[s].kind) return s;
-    }
-    return from;
+int Inventory::last() const {
+    if (active_ == kCarried && slots_[last_weapon_].kind) return last_weapon_;  // the prop is put down for it
+    if (before_ != active_ && slots_[before_].kind) return before_;
+    const int other = active_ == kPrimary ? kSecondary : kPrimary;
+    if (slots_[other].kind) return other;
+    return slots_[kSecondary].kind ? kSecondary : active_;
 }
 
 bool Inventory::refill() {
@@ -396,11 +413,11 @@ bool Inventory::refill() {
 }
 
 void Inventory::consume() {
+    // v1.0.0 back to what was in hand before (it went to the pistol, even with a rifle on the back).
+    const int s = active_ == kCarried && slots_[last_weapon_].kind ? last_weapon_ : last();
     slots_[active_] = Held();
-    int s = last_weapon_;
-    if (!slots_[s].kind) s = next_filled(kPrimary, 1);
-    if (!slots_[s].kind) s = kSecondary;
-    active_ = s;
+    active_ = last_weapon_ = slots_[s].kind ? s : kSecondary;
+    before_ = active_ == kPrimary ? kSecondary : kPrimary;
 }
 
 }  // namespace items

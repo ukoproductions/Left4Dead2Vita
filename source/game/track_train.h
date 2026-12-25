@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 Trains: func_tracktrain on its path_tracks (c3m1's ferry, c5m4's float, c11m2's dumpster,
 // c12m3's engine, c13m1's bunker door, the helicopters). Pure rules, no entity system: game/entities
 // feeds it and moves the brushes. Rules [SDK] CFuncTrackTrain, CPathTrack; checked against server.dll

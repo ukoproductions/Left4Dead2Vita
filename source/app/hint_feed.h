@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0: what the game instructor (game/instructor.h) is told and may ask. The game sends its
 // hints' events from all over its code ([Data] resource/modevents.res lists them and their
 // fields); here most come from comparing each survivor, special and item with the frame before,

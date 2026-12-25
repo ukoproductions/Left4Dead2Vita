@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 The entity system's smaller classes (entities.h): the scenes a map plays, buttons (pushed in,
 // shot at, held down), volumes that are a box instead of brushes, things given to an animated prop at run
 // time, and the triggers, spawners and hazards only a few chapters use. [Bin] facts read from server.dll,
@@ -34,7 +37,7 @@ void System::set_up_small(int e) {
                 // is for every player: the survivors and the special infected.
                 if (ieq(en.classname, "trigger_auto_crouch")) {
                     en.spawnflags |= 1;
-                    en.damage_type = Effects::kDuck;
+                    en.damage_type = Effects::kAutoDuck;
                 } else {
                     if (en.spawnflags & 2048) en.damage_type |= Effects::kDuck;
                     if (en.spawnflags & 4096) en.damage_type |= Effects::kWalk;
@@ -62,7 +65,7 @@ void System::set_up_small(int e) {
             break;
         case Cls::Blocker:  // [Bin] CEnvPhysicsBlocker 0x100b8d00
             en.enabled = keyi(e, "initialstate", 0) != 0;
-            blockers_.push_back({e, -1, false});
+            blockers_.push_back({e, -1, false, {}, {}, {}});
             break;
         case Cls::Plat: {
             // [SDK] CFuncPlat::Setup, Spawn: one with a name starts at the top, where the map has it.
@@ -78,7 +81,7 @@ void System::set_up_small(int e) {
         case Cls::RockLauncher:
             en.detect = key(e, "RockTargetName");
             break;
-        default: break;
+        default: set_up_lamp(e); break;  // v0.66.4
     }
 }
 
@@ -369,7 +372,7 @@ bool System::small_input(int e, const Str& in, const char* param, int activator)
             if (ieq(in, "GoUp")) { start_move(e, 0); return true; }
             if (ieq(in, "Toggle")) { start_move(e, en.target_frac > 0.5f ? 0.f : 1.f); return true; }
             return false;
-        default: return false;
+        default: return lamp_input(e, in, param);  // v0.66.4
     }
 }
 
@@ -419,7 +422,9 @@ void System::force_spawn(int e, int activator) {
             if (o.max_health > 0) o.health = o.max_health;  // v0.66.0 whole again
             changed(static_cast<int>(i));
             nav_blocks_changed_ = nav_blocks_changed_ || o.cls == Cls::NavBlocker;
+            if (o.cls == Cls::NavRegion) nav_regions_.push_back(static_cast<int>(i));  // v0.67.0
             borders_changed_ = borders_changed_ || o.cls == Cls::ZombieBorder;
+            lamp_spawned(static_cast<int>(i));  // v0.66.4
             if (!(o.spawnflags & (1u | 8u))) settle_prop(static_cast<int>(i));  // v0.62.8
         }
     }
@@ -1021,29 +1026,34 @@ void System::step_small(float dt) {
             default: break;
         }
     }
-    // [Bin] CEnvPhysicsBlocker::ShouldCollide 0x100b8a50: it only stops whoever plays. "BlockType" 0 all of
-    // them, 1 the survivors, 3 the special infected; 2 (infected steered by a player) and 4 (physics) are nobody here.
+    step_blockers();
+}
+
+// [Bin] CEnvPhysicsBlocker::ShouldCollide 0x100b8a50: it only stops whoever plays. "BlockType" 0 all of them, 1 the
+// survivors, 3 the special infected; 2 is infected steered by a player: nobody here. v0.67.0 From 4 on (4: physics too)
+// all of them again. It is where its entity is, turned as that is ([Data] a sixth of the fixes' are turned), and goes
+// along with what that hangs on, at the same time as a lift's own floor.
+void System::step_blockers() {
+    if (!world_ || !started_) return;
     for (Blocks& b : blockers_) {
         const Entity& en = ents_[static_cast<size_t>(b.entity)];
-        const bool on = en.spawned && !en.killed && en.enabled;
-        if (!world_ || (b.box >= 0 && b.on == on)) continue;
-        if (b.box < 0) {
-            const bool person = ieq(en.classname, "env_player_blocker");
+        const bool on = en.spawned && !en.killed && en.enabled, first = b.box < 0;
+        if (first) {
+            const bool person = ieq(en.classname, "env_player_blocker") || key(b.entity, "boxmins").empty();
             const int who = keyi(b.entity, "BlockType", 0);
-            float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
-            tovec(key(b.entity, person ? "mins" : "boxmins"), lo);
-            tovec(key(b.entity, person ? "maxs" : "boxmaxs"), hi);
-            for (int a = 0; a < 3; ++a) {
-                lo[a] += en.origin[a] + en.world[a];
-                hi[a] += en.origin[a] + en.world[a];
-            }
-            const uint32_t stops = who == 0 ? vmapfmt::CONTENTS_PLAYERCLIP | vmapfmt::CONTENTS_TEAM2 : who == 1 ? vmapfmt::CONTENTS_PLAYERCLIP
-                                   : who == 3 ? vmapfmt::CONTENTS_TEAM2 : 0u;
-            b.box = world_->add_box(lo, hi, stops, on);
-        } else {
-            world_->set_box_enabled(b.box, on);
+            for (int a = 0; a < 3; ++a) b.lo[a] = b.hi[a] = 0;
+            tovec(key(b.entity, person ? "mins" : "boxmins"), b.lo);
+            tovec(key(b.entity, person ? "maxs" : "boxmaxs"), b.hi);
+            const uint32_t stops = who == 1 ? vmapfmt::CONTENTS_PLAYERCLIP : who == 2 ? 0u : who == 3 ? vmapfmt::CONTENTS_TEAM2
+                                   : vmapfmt::CONTENTS_PLAYERCLIP | vmapfmt::CONTENTS_TEAM2;
+            b.box = world_->add_box(b.lo, b.hi, stops, on);
+            b.on = on;
         }
-        b.on = on;
+        if (b.on != on) world_->set_box_enabled(b.box, b.on = on);
+        if (!first && (!on || memcmp(en.xf.m, b.at.m, sizeof b.at.m) == 0)) continue;
+        b.at = en.xf;
+        const Xf now = compose(en.xf, spawn_place(en));
+        world_->place_box(b.box, now.m, b.lo, b.hi);
     }
 }
 

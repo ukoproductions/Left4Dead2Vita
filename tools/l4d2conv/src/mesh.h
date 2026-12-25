@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Polygon mesh built from a VMF's brushes, plus OBJ export. Coordinates stay in Source
 // space (inches, Z-up) inside the Mesh; axis/scale conversion happens only on export.
 #pragma once
@@ -59,6 +62,9 @@ struct Face {
 struct Lightmap {
     int w = 0, h = 0;
     std::vector<uint8_t> rgba;
+    // v0.66.4 what lamps with a style add (RGB, encoded like rgba), one entry a style.
+    struct StyleLight { int style = 0; std::vector<uint8_t> rgb; };
+    std::vector<StyleLight> styles;
 };
 
 struct Mesh {

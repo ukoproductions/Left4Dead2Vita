@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Studio animation decoding (studio.h): value codecs, forward kinematics, and the real L4D2
 // infected animation libraries (skipped when the game is not installed).
 #include <cmath>

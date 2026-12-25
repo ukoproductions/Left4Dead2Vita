@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.44: the weapon and item catalog (source/game/items.*) on the game's own weapon and melee
 // scripts, read from the local install through the game file system.
 #include <cstdio>
@@ -128,6 +131,11 @@ TEST(each_weapon_has_its_own_stance) {
     CHECK(fire("weapon_pistol", true, false) == "ACT_PRIMARYATTACK_ELITES_R");
     CHECK(fire("weapon_pistol_magnum", false, false) == "ACT_PRIMARYATTACK_PISTOL");
     CHECK(load("weapon_rifle_m60", false) == "ACT_RELOAD_M4");
+    // v0.66.1 [Bin] the stumble that goes with what is in hand; [Data] a melee weapon's script names it.
+    auto reel = [&](const char* cls) { return std::string(cat.find(cls)->stumble_set()); };
+    CHECK(reel("weapon_rifle") == "" && reel("weapon_first_aid_kit") == "" && reel("weapon_chainsaw") == "_CHAINSAW");
+    CHECK(reel("weapon_pistol") == "_MELEE" && reel("weapon_pistol_magnum") == "_MELEE");
+    if (axe) CHECK(std::string(axe->stumble_set()) == "_BAT");
     CHECK(load("weapon_rifle_sg552", false) == "ACT_RELOAD_RIFLE");
     CHECK(load("weapon_smg_mp5", false) == "ACT_RELOAD_RIFLE");
     CHECK(load("weapon_smg_silenced", false) == "ACT_RELOAD_SMG");
@@ -192,36 +200,65 @@ TEST(the_inventory_takes_swaps_and_refills) {
     CHECK_EQ(inv.active(), items::kSecondary);
 }
 
-// v0.44: a fire on flat open ground spreads to its [Bin] limits and burns out.
+// v0.66.2 a flat floor at 0 without end, and a wall at x = `wall` that is as high as `high`.
+struct Yard {
+    float wall = 1e9f, high = 1e9f, water = -1e9f;
+    int traces = 0;
+    static float line(void* c, const float a[3], const float b[3], float n[3]) {
+        Yard& y = *static_cast<Yard*>(c);
+        ++y.traces;
+        float best = 1.f;
+        if (a[2] >= 0 && b[2] < 0) best = a[2] / (a[2] - b[2]), n[0] = n[1] = 0, n[2] = 1;
+        if (a[0] < y.wall && b[0] >= y.wall) {
+            const float f = (y.wall - a[0]) / (b[0] - a[0]);
+            if (f < best && a[2] + (b[2] - a[2]) * f < y.high) best = f, n[0] = -1, n[1] = n[2] = 0;
+        }
+        return best;
+    }
+    static int wet(void* c, const float at[3], float deep, float* top) {
+        const Yard& y = *static_cast<Yard*>(c);
+        if (at[2] >= y.water) return 0;
+        if (at[2] + deep <= y.water) return 2;
+        *top = y.water;
+        return 1;
+    }
+    fire::Ground ground() { return {this, line, wet, nullptr}; }
+};
+
+float farthest(const fire::Inferno& f) {
+    float d = 0;
+    for (int i = 0; i < f.count(); ++i) d = std::max(d, std::hypot(f.flame(i).pos[0], f.flame(i).pos[1]));
+    return d;
+}
+
+// No two pieces nearer than the game lets them: 60 from the later one's spot to the earlier one's middle.
+void check_apart(const fire::Inferno& f) {
+    for (int i = 0; i < f.count(); ++i)
+        for (int j = 0; j < i; ++j) {
+            const float *p = f.flame(i).pos, *q = f.flame(j).pos;
+            const float d = std::sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2] - 40.f) * (p[2] - q[2] - 40.f));
+            CHECK(d >= 59.99f);
+        }
+}
+
 TEST(a_fire_spreads_within_its_limits_and_burns_out) {
+    const float at[3] = {0, 0, 0}, up[3] = {0, 0, 1};
+    Yard yard;
     fire::Inferno f;
-    const float at[3] = {0, 0, 0};
-    f.start(at, 7);
-    auto flat = [](void*, const float*, const float to[3], float out[3]) -> bool {
-        out[0] = to[0];
-        out[1] = to[1];
-        out[2] = 0;
-        return true;
-    };
-    int most = 0;
-    for (int i = 0; i < 600; ++i) {  // 6 s
-        f.update(0.01f, flat, nullptr);
-        if (f.live() > most) most = f.live();
+    CHECK(f.start(fire::kFire, at, up, nullptr, 7, yard.ground()));
+    float full_at = -1;
+    float t = 0;
+    for (; t < 14.8f; t += 0.02f) {
+        yard.traces = 0;
+        f.update(0.02f, yard.ground());
+        CHECK(yard.traces <= fire::kTraces + 7);  // the count is looked at before each piece
+        if (full_at < 0 && f.count() == fire::kMaxFlames) full_at = t;
     }
-    std::printf("  %d flames after 6 s (most %d)\n", f.live(), most);
-    CHECK(most > 8 && most <= fire::kMaxFlames);
-    float far = 0;
-    for (int i = 0; i < fire::kMaxFlames; ++i) {
-        if (!f.flame(i).alive) continue;
-        const float d = std::sqrt(f.flame(i).pos[0] * f.flame(i).pos[0] + f.flame(i).pos[1] * f.flame(i).pos[1]);
-        if (d > far) far = d;
-        for (int j = 0; j < i; ++j)
-            if (f.flame(j).alive) {
-                const float dx = f.flame(i).pos[0] - f.flame(j).pos[0], dy = f.flame(i).pos[1] - f.flame(j).pos[1];
-                CHECK(dx * dx + dy * dy >= fire::kSpacing * fire::kSpacing * 0.94f);
-            }
-    }
-    CHECK(far <= fire::kSpacing * fire::kMaxDepth + 1.f);
+    std::printf("  %d flames, the last after %.1f s, the farthest %.0f away\n", f.count(), full_at, farthest(f));
+    CHECK_EQ(f.count(), fire::kMaxFlames);
+    CHECK(full_at > 0 && full_at < 5.f);
+    CHECK(farthest(f) <= 3 * fire::kFarthest + 1.f);  // three generations after the first
+    check_apart(f);
     // v0.65.0 [Bin] CInferno: it burns the boxes within 60 of a flame's middle (40 up) that reach
     // into its own box; a player only with a clear line.
     auto at_x = [&](const fire::Inferno& q, float x, float z, fire::Inferno::LineFn line = nullptr) {
@@ -230,34 +267,171 @@ TEST(a_fire_spreads_within_its_limits_and_burns_out) {
     };
     CHECK(at_x(f, 0, 0));
     CHECK(!at_x(f, 600, 0));
-    // A wall: nothing spreads.
+    for (; t < 15.3f; t += 0.02f) f.update(0.02f, yard.ground());
+    CHECK(!f.active());  // all of it at once, 15 s after it began
+    // Nothing but walls: nothing spreads.
     fire::Inferno g;
-    g.start(at, 7);
-    auto wall = [](void*, const float*, const float*, float*) -> bool { return false; };
-    for (int i = 0; i < 300; ++i) g.update(0.01f, wall, nullptr);
-    CHECK_EQ(g.live(), 1);
+    fire::Ground shut{nullptr, [](void*, const float*, const float*, float*) { return 0.f; }, nullptr, nullptr};
+    CHECK(g.start(fire::kFire, at, up, nullptr, 7, shut));
+    for (int i = 0; i < 300; ++i) g.update(0.01f, shut);
+    CHECK_EQ(g.count(), 1);
     CHECK(at_x(g, 45, 0) && !at_x(g, 47, 0));         // one flame: its box is 30 wide each way
     CHECK(at_x(g, 0, 79) && !at_x(g, 0, 81));         // and 80 high
     CHECK(!at_x(g, 0, 0, [](void*, const float*, const float*) -> bool { return false; }));
-    {
-        fire::Inferno h;
-        h.start(at, 7);
-        float sum = 0, first = -1;
-        int ticks = 0;
-        for (int i = 0; i < 100; ++i) {  // ten seconds
-            const float d = h.tick(0.1f);
-            if (d <= 0) continue;
-            if (first < 0) first = d;
-            sum += d;
-            ++ticks;
-        }
-        std::printf("  ten seconds of one fire: %d ticks, first %.2f, %.0f damage in all\n", ticks, first, sum);
-        CHECK(ticks >= 49 && ticks <= 51);
-        CHECK(first < 1.f);
-        CHECK(sum > 355.f && sum < 370.f);  // 40 a second, growing over the first two
+    fire::Inferno h;
+    CHECK(h.start(fire::kFire, at, up, nullptr, 7, shut));
+    float sum = 0, first = -1;
+    int ticks = 0;
+    for (int i = 0; i < 100; ++i) {  // ten seconds
+        h.update(0.1f, shut);
+        const float d = h.burn();
+        if (!h.bites()) continue;
+        if (first < 0) first = d;
+        sum += d;
+        ++ticks;
     }
-    for (int i = 0; i < 2000; ++i) f.update(0.01f, flat, nullptr);  // 20 s more: past every lifetime
-    CHECK(!f.active());
+    std::printf("  ten seconds of one fire: %d ticks, first %.2f, %.0f damage in all\n", ticks, first, sum);
+    CHECK(ticks >= 48 && ticks <= 51);
+    CHECK(first < 1.f);
+    CHECK(sum > 345.f && sum < 370.f);  // 40 a second, growing over the first two
+}
+
+// v0.66.2 [Bin] CInferno's own: what is thrown carries on along the floor; a wall keeps the first piece off.
+TEST(a_molotov_burns_along_its_throw_and_not_through_walls) {
+    const float at[3] = {0, 0, 0}, up[3] = {0, 0, 1};
+    float ahead = 0;
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        Yard yard;
+        fire::Inferno f;
+        const float push[3] = {700.f, 0, -400.f};
+        CHECK(f.start(fire::kFire, at, up, push, seed, yard.ground()));
+        for (int i = 0; i < 100; ++i) f.update(0.05f, yard.ground());
+        float x = 0;
+        for (int i = 0; i < f.count(); ++i) x += f.flame(i).pos[0];
+        ahead += x / static_cast<float>(f.count()) / 20.f;
+        check_apart(f);
+        CHECK(farthest(f) <= fire::kMaxRange + 1.f);
+    }
+    std::printf("  thrown along x: its middle lies %.0f ahead\n", ahead);
+    CHECK(ahead > 40.f);
+    Yard yard;
+    yard.wall = 60.f;
+    const float on_wall[3] = {58.f, 0, 90.f}, away[3] = {-1, 0, 0};
+    fire::Inferno f;
+    CHECK(f.start(fire::kFire, on_wall, away, nullptr, 3, yard.ground()));
+    CHECK_NEAR(f.origin()[0], 38.f, 1e-3f);  // inferno_surface_offset
+    CHECK_NEAR(f.origin()[2], 90.f, 1e-3f);
+    for (int i = 0; i < 100; ++i) f.update(0.05f, yard.ground());
+    std::printf("  against a wall, 90 up: %d flames\n", f.count());
+    CHECK(f.count() >= 2);
+    for (int i = 0; i < f.count(); ++i) CHECK(f.flame(i).pos[0] < 60.f);
+}
+
+// v0.66.2 [Bin] CInsectSwarm: the Spitter's acid.
+TEST(acid_spreads_piece_by_piece_and_lies_low) {
+    const float at[3] = {0, 0, 0}, up[3] = {0, 0, 1};
+    int least = 99, most = 0;
+    float near_full = 0, wide = 0;
+    for (uint32_t seed = 1; seed <= 40; ++seed) {
+        Yard yard;
+        fire::Inferno f;
+        CHECK(f.start(fire::kAcid, at, up, nullptr, seed, yard.ground()));
+        float t = 0, full = -1;
+        for (; t < 6.8f; t += 1.f / 30.f) {
+            f.update(1.f / 30.f, yard.ground());
+            if (t < 0.15f) CHECK_EQ(f.count(), 1);  // it starts to spread 0.2 s after it landed
+            if (full < 0 && f.count() == 10) full = t;
+        }
+        least = std::min(least, f.count());
+        most = std::max(most, f.count());
+        near_full += full / 40.f;
+        wide += farthest(f) / 40.f;
+        check_apart(f);
+        for (; t < 7.2f; t += 1.f / 30.f) f.update(1.f / 30.f, yard.ground());
+        CHECK(!f.active());
+    }
+    std::printf("  40 pools: %d to %d pieces, all there after %.1f s, the farthest %.0f away (mean)\n", least, most, near_full, wide);
+    CHECK_EQ(least, 10);
+    CHECK_EQ(most, 10);
+    CHECK(near_full < 2.5f);
+    // A survivor on a crate more than 20 above it is out of reach; a fire would burn them.
+    fire::Ground shut{nullptr, [](void*, const float*, const float*, float*) { return 0.f; }, nullptr, nullptr};
+    fire::Inferno f, g;
+    CHECK(f.start(fire::kAcid, at, up, nullptr, 1, shut));
+    CHECK(g.start(fire::kFire, at, up, nullptr, 1, shut));
+    for (const float z : {0.f, 19.f, 21.f, 70.f}) {
+        const float mn[3] = {-16, -16, z}, mx[3] = {16, 16, z + 72.f};
+        CHECK(f.touches(mn, mx) == (z <= 20.f));
+        CHECK(g.touches(mn, mx));
+    }
+    // On what moves, in a saferoom left behind, under a dead Spitter: two pieces.
+    Yard yard;
+    CHECK(f.start(fire::kAcid, at, up, nullptr, 5, yard.ground(), fire::kFewPieces));
+    for (int i = 0; i < 150; ++i) f.update(0.04f, yard.ground());
+    CHECK_EQ(f.count(), 2);
+    // It lies on shallow water; in deep water there is none.
+    yard.water = 40.f;
+    CHECK(f.start(fire::kAcid, at, up, nullptr, 5, yard.ground()));
+    CHECK_NEAR(f.origin()[2], 40.f, 1e-3f);
+    yard.water = 70.f;
+    CHECK(!f.start(fire::kAcid, at, up, nullptr, 5, yard.ground()));
+    yard.water = 40.f;
+    CHECK(!f.start(fire::kFire, at, up, nullptr, 5, yard.ground()));  // a fire: no more than 30 deep
+}
+
+// v0.66.2 a pool as a joined player's Vita has it: the host's pieces, nothing of its own, gone in time.
+TEST(a_pool_shown_only) {
+    const float at[3][3] = {{0, 0, 0}, {60, 0, 0}, {60, 60, 0}};
+    fire::Inferno f;
+    f.show(fire::kAcid, at, 2, 0.5f);
+    const fire::Ground none;
+    float t = 0.5f;
+    bool bit = false;
+    for (int k = 0; k < 20; ++k, t += 0.05f) f.update(0.05f, none), bit |= f.bites();
+    CHECK_EQ(f.count(), 2);
+    f.show(fire::kAcid, at, 3, t);  // the host's has one more
+    CHECK_EQ(f.count(), 3);
+    CHECK_NEAR(f.flame(2).pos[1], 60.f, 1e-6f);
+    CHECK_NEAR(f.age(), 1.5f, 1e-4f);
+    const float mn[3] = {-16, -16, 0}, mx[3] = {16, 16, 72};
+    CHECK(f.touches(mn, mx));
+    while (f.active() && t < 20.f) f.update(0.05f, none), bit |= f.bites(), t += 0.05f;
+    CHECK(!bit);
+    CHECK_NEAR(t, 7.f, 0.051f);
+}
+
+// v1.0.0 the 360's Y button ("lastinv"): what was in hand before, else the other weapon.
+TEST(the_last_weapon_comes_back) {
+    const items::Catalog& cat = catalog();
+    if (cat.size() == 0) return;
+    items::Inventory inv;
+    inv.reset(cat);
+    items::Held dropped;
+    CHECK_EQ(inv.last(), items::kSecondary);  // only the pistol: nothing to change to
+    CHECK(inv.take(cat.find("weapon_rifle"), &dropped));
+    CHECK_EQ(inv.active(), items::kPrimary);
+    for (int want : {items::kSecondary, items::kPrimary, items::kSecondary, items::kPrimary}) {  // to and fro
+        CHECK_EQ(inv.last(), want);
+        CHECK(inv.select(inv.last(), &dropped));
+    }
+    CHECK(inv.take(cat.find("weapon_pain_pills"), &dropped));
+    CHECK(inv.take(cat.find("weapon_molotov"), &dropped));
+    CHECK_EQ(inv.active(), items::kPrimary);
+    CHECK(inv.select(items::kThrowable, &dropped));
+    CHECK_EQ(inv.last(), items::kPrimary);
+    inv.consume();  // thrown: the rifle again, not the pistol
+    CHECK_EQ(inv.active(), items::kPrimary);
+    CHECK(inv.select(items::kSecondary, &dropped));
+    CHECK(inv.select(items::kPills, &dropped));
+    inv.consume();  // taken with the pistol in hand before
+    CHECK_EQ(inv.active(), items::kSecondary);
+    CHECK_EQ(inv.last(), items::kPrimary);
+    // A carried prop is put down for what was in hand.
+    CHECK(inv.take(cat.find("weapon_cola_bottles"), &dropped));
+    CHECK_EQ(inv.active(), items::kCarried);
+    CHECK_EQ(inv.last(), items::kSecondary);
+    CHECK(inv.select(inv.last(), &dropped));
+    CHECK(dropped.kind == cat.find("weapon_cola_bottles"));
 }
 
 TEST_MAIN()

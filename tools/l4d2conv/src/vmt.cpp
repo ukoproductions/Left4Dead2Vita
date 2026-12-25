@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "vmt.h"
 
 #include <cmath>
@@ -60,6 +63,75 @@ bool Material::flag(const std::string& key) const {
     if (it == params.end()) return false;
     return std::atof(it->second.c_str()) != 0.0;
 }
+
+float Material::number(const std::string& key, float otherwise) const {
+    const auto it = params.find(key);
+    return it == params.end() ? otherwise : static_cast<float>(std::atof(it->second.c_str()));
+}
+
+int Material::vector(const std::string& key, float* out, int most) const {
+    const auto it = params.find(key);
+    if (it == params.end()) return 0;
+    std::string t = it->second;
+    const bool bytes = t.find('{') != std::string::npos;  // [SDK] "{ 255 0 0 }" is in bytes
+    for (char& c : t)
+        if (c == '[' || c == ']' || c == '{' || c == '}' || c == ',') c = ' ';
+    int n = 0;
+    const char* p = t.c_str();
+    for (char* e = nullptr; n < most; p = e) {
+        const float v = std::strtof(p, &e);
+        if (e == p) break;
+        out[n++] = bytes ? v / 255.f : v;
+    }
+    if (n == 1)
+        for (; n < most; ++n) out[n] = out[0];
+    return n;
+}
+
+namespace {
+// What the PC game of today is: DirectX level 95, "GPU level" high (3), HDR on, linear blending.
+constexpr int kDxLevel = 95, kGpuLevel = 3;
+
+// [Bin] materialsystem 0x10003670: a material's nested blocks (besides Proxies) are for kinds of
+// machines, and the game takes one of them, the first of this list that is there; each may also be
+// named after the material's shader ("UnlitGeneric_HDR_DX9"). Its keys go before the material's own.
+const std::map<std::string, std::string>* machine_block(const Material& m) {
+    static const char* const kFits[] = {
+        kGpuLevel < 1 ? "gpu<1" : "", kGpuLevel < 2 ? "gpu<2" : "", kGpuLevel >= 1 ? "gpu>=1" : "", kGpuLevel >= 2 ? "gpu>=2" : "",
+        kDxLevel < 90 ? "<dx90" : "", kDxLevel < 95 ? "<dx95" : "", kDxLevel < 92 ? "<dx90_20b" : "", kDxLevel >= 92 ? ">=dx90_20b" : "",
+        kDxLevel <= 90 ? "<=dx90" : "", kDxLevel >= 90 ? ">=dx90" : "", kDxLevel > 90 ? ">dx90" : "",
+        "hdr_dx9", "hdr", "srgb", "dx9"};
+    for (const char* n : kFits) {
+        if (!*n) continue;
+        auto it = m.blocks.find(n);
+        if (it == m.blocks.end()) it = m.blocks.find(m.shader + "_" + n);
+        if (it != m.blocks.end()) return &it->second;
+    }
+    return nullptr;
+}
+
+// [Bin] materialsystem 0x10005780: a condition before a key ("srgb?$color", "!hdr?$x").
+bool holds(std::string c) {
+    const bool no = !c.empty() && c[0] == '!';
+    if (no) c.erase(0, 1);
+    const bool yes = c == "hdr" || c == "srgb" || c == "gpu>=1" || c == "gpu>=2" || c == "gpu>=3";
+    return yes != no;
+}
+
+// The material's keys as the game sees them on the PC.
+void settle(Material& m) {
+    if (const auto* block = machine_block(m))
+        for (const auto& [k, v] : *block) m.params[k] = v;
+    for (auto it = m.params.begin(); it != m.params.end();) {
+        const size_t q = it->first.find('?');
+        if (q == std::string::npos) { ++it; continue; }
+        const std::string key = it->first.substr(q + 1), value = it->second;
+        const bool on = holds(it->first.substr(0, q));
+        it = m.params.erase(it);
+        if (on) m.params[key] = value;  // ('$' sorts before letters and '>': already visited, or without a condition)
+    }
+}
+}  // namespace
 
 bool Material::base_alpha_is_mask() const {
     // [SDK] vertexlitgeneric_dx9_helper.cpp and its pixel shaders: the output alpha is the
@@ -169,20 +241,29 @@ Material Loader::from_text(const std::string& name, const std::string& text, int
         }
         m.shader = base.shader;
         m.params = base.params;
+        m.blocks = base.blocks;
         m.proxies = base.proxies;
         for (auto& w : base.warnings) m.warnings.push_back(w);
         for (const char* blk : {"insert", "replace"}) {
             if (const kv::Node* b = root->find(blk)) {
                 for (const kv::Node& c : b->children)
                     if (!c.is_block) m.params[vmf::to_lower(c.key)] = std::string(c.value);
+                    else if (vmf::to_lower(c.key) != "proxies")
+                        for (const kv::Node& k : c.children)
+                            if (!k.is_block) m.blocks[vmf::to_lower(c.key)][vmf::to_lower(k.key)] = std::string(k.value);
                 read_proxies(*b, m);  // a patch's own Proxies block replaces the base's
             }
         }
+        if (depth == 0) settle(m);
         return m;
     }
     for (const kv::Node& c : root->children)
         if (!c.is_block) m.params.emplace(vmf::to_lower(c.key), std::string(c.value));  // first wins
+        else if (const std::string name = vmf::to_lower(c.key); name != "proxies" && !m.blocks.count(name))
+            for (const kv::Node& k : c.children)
+                if (!k.is_block) m.blocks[name].emplace(vmf::to_lower(k.key), std::string(k.value));
     read_proxies(*root, m);
+    if (depth == 0) settle(m);  // (a patch settles what it makes of its base)
     return m;
 }
 

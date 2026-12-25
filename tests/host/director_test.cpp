@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The AI Director's pacing (source/game/director.h) and the nav flow it reads
 // (navm::NavMesh::compute_flow, on the converted c1m1 nav when present).
 #include <algorithm>

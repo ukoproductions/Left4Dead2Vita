@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "infected.h"
 
 #include <math.h>
@@ -213,22 +216,6 @@ float move_flat(Agent* a, float dx, float dy, const coll::World& w, const Tuning
     return moved / want;
 }
 
-// ---- v0.65.0 what it ran into (obstacle.h, docs/SPEC_breakables.md) --------------------------
-// The blows go to the crowd: agents think side by side, and the map's entities change only after.
-void strike(Agent* a, int model, obst::Striker who, int n = 1) {
-    for (int i = 0; i < a->blow_count; ++i) {
-        Agent::Blow& b = a->blows[i];
-        if (b.model != model || b.who != who) continue;
-        b.count = static_cast<uint8_t>(b.count + n > 255 ? 255 : b.count + n);
-        return;
-    }
-    if (a->blow_count >= 4) return;
-    Agent::Blow& b = a->blows[a->blow_count++];
-    b.model = model;
-    b.who = who;
-    b.count = static_cast<uint8_t>(n);
-}
-
 void hull_box(const Agent* a, const Tuning& t, float mn[3], float mx[3]) {
     for (int k = 0; k < 2; ++k) {
         mn[k] = a->pos[k] - t.hull_radius;
@@ -355,7 +342,8 @@ void settle(Agent* a, float dt, const coll::World& w, const Tuning& t) {
         a->vz = 0;
         a->fall_from = a->pos[2];
     }
-    a->vz -= t.gravity * dt;
+    // v0.66.1 [SDK] the specials are players: sv_gravity.
+    a->vz -= (a->cls == special::Class::None || a->cls == special::Class::Witch ? t.gravity : t.sp.gravity) * dt;
     const float down[3] = {a->pos[0], a->pos[1], a->pos[2] + a->vz * dt};
     coll::Trace g;
     w.trace(up, down, zero, zero, solid, &g);
@@ -762,8 +750,6 @@ const char* const kSpitterSpit[] = {"ACT_TERROR_SPITTER_SPIT", "ACT_IDLE", nullp
 const char* const kJockeyLeap[] = {"ACT_JOCKEY_POUNCE", "ACT_JUMP", nullptr};
 const char* const kJockeyRide[] = {"ACT_TERROR_JOCKEY_RIDE", nullptr};
 const char* const kChargerCharge[] = {"ACT_TERROR_CHARGER_CHARGE", "ACT_RUN", nullptr};
-const char* const kChargerSlam[] = {"ACT_TERROR_CHARGER_SLAM_GROUND", "ACT_TERROR_CHARGER_POUND", nullptr};
-const char* const kChargerPound[] = {"ACT_TERROR_CHARGER_POUND", "ACT_TERROR_CHARGER_POUND_DOWN", nullptr};
 const char* const kSpecialIdle[] = {"ACT_IDLE", nullptr};
 // v0.51 [Data] anim_hulk: the punch (AE_ATTACK_HIT at 0.51), the low punch at a survivor on the
 // ground, and the throws (AE_ATTACK_HIT: the rock leaves the hand; [Bin] tank_rock_overhead_percent
@@ -909,6 +895,276 @@ void claw_step(Agent* a, float dt, const Context& ctx, const Tuning&) {
     a->claw_in = 1.f;
 }
 
+// ---- v0.66.1 the Charger ([Bin] server.dll; docs/SPEC_infected_behaviour.md section 8) --------------
+
+// 0x1043a360: whether it charges at the survivor it is after.
+bool sees_a_charge(const Agent* a, const Context& ctx, const Tuning& t) {
+    const Tuning::Special& sp = t.sp;
+    const float d[3] = {ctx.player[0] - a->pos[0], ctx.player[1] - a->pos[1], ctx.player[2] - a->pos[2]};
+    const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2], flat = sqrtf(d[0] * d[0] + d[1] * d[1]);
+    if (d2 >= sp.charge_far * sp.charge_far || d2 <= sp.charge_near * sp.charge_near || fabsf(d[2]) > sp.charge_height || flat < 1.f) return false;
+    const float yr = a->yaw_deg * kPi / 180.f;
+    if ((d[0] * cosf(yr) + d[1] * sinf(yr)) / flat < sp.charge_aim) return false;
+    // A box of 40 gets there, or as far as something that gives way.
+    const float from[3] = {a->pos[0], a->pos[1], a->pos[2] + 36.f}, to[3] = {ctx.player[0], ctx.player[1], ctx.player[2] + 36.f};
+    const float lo[3] = {-20.f, -20.f, -20.f}, hi[3] = {20.f, 20.f, 20.f};
+    coll::Trace tr;
+    ctx.world->trace(from, to, lo, hi, solid_for(a), &tr);
+    if (!tr.start_solid && tr.fraction >= 1.f) return true;
+    obst::Obstacle o;
+    return tr.model >= 0 && ctx.obstacle && ctx.obstacle(tr.model, obst::By::Infected, &o) && o.kind == obst::Kind::Smashable;
+}
+
+// The movement of any player on the ground whom nothing pushes: sv_friction 4, sv_stopspeed 75.
+void roll_out(Agent* a, float dt) {
+    const float v = sqrtf(a->fly[0] * a->fly[0] + a->fly[1] * a->fly[1]);
+    const float keep = v > 0.1f ? fmaxf(0.f, v - fmaxf(v, 75.f) * 4.f * dt) / v : 0.f;
+    a->fly[0] *= keep;
+    a->fly[1] *= keep;
+}
+
+// 0x1043bc90: it has seen its chance. While it reacts it turns to the survivor, if that is before it, but no
+// longer runs; the charge starts from the speed that is left.
+void react(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    const float to = yaw_to(a->pos, ctx.player);
+    if (cosf((to - a->yaw_deg) * kPi / 180.f) > 0.6f) turn_toward(a, to, t.yaw_rate, dt);
+    if (a->on_ground) roll_out(a, dt);
+    move_flat(a, a->fly[0] * dt, a->fly[1] * dt, *ctx.world, t);
+}
+
+void begin_charge(Agent* a) {
+    enter_phase(a, Phase::Fly, kChargerCharge);
+    say_line(a, "ChargerZombie.Charge", -1);  // v0.59.1 [Bin] charger_charge_start
+    a->smash = -1;
+    a->charge_met = 0;
+    a->charge_look = 0.1f;
+    memcpy(a->charge_from, a->pos, sizeof a->charge_from);
+}
+
+void struck(Agent* a, Agent::Struck::Kind kind, int slot, bool drop, const Tuning& t) {
+    if (a->struck_n >= 4) return;
+    Agent::Struck& s = a->struck[a->struck_n++];
+    s.kind = kind;
+    s.slot = static_cast<uint8_t>(slot);
+    s.drop = drop;
+    s.share = fmaxf(0.5f, fminf(1.f, a->phase_t / t.sp.charge_duration));
+    const float v = sqrtf(a->fly[0] * a->fly[0] + a->fly[1] * a->fly[1]);
+    const float yr = a->yaw_deg * kPi / 180.f;
+    s.dir[0] = v > 1.f ? a->fly[0] / v : cosf(yr);
+    s.dir[1] = v > 1.f ? a->fly[1] / v : sinf(yr);
+}
+
+// 0x1032cf90, away from a point 12 units before it: thrown back by the wall, as far as its clip goes.
+void reel(Agent* a) {
+    add_sfx(a, "ChargerZombie.Stagger");
+    const float yr = a->yaw_deg * kPi / 180.f;
+    a->shove_dir[0] = -cosf(yr);
+    a->shove_dir[1] = -sinf(yr);
+    play_first(a, kShovedBack);
+}
+
+// 0x10331690: the survivor of `slot` is slammed against a wall, or on the ground. It pounds it after 0.75 or 1 s.
+void slam(Agent* a, int slot, bool wall, const Tuning& t) {
+    const bool carried = a->pin == Pin::Carry;
+    struck(a, Agent::Struck::Slammed, slot, wall && carried && a->grab_z - a->pos[2] > 360.f, t);
+    add_sfx(a, "ChargerZombie.ImpactHard");
+    enter_phase(a, Phase::Pin, wall ? nullptr : kSpecialIdle);
+    a->pin = Pin::Slam;
+    a->pin_t = 0;
+    a->victim = static_cast<int8_t>(slot - 1);
+    a->wall_slam = wall;
+    a->slam_carried = carried;
+    a->tick = wall ? 0.75f : 1.f;
+    a->pending_hits = 0;
+    a->fly[0] = a->fly[1] = a->fly[2] = 0;
+    if (wall) return reel(a);
+    const anim::SeqRef g = anim::select_weighted(*a->rig, "ACT_TERROR_SLAM_GROUND", &a->rng);
+    if (g.valid()) a->anim.play_gesture(g);
+}
+
+// 0x10361d70, 0x10361400: into a wall with nobody in its grip. It staggers if this charge has hit no one.
+void crash(Agent* a, const Tuning& t) {
+    add_sfx(a, "ChargerZombie.ImpactHard");
+    a->crashed = true;
+    end_ability(a, t.sp.charge_interval, t);
+    if (a->charge_met) return;
+    reel(a);
+    a->state = State::Shoved;
+    a->timer = 0;
+    a->pending_hits = a->hits_on_player = 0;
+    clear_path(a);
+}
+
+// 0x10362fe0, 0x10362740: what gives way to a charge, once: a door takes 1000, a loose prop
+// z_charge_prop_damage; something thin or light breaks.
+bool charge_through(Agent* a, int model, const Context& ctx) {
+    obst::Obstacle o;
+    if (model < 0 || model == a->smash || !ctx.obstacle || !ctx.obstacle(model, obst::By::Infected, &o)) return false;
+    if (o.kind != obst::Kind::Smashable && (o.kind != obst::Kind::PropDoor || o.checkpoint)) return false;
+    strike(a, model, o.thin ? obst::Striker::RunInto : obst::Striker::Charge);
+    a->smash = model;
+    return true;
+}
+
+// One step along its velocity with a player's hull (its own as an infected where that one does not fit),
+// raised by a step as in move_flat. It slides along what it meets, and loses the speed into it.
+void charge_move(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    const uint32_t solid = solid_for(a);
+    float r = 16.f, h = 72.f, left = dt;
+    for (int pass = 0; pass < 4 && left > 1e-5f; ++pass) {
+        const float mins[3] = {-r, -r, t.step_height}, maxs[3] = {r, r, h};
+        const float to[3] = {a->pos[0] + a->fly[0] * left, a->pos[1] + a->fly[1] * left, a->pos[2]};
+        coll::Trace tr;
+        ctx.world->trace(a->pos, to, mins, maxs, solid, &tr);
+        if (tr.start_solid) {
+            if (r <= t.hull_radius) return;
+            r = t.hull_radius;
+            h = t.hull_height;
+            continue;
+        }
+        a->pos[0] = tr.end[0];
+        a->pos[1] = tr.end[1];
+        if (tr.fraction >= 1.f || charge_through(a, tr.model, ctx)) return;
+        const float into = a->fly[0] * tr.normal[0] + a->fly[1] * tr.normal[1];
+        if (into < 0) {
+            a->fly[0] -= tr.normal[0] * into;
+            a->fly[1] -= tr.normal[1] * into;
+        }
+        left *= 1.f - tr.fraction;
+    }
+}
+
+// 0x10363880, one step of a charge.
+void charge_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    const Tuning::Special& sp = t.sp;
+    const float yr = a->yaw_deg * kPi / 180.f, fx = cosf(yr), fy = sinf(yr);
+    a->anim.set_rate(1.f);
+    a->pin_t += dt;
+    if (a->on_ground) {
+        // The movement of any player with the stick held forward (sv_accelerate 5), at z_charge_max_speed: it
+        // does not steer, and nothing speeds it up in the air.
+        roll_out(a, dt);
+        const float add = sp.charge_max_speed - (a->fly[0] * fx + a->fly[1] * fy);
+        if (add > 0) {
+            const float go = fminf(add, 5.f * sp.charge_max_speed * dt);
+            a->fly[0] += fx * go;
+            a->fly[1] += fy * go;
+        }
+    }
+    const float from[2] = {a->pos[0], a->pos[1]};
+    float way[2] = {a->fly[0], a->fly[1]};
+    charge_move(a, dt, ctx, t);
+    {
+        const float m[2] = {a->pos[0] - from[0], a->pos[1] - from[1]};
+        if (m[0] * m[0] + m[1] * m[1] > 0.01f) way[0] = m[0], way[1] = m[1];
+        const float l = sqrtf(way[0] * way[0] + way[1] * way[1]);
+        way[0] = l > 0 ? way[0] / l : fx;
+        way[1] = l > 0 ? way[1] / l : fy;
+    }
+    // Whoever stands in its way, each once: taken along, or thrown aside when it already carries someone.
+    for (int s = 0; s < ctx.team_n; ++s) {
+        const Context::Body& b = ctx.team[s];
+        if (!b.up || (a->charge_met & (1u << s))) continue;
+        if (fabsf(b.feet[0] - a->pos[0]) > 33.f || fabsf(b.feet[1] - a->pos[1]) > 33.f) continue;
+        if (a->pos[2] > b.feet[2] + b.height + 1.f || b.feet[2] > a->pos[2] + 73.f) continue;
+        a->charge_met = static_cast<uint8_t>(a->charge_met | (1u << s));
+        add_sfx(a, "ChargerZombie.HitPerson");
+        if (a->pin == Pin::Carry) {
+            struck(a, Agent::Struck::Flung, s, false, t);
+            continue;
+        }
+        const float mid[3] = {b.feet[0], b.feet[1], b.feet[2] + b.height * 0.5f};
+        const float to[3] = {mid[0] + way[0] * 34.f, mid[1] + way[1] * 34.f, mid[2]};
+        const float lo[3] = {-13.f, -13.f, -24.f}, hi[3] = {13.f, 13.f, 24.f};
+        coll::Trace tr;
+        ctx.world->trace(mid, to, lo, hi, vmapfmt::MASK_PLAYERSOLID, &tr);
+        if (tr.start_solid || tr.fraction < 1.f) return slam(a, s, true, t);  // a wall right behind it
+        a->pin = Pin::Carry;
+        a->pin_t = 0;
+        a->grab_z = a->pos[2];
+        a->victim = static_cast<int8_t>(s - 1);
+        struck(a, Agent::Struck::Grabbed, s, false, t);
+    }
+    const bool carries = a->pin == Pin::Carry;
+    if (a->on_ground) {
+        // What is right in front of it, a body's length further with someone in its grip.
+        const float reach = carries ? 24.f : 6.f;
+        const float mid[3] = {a->pos[0], a->pos[1], a->pos[2] + 36.f}, to[3] = {mid[0] + fx * reach, mid[1] + fy * reach, mid[2]};
+        const float lo[3] = {-15.f, -15.f, -12.f}, hi[3] = {15.f, 15.f, 24.f};
+        coll::Trace tr;
+        ctx.world->trace(mid, to, lo, hi, carries ? vmapfmt::MASK_PLAYERSOLID : solid_for(a), &tr);
+        if ((tr.start_solid || tr.fraction < 1.f) && !charge_through(a, tr.model, ctx)) {
+            if (carries) return slam(a, a->victim + 1, true, t);
+            if (!tr.start_solid && fabsf(tr.normal[0] * fx + tr.normal[1] * fy) > 0.7f) return crash(a, t);
+        }
+        if (a->phase_t >= sp.charge_duration) {
+            if (carries) return slam(a, a->victim + 1, false, t);
+            return end_ability(a, sp.charge_interval, t);
+        }
+    } else if (a->phase_t > sp.charge_duration + 8.f) {  // [Ours] hung up somewhere in the air
+        return end_ability(a, sp.charge_interval, t);
+    }
+    if (!carries && (a->charge_look -= dt) <= 0) {
+        a->charge_look = 0.1f;
+        const float m[3] = {a->pos[0] - a->charge_from[0], a->pos[1] - a->charge_from[1], a->pos[2] - a->charge_from[2]};
+        memcpy(a->charge_from, a->pos, sizeof a->charge_from);
+        if (m[0] * m[0] + m[1] * m[1] + m[2] * m[2] <= 8.f * 8.f) crash(a, t);  // z_charger_impact_epsilon
+    }
+}
+
+// 0x10342390: which way it pounds next. On the ground first, and always while the survivor is down; else one
+// that the place allows, and every other time not the same again.
+void next_pound(Agent* a, const Context& ctx, bool first) {
+    using P = held::Pound;
+    P next = P::Down;
+    if (!first && !ctx.player_down) {
+        P can[3] = {P::Down};
+        int n = 1;
+        const float zero[3] = {0, 0, 0}, yr = a->yaw_deg * kPi / 180.f;
+        const float up[3] = {a->pos[0], a->pos[1], a->pos[2] + 158.f};
+        coll::Trace tr;
+        ctx.world->trace(a->pos, up, zero, zero, vmapfmt::MASK_PLAYERSOLID, &tr);
+        if (!tr.start_solid && tr.fraction < 1.f && tr.fraction * 158.f >= 148.f) can[n++] = P::Up;
+        const float mid[3] = {a->pos[0], a->pos[1], a->pos[2] + 36.f}, on[3] = {mid[0] + cosf(yr) * 62.f, mid[1] + sinf(yr) * 62.f, mid[2]};
+        ctx.world->trace(mid, on, zero, zero, vmapfmt::MASK_PLAYERSOLID, &tr);
+        if (!tr.start_solid && tr.fraction < 1.f && tr.fraction * 62.f >= 50.f) can[n++] = P::North;
+        if (n > 1 && frand(&a->rng) < 0.5f)
+            for (int k = 0; k < n; ++k)
+                if (can[k] == a->pound) {
+                    can[k] = can[--n];
+                    break;
+                }
+        const int k = static_cast<int>(frand(&a->rng) * static_cast<float>(n));
+        next = can[k < n ? k : n - 1];
+    }
+    a->pound = next;
+    const int who = ctx.team && ctx.slot >= 0 && ctx.slot < ctx.team_n ? ctx.team[ctx.slot].character : 0;
+    const char* const names[] = {held::charger_clip(next, who), "ACT_TERROR_CHARGER_POUND_DOWN", "ACT_TERROR_CHARGER_POUND", nullptr};
+    play_first(a, names);
+}
+
+// Slammed, then pounded until somebody ends it. It never turns meanwhile.
+void pound_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    a->pin_t += dt;
+    a->anim.set_rate(1.f);
+    if (a->pin == Pin::Slam) {
+        a->pending_hits = 0;
+        if (a->wall_slam && !a->anim.finished()) {
+            const float v = a->anim.ground_speed() * dt;
+            move_flat(a, a->shove_dir[0] * v, a->shove_dir[1] * v, *ctx.world, t);
+        }
+        if ((a->tick -= dt) > 0) return;
+        a->pin = Pin::Pound;
+        a->pin_t = 0;
+        a->anim.stop_gesture();
+        say_line(a, "ChargerZombie.VocalizePummel", -1);
+        return next_pound(a, ctx, true);
+    }
+    if (a->anim.finished()) next_pound(a, ctx, false);
+    // [Data] the pound clips' AE_CHARGER_POUND_IMPACT events are the blows.
+    for (; a->pending_hits > 0; --a->pending_hits) a->pin_damage += t.sp.pound_damage;
+}
+
 // From the chase: true when the special starts its ability now.
 bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
     const Tuning::Special& sp = t.sp;
@@ -962,8 +1218,15 @@ bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
             }
             return true;
         case special::Class::Charger:
-            if (d3 > sp.charge_range || d3 < 64.f || fabsf(dz) > 64.f || ctx.player_down || !line_of_sight(a, ctx, t)) return false;
+            if (ctx.player_down || !sees_a_charge(a, ctx, t)) return false;
+            {
+                const float v = move_speed(a, t), yr = a->yaw_deg * kPi / 180.f;
+                a->fly[0] = cosf(yr) * v;
+                a->fly[1] = sinf(yr) * v;
+                a->fly[2] = 0;
+            }
             enter_phase(a, Phase::Windup, kSpecialIdle);
+            a->tick = urand(a, sp.charge_react[0], sp.charge_react[1]);
             return true;
         default:
             return false;
@@ -1161,59 +1424,17 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             if (a->phase == Phase::Recover && (a->anim.finished() || a->phase_t > 2.f)) end_ability(a, sp.spit_interval, t);
             break;
         case special::Class::Charger:
+            // v0.66.1 [Bin] the whole charge by the game's rules (until now the range, the start, the speed, the
+            // grip and what followed were our own, and the two bodies stood 40 units apart).
             if (a->phase == Phase::Windup) {
-                turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate * 2.f, dt);
-                if (a->phase_t >= sp.charge_warmup) {  // [Bin] z_charge_warmup
-                    enter_phase(a, Phase::Fly, kChargerCharge);
-                    say_line(a, "ChargerZombie.Charge", -1);  // v0.59.1 [Bin] charger_charge_start
-                    const float yr = a->yaw_deg * kPi / 180.f;
-                    a->fly[0] = cosf(yr);
-                    a->fly[1] = sinf(yr);
-                    a->fly[2] = 0;
-                    a->smash = -1;
-                }
+                react(a, dt, ctx, t);
+                if ((a->tick -= dt) <= 0) begin_charge(a);
             } else if (a->phase == Phase::Fly) {
-                // [Bin] from z_charge_start_speed to z_charge_max_speed ([Ours] over the first
-                // second), straight on for z_charge_duration or until it hits something.
-                float v = sp.charge_start_speed + (sp.charge_max_speed - sp.charge_start_speed) * (a->phase_t < 1.f ? a->phase_t : 1.f);
-                a->anim.set_rate(1.f);
-                float f = move_flat(a, a->fly[0] * v * dt, a->fly[1] * v * dt, *ctx.world, t);
-                // v0.65.0 [Bin] CCharge 0x10362fe0: a prop door takes 1000 and a loose prop
-                // z_charge_prop_damage; something thin gives way. What still stands then stops it.
-                obst::Obstacle o;
-                if (a->hit_model >= 0 && a->smash != a->hit_model && ctx.obstacle && ctx.obstacle(a->hit_model, obst::By::Infected, &o) &&
-                    (o.kind == obst::Kind::Smashable || (o.kind == obst::Kind::PropDoor && !o.checkpoint))) {
-                    strike(a, a->hit_model, o.thin ? obst::Striker::RunInto : obst::Striker::Charge);
-                    a->smash = a->hit_model;
-                    f = 1.f;
-                }
-                if (a->pin == Pin::None && !ctx.player_pinned && touches(a, ctx, 44.f)) {
-                    a->pin = Pin::Carry;
-                    a->shots |= 4;
-                    add_sfx(a, "ChargerZombie.HitPerson");  // v0.59.1 [Bin]
-                }
-                if (f >= 0.f && f < 0.3f) add_sfx(a, "ChargerZombie.ImpactHard");  // v0.59.1 [Bin] charger_wall_impact
-                if ((f >= 0.f && f < 0.3f) || a->phase_t >= sp.charge_duration) {
-                    if (a->pin == Pin::Carry) {
-                        enter_phase(a, Phase::Pin, kChargerSlam);
-                        a->pin = Pin::Pound;
-                        a->tick = 0;
-                    } else {
-                        enter_phase(a, Phase::Recover, kSpecialIdle);
-                        a->cooldown = sp.charge_interval;
-                    }
-                }
+                charge_step(a, dt, ctx, t);
             } else if (a->phase == Phase::Pin) {
-                turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
-                if (a->anim.finished()) play_first(a, kChargerPound);
-                // [Data] the pound clips' AE_CHARGER_POUND_IMPACT events are the slams.
-                for (; a->pending_hits > 0; --a->pending_hits) a->pin_damage += sp.pound_damage;
-                if (anim::count_activity(*a->rig, "ACT_TERROR_CHARGER_POUND") == 0 && (a->tick += dt) >= sp.pound_interval) {
-                    a->tick -= sp.pound_interval;
-                    a->pin_damage += sp.pound_damage;
-                }
-            } else if (a->phase == Phase::Recover) {
-                if (a->phase_t > 1.f) end_ability(a, sp.charge_interval, t);  // [Bin] z_charge_interval
+                pound_step(a, dt, ctx, t);
+            } else {
+                end_ability(a, sp.charge_interval, t);
             }
             break;
         case special::Class::Tank: {
@@ -1649,6 +1870,22 @@ void witch_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
 
 }  // namespace
 
+// ---- v0.65.0 what it ran into (obstacle.h, docs/SPEC_breakables.md) --------------------------
+// The blows go to the crowd: agents think side by side, and the map's entities change only after.
+void strike(Agent* a, int model, obst::Striker who, int n) {
+    for (int i = 0; i < a->blow_count; ++i) {
+        Agent::Blow& b = a->blows[i];
+        if (b.model != model || b.who != who) continue;
+        b.count = static_cast<uint8_t>(b.count + n > 255 ? 255 : b.count + n);
+        return;
+    }
+    if (a->blow_count >= 4) return;
+    Agent::Blow& b = a->blows[a->blow_count++];
+    b.model = model;
+    b.who = who;
+    b.count = static_cast<uint8_t>(n);
+}
+
 const char* state_name(State s) {
     switch (s) {
         case State::Idle: return "idle";
@@ -1767,7 +2004,7 @@ bool catch_fire(Agent* a, const Tuning& t) {
     return true;
 }
 
-bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group, bool short_pain) {
+bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group, bool short_pain, uint32_t by_infected) {
     if (a->state == State::Dead) {
         // [Bin] 0x10414ed0: one that runs on fire falls to a hit in the head and to nothing else.
         if (a->burn_run <= 0 || (!headshot && group != 1)) return false;
@@ -1814,7 +2051,8 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
     }
     if (!headshot && a->health > 0.f) {
         // [Ours] a hurt calm agent turns on the shooter.
-        if (calm(a->state)) enter(a, State::Chase, t);
+        if (a->cls == special::Class::None) cmind::hurt(a, from, by_infected, t);
+        else if (calm(a->state)) enter(a, State::Chase, t);
         return false;
     }
     a->head_shot = headshot || group == 1;
@@ -1849,6 +2087,11 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
 
 void shove(Agent* a, const float from[3], const Tuning& t, bool blast) {
     if (a->state == State::Dead || a->state == State::Climb) return;
+    if (a->cls == special::Class::None) {  // v0.66.6 a survivor's shove may be its last; a blast only staggers it
+        if (blast) cmind::stagger(a, from, t);
+        else if (cmind::shove(a, from, true, t) == cmind::Shove::Dies) damage(a, a->health + 1.f, false, from, t);
+        return;
+    }
     // v0.50 [Bin] z_charger_allow_shove 0: the Charger shrugs shoves off. A special holding a
     // survivor is knocked off them (release); one flying cannot be reached.
     if (!blast && (a->cls == special::Class::Charger || a->cls == special::Class::Tank)) return;  // v0.51 [Obs] nor the Tank
@@ -1919,14 +2162,13 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
     a->perceive_in = t.perception_period * frand(&a->rng);  // staggered
     clear_path(a);
     a->state = State::Idle;
-    if (frand(&a->rng) < t.ambient_chance) {
-        const bool sit = has_any(a, kSit), lie = has_any(a, kLie);
-        if (sit || lie) {
-            enter(a, (sit && (!lie || frand(&a->rng) < 0.5f)) ? State::Sit : State::Lie, t);
-            return true;
-        }
+    const uint32_t lot = a->rng;
+    cmind::begin(a, t);  // v0.66.6 how it is and what it does is common_mind.cpp's
+    if (!a->anim.current().valid()) {  // a special infected's body, made one afterwards
+        a->rng = lot;
+        frand(&a->rng);
+        enter(a, State::Idle, t);
     }
-    enter(a, State::Idle, t);
     return a->anim.current().valid();
 }
 
@@ -2102,6 +2344,7 @@ void push(Agent* a, const float v[3], float dt, const coll::World& w, const Tuni
         a->vz = 0;
     }
     if (a->vz < v[2]) a->vz = v[2];
+    if (a->cls == special::Class::None) a->mind.legs.vel[2] = a->vz, a->mind.legs.on_ground = false;
 }
 
 void consume_sounds(Agent* a, bool busy) {
@@ -2113,6 +2356,10 @@ void consume_sounds(Agent* a, bool busy) {
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     if (!a->rig || !ctx.world) return;
     a->hit_model = -1;
+    if (a->cls == special::Class::None && a->state != State::Dead) {
+        cmind::update(a, dt, ctx, t);
+        return;
+    }
     if (six(a) && a->state != State::Dead) special_voice(a, dt, ctx, t);
     if (a->cls == special::Class::Tank) {
         a->say = nullptr;
@@ -2135,6 +2382,8 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     if (a->cls != special::Class::None) {
         a->pin_damage = 0;
         a->shots = 0;
+        a->struck_n = 0;
+        a->crashed = false;
         if (a->cooldown > 0) a->cooldown -= dt;
         if (a->swing_in > 0) a->swing_in -= dt;
         if (a->state == State::Ability) {
@@ -2164,7 +2413,8 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         a->pending_hits = 0;
         if (a->state == State::Dead) {
             if (a->anim.finished()) a->dead_for += dt;
-        } else if (a->anim.finished() || (a->timer += dt) >= t.shove_stun) {
+        } else if (a->anim.finished() || (a->cls == special::Class::None && (a->timer += dt) >= t.shove_stun)) {
+            // (v0.66.1 [Bin] 0x103403f0: a player's stumble, a special's too, lasts as long as its clip)
             enter(a, ctx.player ? State::Chase : State::Idle, t);  // [Ours] back after the player
         }
         return;
@@ -2479,6 +2729,7 @@ void separate(Agent* agents, int n, const coll::World& w, const Tuning& t) {
         for (int j = i + 1; j < n; ++j) {
             Agent& a = agents[i];
             Agent& b = agents[j];
+            if (a.cls == special::Class::None || b.cls == special::Class::None) continue;  // v0.66.6 their legs keep apart by themselves
             if (fabsf(a.pos[2] - b.pos[2]) > 48.f) continue;
             if (a.state == State::Dead || b.state == State::Dead) continue;  // corpses do not block
             float dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1];
@@ -2495,7 +2746,12 @@ void separate(Agent* agents, int n, const coll::World& w, const Tuning& t) {
             const float push = 0.5f * (t.separation - d);
             // Seated and lying agents do not get pushed.
             if (a.state == State::Climb || b.state == State::Climb) continue;  // on their way up
-            const bool fa = a.state == State::Sit || a.state == State::Lie, fb = b.state == State::Sit || b.state == State::Lie;
+            // v0.66.1 nor one that holds a survivor or charges: the pair would come apart.
+            auto stays = [](const Agent& x) {
+                return x.state == State::Sit || x.state == State::Lie ||
+                       (x.state == State::Ability && (x.pin != Pin::None || (x.cls == special::Class::Charger && x.phase == Phase::Fly)));
+            };
+            const bool fa = stays(a), fb = stays(b);
             if (!fa) move_flat(&a, -dx * push * (fb ? 2.f : 1.f), -dy * push * (fb ? 2.f : 1.f), w, t);
             if (!fb) move_flat(&b, dx * push * (fa ? 2.f : 1.f), dy * push * (fa ? 2.f : 1.f), w, t);
         }
@@ -2528,6 +2784,12 @@ bool find_spot(const coll::World& w, const float from[3], float yaw_deg, float d
 bool is_calm(State s) { return calm(s); }
 
 Mood mood(const Agent& a, const Tuning& t) {
+    if (a.cls == special::Class::None && a.state != State::Dead) {
+        const cmind::Mind& m = a.mind;
+        if (m.arousal == 2) return cmind::doing(m) == cmind::Act::Punch ? Mood::Punching : Mood::Enraged;
+        if (m.arousal == 1) return Mood::Alert;
+        return m.legs.posture == zloco::Posture::Stand ? Mood::Calm : Mood::Resting;
+    }
     if (a.cls == special::Class::Witch && a.state != State::Dead) {
         if ((a.startled || a.state == State::Chase || a.state == State::Attack) && !a.retreating) return Mood::Enraged;
         if (a.personal_left < 0 || t.sp.witch_wander_personal_time <= 0) return Mood::Calm;
@@ -2550,6 +2812,7 @@ Mood mood(const Agent& a, const Tuning& t) {
 }
 
 void make_special(Agent* a, special::Class c, const Tuning& t) {
+    a->mind = cmind::Mind();
     a->cls = c;
     a->health = t.sp.health[static_cast<int>(c)];
     if (c == special::Class::Tank) a->health *= t.sp.tank_health_scale;
@@ -2608,15 +2871,20 @@ void release(Agent* a, bool knocked, const Tuning& t) {
         a->cooldown = was != Pin::None ? t.sp.tongue_hit_delay : t.sp.tongue_miss_delay;
         return;
     }
-    end_ability(a, a->cls == special::Class::Jockey ? t.sp.leap_again : a->cls == special::Class::Charger ? t.sp.charge_interval : 1.f, t);
+    end_ability(a, a->cls == special::Class::Jockey ? t.sp.leap_again : a->cls == special::Class::Charger ? (was == Pin::Pound ? t.sp.charge_again : t.sp.charge_interval) : 1.f, t);
 }
 
 void rush(Agent* a, const Tuning& t) {
+    if (a->cls == special::Class::None) {
+        a->mind.mob = true;  // one of a mob: it is told whom to go for until it runs
+        return;
+    }
     if (!alive(a) || a->cls == special::Class::Witch) return;  // v0.51: she keeps to her anger rule
     enter(a, State::Chase, t);
 }
 
 bool hear_noise(Agent* a, const float src[3], const coll::World& w, const Tuning& t) {
+    if (a->cls == special::Class::None) return false;  // [Bin] it hears the survivors themselves (Mind::heard)
     if (!alive(a) || !calm(a->state) || a->cls == special::Class::Witch) return false;
     const float dx = src[0] - a->pos[0], dy = src[1] - a->pos[1], dz = src[2] - (a->pos[2] + t.eye_height);
     const float d = sqrtf(dx * dx + dy * dy + dz * dz);

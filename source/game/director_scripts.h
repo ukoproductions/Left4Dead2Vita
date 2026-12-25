@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Clean-room versions of the game's director scripts (the VScripts the campaign maps load with
 // info_director BeginScript / ScriptedPanicEvent, the "<map>_finale" script a trigger_finale
 // loads, and director_gauntlet for gauntlet finales).

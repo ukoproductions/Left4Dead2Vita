@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.59.0: the Vita's on-screen keyboard dialog, for typing an address (Join by address).
 // [Ours]
 //

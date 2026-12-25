@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // chrconv: converts L4D2 character models from the local install to the Vita runtime formats
 // (task 14): <out>/characters/<model>.vchr, <out>/characters/<library>.vanm for every
 // $includemodel animation library, and the material textures under <out>/textures/.
@@ -462,6 +465,9 @@ int main(int argc, char** argv) {
                 }
                 if (vm.alphatest()) cm.flags |= vchrfmt::VCHRM_ALPHATEST;
                 if (vm.translucent()) cm.flags |= vchrfmt::VCHRM_TRANSLUCENT;
+                cm.flags |= vchrfmt::VCHRM_SIDES;
+                if (vm.flag("$nocull")) cm.flags |= vchrfmt::VCHRM_NOCULL;
+                if (vm.flag("$additive")) cm.flags |= vchrfmt::VCHRM_ADDS;
                 if (cm.texture.empty()) {
                     // Not an error: the game has helper models drawn with no texture (see
                     // VCHRM_NODRAW); their meshes are left undrawn.

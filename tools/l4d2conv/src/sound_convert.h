@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 26: the game's sound scripts and wave files to one .vsnd bank (source/shared/vsnd_format.h).
 #pragma once
 

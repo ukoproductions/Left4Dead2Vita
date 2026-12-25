@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "spawning.h"
 
 #include <math.h>
@@ -128,14 +131,16 @@ void Spawning::prepare(navm::NavMesh* nav, ent::System& ents, const coll::World&
     navm::NavMesh::GoalHints h;
     float target[3], cordon[3];
     int e = ents.find("nav_flow_target");
-    if (e >= 0) ents.position(e, target), h.target = target;
+    // v0.67.0 [Bin] by the entities' own origins (0x104a1e20). Until now a finale was where the middle of its brushes is:
+    // in six maps the way ended somewhere else, in C1M4 on a car's roof nobody can walk to.
+    if (e >= 0) ents.own_origin(e, target), h.target = target;
     e = ents.find("nav_cordon_flow_target");
-    if (e >= 0) ents.position(e, cordon), h.cordon = cordon;
+    if (e >= 0) ents.own_origin(e, cordon), h.cordon = cordon;
     ents.level_changes(&h.exits);
     for (const char* cls : {"trigger_finale", "prop_health_cabinet"})
         for (e = ents.find_class(cls); e >= 0; e = ents.find_class(cls, e)) {
             float p[3];
-            ents.position(e, p);
+            ents.own_origin(e, p);
             std::vector<float>& to = *cls == 't' ? h.finales : h.cabinets;
             to.insert(to.end(), p, p + 3);
         }
@@ -143,11 +148,27 @@ void Spawning::prepare(navm::NavMesh* nav, ent::System& ents, const coll::World&
     const int start = nav->find_area(feet), goal = nav->goal_area(h);
     nav->compute_flow(start, goal);
     nav->compute_route(sights_.light());
+    nav->find_exit(h);
+    remeasure_in_ = -1.f;
     float mid[3] = {0, 0, 0};
     if (goal >= 0) nav->middle(goal, mid);
     LOGI("nav: the way to the end at (%.0f %.0f %.0f)%s: flow %.0f, main route %.0f over %d areas (%.0f ms)", mid[0], mid[1], mid[2],
          nav->goal() < 0 ? ", NOT REACHED: measured from the start" : "", nav->max_flow(), nav->route_length(),
          static_cast<int>(nav->route().size()), static_cast<float>(plat::now_us() - t0) / 1000.f);
+}
+
+void Spawning::set_blockers(navm::NavMesh* nav, const std::vector<float>& boxes) {
+    if (nav->set_blockers(boxes) && remeasure_in_ < 0) remeasure_in_ = navm::NavMesh::kRemeasure;
+}
+
+bool Spawning::remeasure(navm::NavMesh* nav, float dt) {
+    if (remeasure_in_ < 0 || (remeasure_in_ -= dt) > 0) return false;
+    remeasure_in_ = -1.f;
+    const uint64_t t0 = plat::now_us();
+    nav->remeasure(sights_.light());
+    LOGI("nav: the way to the end measured anew%s: flow %.0f, main route %.0f over %d areas (%.1f ms)", nav->goal() < 0 ? ", NOT REACHED" : "", nav->max_flow(),
+         nav->route_length(), static_cast<int>(nav->route().size()), static_cast<float>(plat::now_us() - t0) / 1000.f);
+    return true;
 }
 
 void Spawning::start(const Scene& s, bool coop, bool threats, uint32_t seed) {

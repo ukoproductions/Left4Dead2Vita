@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.45: the survivor bots' decisions (the other three survivors). Clean-room from the game's
 // own tuning: every range and speed is a [Bin] sb_* / survivor_* default from server.dll, with
 // its help text where the binary has one. Platform-independent; host-tested (survivor_bot_test).

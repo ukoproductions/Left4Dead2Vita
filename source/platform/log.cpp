@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "log.h"
 
 #include <psp2/io/fcntl.h>
@@ -70,8 +73,11 @@ void write_out(const char* buf, int n) {
     g_stats.bytes += static_cast<unsigned>(n);
 }
 
+volatile int g_core = -1;  // where the writer runs
+
 int writer(SceSize, void*) {
     static char buf[16 * 1024];
+    g_core = sceKernelGetCpuId();
     for (;;) {
         const bool stopping = g_stop;
         int n;
@@ -83,6 +89,11 @@ int writer(SceSize, void*) {
 }
 
 }  // namespace
+
+bool emulated() {
+    for (int i = 0; g_thread >= 0 && g_core < 0 && i < 50; ++i) sceKernelDelayThread(1000);
+    return g_core == 0;
+}
 
 void log_init(const char* path) {
     g_t0 = sceKernelGetProcessTimeWide();

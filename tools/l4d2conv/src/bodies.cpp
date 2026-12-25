@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "bodies.h"
 
 #include <cmath>
@@ -158,11 +161,16 @@ bool build(const gamefs::GameFS& gfs, const void* vmap, size_t size, std::vector
         l.seconds = static_cast<float>(steps) / 60.f;
         l.along = std::hypot(at1[0] - at0[0], at1[1] - at0[1]);
         l.down = at0[2] - at1[2];
-        const float mid[3] = {(b.mins[0] + b.maxs[0]) * 0.5f, (b.mins[1] + b.maxs[1]) * 0.5f, (b.mins[2] + b.maxs[2]) * 0.5f},
-                    under[3] = {mid[0], mid[1], b.mins[2] - 64.f}, zero[3] = {0, 0, 0};
-        coll::Trace t;
-        world->trace(mid, under, zero, zero, vmapfmt::MASK_SOLID, &t);
-        l.ground = t.fraction < 1.f;
+        // v1.0.0 a limb with something right under it (it was the middle of the body's box, which hangs in the air when
+        // the body lies over an edge).
+        for (uint32_t k = 0; k < m.view.header->ragdoll.count; ++k) {
+            const float* w = bones + m.view.ragdoll[k].bone * 12;
+            const float mid[3] = {w[3], w[7], w[11]}, under[3] = {w[3], w[7], w[11] - 12.f}, zero[3] = {0, 0, 0};
+            coll::Trace t;
+            world->trace(mid, under, zero, zero, vmapfmt::MASK_SOLID, &t);
+            l.limbs_down += t.fraction < 1.f;
+        }
+        l.ground = l.limbs_down > 0;
         if (stats) stats->laid.push_back(l);
         mats.insert(mats.end(), bones, bones + nb * 12);
         recs.push_back(b);

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // [Ours] See session.h.
 #include "session.h"
 
@@ -141,6 +144,13 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
                 reply(from, out, write_oob(out, sizeof out, rj));
                 return;
             }
+            if (kicked(from)) {
+                Reject rj;
+                rj.nonce = m.nonce;
+                rj.reason = RejectReason::Kicked;
+                reply(from, out, write_oob(out, sizeof out, rj));
+                return;
+            }
             Challenge c;
             c.nonce = m.nonce;
             c.cookie = cookie(cfg_.secret, from, m.nonce);
@@ -155,6 +165,11 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
             rj.nonce = m.nonce;
             if (m.protocol != kProtocolVersion || m.build != cfg_.build) {
                 rj.reason = RejectReason::Version;
+                reply(from, out, write_oob(out, sizeof out, rj));
+                return;
+            }
+            if (kicked(from)) {
+                rj.reason = RejectReason::Kicked;
                 reply(from, out, write_oob(out, sizeof out, rj));
                 return;
             }
@@ -201,7 +216,7 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
         }
         case Oob::Query: {
             Query m;
-            if (!read(r, &m)) break;
+            if (!read(r, &m) || !lobby_.listed) break;  // v1.0.0 a private game is not for the lists
             Info info;
             info.build = cfg_.build;
             copy_str(info.host_name, sizeof info.host_name, cfg_.name);
@@ -212,6 +227,7 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
             info.difficulty = lobby_.difficulty;
             info.state = lobby_.state;
             info.network = cfg_.network;
+            info.lobby = cfg_.lobby;
             reply(from, out, write_oob(out, sizeof out, info));
             return;
         }
@@ -305,6 +321,13 @@ bool Host::poll_game(GameMessage* out) {
     return true;
 }
 
+void Host::still_here(double now) {
+    if (!socket_ || now < sign_at_) return;
+    sign_at_ = now + kStillHere;
+    for (int s = 1; s < kMaxPlayers; ++s)
+        if (peers_[s].used) send_now(s, now);
+}
+
 void Host::send_now(int slot, double now) {
     uint8_t buf[kMaxPacket];
     Peer& p = peers_[slot];
@@ -360,7 +383,16 @@ void Host::start_game(const Start& start) {
 }
 
 void Host::kick(int slot, double now) {
-    if (slot >= 1 && slot < kMaxPlayers) drop(slot, DisconnectReason::Kicked, now, true);
+    if (slot < 1 || slot >= kMaxPlayers || !peers_[slot].used) return;
+    if (kicked_.size() >= 64) kicked_.erase(kicked_.begin());  // [Ours]
+    kicked_.push_back(peers_[slot].conn.peer());
+    drop(slot, DisconnectReason::Kicked, now, true);
+}
+
+bool Host::kicked(const Address& a) const {
+    for (const Address& k : kicked_)
+        if (k.adhoc == a.adhoc && (a.adhoc ? memcmp(k.mac, a.mac, sizeof a.mac) == 0 : k.ip == a.ip)) return true;
+    return false;
 }
 
 void Host::stop(double now) {
@@ -443,6 +475,14 @@ void Client::update(double now) {
             next_send_ = now + kSendInterval;
         }
     }
+}
+
+void Client::still_here(double now) {
+    if (!socket_ || state_ != State::Connected || now < sign_at_) return;
+    sign_at_ = now + kStillHere;
+    uint8_t out[kMaxPacket];
+    const size_t n = conn_.write_packet(out, sizeof out, now);
+    if (n) socket_->send(host_, out, n);
 }
 
 void Client::on_packet(const Address& from, const uint8_t* p, size_t n, double now) {
@@ -603,7 +643,32 @@ void Browser::start(Socket* socket, uint16_t port, double now, uint8_t network) 
     network_ = network;
     port_ = port;
     next_query_ = now;
+    broadcast_ = -1;
     games_.clear();
+    asked_.clear();
+}
+
+void Browser::question(const Address& to) {
+    uint8_t out[kMaxPacket];
+    const size_t n = write_oob(out, sizeof out, Query());
+    if (n) socket_->send(to, out, n);
+}
+
+void Browser::ask(const Address& a, double now) {
+    if (!socket_ || !a.valid()) return;
+    for (const Asked& k : asked_)
+        if (k.addr == a) return;
+    if (asked_.size() >= 48) {  // [Ours] a fixed cap: the one that has been silent longest goes
+        size_t w = asked_.size();
+        for (size_t i = 0; i < asked_.size(); ++i)
+            if (asked_[i].answered < 0 && (w == asked_.size() || asked_[i].first < asked_[w].first)) w = i;
+        if (w == asked_.size()) return;
+        asked_.erase(asked_.begin() + static_cast<long>(w));
+    }
+    Asked k;
+    k.addr = a;
+    k.first = k.next = now;
+    asked_.push_back(k);
 }
 
 void Browser::update(double now) {
@@ -618,28 +683,67 @@ void Browser::update(double now) {
         Kind kind;
         Oob type;
         Info info;
-        if (!read_kind(r, &kind) || kind != Kind::Oob || !read_oob_type(r, &type) || type != Oob::Info || !read(r, &info)) continue;
+        if (!read_kind(r, &kind) || kind != Kind::Oob || !read_oob_type(r, &type)) continue;
+        Asked* q = nullptr;
+        for (Asked& k : asked_)
+            if (k.addr == from) q = &k;
+        if (type == Oob::Knock) {
+            // v0.67.0 a host knows about us, and its router lets us in from now on: asked at once. Its router may
+            // show us another port than the one that is noted for it.
+            Knock m;
+            if (!read(r, &m) || m.protocol != kProtocolVersion) continue;
+            if (!q) ask(from, now);
+            else if (q->answered < 0 && now - q->last > 0.2) q->next = now;
+            continue;
+        }
+        if (type != Oob::Info || !read(r, &info)) continue;
         if (info.network != network_) continue;  // v0.59.2: made on the other network
+        const double sent = q ? q->last : broadcast_;
+        const float ping = sent >= 0 ? static_cast<float>(now - sent) : 0.f;
+        if (q) q->answered = now;
         Game* g = nullptr;
         for (Game& k : games_)
             if (k.addr == from) g = &k;
+        if (!g && info.lobby) {
+            // v0.67.0 the same lobby at its own address in this home and at the router's: listed once, at its own.
+            // Only then: nobody out there can put himself in another lobby's place.
+            for (Game& k : games_)
+                if (k.info.lobby == info.lobby && on_internet(k.addr) != on_internet(from)) g = &k;
+            if (g && on_internet(from)) continue;
+            if (g) g->addr = from, g->ping = ping;
+        }
         if (!g) {
             if (games_.size() >= 32) continue;  // [Ours] a fixed cap on what is listed
             games_.push_back(Game());
             g = &games_.back();
             g->addr = from;
+            g->ping = ping;
         }
         g->info = info;
         g->seen = now;
+        g->ping += (ping - g->ping) * 0.3f;
+    }
+    for (Asked& k : asked_) {
+        if (now < k.next) continue;
+        const bool heard = k.answered >= k.last;  // the last question was answered
+        question(k.addr);
+        k.last = now;
+        const double age = now - k.first;
+        // [Ours] one that answers keeps its place in the list (asked again sooner if a packet was lost); the others
+        // are tried ever less often.
+        k.next = now + (k.answered >= 0 && now - k.answered < 8.0 ? (heard ? 2.0 : 0.7) : age < 4.0 ? 1.0 : age < 12.0 ? 2.0 : age < 60.0 ? 5.0 : 15.0);
     }
     for (size_t i = 0; i < games_.size();) {
-        if (now - games_[i].seen > 4.0) games_.erase(games_.begin() + static_cast<long>(i));
+        bool direct = false;
+        for (const Asked& k : asked_) direct |= k.addr == games_[i].addr;
+        if (now - games_[i].seen > (direct ? 8.0 : 4.0)) games_.erase(games_.begin() + static_cast<long>(i));
         else ++i;
     }
     if (now >= next_query_) {
         uint8_t out[kMaxPacket];
         const size_t n = write_oob(out, sizeof out, Query());
         if (n) socket_->broadcast(port_, out, n);
+        broadcast_ = now;
         next_query_ = now + 1.0;
     }
 }

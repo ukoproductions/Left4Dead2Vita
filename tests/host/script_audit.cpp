@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.56.1: a diagnostic (not a ctest case): runs every converted map's game scripts in the order
 // the Vita runtime does (main.cpp) and lists the script errors and the script APIs not bound yet.
 //

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Software rasterizer for debug previews of a mesh::Mesh (no GPU, no dependencies).
 // Draws flat-shaded polygons with a depth buffer and dark polygon outlines, so brush
 // structure is visible. Output: 8-bit RGB PNG (stored/uncompressed deflate).

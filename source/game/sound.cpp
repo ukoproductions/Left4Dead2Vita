@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 26: see sound.h.
 #include "sound.h"
 
@@ -228,12 +231,11 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
         std::lock_guard<std::mutex> l(m_);
         for (size_t i = 0; i < clips_.size(); ++i) {
             Clip& c = clips_[i];
-            if (!c.resident) continue;
+            if (!count && c.failed && !c.users) c = Clip();  // v0.66.6 it may be read the next time
+            if (!c.resident && (count || !c.ready)) continue;
             if (want[i]) { want[i] = 0; continue; }  // already in
             if (c.users) continue;
-            free(c.data);
-            st_.resident_bytes -= c.samples * 2u;
-            c = Clip();
+            drop(static_cast<int>(i));
         }
     }
     for (size_t i = 0; i < want.size(); ++i) {
@@ -264,6 +266,37 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
     }
     std::lock_guard<std::mutex> l(m_);
     return st_.resident_bytes;
+}
+
+int Sounds::oldest(bool resident) const {
+    int lru = -1;
+    for (size_t i = 0; i < clips_.size(); ++i) {
+        const Clip& o = clips_[i];
+        if (o.ready && o.resident == resident && !o.users && (lru < 0 || o.last_use < clips_[lru].last_use)) lru = int(i);
+    }
+    return lru;
+}
+
+size_t Sounds::drop(int clip) {
+    Clip& c = clips_[clip];
+    const uint32_t bytes = c.samples * 2u;
+    free(c.data);
+    (c.resident ? st_.resident_bytes : st_.cache_bytes) -= bytes;
+    c = Clip();
+    return bytes;
+}
+
+size_t Sounds::give_back(size_t need, bool* busy) {
+    std::unique_lock<std::mutex> l(m_, std::try_to_lock);
+    *busy = !l.owns_lock();
+    size_t got = 0;
+    for (int kept = 0; kept < 2 && !*busy; ++kept)
+        while (got < need) {
+            const int i = oldest(kept != 0);
+            if (i < 0) break;
+            got += drop(i);
+        }
+    return got;
 }
 
 bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) {
@@ -762,15 +795,9 @@ bool Sounds::service() {
         }
         // Over budget: drop the least recently used clips nobody plays.
         while (st_.cache_bytes > kCacheBudget) {
-            int lru = -1;
-            for (size_t i = 0; i < clips_.size(); ++i) {
-                const Clip& o = clips_[i];
-                if (o.ready && !o.resident && !o.users && (lru < 0 || o.last_use < clips_[lru].last_use)) lru = int(i);
-            }
+            const int lru = oldest(false);
             if (lru < 0) break;
-            free(clips_[lru].data);
-            st_.cache_bytes -= clips_[lru].samples * 2u;
-            clips_[lru] = Clip();
+            drop(lru);
         }
         did = true;
     }

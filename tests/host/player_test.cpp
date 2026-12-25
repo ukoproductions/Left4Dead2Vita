@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 17: the survivor's health rules and the view effects of a hit (source/game/player.*),
 // on a flat floor built through the converter. Values are the game's [Bin] defaults
 // (source/game/tuning.h).
@@ -77,6 +80,7 @@ dmg::Info claw(float amount, float fx, float fy) {
     d.amount = amount;
     d.type = dmg::kSlash | dmg::kClub;
     d.attacker = dmg::Attacker::Infected;
+    d.common = true;
     d.has_from = true;
     d.from[0] = fx;
     d.from[1] = fy;
@@ -92,6 +96,29 @@ void run(player::Player& p, const Floor& f, float seconds, float forward = 0) {
 float speed(const player::Player& p) { return std::sqrt(p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1]); }
 
 }  // namespace
+
+// v0.66.6 [Bin] 0x10411ec1: a running common pushes a survivor aside: the new velocity points where the old one and
+// the push together do; as fast as their sum, but no faster than 220, and never slower than it went.
+TEST(a_push_aside_never_slows_and_stops_at_220) {
+    player::Player p;
+    auto speed = [&] { return std::sqrt(p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1] + p.mv.vel[2] * p.mv.vel[2]); };
+    const float a[3] = {0, 300, 100};
+    player::run_aside(p, a);  // from a stand
+    CHECK_NEAR(speed(), 220.f, 0.01f);
+    CHECK_NEAR(p.mv.vel[1] / p.mv.vel[2], 3.f, 0.001f);
+    p.mv.vel[0] = 210.f, p.mv.vel[1] = p.mv.vel[2] = 0;
+    const float back[3] = {-150, 0, 0};
+    player::run_aside(p, back);  // against its way: the sum is 60 units a second, it keeps its 210
+    CHECK_NEAR(p.mv.vel[0], 210.f, 0.01f);
+    p.mv.vel[0] = 400.f;
+    const float on[3] = {50, 0, 0};
+    player::run_aside(p, on);
+    CHECK_NEAR(p.mv.vel[0], 400.f, 0.01f);
+    p.mv.vel[0] = 0;
+    const float little[3] = {50, 0, 0};
+    player::run_aside(p, little);
+    CHECK_NEAR(p.mv.vel[0], 50.f, 0.01f);
+}
 
 TEST(spawn_full_health_runs_at_survivor_speed) {
     Floor f;
@@ -113,6 +140,101 @@ TEST(hit_from_behind_does_half) {
     CHECK_NEAR(p.health, 85.f, 1e-4f);
     player::take_damage(p, claw(10, 0, 50));  // to the side: cosine 0 is not "below 0"
     CHECK_NEAR(p.health, 75.f, 1e-4f);
+}
+
+// [Bin] 0x1032a010. Until v0.66.1 a Tank's punch, a Witch's slash or a Charger's slam in the back did half.
+TEST(only_a_commons_hit_is_scaled) {
+    Floor f;
+    player::Player p = fresh(f);
+    dmg::Info special = claw(10, -50, 0);  // from behind
+    special.common = false;
+    CHECK_NEAR(player::take_damage(p, special).taken, 10.f, 1e-4f);
+    p.sawing = true;
+    CHECK_NEAR(player::take_damage(p, special).taken, 10.f, 1e-4f);
+    CHECK_NEAR(player::take_damage(p, claw(10, 50, 0)).taken, 5.f, 1e-4f);   // a chainsaw cutting
+    CHECK_NEAR(player::take_damage(p, claw(10, -50, 0)).taken, 2.5f, 1e-4f);  // and from behind
+    p.sawing = false;
+    p.difficulty = tune::Difficulty::Easy;
+    player::take_damage(p, claw(200, 50, 0));
+    CHECK_EQ(p.life, player::Life::Incapacitated);
+    CHECK_NEAR(player::take_damage(p, claw(10, -50, 0)).taken, 1.f, 1e-4f);  // down: the difficulty's share alone
+    CHECK_NEAR(player::take_damage(p, special).taken, 10.f, 1e-4f);
+}
+
+// [Bin] 0x10331ae0. Until v0.66.1 a special's hit slowed too: whoever stood in acid could hardly leave it.
+TEST(commons_and_teammates_slow_a_survivor_and_specials_do_not) {
+    Floor f;
+    player::Player p = fresh(f);
+    p.health = 1000;
+    dmg::Info special = claw(1, 50, 0), mate = claw(1, 50, 0), fall;
+    special.common = mate.common = false;
+    mate.attacker = dmg::Attacker::Survivor;
+    fall.amount = 1;
+    fall.type = dmg::kFall;
+    player::take_damage(p, special);
+    CHECK_NEAR(p.slowed, 1.f, 1e-6f);
+    player::take_damage(p, claw(1, 50, 0));
+    CHECK_NEAR(p.slowed, 0.25f, 1e-6f);
+    player::take_damage(p, special);  // and gives the speed back
+    CHECK_NEAR(p.slowed, 1.f, 1e-6f);
+    player::take_damage(p, mate);
+    CHECK_NEAR(p.slowed, 0.25f, 1e-6f);
+    player::take_damage(p, fall);
+    CHECK_NEAR(p.slowed, 1.f, 1e-6f);
+    p.held_by = held::Pin::Ride;  // nor under a Jockey
+    player::take_damage(p, claw(1, 50, 0));
+    CHECK_NEAR(p.slowed, 1.f, 1e-6f);
+    p.held_by = held::Pin::None;
+    p.keeps_pace = true;  // nor a bot in a gauntlet
+    player::take_damage(p, claw(1, 50, 0));
+    CHECK_NEAR(p.slowed, 1.f, 1e-6f);
+}
+
+TEST(acid_goes_by_the_age_of_its_pool) {
+    using D = tune::Difficulty;
+    const float want[][2] = {{0, 0}, {1, 2.5f}, {2, 10}, {2.5f, 15}, {3, 20}, {4, 30}, {4.5f, 30}, {5, 30}, {6, 20}, {6.5f, 13.5f}};
+    for (const auto& w : want) CHECK_NEAR(tune::acid_dps(w[0], D::Normal), w[1], 1e-3f);
+    CHECK_NEAR(tune::acid_dps(3.f, D::Easy), 10.f, 1e-3f);    // half of the whole second's 20 ...
+    CHECK_NEAR(tune::acid_dps(3.5f, D::Easy), 15.f, 1e-3f);   // ... and all of what is on the way to 30
+    float all = 0;
+    for (int k = 1; k <= 35; ++k) all += tune::acid_dps(static_cast<float>(k) * tune::kAcidTick, D::Normal) * tune::kAcidTick;
+    std::printf("    a whole pool, stood in from beginning to end: %.0f health\n", all);
+    CHECK(all > 110 && all < 125);
+}
+
+TEST(acid_spares_bots_the_downed_and_those_commons_maul) {
+    Floor f;
+    dmg::Info acid;
+    acid.amount = 4;
+    acid.type = dmg::kAcid;
+    acid.attacker = dmg::Attacker::Infected;
+    player::Player p = fresh(f);
+    p.health = 1000;
+    CHECK_NEAR(player::take_damage(p, acid).taken, 4.f, 1e-5f);
+    p.bot = true;
+    CHECK_NEAR(player::take_damage(p, acid).taken, 2.f, 1e-5f);
+    p.bot = false;
+    for (const held::Pin by : {held::Pin::Pounce, held::Pin::Pound, held::Pin::Ride}) {
+        p.held_by = by;
+        CHECK_NEAR(player::take_damage(p, acid).taken, by == held::Pin::Ride ? 4.f : 1.f, 1e-5f);
+    }
+    p.held_by = held::Pin::None;
+    // Commons took 45 in the last 10 s, 4.5 a second: three quarters of Normal's 6.
+    for (int k = 0; k < 3; ++k) player::take_damage(p, claw(15, 50, 0));
+    run(p, f, 0.1f);
+    CHECK_NEAR(p.common_dps, 4.5f, 1e-4f);
+    CHECK_NEAR(player::take_damage(p, acid).taken, 4.f * (1.f - 0.25f * 1.3f), 1e-4f);
+    for (int k = 0; k < 3; ++k) player::take_damage(p, claw(15, 50, 0));
+    run(p, f, 0.1f);
+    CHECK_NEAR(player::take_damage(p, acid).taken, 4.f * 0.35f, 1e-4f);  // never less than that share ...
+    acid.amount = 2;
+    CHECK_NEAR(player::take_damage(p, acid).taken, 1.f, 1e-5f);  // ... nor than 1
+    run(p, f, 10.f);
+    CHECK_NEAR(p.common_dps, 0.f, 1e-6f);
+    CHECK_NEAR(player::take_damage(p, acid).taken, 2.f, 1e-5f);
+    player::take_damage(p, claw(2000, 50, 0));
+    CHECK_EQ(p.life, player::Life::Incapacitated);
+    CHECK_NEAR(player::take_damage(p, acid).taken, 1.f, 1e-5f);
 }
 
 TEST(temporary_health_goes_first_and_decays) {
@@ -526,6 +648,81 @@ TEST(a_tank_punch_throws_the_survivor) {
     CHECK(player::controlled(p));
 }
 
+// v0.66.1 what a Charger leaves of a survivor ([Bin] game/held.h).
+TEST(a_charger_throws_a_survivor_aside) {
+    Floor f;
+    player::Player p = fresh(f);
+    const float l = std::sqrt(1.81f), dir[3] = {1 / l, 0, 0.9f / l};
+    player::hurl(p, dir, 800.f, held::Rise::ChargerThrown, 2.83f, f.world);
+    CHECK(p.flung && !player::controlled(p));
+    CHECK_NEAR(p.seen_from_outside, 3.f, 1e-4f);
+    CHECK_NEAR(p.mv.vel[2], 800.f * 0.9f / l, 0.5f);
+    CHECK_EQ(std::strcmp(held::clip(p.rise, p.flung, p.rise_t), "ACT_TERROR_HIT_BY_CHARGER"), 0);
+    run(p, f, 0.5f, 0.f);
+    CHECK(p.flung);
+    CHECK_EQ(std::strcmp(held::clip(p.rise, p.flung, p.rise_t), "ACT_TERROR_IDLE_FALL_FROM_CHARGERHIT"), 0);
+    for (int i = 0; i < 600 && p.flung; ++i) run(p, f, 1.f / 60.f, 0.f);
+    CHECK(!p.flung && !player::controlled(p));
+    CHECK_EQ(std::strcmp(held::clip(p.rise, p.flung, p.rise_t), "ACT_TERROR_CHARGERHIT_LAND_SLOW"), 0);
+    run(p, f, 2.9f, 0.f);
+    CHECK(player::controlled(p));
+}
+
+TEST(a_survivor_let_go_of_is_safe_for_two_seconds_but_not_after_a_carry) {
+    Floor f;
+    using P = held::Pin;
+    P was = P::None;
+    for (P pin : {P::Pounce, P::Ride, P::Choke, P::Pound, P::Carry}) {
+        player::Player p = fresh(f);
+        CHECK(!player::note_hold(p, pin, &was));
+        CHECK(!player::note_hold(p, pin, &was));
+        CHECK(player::note_hold(p, P::None, &was) && was == pin);
+        CHECK(!player::note_hold(p, P::None, &was));  // told once
+        dmg::Info d;
+        d.amount = 10;
+        d.type = dmg::kSlash;
+        const float taken = player::take_damage(p, d).taken;
+        CHECK_EQ(taken > 0, pin == P::Carry);
+        d.type = dmg::kFall;
+        CHECK(player::take_damage(p, d).taken > 0);
+    }
+    // A slam keeps it down from the carry until the pounding, which has clips of its own.
+    player::Player p = fresh(f);
+    player::note_hold(p, P::Carry, &was);
+    player::lie(p, held::Rise::SlammedGround, 3.97f);
+    CHECK(!player::note_hold(p, P::Slam, &was) && !player::controlled(p) && held::slammed(p.rise));
+    CHECK(!player::note_hold(p, P::Pound, &was) && player::controlled(p) && p.rise == held::Rise::None);
+}
+
+TEST(a_long_drop_in_a_chargers_grip_puts_the_survivor_down) {
+    Floor f;
+    player::Player p = fresh(f);
+    dmg::Info d;
+    d.amount = 10;
+    d.type = dmg::kClub | dmg::kDowns;
+    CHECK(player::take_damage(p, d).went_down);
+}
+
+TEST(a_held_survivor_is_drawn_to_the_same_spot) {
+    const float at[3] = {100, 50, 0};
+    float a[3] = {60, 50, 4}, b[3] = {60, 50, 4};
+    for (int i = 0; i < 6; ++i) held::draw_in(held::Pin::Carry, (i + 1) / 30.f, at, 1.f / 30.f, a);
+    for (int k = 0; k < 3; ++k) CHECK_NEAR(a[k], at[k], 1e-3f);  // there within 0.2 s
+    held::draw_in(held::Pin::Pound, 0, at, 1.f / 30.f, b);
+    CHECK_NEAR(b[0], 100.f - 40.f * 0.8f, 1e-3f);
+    float c[3] = {60, 50, 4};  // the same way whatever the frame rate
+    held::draw_in(held::Pin::Pound, 0, at, 1.f / 60.f, c);
+    held::draw_in(held::Pin::Pound, 0, at, 1.f / 60.f, c);
+    CHECK_NEAR(c[0], b[0], 1e-3f);
+}
+
+TEST(a_stumble_goes_by_how_the_push_lies_to_the_way_it_faces) {
+    auto is = [](float to, float yaw, const char* way) { return std::strcmp(held::stumble_clip(to, yaw), way) == 0; };
+    CHECK(is(90, 90, "ACT_TERROR_SHOVED_FORWARD") && is(-90, 90, "ACT_TERROR_SHOVED_BACKWARD"));
+    CHECK(is(180, 90, "ACT_TERROR_SHOVED_LEFTWARD") && is(0, 90, "ACT_TERROR_SHOVED_RIGHTWARD"));
+    CHECK(is(350, 10, "ACT_TERROR_SHOVED_FORWARD") && is(-170, 170, "ACT_TERROR_SHOVED_FORWARD"));
+}
+
 constexpr int kKitSlot = 3;  // [Data] a kit's "bucket"
 
 // v0.51.2 [Bin] the flashlight's placement (game/flashlight_aim.h).
@@ -785,6 +982,34 @@ TEST(what_wears_a_survivor_down) {
     const stress::Felt bleed = p.felt.take();
     CHECK(bleed.raise == 0 && !bleed.full);
     CHECK_NEAR(bleed.hold, stress::kBleedHold, 1e-6f);
+}
+
+// v1.0.0 [Bin] "+lookspin": half a turn in 0.35 s, the way the last turn went; the stick waits.
+TEST(the_quick_turn_is_half_a_turn) {
+    Floor f;
+    for (int way : {1, -1}) {
+        player::Player p = fresh(f);
+        p.yaw = 90;
+        player::Input in;
+        in.look_x = way * 0.5f;
+        player::update(p, in, 0.1f, f.world);  // the stick: to the right for +
+        const float from = p.yaw;  // (below: every step is added up from here)
+        CHECK_NEAR(from, 90.f - way * 7.5f, 1e-3f);
+        in.turn_around = true;
+        player::update(p, in, 1.f / 60, f.world);
+        in.turn_around = false;
+        CHECK(p.spin_left > 0);
+        float turned = 0, was = from;
+        for (int i = 0; i < 60 && p.spin_left > 0; ++i) {
+            player::update(p, in, 1.f / 60, f.world);
+            turned += std::remainder(p.yaw - was, 360.f);
+            was = p.yaw;
+        }
+        CHECK_NEAR(turned, way > 0 ? -180.f : 180.f, 0.01f);  // the first step is in it: from the angle before
+        in.look_x = 0;
+        player::update(p, in, 0.1f, f.world);
+        CHECK_NEAR(p.yaw, was, 1e-4f);
+    }
 }
 
 TEST_MAIN()

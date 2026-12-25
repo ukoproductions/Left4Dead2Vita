@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "file.h"
 
 #include <malloc.h>
@@ -9,9 +12,10 @@
 namespace plat {
 
 void FileData::release() {
-    free(data);
+    if (!lent) free(data);
     data = nullptr;
     size = 0;
+    lent = false;
 }
 
 bool read_file(const char* path, FileData* out, int* err_code) {

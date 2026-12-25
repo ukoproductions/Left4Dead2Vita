@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "ragdoll.h"
 
 #include <math.h>
@@ -114,9 +117,11 @@ RAG_INLINE void inv_inertia(const Body& b, const float v[3], float o[3]) {
     for (int k = 0; k < 3; ++k) l[k] *= b.inv_i[k];
     qrot(b.q, l, o);
 }
-// Generalised inverse mass of a point at r (from the COM, world) along unit n.
-RAG_INLINE float gen_w(const Body& b, const float r[3], const float n[3]) {
-    float rn[3], t[3];
+// Generalised inverse mass of a point at r (from the COM, world) along unit n; and `t`, how a push of one along
+// n there turns the body. v0.67.0 push() takes that: it worked the same turn out again, for a push of p = n * l is
+// turned by t * l. (The arithmetic of this version is the same as before but for the last bits.)
+RAG_INLINE float gen_w(const Body& b, const float r[3], const float n[3], float t[3]) {
+    float rn[3];
     cross(r, n, rn);
     inv_inertia(b, rn, t);
     return b.inv_mass + dot(rn, t);
@@ -127,28 +132,48 @@ RAG_INLINE void turn(float q[4], const float d[3], float s) {
     float t[4];
     qmul(dq, q, t);
     for (int k = 0; k < 4; ++k) q[k] += 0.5f * t[k];
-    qnorm(q);
+    // v0.67.0 as long as it is nearly of length one, its length's reciprocal needs neither root nor division.
+    const float l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (fabsf(l2 - 1.f) < 0.001f) {
+        const float f = 1.5f - 0.5f * l2;
+        for (int k = 0; k < 4; ++k) q[k] *= f;
+    } else {
+        qnorm(q);
+    }
 }
-// A positional correction p (world) at r from the COM, sign +1 or -1.
-RAG_INLINE void push(Body& b, const float r[3], const float p[3], float sign) {
-    for (int k = 0; k < 3; ++k) b.x[k] += sign * p[k] * b.inv_mass;
-    float rp[3], d[3];
-    cross(r, p, rp);
-    inv_inertia(b, rp, d);
-    turn(b.q, d, sign);
+// A positional correction by l along n; t from gen_w().
+RAG_INLINE void push(Body& b, const float n[3], const float t[3], float l) {
+    for (int k = 0; k < 3; ++k) b.x[k] += n[k] * l * b.inv_mass;
+    turn(b.q, t, l);
 }
+// q as a matrix, for turning several points by it.
+struct Rot {
+    float m[9];
+    RAG_INLINE void of(const float q[4]) {
+        const float x = q[0], y = q[1], z = q[2], w = q[3];
+        const float xx = 2 * x * x, yy = 2 * y * y, zz = 2 * z * z, xy = 2 * x * y, xz = 2 * x * z, yz = 2 * y * z, wx = 2 * w * x, wy = 2 * w * y, wz = 2 * w * z;
+        m[0] = 1 - yy - zz, m[1] = xy - wz, m[2] = xz + wy;
+        m[3] = xy + wz, m[4] = 1 - xx - zz, m[5] = yz - wx;
+        m[6] = xz - wy, m[7] = yz + wx, m[8] = 1 - xx - yy;
+    }
+    RAG_INLINE void turn(const float v[3], float o[3]) const {
+        o[0] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
+        o[1] = m[3] * v[0] + m[4] * v[1] + m[5] * v[2];
+        o[2] = m[6] * v[0] + m[7] * v[1] + m[8] * v[2];
+    }
+};
 // Brings point a (body A, r_a from its COM) and point b (body B) together.
 RAG_INLINE void join(Body& A, const float ra[3], const float pa[3], Body& B, const float rb[3], const float pb[3]) {
     float d[3] = {pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]};
     const float c = sqrtf(dot(d, d));
     if (c < 1e-6f) return;
     for (int k = 0; k < 3; ++k) d[k] /= c;
-    const float w = gen_w(A, ra, d) + gen_w(B, rb, d);
+    float ta[3], tb[3];
+    const float wa = gen_w(A, ra, d, ta), w = wa + gen_w(B, rb, d, tb);
     if (w <= 0) return;
     const float l = c / w;
-    const float p[3] = {d[0] * l, d[1] * l, d[2] * l};
-    push(A, ra, p, -1.f);
-    push(B, rb, p, 1.f);
+    push(A, d, ta, -l);
+    push(B, d, tb, l);
 }
 // Turns B by the world rotation vector th relative to A (shared by their inertia).
 RAG_INLINE void twist(Body& A, Body& B, const float th[3]) {
@@ -192,6 +217,15 @@ void solve_joints(Ragdoll* r, const vchrfmt::VchrView& body) {
         qmul(ip, C.q, rel);
         qconj(C.ref, iref);
         qmul(iref, rel, e);
+        // v0.67.0 A turn by the angle a about an axis is that axis * a, and e holds the axis * sin(a / 2): so each part
+        // of the turn lies between 2 and pi times e's. Within the limits at both, nothing needs the exact angle.
+        const float sg = e[3] < 0 ? -1.f : 1.f;
+        bool inside = true;
+        for (int a = 0; a < 3 && inside; ++a) {
+            const float lo = rb.limit_min[a] * 0.0174532925f, hi = rb.limit_max[a] * 0.0174532925f, near = 1.999f * sg * e[a], most = 3.1416f * sg * e[a];
+            inside = near >= lo && near <= hi && most >= lo && most <= hi;
+        }
+        if (inside) continue;
         float rv[3], cl[3];
         qlog(e, rv);
         bool out = false;
@@ -218,20 +252,20 @@ void solve_contacts(Ragdoll* r, const vchrfmt::VchrView& body) {
         Body& B = r->b[i];
         if (!B.contact) continue;
         const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+        Rot rot;
+        rot.of(B.q);
         for (uint32_t k = 0; k < rb.point_count; ++k) {
             if (!(B.contact & (1u << k))) continue;
             const float* cn = B.cn[k];
             const float lp[3] = {rb.points[k][0] - B.com[0], rb.points[k][1] - B.com[1], rb.points[k][2] - B.com[2]};
-            float rw[3], pw[3];
-            qrot(B.q, lp, rw);
-            for (int a = 0; a < 3; ++a) pw[a] = B.x[a] + rw[a];
-            const float c = dot(cn, pw) - B.cd[k];
+            float rw[3], t[3];
+            rot.turn(lp, rw);
+            const float c = cn[0] * (B.x[0] + rw[0]) + cn[1] * (B.x[1] + rw[1]) + cn[2] * (B.x[2] + rw[2]) - B.cd[k];
             if (c >= 0) continue;
-            const float w = gen_w(B, rw, cn);
+            const float w = gen_w(B, rw, cn, t);
             if (w <= 0) continue;
-            const float ln = -c / w;
-            const float pn[3] = {cn[0] * ln, cn[1] * ln, cn[2] * ln};
-            push(B, rw, pn, 1.f);
+            push(B, cn, t, -c / w);
+            rot.of(B.q);
         }
     }
 }
@@ -406,8 +440,35 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
     // ran from the centre of mass, and at a step's edge it met the riser for a point standing
     // over the tread: the point was pushed back off the step and the body thrown. A point that
     // starts inside the world still takes the surface between it and its centre of mass.
+    // v0.67.0 what stands round the whole ragdoll is looked up once, and what stands round each body picked from
+    // that; the lines are the same as before. Each looked through the map by itself, up to 200 a ragdoll in every
+    // frame: frames with seven falling infected took up to 85 ms on a Vita (the logs of 0.66.0).
+    static coll::World::Near around_[par::kSlots], here_[par::kSlots];
+    coll::World::Near &around = around_[par::slot()], &here = here_[par::slot()];
+    float all_lo[3] = {1e30f, 1e30f, 1e30f}, all_hi[3] = {-1e30f, -1e30f, -1e30f}, box[kMaxBodies][6];
+    for (int i = 0; i < n; ++i) {  // where a body and the lines from its corners stay in this frame
+        const Body& B = r->b[i];
+        float far2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float most = fmaxf(fabsf(B.lo[a]), fabsf(B.hi[a]));
+            far2 += most * most;
+        }
+        const float reach = sqrtf(far2), round = reach + sqrtf(dot(B.w, B.w)) * reach * dt + 2.f;
+        for (int a = 0; a < 3; ++a) {
+            const float by = B.v[a] * dt;
+            box[i][a] = B.x[a] - round + (by < 0 ? by : 0.f) - (a == 2 ? 1.f : 0.f);
+            box[i][3 + a] = B.x[a] + round + (by > 0 ? by : 0.f);
+            all_lo[a] = fminf(all_lo[a], box[i][a]);
+            all_hi[a] = fmaxf(all_hi[a], box[i][3 + a]);
+        }
+    }
+    world.gather(all_lo, all_hi, p.mask, &around);
     for (int i = 0; i < n; ++i) {
         Body& B = r->b[i];
+        B.contact = 0;
+        if (around.empty()) continue;
+        world.narrow(around, box[i], box[i] + 3, &here);
+        if (here.empty()) continue;
         const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
         float mid[3], hl[3], c[3];
         for (int a = 0; a < 3; ++a) mid[a] = (B.lo[a] + B.hi[a]) * 0.5f, hl[a] = (B.hi[a] - B.lo[a]) * 0.5f;
@@ -422,8 +483,7 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
         }
         const float end[3] = {B.x[0] + B.v[0] * dt, B.x[1] + B.v[1] * dt, B.x[2] + B.v[2] * dt - 1.f};
         coll::Trace tr;
-        world.trace(B.x, end, mn, mx, p.mask, &tr);
-        B.contact = 0;
+        world.trace_near(here, B.x, end, mn, mx, p.mask, &tr);
         if (!tr.start_solid && tr.fraction >= 1.f) continue;
         for (uint32_t k = 0; k < rb.point_count; ++k) {
             const float lp[3] = {rb.points[k][0] - B.com[0], rb.points[k][1] - B.com[1], rb.points[k][2] - B.com[2]};
@@ -437,8 +497,8 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
             const float ps[3] = {B.x[0] + rw[0] - u[0], B.x[1] + rw[1] - u[1], B.x[2] + rw[2] - u[2]};
             const float pf[3] = {pe[0] + u[0], pe[1] + u[1], pe[2] + u[2]};
             coll::Trace pt;
-            world.trace(ps, pf, z, z, p.mask, &pt);
-            if (pt.start_solid) world.trace(B.x, pe, z, z, p.mask, &pt);
+            world.trace_near(here, ps, pf, p.mask, &pt);
+            if (pt.start_solid) world.trace_near(here, B.x, pe, p.mask, &pt);
             if (pt.start_solid || pt.fraction >= 1.f) continue;
             B.contact |= 1u << k;
             for (int a = 0; a < 3; ++a) B.cn[k][a] = pt.normal[a];
@@ -459,7 +519,10 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
     } else if (deepest(*r, body) < -0.5f) {
         settle_positions(r, body, 4);
     }
-    const int ns = p.substeps > 0 ? p.substeps : 1;
+    // v0.67.0 so many for a frame of a 30th of a second, fewer for a shorter one: a second of falling is worked out in
+    // equal steps at 30 and at 60 frames a second (it took twice the work at 60, for the same fall).
+    int ns = static_cast<int>(ceilf(dt * 30.f * static_cast<float>(p.substeps) - 0.01f));
+    ns = ns < 1 ? 1 : ns > p.substeps && p.substeps > 0 ? p.substeps : ns;
     const float h = dt / static_cast<float>(ns);
     for (int s = 0; s < ns; ++s) {
         for (int i = 0; i < n; ++i) {
@@ -479,25 +542,28 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
             hit[i] = 0;
             if (!B.contact) continue;
             const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
+            Rot rot, was = {};
+            rot.of(B.q);
             for (uint32_t k = 0; k < rb.point_count; ++k) {
                 if (!(B.contact & (1u << k))) continue;
                 const float* cn = B.cn[k];
                 const float lp[3] = {rb.points[k][0] - B.com[0], rb.points[k][1] - B.com[1], rb.points[k][2] - B.com[2]};
-                float rw[3], pw[3];
-                qrot(B.q, lp, rw);
+                float rw[3], pw[3], tn[3];
+                rot.turn(lp, rw);
                 for (int a = 0; a < 3; ++a) pw[a] = B.x[a] + rw[a];
                 const float c = dot(cn, pw) - B.cd[k];
                 if (c >= 0) continue;
-                const float w = gen_w(B, rw, cn);
+                const float w = gen_w(B, rw, cn, tn);
                 if (w <= 0) continue;
+                if (!hit[i]) was.of(B.pq);
                 hit[i] |= 1u << k;
                 const float ln = -c / w;
-                const float pn[3] = {cn[0] * ln, cn[1] * ln, cn[2] * ln};
-                push(B, rw, pn, 1.f);
+                push(B, cn, tn, ln);
+                rot.of(B.q);
                 // Friction: undo the point's sliding this substep, up to friction * the push.
                 float rp[3], pp[3];
-                qrot(B.q, lp, rw);
-                qrot(B.pq, lp, rp);
+                rot.turn(lp, rw);
+                was.turn(lp, rp);
                 for (int a = 0; a < 3; ++a) pw[a] = B.x[a] + rw[a], pp[a] = B.px[a] + rp[a];
                 float dp[3] = {pw[0] - pp[0], pw[1] - pp[1], pw[2] - pp[2]};
                 const float dn = dot(dp, cn);
@@ -505,12 +571,13 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
                 const float L = sqrtf(dot(dp, dp));
                 if (L < 1e-6f) continue;
                 const float t[3] = {dp[0] / L, dp[1] / L, dp[2] / L};
-                const float wt = gen_w(B, rw, t);
+                float tt[3];
+                const float wt = gen_w(B, rw, t, tt);
                 if (wt <= 0) continue;
                 float lt = L / wt;
                 if (lt > p.friction * ln) lt = p.friction * ln;
-                const float pt[3] = {t[0] * lt, t[1] * lt, t[2] * lt};
-                push(B, rw, pt, -1.f);
+                push(B, t, tt, -lt);
+                rot.of(B.q);
             }
         }
         // Velocities from the moves, with the .phy's damping.
@@ -536,15 +603,11 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
                 qrot(B.q, lp, rw);
                 cross(B.w, rw, pv);
                 const float vn = cn[0] * (B.v[0] + pv[0]) + cn[1] * (B.v[1] + pv[1]) + cn[2] * (B.v[2] + pv[2]);
-                const float w = gen_w(B, rw, cn);
+                float t[3];
+                const float w = gen_w(B, rw, cn, t);
                 if (w <= 0) continue;
                 const float j = -vn / w;
-                const float jn[3] = {cn[0] * j, cn[1] * j, cn[2] * j};
-                for (int a = 0; a < 3; ++a) B.v[a] += jn[a] * B.inv_mass;
-                float rj[3], dw[3];
-                cross(rw, jn, rj);
-                inv_inertia(B, rj, dw);
-                for (int a = 0; a < 3; ++a) B.w[a] += dw[a];
+                for (int a = 0; a < 3; ++a) B.v[a] += cn[a] * j * B.inv_mass, B.w[a] += t[a] * j;
             }
         }
     }

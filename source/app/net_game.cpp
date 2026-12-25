@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // [Ours] See net_game.h.
 #include "net_game.h"
 
@@ -87,6 +90,7 @@ void held_out(const items::Held& h, net::NetItem* o) {
     if (h.state.dual) o->flags |= net::NetItem::kDual;
     if (h.state.laser) o->flags |= net::NetItem::kLaser;
     if (h.glows) o->flags |= net::NetItem::kGlows;  // v0.66.0
+    if (h.spawner >= 0 && h.spawner <= 0x7FFF) o->entity = static_cast<int16_t>(h.spawner);  // v0.67.0
     o->upgrade = static_cast<uint8_t>(h.state.upgrade < 0 ? 0 : h.state.upgrade > 2 ? 2 : h.state.upgrade);
     o->upgrade_left = static_cast<uint16_t>(h.state.upgrade_left < 0 ? 0 : h.state.upgrade_left > 1000 ? 1000 : h.state.upgrade_left);
 }
@@ -103,6 +107,7 @@ items::Held held_in(const net::NetItem& it, const items::Catalog* cat) {
     h.state.dual = (it.flags & net::NetItem::kDual) != 0;
     h.state.laser = (it.flags & net::NetItem::kLaser) != 0;
     h.glows = (it.flags & net::NetItem::kGlows) != 0;
+    h.spawner = it.entity;  // v0.67.0
     h.state.upgrade = it.upgrade;
     h.state.upgrade_left = it.upgrade_left;
     return h;
@@ -141,6 +146,8 @@ void NetGame::end() {
     client_ = nullptr;
     map_.clear();
     sent_uids_.clear();
+    sent_spits_.clear();
+    sent_pools_.clear();
     for (auto& p : pending_) p.clear();
     for (bool& r : ready_) r = false;
     for (bool& v : vote_) v = false;
@@ -168,6 +175,8 @@ void NetGame::host_map(const char* map, bool next_chapter, uint32_t seed, double
     if (role_ != Role::Host) return;
     map_ = map;
     sent_uids_.clear();
+    sent_spits_.clear();
+    sent_pools_.clear();
     for (auto& p : pending_) p.clear();
     for (bool& v : vote_) v = false;
     skip_ = false;
@@ -249,7 +258,9 @@ void NetGame::update(double now, float dt) {
             if (host_->connected(s)) host_->flush(s, now);
     } else if (role_ == Role::Client) {
         if (client_->state() != net::Client::State::Connected) {
-            if (hooks_.ended) hooks_.ended("#L4D360UI_MsgBx_DisconnectedFromServer");
+            // v1.0.0 [Data] the link was lost, or the host left.
+            const bool lost = client_->disconnect_reason() == net::DisconnectReason::TimedOut;
+            if (hooks_.ended) hooks_.ended(lost ? "#L4D360UI_MsgBx_DisconnectedFromServer" : "#L4D360UI_MsgBx_DisconnectedFromSession");
             end();
             return;
         }
@@ -308,6 +319,9 @@ void NetGame::host_receive(double now) {
         ++got_[g.type & 63];
         const int s = g.slot;
         if (s <= 0 || s >= net::kMaxPlayers) continue;
+        // v0.67.0 what a client sent before it had this map is about the last one. Its movement above all: the host put
+        // its survivor where it had stood there, and the client then went to that place, outside the new map.
+        if (!ready_[s] && static_cast<net::GameMsg>(g.type) != net::GameMsg::Ready) continue;
         const int b = bot_of_slot(s);
         switch (static_cast<net::GameMsg>(g.type)) {
             case net::GameMsg::Ready: {
@@ -316,6 +330,8 @@ void NetGame::host_receive(double now) {
                 // A ready for an earlier map (one sent before this map's) does not count.
                 if (strcasecmp(m.map, map_.c_str()) == 0) {
                     ready_[s] = true;
+                    sent_spits_.clear();  // v0.66.2 it knows of none yet
+                    sent_pools_.clear();
                     LOGI("net game: slot %d has %s loaded", s, m.map);
                 }
                 break;
@@ -705,6 +721,7 @@ void NetGame::host_send(double now) {
             o.head_shot = a.head_shot;
         }
         send_all(host_, net::GameMsg::Infected, im, false);
+        host_spits();
     }
 
     // The four survivors.
@@ -779,6 +796,72 @@ void NetGame::host_send(double now) {
     }
 }
 
+// v0.66.2 what the Spitters have in the air and on the ground, as it changes.
+void NetGame::host_spits() {
+    const InfectedCrowd& c = *w_.crowd;
+    auto near_map = [](const float at[3]) { return fabsf(at[0]) <= net::kMaxCoord && fabsf(at[1]) <= net::kMaxCoord && fabsf(at[2]) <= net::kMaxCoord; };
+    auto known = [](std::vector<SentSpit>& list, uint32_t id) {
+        SentSpit* found = nullptr;
+        for (SentSpit& s : list)
+            if (s.id == id) found = &s;
+        return found;
+    };
+    for (int k = 0; k < c.spit_count(); ++k) {
+        const spit::Blob& b = c.spit(k);
+        if (known(sent_spits_, b.id) || !near_map(b.pos)) continue;
+        net::SpitMsg m;
+        m.id = b.id;
+        m.age = fminf(b.age, net::kMaxSpitAge);
+        memcpy(m.pos, b.pos, sizeof m.pos);
+        for (int a = 0; a < 3; ++a) m.vel[a] = fmaxf(-4096.f, fminf(4096.f, b.vel[a]));
+        m.turn[0] = b.turn[0];
+        m.turn[1] = b.turn[1];
+        m.falls = b.falls;
+        m.slowed = b.slowed;
+        queue_all(net::GameMsg::Spit, m);
+        sent_spits_.push_back({b.id, 0});
+    }
+    for (size_t k = 0; k < sent_spits_.size();) {
+        bool here = false;
+        for (int j = 0; j < c.spit_count(); ++j) here |= c.spit(j).id == sent_spits_[k].id;
+        if (here) {
+            ++k;
+            continue;
+        }
+        net::SpitMsg m;
+        m.what = net::SpitWhat::Burst;
+        m.id = sent_spits_[k].id;
+        queue_all(net::GameMsg::Spit, m);
+        sent_spits_.erase(sent_spits_.begin() + static_cast<long>(k));
+    }
+    static_assert(fire::kAcid.most == net::kNetMaxPieces, "a pool's pieces");
+    for (int k = 0; k < c.acid_count(); ++k) {
+        uint32_t id = 0;
+        const fire::Inferno& p = c.acid(k, &id);
+        SentSpit* was = known(sent_pools_, id);
+        if (was && was->pieces == p.count()) continue;
+        net::SpitMsg m;
+        m.what = net::SpitWhat::Pool;
+        m.id = id;
+        m.age = p.age();
+        for (int i = 0; i < p.count() && m.count < net::kNetMaxPieces && near_map(p.flame(i).pos); ++i) memcpy(m.at[m.count++], p.flame(i).pos, sizeof m.at[0]);
+        if (!m.count) continue;
+        queue_all(net::GameMsg::Spit, m);
+        if (was) was->pieces = p.count();
+        else sent_pools_.push_back({id, p.count()});
+    }
+    for (size_t k = 0; k < sent_pools_.size();) {
+        bool here = false;
+        for (int j = 0; j < c.acid_count(); ++j) {
+            uint32_t id = 0;
+            c.acid(j, &id);
+            here |= id == sent_pools_[k].id;
+        }
+        if (here) ++k;
+        else sent_pools_.erase(sent_pools_.begin() + static_cast<long>(k));  // it ends by its age there too
+    }
+}
+
 // ---- a client ---------------------------------------------------------------------------
 
 void NetGame::client_receive(double now) {
@@ -827,7 +910,7 @@ bool NetGame::client_handle(net::GameMessage& g) {
             skip_ = false;
             if (!hooks_.load_map || !hooks_.load_map(m.map, m.next_chapter, m.seed)) {
                 LOGI("net game: %s is not on this Vita", m.map);
-                if (hooks_.ended) hooks_.ended("#L4D360UI_MsgBx_DisconnectedFromServer");
+                if (hooks_.ended) hooks_.ended("#L4D360UI_Lobby_MissingContent_Message");
                 end();
                 return false;
             }
@@ -1040,6 +1123,28 @@ bool NetGame::client_handle(net::GameMessage& g) {
             if (hooks_.music) hooks_.music(m);
             break;
         }
+        case net::GameMsg::Spit: {  // v0.66.2
+            net::SpitMsg m;
+            if (!decode(g, &m) || !w_.crowd || !loaded_) break;
+            if (m.what == net::SpitWhat::Flies) {
+                spit::Blob b;
+                b.id = m.id;
+                b.age = m.age;
+                memcpy(b.pos, m.pos, sizeof b.pos);
+                memcpy(b.vel, m.vel, sizeof b.vel);
+                b.ang[1] = atan2f(m.vel[1], m.vel[0]) * 57.29578f;
+                b.turn[0] = m.turn[0];
+                b.turn[1] = m.turn[1];
+                b.falls = m.falls;
+                b.slowed = m.slowed;
+                w_.crowd->puppet_spit(b);
+            } else if (m.what == net::SpitWhat::Burst) {
+                w_.crowd->puppet_spit_gone(m.id);
+            } else {
+                w_.crowd->puppet_pool(m.id, m.age, m.at, m.count);
+            }
+            break;
+        }
         case net::GameMsg::Skip: {
             net::SkipMsg m;
             if (!decode(g, &m)) break;
@@ -1069,6 +1174,7 @@ bool NetGame::client_handle(net::GameMessage& g) {
 
 void NetGame::client_send() {
     if (!loaded_ || !w_.self) return;
+    if (!self_placed_) return;  // v0.67.0 it stands wherever this Vita put it until the host has said where
     const player::Player& p = *w_.self;
     net::CmdMsg c;
     c.seq = ++cmd_seq_;

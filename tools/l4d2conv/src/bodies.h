@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the maps' dead bodies (prop_ragdoll): dropped onto the converted map with the runtime's own
 // ragdolls, for maps/<name>.vrag (source/shared/vrag_format.h).
 #pragma once
@@ -18,6 +21,7 @@ struct Laid {  // what became of one
     float seconds = 0;        // until it lay still
     float along = 0, down = 0;
     bool ground = false;      // something solid within 64 units under it
+    int limbs_down = 0;        // v1.0.0 how many of its limbs have something right under them
 };
 struct Stats {
     std::vector<Laid> laid;

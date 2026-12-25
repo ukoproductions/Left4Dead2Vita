@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Map scripting (task 24, docs/DESIGN_entity_io.md): the map's own entity lump, parsed on the
 // Vita, with Source's input/output model ([SDK] entity I/O: outputs post inputs to named
 // targets through a timed event queue). Implements the logic, mover, trigger and toggle
@@ -13,13 +16,19 @@
 #include <unordered_map>
 #include <vector>
 
+#include "auto_exposure.h"
 #include "obstacle.h"
 #include "collision.h"
+#include "light_style.h"
 #include "map_scene.h"
 #include "rotating.h"
 #include "track_train.h"
 #include "use_search.h"
 #include "vmap_reader.h"
+
+namespace bpath {
+struct Thing;
+}
 
 namespace ent {
 
@@ -77,6 +86,8 @@ struct PropState {
     bool visible = true;
     float alpha = 1.f;  // < 1: fading out (break pieces); drawn blended
     uint32_t glow = 0;  // StartGlowing (L4D2's outline highlight), its colour 0xBBGGRR; also for undrawn props
+    static constexpr uint32_t kPainted = 1u << 24;
+    uint32_t paint = 0;  // v0.66.4 a colour given to it since (the input Color): kPainted | 0xBBGGRR; 0: as it was placed
 };
 
 // A game event for the game instructor ([SDK] IGameEvent: a name and fields). userid 1 is the
@@ -157,7 +168,7 @@ struct Effects {
     };
     std::vector<Other> others;
     // v0.66.0 what a trigger_playermovement or trigger_auto_crouch makes of whoever is inside.
-    enum Hold : uint8_t { kDuck = 1, kWalk = 2, kNoJump = 4 };
+    enum Hold : uint8_t { kDuck = 1, kWalk = 2, kNoJump = 4, kAutoDuck = 8 };  // v0.66.3 the last: move::Input::auto_duck
     uint8_t hold = 0;
     bool laser = false;      // a trigger_upgrade_laser_sight: the weapon in hand gets one
     float turn[2] = {0, 0};  // the view goes round with a turning floor: pitch, yaw (degrees)
@@ -259,6 +270,26 @@ struct WorldCommand {
     int spares = 0;      // [Bin] the game's class numbers: 1 a survivor or a special infected, 4 a common or the Witch
     int activator = -1;  // Hurt: who set it off, whose damage it is
     std::string what;
+};
+
+// v0.66.4 what is drawn over a lamp: a glow sprite (env_sprite), or a spotlight's beam with a halo where it
+// starts (beam_spotlight, point_spotlight). Where it is: System::placement.
+struct Glow {
+    int entity = -1;
+    bool beam = false, on = false;
+    uint8_t mode = 0, fx = 0;         // [SDK] RenderMode_t, RenderFx_t
+    uint8_t rgb[3] = {255, 255, 255};
+    uint8_t alpha = 255, brightness = 255;  // the render alpha now, and the one it spawned with ([SDK] CSprite::m_nBrightness)
+    float hdr = 1;                    // "HDRColorScale"
+    float fade_min = 0, fade_max = 0, fade_scale = 1;  // as a prop's (render/prop_fade.h)
+    std::string model;                // a sprite's material as the map names it
+    float scale = 1, proxy = 2;       // "GlowProxySize": the size of what must be seen of it
+    // A spotlight's.
+    float length = 500, width = 50, halo = 60;
+    int axis = 1;                     // it turns about: 0 pitch, 1 yaw, 2 roll
+    float top_spin = 0;               // degrees a second
+    bool turning = false, backwards = false, fog = true;
+    uint32_t lit = 0;                 // how often it was switched on: a beam takes its colour then
 };
 
 // v0.43: SpeakResponseConcept: an entity (or the player, entity kPlayer) is asked to speak a
@@ -372,6 +403,7 @@ public:
     // v0.56.1 [SDK] SpawnEntityFromTable at run time (the game scripts' weapon spawns): a point
     // entity of class `cls` from "key" "value" lines, outputs included; returns its index.
     int spawn(const char* cls, const char* kv_text);
+    int blockers() const { return static_cast<int>(blockers_.size()); }  // v0.67.0 the clips of the map and its fixes
     // The entities spawn() made since the last call (for the pickups), taken.
     std::vector<int> take_runtime_spawned() {
         std::vector<int> r;
@@ -379,6 +411,14 @@ public:
         return r;
     }
     const float* offset(int e) const;        // entity's current offset from its spawn origin
+    // v0.66.4 how bright each light style is now (lightstyle::kStyles of them, 1: as compiled); what is drawn
+    // over lamps; and what the map sets for the exposure.
+    const float* light_styles() const { return style_now_; }
+    const std::vector<Glow>& glows() const { return glows_; }
+    const autoexp::Rule& tone_rule() const { return tone_; }
+    // Where a spotlight is and points once it has turned by `turn` degrees about one of its angles.
+    void spotlight_place(int e, int axis, float turn, float pos[3], float dir[3]) const;
+    void angles(int e, float out[3]) const;  // its "angles" as the map has them
     bool alive(int e) const;                 // spawned and not killed
     bool locked(int e) const;
     // v0.52 [Bin] a bot whose path runs into a door (CBotDoorEnumerator, "Look at door to open
@@ -397,6 +437,13 @@ public:
     // survivor bot that ran into it (game/obstacle.h); false when it is nothing to them. Only
     // reads, so the infected ask it from the job workers.
     bool obstacle(int model, obst::By by, obst::Obstacle* out) const;
+    bool usable_model(int model) const;  // v0.66.3 [SDK] IsUseableEntity: USE does something with it
+    // v0.66.3 what brush or prop model `model` is to a survivor bot that looks for a way past it (game/bot_path.h).
+    void way_thing(int model, bpath::Thing* out) const;
+    // v0.66.3 [Bin] 0x102fc0b0: the lift or train somebody whose ground is `model` rides on, -1 for anything else;
+    // 0x102fc100: is it under way?
+    int platform(int model) const;
+    bool under_way(int e) const;
     // [Bin] 0x1012a600: something with 1 to 200 health that a blow can break: not a door, not only
     // broken by its map. `type`: the blow's damage bits when it has a damage filter to pass (0: a
     // blow that is only being thought of).
@@ -449,6 +496,8 @@ public:
     bool door_open(int e) const;
     // Where the entity is now: its brush or hull model's centre, else its moved origin.
     void position(int e, float out[3]) const;
+    // v0.67.0 [SDK] GetAbsOrigin: the point its brush model turns about, wherever its brushes lie.
+    void own_origin(int e, float out[3]) const;
     // Whether the world (or another model) hides the entity's position from this point.
     bool in_sight(const float from[3], int e) const;
     uint32_t count() const { return static_cast<uint32_t>(ents_.size()); }
@@ -506,8 +555,9 @@ public:
     // v0.62.8 [Bin] logic_director_query's HowAngry asks how well the team does: the health of the
     // survivors on their feet, summed.
     void set_team_health(float sum) { team_health_ = sum; }
-    // v0.62.8 the boxes of the func_nav_blockers that are on (7 floats each: v0.66.0 the last is
-    // "teamToBlock": -1 everybody, 2 the survivors, 3 the infected); true if they changed since the last call.
+    // v0.62.8 the boxes of the func_nav_blockers that are shut, 8 floats each: v0.66.0 "teamToBlock" (-1 everybody,
+    // 2 the survivors, 3 the infected), v0.67.0 "affectsFlow" (1: the way to the map's end does not lead through it
+    // either). True if they changed since the last call. They all start open.
     bool take_nav_blockers(std::vector<float>* boxes);
     // v0.66.0 [Bin] func_nav_attribute_region (server.dll 0x102e6e40): the nav areas reaching into
     // brush model `model` get these spawn and mesh attributes (navmesh.h), or lose them. Every one is
@@ -586,14 +636,25 @@ public:
     };
     std::vector<ActorCommand>& actor_commands() { return actor_cmds_; }
     std::vector<SurvivorCommand>& survivor_commands() { return survivor_cmds_; }  // v0.57.1
+    // v0.67.0 [Bin] game_scavenge_progress_display and the gas cans poured: the counter on the screen is shown while
+    // it is on; the goal is its "max" until SetTotalItems; the director's OnTeamScored counts a can.
+    struct Scavenge {
+        bool on = false;
+        int goal = 0, score = 0;
+        int to_win() const { return goal > score ? goal - score : 0; }
+    };
+    const Scavenge& scavenge() const { return scavenge_; }
     std::vector<ScriptCommand>& script_commands() { return script_cmds_; }
     std::vector<AnimCommand>& anim_commands() { return anim_cmds_; }
     std::vector<ViewCommand>& view_commands() { return view_cmds_; }
     // v0.43: animated props. prop_dynamic entities with a "DefaultAnim" or named by a
     // SetAnimation / SetDefaultAnimation output (template ones included).
     std::vector<int> animated_props() const;
+    // v0.67.0 its collision hangs on a bone (bone_follower.h): how far that has taken it, in spawn space; null: it has none.
+    void set_follower(int e, const float* xf);
     // While the app draws an entity skinned, its baked prop instances are hidden.
     void set_anim_drawn(int e, bool on);
+    uint32_t paint(int e) const;             // v0.66.4 its render colour, as PropState::paint; 0 white
     bool drawn(int e) const;                 // spawned, not killed, not disabled
     const Xf& transform(int e) const;        // spawn space -> where it is now
     void animation_done(int e);              // [SDK] fires OnAnimationDone
@@ -676,6 +737,7 @@ private:
         // v0.66.0 entities_small.cpp
         Scene, ButtonTimed, PropPhysics, TriggerLook, TriggerEscape, TriggerLaser, TriggerMove, Extinguisher,
         PointHurt, Explosion, RockLauncher, ZombieMaker, EntityMaker, EventMaker, Filter, Blocker, Plat,
+        Light, Sprite, Spotlight, ToneMap,  // v0.66.4 entities_lamps.cpp
     };
     struct KV {
         Str key, value;
@@ -733,19 +795,28 @@ private:
         float locked_next = 0;               // when it says again that it is locked
         bool has_children = false;           // v0.66.0 something has it for a parent, or was given to it
         int hang = -1;                       // v0.66.0 what it was given to at run time (hangs_)
+        int rest = -1;                       // v0.66.4 its parent came to rest away from its place (rests_)
         int box = -1;                        // v0.66.0 its volume, if it is a box and no brush model (boxes_)
+        int lamp = -1;                       // v0.66.4 a light's style, or which of glows_ it is
         bool render_none = false;        // rendermode 10: not drawn (a glow can still show)
         bool anim_drawn = false;         // v0.43: drawn skinned by the app; baked instances hidden
+        uint32_t paint = 0;              // v0.66.4 PropState::paint
         bool opened = false;             // v0.66.0 a health cabinet
         // Linear movers (movelinear, door): offset = pos1 + (pos2 - pos1) * frac.
         float pos1[3] = {0, 0, 0}, pos2[3] = {0, 0, 0};
         float frac = 0, target_frac = 0, speed = 0, travel = 0;
         bool moving = false;
-        bool force_closed = false;       // doors: "forceclosed", not stopped by a blocker
-        bool blocked = false;            // doors: blocked by the player last tick
+        bool force_closed = false;       // doors: "forceclosed"
+        // v0.67.0 doors that somebody holds up: who (kNoBody: nobody), when a prop door turns back, how often it tried
+        // to shut, and whether it now shuts through everybody (not solid until it has got there).
+        int held_by = kNoBody;
+        float retry_at = 0;
+        int close_tries = 0;
+        bool forcing = false;
         // Elevator.
-        float top_extent = 0;            // car floor surface above its origin
         float top_z = 0, bottom_z = 0, accel = 0, vel = 0, dest_z = 0, start_at = 0;
+        float from_z = 0, from_vel = 0, there_at = -1.f;  // v0.67.0 where a lift set out from, how fast it was, when it got there
+        int floor = -1;                                   // the info_elevator_floor it goes to
         bool has_top = false, has_bottom = false;
         // Logic and timers.
         float wait = 0, next_time = 0, value = 0, minv = 0, maxv = 0;
@@ -797,12 +868,24 @@ private:
     void sound(int e, SoundCommand::Kind kind, float fade = 0);
     void emit(int e, const std::string& name);  // a script on entity e (movers, buttons)
     void move_sound(int e, bool start);
+    void send_lift(int e, float z);  // v0.67.0 its origin to that height
 
     void start_move(int e, float to_frac);
     void step_movers(float dt, const PlayerView& pv, Effects* fx);
-    // A door about to move to (angle, frac): pushes the player out of its way, or reports it
-    // blocked (then the door holds or turns back).
+    // v0.67.0 A door about to move to (angle, frac): whoever is in the way goes along with it, or holds it up (true: it
+    // does not move this time; what it does about it is done here).
+    static constexpr int kNoBody = INT32_MIN;  // (no activator's number: the player's is -2)
     bool door_blocked(int e, float angle, float frac, const PlayerView& pv, Effects* fx);
+    void turn_back(int e);
+    void close_door(int e, int activator);
+    bool swing_clear(int e, bool forward, const float opener[3]) const;
+    std::vector<std::pair<int, std::vector<int>>> door_parts_;  // a door and every solid thing that hangs on it
+    std::vector<int> only_part_;
+    const std::vector<int>& door_parts(int e);
+    struct Hull {
+        float lo[3], hi[3], feet[3];
+    };
+    std::vector<Hull> about_;  // the survivors and infected, as of this update
     // v0.66.0 the trains (track_train.h) and what turns on the spot (rotating.h): the rules, and every
     // brush model that hangs on them.
     struct Ride {
@@ -828,7 +911,7 @@ private:
     bool turn_input(int e, const Str& in, const char* param);
     void turn_sound(const Turn& t, bool was_turning);
     bool clear_way(int mover, const std::vector<int>& parts, const Xf& by, const float* turned, bool unblockable, float hurt, float crush,
-                   const PlayerView& pv, Effects* fx);
+                   const PlayerView& pv, Effects* fx, int* holds = nullptr);
     void hurt_and_push(int e, const std::vector<int>& in, const PlayerView& pv, Effects* fx);
     void hurt_one(int e, int who, const PlayerView& pv, Effects* fx);  // v0.66.0
     Xf local_xf(const Entity& en) const;
@@ -845,6 +928,8 @@ private:
     bool offsets_right(size_t e) const;
     std::vector<uint8_t> changed_flag_;
     std::vector<int> changed_list_;
+    struct Follower { int model; bool none; Xf xf; };
+    std::vector<Follower> followers_;         // v0.67.0 set_follower
     std::vector<uint32_t> ent_models_first_;  // entity -> its range in ent_models_ (size + 1)
     std::vector<int> ent_models_;             // the brush models whose state an entity decides
     bool offsets_full_ = true;       // the next tick does every entity
@@ -882,6 +967,13 @@ private:
     float team_health_ = 400;
     bool nav_blocks_changed_ = false;
     std::vector<int> nav_regions_;  // v0.66.0 to be applied
+    struct Shuffle {  // v0.67.0 a logic_case's PickRandomShuffle: the cases it has not picked yet
+        int entity = -1;
+        uint8_t left[16] = {};
+        int n = 0;
+        uint8_t last = 0;
+    };
+    std::vector<Shuffle> shuffles_;
     std::vector<int> borders_;      // v0.66.0 info_zombie_border
     bool borders_changed_ = false;
     std::string map_name_;
@@ -900,7 +992,7 @@ private:
     void hit_button(int e, int activator);
     void force_spawn(int e, int activator);
     void open_door(int e, bool toward_forward);
-    void open_away(int e, const float from[3]);
+    void open_away(int e, const float from[3], bool by_a_player = true);
     void start_finale(int e, int activator);
     void use_finale(int e, int activator);
     bool has_output(int e, const char* name) const;
@@ -942,6 +1034,11 @@ private:
     std::vector<int> window_of_, window_bg_;  // v0.62.8 brush model -> the areaportal window drawing it (-1)
     const vmapfmt::BrushModel* bm_ = nullptr;
     const vmapfmt::PropInstance* pinst_ = nullptr;
+    vmapfmt::VmapView vis_;               // v0.66.6 the map, for its visibility
+    float viewer_[3] = {0, 0, 0};         // v0.66.6 where this player's eyes are, if they walk about
+    bool viewer_on_ = false;
+    coll::World::Near near_;              // v0.66.6 what stands round the piece that moves
+    bool viewer_hears(const float at[3]) const;
     const vmapfmt::PropModel* pmodels_ = nullptr;
     std::vector<int> breakables_;
     // v0.65.0 the squared distance from `p` to part `part` of an entity's box, the nearest point of it and `p`, both in
@@ -982,6 +1079,23 @@ private:
     void door_damaged(int e);
     void step_pieces(float dt);
     void piece_state(const BreakPiece& p);
+    // ---- entities_lamps.cpp (v0.66.4) ----
+    void reset_lamps();
+    void set_up_lamp(int e);
+    void lamp_spawned(int e);
+    bool lamp_input(int e, const Str& in, const char* param);
+    void step_lamps();
+    void set_style(int style, const std::string& pattern);
+    std::string style_text_[lightstyle::kStyles];
+    float style_now_[lightstyle::kStyles] = {};
+    struct Fade {
+        int entity;
+        char at, to;
+        float next;
+    };
+    std::vector<Fade> fades_;
+    std::vector<Glow> glows_;
+    autoexp::Rule tone_;
     // ---- entities_small.cpp (v0.66.0) ----
     void set_up_small(int e);
     bool small_input(int e, const Str& in, const char* param, int activator);
@@ -1023,11 +1137,14 @@ private:
     void break_prop(int e, int activator);
     const Toucher* toucher(int id) const;
     std::vector<int> small_;                  // those that do something every tick
-    struct Blocks {  // env_player_blocker: its box in the collision world, made on the first tick
+    struct Blocks {  // env_player_blocker, env_physics_blocker: its box in the collision world
         int entity, box;
         bool on;
+        float lo[3], hi[3];
+        Xf at;  // where the entity was when the box was put there
     };
     std::vector<Blocks> blockers_;
+    void step_blockers();
     // What was given to something at run time. [SDK] SetParentAttachment puts it at the attachment point,
     // SetParentAttachmentMaintainOffset and SetParent leave it where it is; from then on it goes along.
     struct Hang {
@@ -1037,6 +1154,8 @@ private:
         Xf now;             // which is here
     };
     std::vector<Hang> hangs_;
+    std::vector<Xf> rests_;  // v0.66.4 from the map's place to the one the converter let a prop come to rest at
+    void set_up_rests();
     Xf spawn_place(const Entity& en) const;             // origin and angles as the map has them
     bool point_place(int e, const std::string& point, Xf* out) const;
     void hang(int e, int on, const std::string& point, bool snap);
@@ -1071,6 +1190,8 @@ private:
     std::vector<TalkCommand> talk_cmds_;
     std::vector<ActorCommand> actor_cmds_;
     std::vector<SurvivorCommand> survivor_cmds_;
+    Scavenge scavenge_;  // v0.67.0
+    void note_scavenge(int e);
     std::vector<ScriptCommand> script_cmds_;  // v0.52
     std::vector<AnimCommand> anim_cmds_;
     std::vector<ViewCommand> view_cmds_;
@@ -1087,6 +1208,11 @@ struct Runner {
         const bool gone = r.ents && r.ents->run_into(model, speed, into, &h);
         r.hurt += h;
         return gone;
+    }
+    // v0.66.3 move::Params::usable.
+    static bool usable(void* who, int model) {
+        const Runner& r = *static_cast<const Runner*>(who);
+        return r.ents && r.ents->usable_model(model);
     }
 };
 

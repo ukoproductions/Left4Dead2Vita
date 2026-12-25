@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.51.2 where the survivor's flashlight sits and points, clean-room from client.dll.
 //
 // [Bin] C_TerrorPlayer's per-frame flashlight update, with r_flashlight_attach_to_viewmodel 1

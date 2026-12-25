@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "props.h"
 
 #include "studio.h"
@@ -11,6 +14,7 @@
 
 #include "breakmodels.h"
 #include "bspmesh.h"
+#include "proplight.h"
 
 namespace props {
 
@@ -40,6 +44,25 @@ double vertical_top(const std::vector<phy::Plane>& planes, double x, double y) {
 }
 
 namespace {
+// v0.66.4 What lamps with a style add to each vertex of a prop (its first corner's, as its own colour).
+std::map<int, std::vector<std::array<uint8_t, 3>>> style_colors(const mdl::Model& md, const proplight::Styled& styled, double exposure) {
+    std::map<int, std::vector<std::array<uint8_t, 3>>> out;
+    for (const auto& [style, corners] : styled) {
+        std::vector<std::array<uint8_t, 3>> v(md.verts.size(), {0, 0, 0});
+        std::vector<uint8_t> set(md.verts.size(), 0);
+        bool any = false;
+        for (size_t mi = 0; mi < md.meshes.size() && mi < corners.size(); ++mi)
+            for (size_t k = 0; k < md.meshes[mi].tris.size() && k < corners[mi].size(); ++k) {
+                const uint32_t vi = md.meshes[mi].tris[k];
+                if (set[vi]) continue;
+                set[vi] = 1;
+                for (size_t c = 0; c < 3; ++c) any = (v[vi][c] = bspmesh::tonemap(corners[mi][k][c] * exposure)) || any;
+            }
+        if (any) out.emplace(style, std::move(v));
+    }
+    return out;
+}
+
 
 vmf::Vec3 rotate(const double m[3][3], const vmf::Vec3& v) {
     return {m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z, m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
@@ -325,6 +348,9 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         const std::string_view v = e.get(k);
         return v.empty() ? 0.0 : std::atof(std::string(v).c_str());
     };
+    std::map<std::string, const vmf::Entity*> by_name;  // v0.66.4 the first of each name
+    for (const vmf::Entity& e : map.entities)
+        if (e.origin && !e.get("targetname").empty()) by_name.emplace(vmf::to_lower(std::string(e.get("targetname"))), &e);
     std::set<std::string> held;  // what constraints hold
     for (const vmf::Entity& e : map.entities)
         for (const char* k : {"attach1", "attach2"})
@@ -456,9 +482,17 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
         const int skin = std::atoi(std::string(e.get("skin")).c_str());
         // Per-vertex lighting (baked .vhv or the ambient cube at the prop's centre).
         std::vector<std::vector<std::array<uint8_t, 4>>> vcol;  // per mesh, per triangle corner
+        proplight::Styled styled;
         if (opt.lighting) {
             std::vector<std::vector<std::array<float, 3>>> lin;
-            if (opt.lighting->vertex_light(e.classname, model, o, m, (wb.lo + wb.hi) * 0.5, c.model, lin)) {
+            // [SDK] "lightingorigin": lit from exactly where the entity of that name stands.
+            const vmf::Vec3* lit_at = nullptr;
+            const std::string_view lo = e.get("lightingorigin");
+            if (!lo.empty()) {
+                const auto li = by_name.find(vmf::to_lower(std::string(lo)));
+                if (li != by_name.end()) lit_at = &*li->second->origin, ++st.lit_elsewhere;
+            }
+            if (opt.lighting->vertex_light(e.classname, model, o, m, (wb.lo + wb.hi) * 0.5, c.model, lin, &styled, lit_at)) {
                 vcol.resize(lin.size());
                 for (size_t mi = 0; mi < lin.size(); ++mi)
                     for (const auto& q : lin[mi])
@@ -522,6 +556,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     if (!set[vi]) { in.colors[vi] = vcol[mi2][k]; set[vi] = 1; }
                 }
             }
+            in.style_colors = style_colors(c.model, styled, opt.exposure);
             auto fkey = [&](const char* k, float def) {
                 const std::string_view v = e.get(k);
                 return v.empty() ? def : static_cast<float>(std::atof(std::string(v).c_str()));
@@ -534,9 +569,15 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             if (e.classname == "prop_static" && (c.model.flags & 0x800u)) in.fade_scale = 0.f;
             // [Bin] a static prop's render alpha is its alpha modulation (render mode 2, client
             // 0x100b89e0): the lump's diffuse alpha, written as "renderamt" by bsp.cpp.
-            if (e.classname == "prop_static") {
+            // v0.66.4 the same function for an entity: mode 0 whole, 6 and 10 not drawn, else its "renderamt".
+            {
+                const int mode = e.classname == "prop_static" ? 2 : std::atoi(std::string(e.get("rendermode")).c_str());
                 const float ra = fkey("renderamt", 255.f);
-                in.render_alpha = ra < 0.f ? 0 : ra > 255.f ? 255 : static_cast<int>(ra);
+                in.render_alpha = mode == 0 ? 255 : mode == 6 || mode == 10 ? 0 : ra < 0.f ? 0 : ra > 255.f ? 255 : static_cast<int>(ra);
+                if (in.render_alpha == 0) ++st.unseen;
+                int rgb[3] = {255, 255, 255};
+                std::sscanf(std::string(e.get("rendercolor")).c_str(), "%d %d %d", &rgb[0], &rgb[1], &rgb[2]);
+                for (int k = 0; k < 3; ++k) in.paint[static_cast<size_t>(k)] = static_cast<uint8_t>(rgb[k] < 0 ? 0 : rgb[k] > 255 ? 255 : rgb[k]);
             }
             if (!ent_index.empty()) in.entity = std::atoi(std::string(ent_index).c_str());
             in.start_disabled = start_disabled;
@@ -620,11 +661,14 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 g.clusters = clusters;
                 g.entity = I.list[parent_index].entity;
                 g.break_piece = true;
+                g.paint = I.list[parent_index].paint;
                 // Lit where it starts, like the prop (128 = 1.0 when unlit).
                 g.colors.assign(gc.model.verts.size(), {128, 128, 128, 255});
                 if (opt.lighting) {
                     std::vector<std::vector<std::array<float, 3>>> lin;
-                    if (opt.lighting->vertex_light(e.classname, path, g.origin, m, (g.bounds.lo + g.bounds.hi) * 0.5, gc.model, lin)) {
+                    proplight::Styled gstyled;
+                    if (opt.lighting->vertex_light(e.classname, path, g.origin, m, (g.bounds.lo + g.bounds.hi) * 0.5, gc.model, lin, &gstyled)) {
+                        g.style_colors = style_colors(gc.model, gstyled, opt.exposure);
                         std::vector<uint8_t> set(gc.model.verts.size(), 0);
                         for (size_t mi2 = 0; mi2 < gc.model.meshes.size() && mi2 < lin.size(); ++mi2) {
                             const mdl::Mesh& me = gc.model.meshes[mi2];

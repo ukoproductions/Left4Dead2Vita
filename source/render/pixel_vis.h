@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // 0.55.11: pixel visibility ([Bin] client.dll's PixelVisibility_*, the same as the [SDK] 2013
 // c_pixel_visibility.cpp). A caller (the particle renderers' pixel input) asks how visible a
 // point is; the answer is last frame's occlusion test, faded (pixel_vis_math.h). The tests are
@@ -47,6 +50,7 @@ public:
         uint32_t not_ready = 0;               // reads whose result was not back yet
         double end_view_ms = 0;               // CPU time in end_view since the last take
         float end_view_ms_max = 0;
+        const char* counts = "";               // whether the GPU has counted any pixel so far
     };
     Stats take_stats();
 
@@ -70,6 +74,8 @@ private:
     std::vector<Set> sets_;
     std::vector<Pair> pairs_;
     bool pool_full_ = false;  // vitaGL has no more query records
+    bool counted_ = false, counts_nothing_ = false;  // v0.66.4 (pixelvis::kBlankSquares)
+    int blank_ = 0;
     int frame_ = 0;
     float frametime_ = 0.f;
     float eye_[3] = {0, 0, 0};

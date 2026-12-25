@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0: water surfaces, from maps/<name>.vwtr (source/shared/vwtr_format.h).
 //
 // [Bin] the maths of the game's own compiled water shader (shaders/fxc/water_ps20b and _vs20, the

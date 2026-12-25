@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Screen-space debug drawing (text and rectangles) on top of the frame. Quads are queued in
 // a client-side vertex array and drawn with one glDrawArrays (vitaGL fixed function).
 #pragma once

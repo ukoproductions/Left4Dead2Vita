@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.3: a quick first look at the prop instances against the view frustum, four at a time
 // (NEON on the Vita, plain floats elsewhere), so the full per-instance test only runs on those that
 // may be in view. It only ever says "outside" for a box that is outside every way of rounding: a
@@ -8,6 +11,11 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
+
+#include <algorithm>
+#include <utility>
+#include <vector>
 
 #include "mat4.h"
 
@@ -121,5 +129,92 @@ inline uint32_t outside32(const Box4* b, uint32_t blocks, const Frustum4& f) {
     return out;
 #endif
 }
+
+// v0.67.0 all the boxes, neighbours side by side (in the order of a Morton curve through their middles), with a box
+// round every 32: one look at that drops most of a map. Looking at each of 2,500 to 3,400 boxes took 0.8 to 1.3 ms of
+// every frame on a Vita at 500 MHz (the logs of 0.66.0). A box round others leaves the frustum only when they all have
+// (its nearest corner is at least as near as theirs, and the margin takes the rounding), so the answer is the same.
+class BoxGroups {
+public:
+    bool ok() const { return !order_.empty(); }
+    void clear() {
+        order_.clear();
+        box_.clear();
+        group_.clear();
+    }
+    // `get(i, mn, mx)` gives box i.
+    template <class Get>
+    void make(uint32_t count, const Get& get) {
+        clear();
+        if (!count || count > 65535) return;
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, mn[3], mx[3];
+        for (uint32_t i = 0; i < count; ++i) {
+            get(i, mn, mx);
+            for (int a = 0; a < 3; ++a) {
+                const float m = (mn[a] + mx[a]) * 0.5f;
+                lo[a] = m < lo[a] ? m : lo[a];
+                hi[a] = m > hi[a] ? m : hi[a];
+            }
+        }
+        const float most = std::max(std::max(hi[0] - lo[0], hi[1] - lo[1]), std::max(hi[2] - lo[2], 1.f));
+        std::vector<std::pair<uint32_t, uint16_t>> key(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            get(i, mn, mx);
+            uint32_t code = 0;
+            for (int a = 0; a < 3; ++a) {
+                uint32_t q = static_cast<uint32_t>(((mn[a] + mx[a]) * 0.5f - lo[a]) / most * 1023.f) & 1023u;
+                for (int bit = 0; bit < 10; ++bit) code |= (q >> bit & 1u) << (bit * 3 + a);
+            }
+            key[i] = {code, static_cast<uint16_t>(i)};
+        }
+        std::sort(key.begin(), key.end());
+        const uint32_t words = (count + 31) / 32;
+        order_.resize(count);
+        box_.assign((count + 3) / 4, Box4());
+        group_.assign((words + 3) / 4, Box4());
+        for (uint32_t g = 0; g < words; ++g) {
+            Box4& out = group_[g / 4];
+            const uint32_t lane = g % 4;
+            out.mnx[lane] = out.mny[lane] = out.mnz[lane] = 1e30f;
+            out.mxx[lane] = out.mxy[lane] = out.mxz[lane] = -1e30f;
+            for (uint32_t at = g * 32; at < count && at < g * 32 + 32; ++at) {
+                order_[at] = key[at].second;
+                get(key[at].second, mn, mx);
+                put(&box_[at / 4], at % 4, mn, mx);
+                out.mnx[lane] = std::min(out.mnx[lane], mn[0]), out.mxx[lane] = std::max(out.mxx[lane], mx[0]);
+                out.mny[lane] = std::min(out.mny[lane], mn[1]), out.mxy[lane] = std::max(out.mxy[lane], mx[1]);
+                out.mnz[lane] = std::min(out.mnz[lane], mn[2]), out.mxz[lane] = std::max(out.mxz[lane], mx[2]);
+            }
+        }
+    }
+    // A bit for each box, in the boxes' own order: set where it may be in view.
+    void look(const Frustum4& f, uint32_t* keep) const {
+        const uint32_t count = static_cast<uint32_t>(order_.size()), words = (count + 31) / 32;
+        memset(keep, 0, words * sizeof *keep);
+        for (uint32_t first = 0; first < words; first += 32) {
+            uint32_t in = kept(&group_[first / 4], words - first, f);
+            for (; in; in &= in - 1) {
+                const uint32_t w = first + static_cast<uint32_t>(__builtin_ctz(in));
+                for (uint32_t k = kept(&box_[w * 8], count - w * 32, f); k; k &= k - 1) {
+                    const uint32_t i = order_[w * 32 + static_cast<uint32_t>(__builtin_ctz(k))];
+                    keep[i / 32] |= 1u << (i % 32);
+                }
+            }
+        }
+    }
+
+private:
+    static void put(Box4* b, uint32_t k, const float mn[3], const float mx[3]) {
+        b->mnx[k] = mn[0], b->mny[k] = mn[1], b->mnz[k] = mn[2];
+        b->mxx[k] = mx[0], b->mxy[k] = mx[1], b->mxz[k] = mx[2];
+    }
+    // Which of the next `left` boxes (32 at most) may be in view.
+    static uint32_t kept(const Box4* b, uint32_t left, const Frustum4& f) {
+        const uint32_t n = left < 32 ? left : 32;
+        return ~outside32(b, (n + 3) / 4, f) & (n == 32 ? ~0u : (1u << n) - 1u);
+    }
+    std::vector<uint16_t> order_;
+    std::vector<Box4> box_, group_;
+};
 
 }  // namespace render

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // KeyValues text ([SDK] KeyValues: "key" "value" or "key" { ... }, // comments, and
 // [$PLATFORM] conditionals after a key or value, which are skipped). A small tree reader for
 // the game's own script files on the Vita (instructor lessons, captions, mod_textures).

@@ -1,13 +1,19 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Controller input: buttons with edge detection and analog sticks normalized to [-1, 1]
-// with a radial dead zone. (Touch comes later.)
+// with a radial dead zone. Touching a corner of the screen is a button as well.
 #pragma once
 
 #include <stdint.h>
 
 namespace plat {
 
+// v1.0.0 the corners of the screen, for the buttons the Vita does not have (bits no SCE_CTRL_* uses).
+constexpr uint32_t kTouchLB = 1u << 24, kTouchRB = 1u << 25, kTouchLS = 1u << 26, kTouchRS = 1u << 27;
+
 struct InputState {
-    uint32_t held = 0;      // SCE_CTRL_* bits currently down
+    uint32_t held = 0;      // SCE_CTRL_* and kTouch* bits currently down
     uint32_t pressed = 0;   // went down this frame
     uint32_t released = 0;  // went up this frame
     float lx = 0, ly = 0;   // left stick, +x right, +y down (screen convention)
@@ -21,6 +27,10 @@ void input_update(InputState& s);
 // Maps a raw 0..255 stick pair to [-1, 1] with a radial dead zone and rescaling, so the
 // output ramps from 0 at the dead-zone edge to 1 at full deflection. Pure; host-testable.
 void stick_normalize(uint8_t raw_x, uint8_t raw_y, float dead_zone, float* out_x, float* out_y);
+
+// Which corner a finger at (x, y) is in, both 0..1 from the screen's upper left: a kTouch* bit, or 0 in the middle. A corner
+// is a quarter of the screen's width and half its height. Pure; host-testable.
+uint32_t touch_button(float x, float y);
 
 // Short names of held buttons, e.g. "CROSS L R", written into buf.
 void buttons_to_string(uint32_t held, char* buf, int size);

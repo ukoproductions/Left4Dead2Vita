@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // See post_effect.h.
 #include "post_effect.h"
 
@@ -298,18 +301,31 @@ void PostEffect::end_bile(int w, int h) {
     glViewport(0, 0, w, h);
 }
 
-void PostEffect::apply(const screenfx::Values& v, float colours, bool bile, int w, int h) {
-    if (!ready_ || !targets(w, h)) return;
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
-    glDepthMask(GL_FALSE);
+void PostEffect::copy(int w, int h) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, full_.fbo);
     // [vitaGL source] the place to copy to counts from a target's top edge, not its bottom: the
     // frame under the spare rows, then its first row stretched over those.
     glBlitFramebuffer(0, 0, w, h, 0, 4 * kPad, w, h + 4 * kPad, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBlitFramebuffer(0, h - 1, w, h, 0, 0, w, 4 * kPad, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+unsigned PostEffect::scene(int w, int h, float* top) {
+    if (!ready_ || !targets(w, h)) return 0;
+    copy(w, h);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, w, h);
+    *top = top_;
+    return full_.tex;
+}
+
+void PostEffect::apply(const screenfx::Values& v, float colours, bool bile, int w, int h) {
+    if (!ready_ || !targets(w, h)) return;
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    copy(w, h);
 
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);

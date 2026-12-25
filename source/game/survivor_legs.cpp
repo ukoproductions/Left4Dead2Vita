@@ -1,6 +1,10 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.48: the survivor bots' legs. See survivor_legs.h and docs/SPEC_survivor_bots.md.
 #include "survivor_legs.h"
 
+#include <math.h>
 #include <string.h>
 
 namespace sbot {
@@ -18,12 +22,13 @@ float frand(uint32_t* s) {  // 0..1, xorshift32
 
 // [Bin] a human counts as near enough to have caught up with once one was seen within this long.
 constexpr float kSeenRecently = 0.5f;
-// [Bin] CoverFriendInCombat: a friend farther than this is walked to.
-constexpr float kCoverWalk = 75.f;
-// [Bin] MoveOn: the regroup range is sb_separation_danger_max_range plus this; and a bot that
+// [Bin] StayClose covers a human farther than this; CoverFriendInCombat walks to one farther than that.
+constexpr float kCoverFrom = 36.f, kCoverWalk = 75.f;
+// [Bin] escorting, MoveOn lets the closest human get this much farther ahead than it follows them; and a bot that
 // has not seen a teammate for kLostSight seconds regroups.
-constexpr float kMoveOnRegroupPad = 48.f;
+constexpr float kEscortSlack = 48.f;
 constexpr float kLostSight = 3.f;
+constexpr float kOrphanFor = 3.f;  // [Bin] MoveOn: a human on their own for longer
 // [Bin] Retreat ends once the threat is this many times its danger range away, or has not been
 // seen for this long.
 constexpr float kRetreatSafe = 1.5f, kRetreatUnseen = 1.f;
@@ -36,8 +41,16 @@ constexpr float kWaitDefault = 10.f;
 // station, again after 5 to 10 s.
 constexpr float kBattleCheckMin = 3.f, kBattleCheckMax = 5.f;
 constexpr float kNoStationMin = 5.f, kNoStationMax = 10.f;
-// [Ours] at the station: within this of its centre.
-constexpr float kAtStation = 32.f;
+// [Bin] MoveOn's own way (0x1039cb30) is looked at every 1 to 2 s; the one to the rescue vehicle every 3.
+constexpr float kWayMin = 1.f, kWayMax = 2.f, kVehicleWay = 3.f;
+constexpr float kVehicleRange = 300.f;  // [Bin] sb_rescue_vehicle_loading_range
+
+float between(uint32_t* s, float lo, float hi) { return lo + (hi - lo) * frand(s); }
+
+float dist3(const float a[3], const float b[3]) {
+    const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return sqrtf(x * x + y * y + z * z);
+}
 
 }  // namespace
 
@@ -51,82 +64,146 @@ const char* legs_name(Legs l) {
     case Legs::CoverFriendInCombat: return "CoverFriendInCombat";
     case Legs::BattleStations: return "BattleStations";
     case Legs::CoverOrphan: return "CoverOrphan";
+    case Legs::ApproachElevator: return "ApproachElevator";
+    case Legs::MeetRescueVehicle: return "MeetRescueVehicleArrival";
+    case Legs::EnterRescueVehicle: return "EnterRescueVehicle";
     default: return "?";
     }
 }
 
 float regroup_range(int character, const Tuning& t) { return t.danger_min_range + 10.f * static_cast<float>(character); }
 
+float escort_range(const LegsSense& s, const Tuning&) { return s.versus ? 180.f : s.scavenge ? 120.f : 150.f; }
+
 void LegsBrain::reset() { depth_ = 0; }
 
-void LegsBrain::push(Legs k, float now, const LegsSense& s) {
+void LegsBrain::push(Legs k, float now, int subject) {
     if (depth_ >= kDepth) return;
     Frame& f = stack_[depth_++];
     f = Frame();
     f.kind = k;
     f.start = now;
+    f.subject_id = subject;
     if (k == Legs::StayClose) {  // [Bin] its first contained behaviour: Wait (MoveOn only on an all-bot team)
         f.child = Legs::Wait;
         f.until = now + kWaitDefault;
     }
-    if (k == Legs::Retreat) f.subject_id = s.bomb && s.bomb_dist < kBombRange ? kBomb : s.threat_id;
-    if (k == Legs::CoverOrphan) f.subject_id = s.orphan_id;
+}
+
+// [SDK] ChangeTo: another behaviour in this one's place.
+void LegsBrain::change(Legs k, float now, LegsOut* out, const char* why) {
+    if (depth_) --depth_;
+    push(k, now, -1);
+    out->reason = why;
+    if (k == Legs::MeetRescueVehicle) out->speak = "SurvivorBotMovingToRescueVehicle";
+    if (k == Legs::EnterRescueVehicle) out->speak = "SurvivorBotEnteringRescueVehicle";
+}
+
+// [Bin] 0x103be0b0: on along the way out, or not yet? Near the end saferoom nothing holds a bot back; before
+// that it does not run ahead of the humans, nor away from the team.
+bool LegsBrain::walk_on(const LegsSense& s, const Tuning& t, uint32_t* rng, Frame* f) const {
+    auto hold = [&]() {  // [Bin] 0x103be070
+        if (!s.versus && !t.allow_leading) f->until = s.now + between(rng, 1.f, 2.f);
+    };
+    const LegsMate* lead = s.lead_human >= 0 ? &s.mate[s.lead_human] : nullptr;
+    if ((lead && !s.left_start) || !s.begun) {
+        hold();
+        return false;
+    }
+    const LegsMate *closest = nullptr, *farthest = nullptr, *busy = nullptr;
+    for (int k = 0; k < s.mates; ++k) {
+        const LegsMate& m = s.mate[k];
+        if (!closest || m.dist < closest->dist) closest = &m;
+        if (!farthest || m.dist > farthest->dist) farthest = &m;
+        if (m.strained && (!busy || m.dist < busy->dist)) busy = &m;
+    }
+    if (closest && closest->flow > s.flow && closest->dist > t.danger_max_range) return true;
+    if (s.near_exit || s.escaping) return true;
+    if (farthest && farthest->flow < s.flow && farthest->dist > t.danger_max_range && (!farthest->down || s.can_reach(farthest->id))) {
+        hold();
+        return false;
+    }
+    if (!s.versus && !s.hurries && s.now >= f->next_look) {
+        const LegsMate* leader = s.leader >= 0 ? &s.mate[s.leader] : nullptr;
+        if (s.fired_ago < 1.f && (!closest || (closest->dist < t.separation_range && (!leader || leader->dist < t.danger_max_range)))) hold();
+        if (busy && busy->dist < t.separation_range) hold();
+        f->next_look = s.now + between(rng, 0.25f, 1.f);
+    }
+    if (lead) {
+        float rear = lead->flow;
+        if (rear > s.flow && s.threat_calm_witch && s.threat_unseen < 3.f && s.threat_visible) return true;  // past her
+        for (int k = 0; k < s.mates; ++k) {
+            const LegsMate& m = s.mate[k];
+            if (&m != lead && m.human && dist3(m.pos, lead->pos) < 150.f && m.flow < rear) rear = m.flow;
+        }
+        if (s.flow + 100.f >= rear) hold();
+    }
+    return s.now >= f->until;
 }
 
 void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsOut* out) {
     *out = LegsOut();
-    if (depth_ == 0) push(Legs::StayClose, s.now, s);
+    if (depth_ == 0) push(Legs::StayClose, s.now, -1);
     if (s.down) return;  // [Bin] StayClose does nothing while its bot is incapacitated or pinned
 
     Frame& f = stack_[depth_ - 1];
-    const bool near_human_seen = s.teammate_seen_ago < kSeenRecently;
+    const LegsMate* human = s.closest_human();
+    const bool seen_lately = s.teammate_seen_ago < kSeenRecently;
     auto done = [&](const char* why) {
+        if (depth_ > 1) {
+            --depth_;
+            out->reason = why;
+        } else {
+            change(Legs::StayClose, s.now, out, why);  // [Ours] the bottom one ended: the bot is not left without legs
+        }
+    };
+    auto suspend_for = [&](Legs k, int subject, const char* why) {
         out->reason = why;
-        if (depth_ > 1) --depth_;
+        push(k, s.now, subject);
     };
-    auto suspend_for = [&](Legs k, const char* why) {
-        out->reason = why;
-        push(k, s.now, s);
+    auto regroup = [&](int subject, const char* why) {
+        suspend_for(Legs::Regroup, subject, why);
+        out->speak = "SurvivorBotRegroupWithTeam";
     };
-    // StayClose: a human fighting while this bot is not.
-    // [Bin] one test, "in position to support", decides both entering CoverFriendInCombat (from
-    // StayClose) and leaving it: the friend within sb_neighbor_range, a threat in sight while the
-    // friend fights, and the friend in sight. (v0.49: separate tests had the bots flip between
-    // the two every frame, 530 times in one c1m1 log, spinning on the spot.)
-    auto in_position = [&]() {
-        return s.human && s.human_dist < t.neighbor_range && (!s.human_in_combat || (s.threat && s.threat_visible)) && near_human_seen;
+    auto go_to = [&](const LegsMate& m) {
+        out->move = LegsOut::To;
+        memcpy(out->to, m.pos, sizeof out->to);
+        out->whom = m.id;
+        out->area = m.area;
     };
-    auto wants_cover = [&]() {
-        return s.human && s.human_alive && s.human_in_combat && !s.in_combat && !s.move_on && s.human_reachable && !in_position();
+    auto go_there = [&](const float to[3], int area) {
+        out->move = LegsOut::To;
+        memcpy(out->to, to, sizeof out->to);
+        out->area = area;
     };
-
-    // [Bin] what a bot backs off from: a pipe bomb, then the most dangerous infected.
-    auto wants_retreat = [&]() {
-        return (s.bomb && s.bomb_dist < kBombRange) || (s.threat && s.threat_dangerous && s.threat_visible && s.threat_dist < s.danger_range);
+    // [Bin] one test, "in position to support" (0x1038ebc0), decides both entering CoverFriendInCombat (from
+    // MoveOn) and leaving it: the friend within sb_neighbor_range, a threat in sight while the friend fights,
+    // and the friend in sight. [Ours] StayClose asks it too, which the game does not: there the bot changes to
+    // the cover and back ten times a second, standing still either way.
+    auto in_position = [&](const LegsMate& m) {
+        return m.dist < t.neighbor_range && (!m.in_combat || (s.threat && s.threat_visible)) && m.in_sight;
     };
+    // [Bin] the rescue is coming, or here, and this bot may go (0x1038fc40): one that escorts humans waits for the
+    // first of them to go there.
+    const bool may_board = !s.escorting || s.humans_at_vehicle > 0;
+    const LegsMate* leader = s.leader >= 0 ? &s.mate[s.leader] : nullptr;
+    const bool join = leader && leader->platform >= 0 && leader->platform != s.platform;
+    const bool bomb_near = s.bomb && s.bomb_dist < kBombRange * kRetreatSafe;
 
     switch (f.kind) {
-    case Legs::StayClose:
-        if (s.move_on) {  // ChangeTo: StayClose is replaced
-            f = Frame();
-            f.kind = Legs::MoveOn;
-            f.start = s.now;
-            out->reason = "Near the end saferoom: moving on";
-            return;
-        }
-        if (wants_retreat()) {
-            suspend_for(Legs::Retreat, "Retreating from dangerous threat!");
-            return;
-        }
-        if (s.human && s.human_alive && s.human_dist > regroup_range(s.character, t) && s.human_reachable) {
-            suspend_for(Legs::Regroup, "I'm too far away from the closest human survivor");
-            out->speak = "SurvivorBotRegroupWithTeam";
-            return;
-        }
-        if (wants_cover()) {
-            suspend_for(Legs::CoverFriendInCombat, "Moving to assist human in combat");
-            return;
-        }
+    case Legs::StayClose:  // [Bin] 0x103c00d0, in this order
+        if (s.near_exit) return change(Legs::MoveOn, s.now, out, "Near the end saferoom: moving on");
+        if (bomb_near) return suspend_for(Legs::Retreat, kBomb, "Retreating from nearby pipe bomb!");
+        if (s.vehicle_comes && may_board && s.rescue) return change(Legs::MeetRescueVehicle, s.now, out, "Moving to meet the incoming rescue vehicle");
+        if (s.escaping && may_board && s.rescue) return change(Legs::EnterRescueVehicle, s.now, out, "The rescue vehicle is here!!!");
+        if (join) return suspend_for(Legs::ApproachElevator, -1, "Joining team leader on a platform");
+        if (s.threat && s.threat_dangerous && s.threat_visible && s.threat_dist < s.danger_range && !(s.threat_common && s.escaping))
+            return suspend_for(Legs::Retreat, s.threat_id, "Retreating from dangerous threat!");
+        if (human && human->dist > regroup_range(s.character, t) && s.can_reach(human->id))
+            return regroup(human->id, "I'm too far away from the closest human survivor");
+        if (!s.scavenge && s.free && human && human->dist > kCoverFrom && human->in_combat && !s.in_combat && !s.escaping && !in_position(*human) &&
+            s.can_reach(human->id))
+            return suspend_for(Legs::CoverFriendInCombat, human->id, "Moving to assist human in combat");
         if (f.child == Legs::Wait && s.now >= f.until) f.child = Legs::kCount;  // "Wait duration elapsed"
         return;  // standing
 
@@ -134,83 +211,67 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
         if (s.now >= f.until) done("Wait duration elapsed");
         return;
 
-    case Legs::Regroup:
-        if (!s.human || !s.human_alive) {
-            done("No reachable teammates left alive");
-            return;
+    case Legs::Regroup: {  // [Bin] 0x103be740
+        const LegsMate* m = s.find(f.subject_id);
+        if (!m) {  // whoever can be reached, the closest one
+            for (int k = 0; k < s.mates; ++k)
+                if ((!m || s.mate[k].dist < m->dist) && s.can_reach(s.mate[k].id)) m = &s.mate[k];
+            if (!m) return done("No reachable teammates left alive");
+            f.subject_id = m->id;
         }
-        if (s.human_dist < regroup_range(s.character, t) && near_human_seen) {
-            out->speak = "SurvivorBotHasRegroupedWithTeam";
-            done("Near our team again");
-            return;
+        // The very distance that began it ends it (0x103c00d0), so at the edge of the range a bot changes to and
+        // fro, in the game too.
+        const float near = s.escorting ? escort_range(s, t) : regroup_range(s.character, t);
+        if (!s.off_ground && m->dist < near && seen_lately) {
+            if (!s.escorting) out->speak = "SurvivorBotHasRegroupedWithTeam";
+            return done("Near our team again");
         }
-        out->move = LegsOut::To;
-        memcpy(out->to, s.human_pos, sizeof out->to);
-        return;
+        return go_to(*m);
+    }
 
-    case Legs::CoverFriendInCombat:
-        if (!s.human) {
-            done("Friend is gone");
-            return;
-        }
-        if (!s.human_alive) {
+    case Legs::ApproachElevator:  // [Bin] 0x103bf440
+        if (!leader) return done("No leader");
+        if (leader->platform < 0) return done("Leader not on an elevator");
+        if (leader->platform == s.platform) return done("I'm on the elevator with the team leader");
+        return go_to(*leader);
+
+    case Legs::CoverFriendInCombat: {
+        const LegsMate* m = s.find(f.subject_id);
+        if (!m) {
             out->speak = "SurvivorBotFriendDiedBeforeSupportArrived";
-            done("Friend is dead");
-            return;
+            return done("Friend is dead");
         }
-        if (!s.human_in_combat) {
-            done("Friend is no longer in combat");
-            return;
-        }
-        if (!s.human_reachable) {
+        if (!m->in_combat) return done("Friend is no longer in combat");
+        if (!s.can_reach(m->id)) {
             out->speak = "SurvivorBotCantSupportUnreachableFriend";
-            done("Friend is not reachable");
-            return;
+            return done("Friend is not reachable");
         }
-        if (!s.in_combat && in_position()) {
-            done("In position to assist friend in combat");
-            return;
-        }
-        if (s.human_dist > kCoverWalk) {
-            out->move = LegsOut::To;
-            memcpy(out->to, s.human_pos, sizeof out->to);
-        }
+        if (!s.in_combat && in_position(*m)) return done("In position to assist friend in combat");
+        if (m->dist > kCoverWalk) go_to(*m);
         return;
+    }
 
     case Legs::Retreat: {
         if (f.subject_id == kBomb) {
-            if (!s.bomb) {
-                done("Threat is gone");
-                return;
-            }
-            if (s.bomb_dist > kBombRange * kRetreatSafe) {
-                done("Retreated a safe distance");
-                return;
-            }
+            if (!s.bomb) return done("Threat is gone");
+            if (!bomb_near) return done("Retreated a safe distance");
             out->move = LegsOut::Away;
             memcpy(out->to, s.bomb_pos, sizeof out->to);
             out->range = kBombRange;
             return;
         }
-        if (!s.threat) {
-            done("Threat is gone");
-            return;
-        }
+        if (!s.threat) return done("Threat is gone");
         if (s.threat_id != f.subject_id) {
-            if (!s.threat_dangerous) {
-                done("Threat is gone");
-                return;
-            }
+            if (!s.threat_dangerous) return done("Threat is gone");
             f.subject_id = s.threat_id;  // "Changing retreat threat to more dangerous threat"
         }
-        if (s.threat_unseen > kRetreatUnseen) {
+        if (s.threat_dist > s.danger_range * kRetreatSafe) return done("Retreated a safe distance");
+        // v0.66.1 [Bin] (0x103bda30) a timer of its own, from the start of the retreat. The caller's
+        // threat_unseen had often run out by then, and the bot flipped between this and StayClose.
+        if (f.seen_at < 0 || s.threat_visible) f.seen_at = s.now;
+        if (s.now - f.seen_at > kRetreatUnseen) {
             out->speak = "SurvivorBotRetreatedOutOfSight";
-            done("Retreated out of sight of threat");
-            return;
-        }
-        if (s.threat_dist > s.danger_range * kRetreatSafe) {
-            done("Retreated a safe distance");
-            return;
+            return done("Retreated out of sight of threat");
         }
         out->move = LegsOut::Away;
         memcpy(out->to, s.threat_pos, sizeof out->to);
@@ -218,100 +279,101 @@ void LegsBrain::update(const LegsSense& s, const Tuning& t, uint32_t* rng, LegsO
         return;
     }
 
-    case Legs::MoveOn: {
-        // [Bin] in this order: a battlefield, a friend in combat, an orphan, too far from the
-        // closest human, the team out of sight, then the pace.
-        if (s.now >= f.next_check) {
-            f.next_check = s.now + kBattleCheckMin + (kBattleCheckMax - kBattleCheckMin) * frand(rng);
+    case Legs::MoveOn: {  // [Bin] 0x103c0790, in this order
+        if (!s.vehicle_comes && !s.tank && s.now >= f.next_check) {
+            f.next_check = s.now + between(rng, kBattleCheckMin, kBattleCheckMax);
             if (s.in_battlefield) {
-                suspend_for(Legs::BattleStations, "I've entered a battlefield");
+                suspend_for(Legs::BattleStations, -1, "I've entered a battlefield");
                 out->speak = "SurvivorBotMovingToBattleStation";
                 return;
             }
         }
-        if (s.human && s.human_alive && s.human_in_combat && !s.in_combat && s.human_reachable && !in_position()) {
-            suspend_for(Legs::CoverFriendInCombat, "A friend is in combat and I'm not - moving to assist");
+        if (s.mates && !s.on_ladder) {
+            if (s.free) {
+                if (!s.scavenge && !s.versus) {
+                    const LegsMate* m = nullptr;  // [Ours] the closest in a straight line; the game goes by the way there
+                    for (int k = 0; k < s.mates; ++k) {
+                        const LegsMate& q = s.mate[k];
+                        if (q.in_combat && !in_position(q) && (!m || q.dist < m->dist)) m = &q;
+                    }
+                    if (m && (m->human || !(s.near_exit || s.escaping)) && s.can_reach(m->id))
+                        return suspend_for(Legs::CoverFriendInCombat, m->id, "A friend is in combat and I'm not - moving to assist");
+                    if (s.orphan && s.orphan_alive && s.orphan_human && s.orphan_for > kOrphanFor && !s.escorting && s.orphan_reachable)
+                        return suspend_for(Legs::CoverOrphan, s.orphan_id, "A friend is orphaned, and I'm the closest to him");
+                }
+                const float far = s.escorting ? escort_range(s, t) + kEscortSlack : t.danger_max_range;
+                if (human && human->dist > far && s.can_reach(human->id)) return regroup(human->id, "I'm too far away from the closest human survivor");
+            }
+            if (s.teammate_seen_ago > kLostSight)
+                for (int k = 0; k < s.mates; ++k)
+                    if (s.can_reach(s.mate[k].id)) return regroup(LegsOut::kPlace, "I've lost sight of the team");
+            if (join) return suspend_for(Legs::ApproachElevator, -1, "Joining team leader on a platform");
+        }
+        if ((!s.escorting || s.human_in_room) && s.goal && walk_on(s, t, rng, &f)) {
+            go_there(s.goal_pos, s.goal_area);
+            out->again_lo = kWayMin;
+            out->again_hi = kWayMax;
             return;
         }
-        if (s.orphan && s.orphan_alive && s.orphan_reachable) {
-            suspend_for(Legs::CoverOrphan, "A friend is orphaned, and I'm the closest to him");
-            return;
-        }
-        const bool too_far = s.human && s.human_alive && s.human_reachable && s.human_dist > t.danger_max_range + kMoveOnRegroupPad;
-        const bool lost = s.human && s.human_alive && s.human_reachable && s.teammate_seen_ago > kLostSight;
-        if (too_far || lost) {
-            suspend_for(Legs::Regroup, too_far ? "I'm too far away from the closest human survivor" : "I've lost sight of the team");
-            out->speak = "SurvivorBotRegroupWithTeam";
-            return;
-        }
-        // [Bin] the pace: with sb_allow_leading 0 a bot ahead of the humans stops for 1 to 2 s.
-        if (s.now < f.until) return;  // "Pace == STOP"
-        if (!t.allow_leading && s.flow_self > kNoFlow && s.flow_lead > kNoFlow && s.flow_self > s.flow_lead) {
-            f.until = s.now + 1.f + frand(rng);
-            return;
-        }
-        if (s.goal) {
-            out->move = LegsOut::To;
-            memcpy(out->to, s.goal_pos, sizeof out->to);
-        }
+        out->paused = true;
         return;
     }
 
-    case Legs::BattleStations: {
-        // [Ours] the battle ends for the bots when neither it nor the human is in the arena (the
-        // game ends it on the finale's and the director's own states, not built yet).
-        if (!s.in_battlefield && !s.human_in_battlefield) {
-            done("The battle is over, move on");
-            return;
+    case Legs::BattleStations: {  // [Bin] 0x103bb8f0
+        if (s.vehicle_comes) {
+            if (may_board && s.rescue) return change(Legs::MeetRescueVehicle, s.now, out, "Moving to meet the incoming rescue vehicle");
+            return done("The battle is over, move on");
         }
+        if (s.escaping && may_board && s.rescue) return change(Legs::EnterRescueVehicle, s.now, out, "The rescue vehicle is here!!!");
+        if (s.tank) return done("A Tank is coming");
+        if (s.off_mesh) return done("I'm off the mesh");
         auto give_up = [&](const char* why) {
             done(why);
             // MoveOn checks again after 5 to 10 s.
-            if (depth_ > 0 && stack_[depth_ - 1].kind == Legs::MoveOn)
-                stack_[depth_ - 1].next_check = s.now + kNoStationMin + (kNoStationMax - kNoStationMin) * frand(rng);
+            if (depth_ > 0 && stack_[depth_ - 1].kind == Legs::MoveOn) stack_[depth_ - 1].next_check = s.now + between(rng, kNoStationMin, kNoStationMax);
         };
-        if (!s.station) {
-            give_up("No practical battlestation found");
-            return;
-        }
-        if (!s.station_reachable) {
-            give_up("No path to battlestation");
-            return;
-        }
-        float dx = s.station_pos[0] - s.self_pos[0], dy = s.station_pos[1] - s.self_pos[1];
-        if (dx * dx + dy * dy > kAtStation * kAtStation) {
-            out->move = LegsOut::To;
-            memcpy(out->to, s.station_pos, sizeof out->to);
-        }
+        if (!s.station) return give_up("No practical battlestation found");
+        if (!s.station_reachable) return give_up("No path to battlestation");
+        if (!s.at_station) go_there(s.station_pos, s.station_area);
         return;
     }
 
     case Legs::CoverOrphan:
-        if (!s.orphan || s.orphan_id != f.subject_id) {
-            done("Orphan is gone");
-            return;
-        }
+        if (!s.orphan || s.orphan_id != f.subject_id) return done("Orphan is gone");
         if (!s.orphan_alive) {
             out->speak = "SurvivorBotOrphanedFriendDiedBeforeReunite";
-            done("Orphan is dead");
-            return;
+            return done("Orphan is dead");
         }
         if (s.orphan_dist < t.neighbor_range && s.orphan_seen) {
             out->speak = "SurvivorBotReunitedWithOrphanedFriend";
-            done("Reunited with orphaned friend");
-            return;
+            return done("Reunited with orphaned friend");
         }
-        if (!s.orphan_still) {
-            done("The orphan is no longer an orphan");
-            return;
-        }
+        if (!s.orphan_still) return done("The orphan is no longer an orphan");
         if (!s.orphan_reachable) {
             out->speak = "SurvivorBotOrphanedFriendBecameUnreachable";
-            done("The orphan is no longer reachable");
-            return;
+            return done("The orphan is no longer reachable");
         }
-        out->move = LegsOut::To;
-        memcpy(out->to, s.orphan_pos, sizeof out->to);
+        go_there(s.orphan_pos, -1);
+        out->whom = s.orphan_id;
+        return;
+
+    case Legs::MeetRescueVehicle: {  // [Bin] 0x103bbf20
+        if (s.escaping) return change(Legs::EnterRescueVehicle, s.now, out, "The rescue vehicle is here!!!");
+        if (!s.rescue) return done("No loading area for rescue vehicle found!");
+        if (dist3(s.self_pos, s.meet_pos) < kVehicleRange) return;  // it waits there
+        go_there(s.meet_pos, s.meet_area);
+        out->again_lo = out->again_hi = kVehicleWay;
+        return;
+    }
+
+    case Legs::EnterRescueVehicle:  // [Bin] 0x103bc0c0
+        if (!s.rescue) return done("No loading area for rescue vehicle found!");
+        if (s.in_rescue) {
+            if (s.humans_at_vehicle > 0) return;
+            return change(Legs::StayClose, s.now, out, "Leaving vehicle with humans");
+        }
+        go_there(s.rescue_pos, s.rescue_area);
+        out->again_lo = out->again_hi = kVehicleWay;
         return;
 
     default:

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0: the survivor bots' minds: what each has noticed of the infected, whom it fights, whom it
 // helps, what it picks up and where it looks. The rules are game/survivor_brain's, game/retreat's
 // and game/survivor_legs', facts read from server.dll ([Bin], docs/SPEC_survivor_bots.md); this
@@ -25,7 +28,7 @@ constexpr float kNever = 1e9f;
 constexpr uint32_t kMaskLos = vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE | 0x40u;
 constexpr float kLook = 0.2f;    // [Ours] seconds between a bot's looks over the infected
 constexpr int kTraces = 10;      // [Ours] lines of sight traced in one look
-constexpr float kClimb = 48.f;   // as steer()'s
+constexpr float kClimb = 48.f;   // [Ours] the highest step of a way out of a fire or back from a threat
 constexpr uint32_t kTeammate = 0x80000000u;  // a look's subject: a survivor (its place in team_), not an infected's uid
 constexpr float kHalfHeight = 32.f;  // [SDK] WorldSpaceCenter of an infected (infected::Tuning::hull_height / 2)
 
@@ -68,20 +71,11 @@ sbot::Foe foe_of(const infected::Agent& a) {
     return f;
 }
 
-// v0.51.5 the func_elevator a survivor stands on ([Bin] the bots' "leader on an elevator"
-// test reads the platform under the leader's feet), or -1.
-int elevator_under(const coll::World* w, ent::System* ents, const float feet[3]) {
-    if (!w || !ents) return -1;
-    // v0.51.6: the point under the centre of the feet, not the hull: the game's elevator test
-    // is by nav area (GetElevatorAreas), which the centre decides. With the hull, a bot whose
-    // edge just reached the platform counted as on it and stopped in the doorway.
-    static const float zero[3] = {0.f, 0.f, 0.f};
-    const float a[3] = {feet[0], feet[1], feet[2] + 2.f}, z[3] = {feet[0], feet[1], feet[2] - 8.f};
-    coll::Trace tr;
-    w->trace(a, z, zero, zero, vmapfmt::MASK_PLAYERSOLID, &tr);
-    if (tr.fraction >= 1.f || tr.model < 0) return -1;
-    const int e = ents->model_entity(tr.model);
-    return e >= 0 && ents->is_class(e, "func_elevator") ? e : -1;
+// Where a bot aims at it.
+void aim_point(const demo::InfectedCrowd& crowd, const infected::Agent& a, float at[3]) {
+    const int pose = a.cls != special::Class::None ? 0 : a.state == infected::State::Lie ? 2 : a.state == infected::State::Sit ? 1 : 0;
+    at[0] = a.pos[0], at[1] = a.pos[1];
+    at[2] = a.pos[2] + (crowd.tuning().hull_height + 8.f) * sbot::aim_height(foe_of(a), pose);
 }
 
 sbot::GunType gun_type(const items::Kind* k) {
@@ -159,9 +153,24 @@ void SurvivorBots::watch_team(const Context& c, float dt) {
         else if (s > 0) forward(id, t.fwd);
         t.biled = crowd && c.crowd->bile_left(id) > 0;
         if (c.nav && c.nav->ok() && (!was_here || t.area < 0 || dist3(t.feet, t.area_at) > 8.f)) {
-            t.area = c.nav->find_area(t.feet);
+            const int a = c.nav->find_area(t.feet);
+            if (a >= 0 || !was_here) t.area = a;  // v0.66.3 [SDK] GetLastKnownArea: off the mesh the last one stays
             t.flow = c.nav->flow(t.area);
             memcpy(t.area_at, t.feet, sizeof t.area_at);
+        }
+        // v0.66.3 [Bin] 0x102fc0b0: the lift or train under its feet. Another player's body is only shown where the
+        // sender has it: what it stands on is looked for.
+        t.platform = -1;
+        if (c.ents && !p.hang.on) {
+            int on = p.mv.on_ground ? p.mv.ground_model : -1;
+            if (s > 0 && bots_[id].control != Control::Brain) {
+                const float lo[3] = {-16.f, -16.f, 0.f}, hi[3] = {16.f, 16.f, 1.f};
+                const float a[3] = {t.feet[0], t.feet[1], t.feet[2] + 2.f}, z[3] = {t.feet[0], t.feet[1], t.feet[2] - 4.f};
+                coll::Trace tr;
+                c.world->trace(a, z, lo, hi, vmapfmt::MASK_PLAYERSOLID, &tr);
+                on = tr.fraction < 1.f ? tr.model : -1;
+            }
+            t.platform = on >= 0 ? c.ents->platform(on) : -1;
         }
         t.combat.hurt_at = clock_ - p.attacked_ago;
         if (s > 0 && bots_[id].control == Control::Puppet) {
@@ -206,13 +215,15 @@ void SurvivorBots::watch_team(const Context& c, float dt) {
             }
         }
     }
-    // [Bin] a living teammate within 1500 flow of the end saferoom (a finale has none).
+    humans_ = 0;  // v0.66.3
+    for (int s = 0; s <= count_; ++s)
+        if (team_[s].here && team_[s].human) humans_ = static_cast<uint8_t>(humans_ | 1u << s);
+    // [Bin] 0x103a5b30: a living teammate within 1500 flow of the end saferoom (a finale has none).
     near_exit_ = false;
     if (c.nav && c.nav->ok()) {
         if (goal_nav_ != c.nav) find_goal(*c.nav);
-        const bool room = goal_area_ >= 0 && (c.nav->spawn_attr(goal_area_) & navm::kNavCheckpoint) && c.nav->has_flow(goal_area_);
-        for (int s = 0; s <= count_ && room; ++s)
-            near_exit_ = near_exit_ || (team_[s].here && team_[s].flow > navm::NavMesh::kNoFlow && c.nav->flow(goal_area_) - team_[s].flow < tune_.move_on_flow);
+        for (int s = 0; s <= count_ && exit_area_ >= 0; ++s)
+            near_exit_ = near_exit_ || (team_[s].here && team_[s].flow > navm::NavMesh::kNoFlow && c.nav->flow(exit_area_) - team_[s].flow < tune_.move_on_flow);
     }
     standing_ = 0;
     for (int s = 0; s <= count_; ++s) standing_ += team_[s].here && !team_[s].down ? 1 : 0;
@@ -474,13 +485,12 @@ bool SurvivorBots::can_reach(int i, int who, const Context& c) {
     if (!c.nav || !c.nav->ok()) return true;
     if (clock_ < b.mind.reach_until[who + 1]) return b.mind.reach[who + 1];
     b.mind.reach_until[who + 1] = clock_ + tune_.reachability_cache_lifetime;
-    static navm::Path probe;
     const Survivor& t = team_[who + 1];
-    bool ok = t.area >= 0;
+    bool ok = t.area >= 0 && team_[i + 1].area >= 0;
     if (ok) {
         const vnavfmt::VnavArea& r = c.nav->area(t.area);
         const float dx = t.feet[0] - fminf(fmaxf(t.feet[0], r.x0), r.x1), dy = t.feet[1] - fminf(fmaxf(t.feet[1], r.y0), r.y1);
-        ok = dx * dx + dy * dy < 100.f * 100.f && c.nav->find_path(b.p.mv.pos, t.feet, b.p.mp.step_height, 16.f, &probe, kClimb, true, navm::NavMesh::kSurvivors);
+        ok = dx * dx + dy * dy < 100.f * 100.f && c.nav->reachable(team_[i + 1].area, t.area, t.feet, cost_of(i), navm::NavMesh::kSurvivors);
     }
     return b.mind.reach[who + 1] = ok;
 }
@@ -493,7 +503,7 @@ void SurvivorBots::log_state() const {
         const Mind& m = b.mind;
         LOGI("state: %s at (%.0f %.0f %.0f), %.0f from the player, health %.0f+%.0f, %s, legs %s%s, speed %.0f, aim %.0f %.0f feet %.0f blend %.2f %.2f, %s%s, knows %d (%d near)%s",
              b.name, b.p.mv.pos[0], b.p.mv.pos[1], b.p.mv.pos[2], dist3(t.feet, team_[0].feet), b.p.health, b.p.temp_health, act_name(m.act),
-             sbot::legs_name(b.legs.current()), b.order.goal ? b.order.walk ? " (walks)" : " (runs)" : "", hypotf(b.p.mv.vel[0], b.p.mv.vel[1]), b.aim_yaw, b.aim_pitch,
+             sbot::legs_name(b.legs.current()), b.order.way.go ? b.order.walk ? " (walks)" : " (runs)" : b.order.way.paused ? " (waits)" : "", hypotf(b.p.mv.vel[0], b.p.mv.vel[1]), b.aim_yaw, b.aim_pitch,
              b.body.feet, b.body.move_x, b.body.move_y, b.act, b.reload_left >= 0 ? ", reloads" : "", m.n, m.near, t.combat.in(clock_) ? ", in combat" : "");
     }
 }
@@ -517,6 +527,15 @@ void SurvivorBots::begin(int i, Act a, int who, const char* why) {
     LOGI("bots: %s starts %s%s%s%s", bots_[i].name, act_name(a), who == sbot::kNobody ? "" : who < 0 ? " (the player)" : " (", who >= 0 ? bots_[who].name : "",
          who >= 0 ? ")" : "");
     if (why) LOGI("bots: %s: %s", bots_[i].name, why);
+}
+
+// v0.50 [Ours] a pickup out of its reach: not tried again for 30 s.
+void SurvivorBots::give_up_on(Bot& b, int pickup) {
+    int slot = 0;
+    for (int k = 1; k < 4; ++k)
+        if (b.given_up_until[k] < b.given_up_until[slot]) slot = k;
+    b.given_up[slot] = pickup;
+    b.given_up_until[slot] = clock_ + 30.f;
 }
 
 void SurvivorBots::finish(int i, const char* why) {
@@ -629,7 +648,7 @@ void SurvivorBots::scavenge(int i, const Context& c) {
 
 // [Bin] SurvivorBehavior: a friend in immediate trouble at every update; every 1 to 2 s who needs
 // healing, who needs lifting, and what lies about.
-void SurvivorBots::decide(int i, const Context& c, std::vector<Event>* ev) {
+void SurvivorBots::decide(int i, const Context& c, std::vector<Event>* ev, bool collects) {
     Bot& b = bots_[i];
     Mind& m = b.mind;
     const Survivor& me = team_[i + 1];
@@ -719,7 +738,7 @@ void SurvivorBots::decide(int i, const Context& c, std::vector<Event>* ev) {
             default: break;
         }
         if (n) o = sbot::rescue_friend(mate, n, h);
-        if (o.what == sbot::Save::None) scavenge(i, c);
+        if (o.what == sbot::Save::None && collects) scavenge(i, c);
     }
     if (o.what == sbot::Save::None) return;
     begin(i, Act::Help, o.who, o.speak);
@@ -751,12 +770,11 @@ void SurvivorBots::take_pills(int i, std::vector<Event>* ev) {
 
 // [Bin] SurvivorUseObject: walks up; with its eye or its feet within `range` of `at` it looks there
 // (Mandatory, 1 s), and once its view is within cos 0.7 it uses it: true.
-bool SurvivorBots::use_at(int i, const float at[3], float range, Order* o) {
+bool SurvivorBots::use_at(int i, const float at[3], float range, Order* o, int whom, int area) {
     Bot& b = bots_[i];
     const Survivor& me = team_[i + 1];
     if (fminf(dist3(me.eye, at), dist3(me.feet, at)) > range) {
-        memcpy(b.legs_goal, at, sizeof b.legs_goal);
-        o->goal = b.legs_goal;
+        o->go_to(at, whom, area);
         return false;
     }
     b.mind.head.look(at, sbot::Head::Mandatory, 1.f, clock_);
@@ -788,10 +806,8 @@ void SurvivorBots::track(int i, const Context& c, float dt) {
             if (r->index < 0) return;
         }
         const infected::Agent& a = c.crowd->agent(r->index);
-        const int pose = a.cls != special::Class::None ? 0 : a.state == infected::State::Lie ? 2 : a.state == infected::State::Sit ? 1 : 0;
         memcpy(from, a.pos, sizeof from);
-        memcpy(at, a.pos, sizeof at);
-        at[2] += (c.crowd->tuning().hull_height + 8.f) * sbot::aim_height(foe_of(a), pose);
+        aim_point(*c.crowd, a, at);
     }
     float vel[3] = {0, 0, 0};
     if (m.aim_uid == id)
@@ -836,15 +852,14 @@ void SurvivorBots::act_help(int i, float dt, const Context& c, std::vector<Event
             if (!f.human && clock_ - f.combat.hurt_at < 1.5f) return;  // keep fighting first
             if (see) m.there = true;
         } else {
-            memcpy(b.legs_goal, f.feet, sizeof b.legs_goal);
-            o->goal = b.legs_goal;
+            o->go_to(f.feet, whom(m.who), f.area);
             o->walk = f.down && d < 150.f;  // [Bin] it walks the last 150 to one it lifts
             if (f.by == special::Class::Smoker && f.by_agent >= 0 && sit_.tanks + sit_.witches == 0 && clock_ < me.rescuer_until) {
                 const infected::Agent& a = c.crowd->agent(f.by_agent);
                 if (fabsf(a.pos[2] - me.feet[2]) > 60.f && dist3(a.pos, me.feet) < 600.f) {
                     const float at[3] = {a.pos[0], a.pos[1], a.pos[2] + kHalfHeight * 1.7f};
                     if (clear_line(c, me.eye, at)) m.head.look(at, sbot::Head::Critical, 0.5f, clock_);
-                    o->goal = nullptr;  // it stands and shoots the Smoker
+                    o->pause();  // it stands and shoots the Smoker
                     return;
                 }
             }
@@ -853,7 +868,7 @@ void SurvivorBots::act_help(int i, float dt, const Context& c, std::vector<Event
                     const float at[3] = {foe->pos[0], foe->pos[1], foe->pos[2] + kHalfHeight};
                     m.head.look(at, sbot::Head::Important, 0.5f, clock_);
                     if (clock_ - me.combat.fired_at < 1.f && clock_ >= me.rescuer_until) {
-                        o->goal = nullptr;  // it stands and shoots
+                        o->pause();  // it stands and shoots
                         return;
                     }
                 }
@@ -887,7 +902,7 @@ void SurvivorBots::act_help(int i, float dt, const Context& c, std::vector<Event
         // v0.65.0 it looks at the friend's middle, or at the hands of one that hangs.
         float at[3] = {f.feet[0], f.feet[1], f.feet[2] + 12.f};
         if (f.hanging) lift_point(who_is(m.who, c), at);
-        if (!use_at(i, at, tune_.revive_friend_distance, o)) return;
+        if (!use_at(i, at, tune_.revive_friend_distance, o, whom(m.who), f.area)) return;
         o->busy = o->crouch = true;
         if (b.help_for <= 0) {
             Event e;
@@ -917,7 +932,7 @@ void SurvivorBots::act_help(int i, float dt, const Context& c, std::vector<Event
         // The Smoker is not at its victim: the shove at the victim itself breaks the tongue.
         const float* q = f.by == special::Class::Smoker ? f.feet : a.pos;
         const float at[3] = {q[0], q[1], q[2] + kHalfHeight};
-        if (use_at(i, at, 75.f, o)) o->shove = true;
+        if (use_at(i, at, 75.f, o, f.by == special::Class::Smoker ? whom(m.who) : whom_infected(c.crowd->uid(f.by_agent)))) o->shove = true;
         return;
     }
     // [Bin] SurvivorDispatchEnemy: aims at the one on the friend and pulls the trigger, 8 s at most.
@@ -956,8 +971,8 @@ void SurvivorBots::act_heal(int i, float dt, const Context& c, std::vector<Event
             return finish(i, "Attacked while healing friend");
         }
         const float at[3] = {t.feet[0], t.feet[1], t.feet[2] + 40.f};
-        if (!use_at(i, at, 96.f * 0.8f, o) && b.heal_left < 0) return;  // [Bin] player_use_radius x 0.8
-        if (o->goal) return finish(i, "the friend walked off");
+        if (!use_at(i, at, 96.f * 0.8f, o, whom(who), t.area) && b.heal_left < 0) return;  // [Bin] player_use_radius x 0.8
+        if (o->way.go) return finish(i, "the friend walked off");
     }
     o->busy = true;
     if (b.heal_left < 0) {
@@ -990,7 +1005,7 @@ void SurvivorBots::act_give(int i, const Context& c, std::vector<Event>* ev, Ord
     if (!t.here || t.down || t.by != special::Class::None || t.combat.in(clock_) || q.health + q.temp_health > 70.f)
         return finish(i, "no longer needed");
     const float at[3] = {t.feet[0], t.feet[1], t.feet[2] + 48.f};
-    if (!use_at(i, at, 75.f, o)) return;
+    if (!use_at(i, at, 75.f, o, whom(m.who), t.area)) return;
     inv->slot(items::kPills) = pills;
     pills = items::Held();
     if (m.who < 0) {
@@ -1021,12 +1036,8 @@ void SurvivorBots::act_fetch(int i, float dt, const Context& c, std::vector<Even
         if (need) return finish(i, "a more pressing matter");
     }
     b.fetch_for += dt;
-    if (b.fetch_for > tune_.enforce_proximity_timeout) {  // [Ours] out of reach: not tried again for 30 s
-        int slot = 0;
-        for (int k = 1; k < 4; ++k)
-            if (b.given_up_until[k] < b.given_up_until[slot]) slot = k;
-        b.given_up[slot] = b.fetch;
-        b.given_up_until[slot] = clock_ + 30.f;
+    if (b.fetch_for > tune_.enforce_proximity_timeout) {
+        give_up_on(b, b.fetch);
         return finish(i, "out of reach");
     }
     if (!use_at(i, at, 75.f, o)) return;
@@ -1055,7 +1066,7 @@ void SurvivorBots::act_ambush(int i, const Context& c, Order* o) {
     const infected::Agent& a = c.crowd->agent(r->index);
     if (foe_of(a).busy || r->dist > 240.f || clock_ - m.act_at > 5.f) return finish(i, "no longer an ambush");
     const float at[3] = {a.pos[0], a.pos[1], a.pos[2] + kHalfHeight};
-    if (!use_at(i, at, 75.f, o)) return;
+    if (!use_at(i, at, 75.f, o, whom_infected(r->uid))) return;
     o->shove = true;
     finish(i, nullptr);
 }
@@ -1069,19 +1080,15 @@ bool SurvivorBots::escape(int i, const Context& c, Order* o) {
     Bot& b = bots_[i];
     Mind& m = b.mind;
     const Survivor& me = team_[i + 1];
-    const float reach = fire::kSpacing * 0.5f + 16.f;
-    float acid[8][3];
-    const int na = c.crowd && !c.stationed ? c.crowd->acid_pools(acid, 8) : 0;
-    auto burns = [&](const float at[3], float pad) {
-        for (int k = 0; k < c.flame_count; ++k) {
-            const float dz = at[2] - c.flames[k][2];
-            if (dist2(at, c.flames[k]) <= reach + pad && dz > -64.f && dz < 64.f) return 1;
-        }
-        for (int k = 0; k < na; ++k)
-            if (dist2(at, acid[k]) <= 100.f + pad && fabsf(at[2] - acid[k][2]) < 48.f) return 2;
-        return 0;
+    // v0.66.2 where a fire or the acid reaches somebody standing at `at`.
+    auto in_it = [&](const float at[3], float pad) {
+        const float r = 16.f + pad, mn[3] = {at[0] - r, at[1] - r, at[2]}, mx[3] = {at[0] + r, at[1] + r, at[2] + 72.f};
+        for (int k = 0; k < c.fire_count; ++k)
+            if (c.fires[k].touches(mn, mx)) return 1;
+        return c.crowd && !c.stationed && c.crowd->near_acid(at, pad) ? 2 : 0;
     };
-    const int hurts = c.flame_count > 0 || na > 0 ? burns(me.feet, 0.f) : 0;
+    const int hurts = in_it(me.feet, 0.f);
+    if (hurts) b.burnt_at = clock_;  // v0.66.3
     if (hurts && m.flee == 0) {
         m.flee = hurts;
         m.flee_next = 0;
@@ -1099,17 +1106,16 @@ bool SurvivorBots::escape(int i, const Context& c, Order* o) {
                             const vnavfmt::VnavArea& r = c.nav->area(a);
                             const float at[3] = {(r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f, 0};
                             const float p[3] = {at[0], at[1], c.nav->height(a, at[0], at[1])};
-                            return burns(p, 24.f) == 0;
+                            return in_it(p, 24.f) == 0;
                         }, m.flee_to);
-            b.repath_in = 0;
         }
         if (m.flee_ok) {
-            o->goal = m.flee_to;
+            o->go_to(m.flee_to);
         } else {  // nowhere: back out of it
             float f[3];
             m.head.forward(f);
-            for (int k = 0; k < 3; ++k) b.legs_goal[k] = me.feet[k] - (k < 2 ? f[k] * 100.f : 0.f);
-            o->goal = b.legs_goal;
+            const float back[3] = {me.feet[0] - f[0] * 100.f, me.feet[1] - f[1] * 100.f, me.feet[2]};
+            o->go_to(back);
         }
         return true;
     }
@@ -1152,6 +1158,21 @@ void SurvivorBots::look_around(int i, const Context& c) {
 }
 
 // [Bin] SurvivorAttack: which gun, where to aim, whether to shoot and whether to shove.
+// [Bin] "Aiming at selected target": 3 s, more pressing when it is dangerous now. v0.67.0 The behaviour that fights
+// (SurvivorAttack) lies inside the one the bot follows and thinks before it ([SDK] Action::InvokeUpdate), so where
+// both look with the same priority that one has the last word: at the door it shuts, at the place it strolls to.
+// Before, the infected had it, and a bot stood pushing at an open door for 5 s because it never looked at it.
+void SurvivorBots::aim(int i, const Context& c) {
+    Bot& b = bots_[i];
+    Mind& m = b.mind;
+    if (m.target < 0 || !c.crowd || b.p.mv.ladder >= 0) return;
+    if (team_[i + 1].biled && !c.stationed && c.crowd->tuning().sp.bile_time - c.crowd->bile_left(i) < 5.f) return;  // blind (below)
+    const Known& t = m.known[m.target];
+    float at[3];
+    aim_point(*c.crowd, c.crowd->agent(t.index), at);
+    m.head.look(at, t.now ? sbot::Head::Important : sbot::Head::Interesting, 3.f, clock_, t.uid);
+}
+
 void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order* o) {
     Bot& b = bots_[i];
     Mind& m = b.mind;
@@ -1170,12 +1191,10 @@ void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order*
     const Known* t = m.target >= 0 ? &m.known[m.target] : nullptr;
     const infected::Agent* a = t ? &c.crowd->agent(t->index) : nullptr;
     const sbot::Foe f = a ? foe_of(*a) : sbot::Foe();
-    const float height = c.crowd ? c.crowd->tuning().hull_height + 8.f : 72.f;
     float at[3] = {0, 0, 0};
     float range = 0;
     if (a) {
-        const int pose = a->cls != special::Class::None ? 0 : a->state == infected::State::Lie ? 2 : a->state == infected::State::Sit ? 1 : 0;
-        at[0] = a->pos[0], at[1] = a->pos[1], at[2] = a->pos[2] + height * sbot::aim_height(f, pose);
+        aim_point(*c.crowd, *a, at);
         range = dist3(me.eye, at);
     }
     // The gun in hand.
@@ -1193,8 +1212,6 @@ void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order*
     }
     if (!a) return;
     const uint32_t uid = t->uid;
-    // [Bin] "Aiming at selected target": 3 s, more pressing when it is dangerous now.
-    m.head.look(at, t->now ? sbot::Head::Important : sbot::Head::Interesting, 3.f, clock_, uid);
     if (o->busy || c.hold) return;
     if (!m.worth && !o->trigger) return;
     // [Bin] a Boomer close by that is neither vomiting nor reeling is ambushed.
@@ -1264,9 +1281,10 @@ bool SurvivorBots::in_end_room(const Context& c, int area) const {
     return (f & navm::kNavCheckpoint) && !(f & navm::kNavPlayerStart);
 }
 
-// [Bin] SurvivorCheckpointLeaving: until anyone leaves the starting safe area the bots walk about in it.
-void SurvivorBots::start_room(int i, const Context& c, std::vector<Event>* ev, Order* o) {
-    (void)ev;
+// [Bin] SurvivorCheckpointLeaving (0x103b3760): until anyone leaves the starting safe area the bots walk about in
+// it. Its own legs lie on top of the ordinary ones meanwhile (pushed when it begins, 0x103b3640, taken off when it
+// ends, 0x103b3d50): nothing keeps them close to a human, and nothing calls them back.
+void SurvivorBots::start_room(int i, const Context& c, Order* o) {
     Bot& b = bots_[i];
     Mind& m = b.mind;
     const Survivor& me = team_[i + 1];
@@ -1288,8 +1306,8 @@ void SurvivorBots::start_room(int i, const Context& c, std::vector<Event>* ev, O
         return;
     }
     if (b.room_walk) {
-        if (dist2(b.room_goal, me.feet) < 24.f) b.room_walk = false;
-        else o->goal = b.room_goal;
+        if (!b.room_turn && dist3(b.room_goal, me.feet) < 20.f) b.room_walk = false;
+        else o->go_to(b.room_goal), o->stuck = Order::PutOn;  // [Bin] 0x103b8fe0
     }
     if (!b.room_turn) {
         if (clock_ < b.room_next || me.area < 0) return;
@@ -1320,14 +1338,15 @@ void SurvivorBots::start_room(int i, const Context& c, std::vector<Event>* ev, O
     b.room_turn = false;
     b.room_walk = true;
     b.room_next = clock_ + between(&b.rng, 3.f, 20.f);
-    o->goal = b.room_goal;
+    o->go_to(b.room_goal);
+    o->stuck = Order::PutOn;
 }
 
 // [Bin] SurvivorCheckpointReached: true while the bot is in the end saferoom and stays there.
 bool SurvivorBots::end_room(int i, const Context& c, std::vector<Event>* ev, Order* o) {
     Bot& b = bots_[i];
     const Survivor& me = team_[i + 1];
-    bool inside = goal_area_ >= 0 && in_end_room(c, me.area);
+    bool inside = exit_area_ >= 0 && in_end_room(c, me.area);
     if (inside) {
         // It goes back out while a human is outside and a Tank is alive, or someone is held or
         // covered in bile.
@@ -1352,7 +1371,7 @@ bool SurvivorBots::end_room(int i, const Context& c, std::vector<Event>* ev, Ord
     if (clock_ >= b.room_next) {
         b.room_next = clock_ + between(&b.rng, 1.f, 2.f);
         float at[3];
-        const int door = c.ents ? c.ents->open_checkpoint_door(goal_pos_, 2000.f, at) : -1;
+        const int door = c.ents ? c.ents->open_checkpoint_door(exit_pos_, 2000.f, at) : -1;
         if (door >= 0) {
             c.ents->position(door, at);
             if (clock_ >= b.door_next) {
@@ -1406,7 +1425,7 @@ bool SurvivorBots::end_room(int i, const Context& c, std::vector<Event>* ev, Ord
         }
     }
     if (b.room_walk && dist2(b.room_goal, me.feet) < 24.f) b.room_walk = false;
-    o->goal = b.room_walk ? b.room_goal : nullptr;
+    if (b.room_walk) o->go_to(b.room_goal);
     return true;
 }
 
@@ -1425,10 +1444,10 @@ bool SurvivorBots::close_door(int i, const Context& c, std::vector<Event>* ev, O
     bool use;
     if (b.closing_room) {
         use = use_at(i, at, 75.f, o);
+        o->stuck = Order::GiveUp;
     } else {
         const float d = dist3(me.feet, at);
-        memcpy(b.legs_goal, at, sizeof b.legs_goal);
-        o->goal = b.legs_goal;
+        o->go_to(at);
         if (d < 200.f) b.mind.head.look(at, sbot::Head::Interesting, 1.f, clock_);
         float f[3];
         b.mind.head.forward(f);
@@ -1447,37 +1466,6 @@ bool SurvivorBots::close_door(int i, const Context& c, std::vector<Event>* ev, O
     return true;
 }
 
-// v0.51.5 [Bin] SurvivorLegsApproachElevator: the leader stands on an elevator platform: walk to the
-// leader until this bot stands on the same elevator, then stand.
-bool SurvivorBots::elevator_duty(int i, const Context& c, Order* o) {
-    Bot& b = bots_[i];
-    const Survivor& me = team_[i + 1];
-    int es = 0;
-    const int h = closest_human(me.feet);
-    const int lift = h != sbot::kNobody ? elevator_under(c.world, c.ents, team_[h + 1].feet) : -1;
-    if (lift >= 0) {
-        // v0.62.8 [Ours] "on it" is the whole hull on the platform: the game stops a bot once any of
-        // it touches, and ours stopped dead in the doorway.
-        bool on = true;
-        for (int k = 0; k < 4 && on; ++k) {
-            const float at[3] = {me.feet[0] + (k & 1 ? 16.f : -16.f), me.feet[1] + (k & 2 ? 16.f : -16.f), me.feet[2]};
-            on = elevator_under(c.world, c.ents, at) == lift;
-        }
-        es = on ? 2 : 1;
-        if (!on) {
-            memcpy(b.legs_goal, team_[h + 1].feet, sizeof b.legs_goal);
-            o->goal = b.legs_goal;
-        }
-    }
-    if (es != b.elev_state) {
-        LOGI("bots: %s %s (at %.0f %.0f %.0f)", b.name,
-             es == 1 ? "approaching the leader's elevator" : es == 2 ? "on the elevator with the team leader" : "leader not on an elevator",
-             me.feet[0], me.feet[1], me.feet[2]);
-        b.elev_state = es;
-    }
-    return es != 0;
-}
-
 // ---- the legs (game/survivor_legs) ----
 
 void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Order* o) {
@@ -1485,44 +1473,95 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
     Mind& m = b.mind;
     player::Player& p = b.p;
     const Survivor& me = team_[i + 1];
-    const int hid = closest_human(me.feet);
-    const Survivor* h = hid == sbot::kNobody ? nullptr : &team_[hid + 1];
     const bool nav = c.nav && c.nav->ok();
     sbot::LegsSense s;
     s.now = clock_;
+    memcpy(s.self_pos, me.feet, sizeof s.self_pos);
+    s.self = i + 1;  // (its mates go by their place in team_ here)
     s.character = b.character;
     s.down = p.life != player::Life::Alive;
     s.in_combat = me.fighting(clock_);
-    memcpy(s.self_pos, me.feet, sizeof s.self_pos);
-    s.human = s.human_alive = h != nullptr;
-    if (h) {
-        memcpy(s.human_pos, h->feet, sizeof s.human_pos);
-        s.human_dist = dist3(me.feet, h->feet);
-        s.human_in_combat = h->fighting(clock_);
-        s.human_reachable = can_reach(i, hid, c);
-    }
-    // A teammate in sight, looked for five times a second ([Ours] the period).
+    s.free = free_to_help(i);
+    // [Bin] SurvivorIntention::ShouldHurry (0x1039e370).
+    s.hurries = c.escaping || sit_.tanks > 0 || c.panic || near_exit_ || clock_ < me.rescuer_until;
+    s.fired_ago = clock_ - me.combat.fired_at;
+    s.flow = me.flow;
+    s.platform = me.platform;
+    s.off_ground = !p.mv.on_ground || p.mv.ladder >= 0;  // v0.66.1
+    s.on_ladder = p.mv.ladder >= 0;
+    // Teammates in sight, looked for five times a second ([Ours] the period).
     if (clock_ >= b.mate_look) {
         b.mate_look = clock_ + 0.2f;
+        b.mates_seen = 0;
         for (int k = 0; k <= count_; ++k)
-            if (k != i + 1 && team_[k].here && clear_line(c, me.eye, team_[k].eye)) {
-                b.seen_mate_at = clock_;
-                break;
-            }
+            if (k != i + 1 && team_[k].here && clear_line(c, me.eye, team_[k].eye)) b.mates_seen = static_cast<uint8_t>(b.mates_seen | 1u << k);
+        if (b.mates_seen) b.seen_mate_at = clock_;
     }
     s.teammate_seen_ago = clock_ - b.seen_mate_at;
-    if (nav) {
-        s.flow_self = me.flow;
-        s.flow_lead = navm::NavMesh::kNoFlow;
-        for (int k = 0; k <= count_; ++k)
-            if (team_[k].here && team_[k].human) s.flow_lead = fmaxf(s.flow_lead, team_[k].flow);
-        if (goal_area_ >= 0) {
-            constexpr float kNone = navm::NavMesh::kNoFlow;
-            const float fg = c.nav->flow(goal_area_);
-            s.goal = true;
-            memcpy(s.goal_pos, goal_pos_, sizeof s.goal_pos);
-            s.move_on = fg > kNone && ((s.flow_self > kNone && fg - s.flow_self < tune_.move_on_flow) || (s.flow_lead > kNone && fg - s.flow_lead < tune_.move_on_flow));
+    // [Bin] 0x103a6100: who is farthest on, by the way's flow and then by character; the leader is the first human
+    // if no bot is ahead of them, else the first bot.
+    auto lead_of = [&](int k) { return (team_[k].flow > 0 ? team_[k].flow : 1.f) + static_cast<float>(k ? bots_[k - 1].character : c.human_character); };
+    float first_human = -1.f, first_bot = lead_of(i + 1), nearest = kNever;
+    int lead_bot = -1;
+    for (int k = 0; k <= count_; ++k) {
+        const Survivor& t = team_[k];
+        if (k == i + 1 || !t.here || s.mates == sbot::LegsSense::kMates) continue;
+        sbot::LegsMate& q = s.mate[s.mates];
+        q.id = k;
+        q.human = t.human;
+        q.down = t.down;
+        memcpy(q.pos, t.feet, sizeof q.pos);
+        q.dist = dist3(me.feet, t.feet);
+        q.flow = t.flow;
+        q.area = t.area;
+        q.in_combat = t.fighting(clock_);
+        q.strained = clock_ - t.combat.fired_at < 2.f || clock_ - t.combat.hurt_at < 2.f;
+        q.in_sight = (b.mates_seen >> k) & 1u;
+        q.platform = t.platform;
+        const float lead = lead_of(k);
+        if (t.human) {
+            if (lead > first_human) first_human = lead, s.lead_human = s.mates;
+            if (q.dist < nearest) nearest = q.dist, s.human = s.mates;
+            s.human_in_room = s.human_in_room || (nav && t.area >= 0 && (c.nav->spawn_attr(t.area) & navm::kNavCheckpoint));
+            // [Bin] 0x1038ca30
+            if (nav && ((t.area >= 0 && (c.nav->spawn_attr(t.area) & navm::kNavRescueVehicle)) || (rescue_area_ >= 0 && dist3(t.feet, rescue_pos_) < 480.f)))
+                ++s.humans_at_vehicle;
+        } else if (lead > first_bot) {
+            first_bot = lead, lead_bot = s.mates;
         }
+        ++s.mates;
+    }
+    s.leader = s.lead_human >= 0 && first_human >= first_bot ? s.lead_human : lead_bot;
+    struct Reach {
+        SurvivorBots* bots;
+        const Context* c;
+        int i;
+    } reach = {this, &c, i};
+    s.reach = [](void* ctx, int id) {
+        const Reach* r = static_cast<Reach*>(ctx);
+        return r->bots->can_reach(r->i, id - 1, *r->c);
+    };
+    s.reach_ctx = &reach;
+    s.begun = s.left_start = c.left_safe;
+    s.near_exit = near_exit_;
+    s.scavenge = c.scavenge;
+    s.versus = c.versus;
+    s.tank = sit_.tanks > 0;
+    s.escorting = s.lead_human >= 0 && (c.event || c.versus);
+    s.vehicle_comes = c.vehicle_comes;
+    s.escaping = c.escaping;
+    if (nav && goal_area_ >= 0) {
+        s.goal = true;
+        s.goal_area = goal_area_;
+        memcpy(s.goal_pos, goal_pos_, sizeof s.goal_pos);
+    }
+    if (nav && rescue_area_ >= 0) {
+        s.rescue = true;
+        s.in_rescue = me.area == rescue_area_;
+        s.rescue_area = rescue_area_;
+        memcpy(s.rescue_pos, rescue_pos_, sizeof s.rescue_pos);
+        s.meet_area = meet_area_ >= 0 ? meet_area_ : rescue_area_;
+        memcpy(s.meet_pos, meet_area_ >= 0 ? meet_pos_ : rescue_pos_, sizeof s.meet_pos);
     }
     if (m.primary >= 0) {
         const Known& r = m.known[m.primary];
@@ -1534,6 +1573,8 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
         s.threat_visible = r.clear;
         s.threat_unseen = clock_ - r.seen;
         s.threat_dangerous = r.now;
+        s.threat_common = f.cls == special::Class::None;
+        s.threat_calm_witch = f.cls == special::Class::Witch && f.mood != sbot::Foe::Angry;
         s.danger_range = sbot::danger_range(f, b.reload_left >= 0, m.near, tune_);
     }
     if (c.pipe_bomb) {
@@ -1544,28 +1585,32 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
     // v0.48 battle stations and orphans.
     if (nav) {
         const uint32_t arena = navm::kNavFinale | navm::kNavBattlefield;
+        s.off_mesh = me.area < 0;
         s.in_battlefield = me.area >= 0 && (c.nav->spawn_attr(me.area) & arena);
-        s.human_in_battlefield = h && h->area >= 0 && (c.nav->spawn_attr(h->area) & arena);
-        if (b.legs.current() == sbot::Legs::BattleStations || (s.in_battlefield && b.station < 0)) {
-            if (clock_ >= b.station_next && h) {
-                b.station_next = clock_ + between(&b.rng, 0.5f, 2.f);  // [Bin]
-                pick_station(i, *c.nav, h->feet);
+        const bool stations = b.legs.current() == sbot::Legs::BattleStations;
+        if (stations || (s.in_battlefield && b.station < 0)) {
+            if (clock_ >= b.station_next && s.human >= 0) {
+                pick_station(i, *c.nav, s.mate[s.human].pos);
+                // [Bin] looked at every 0.5 to 2 s while it stands there, every 5 to 10 s on the way.
+                b.station_next = clock_ + (me.area == b.station ? between(&b.rng, 0.5f, 2.f) : between(&b.rng, 5.f, 10.f));
             }
         } else {
             b.station = -1;
         }
         if (b.station >= 0) {
-            const vnavfmt::VnavArea& r = c.nav->area(b.station);
             s.station = true;
-            s.station_pos[0] = (r.x0 + r.x1) * 0.5f;
-            s.station_pos[1] = (r.y0 + r.y1) * 0.5f;
-            s.station_pos[2] = c.nav->height(b.station, s.station_pos[0], s.station_pos[1]);
+            s.station_area = b.station;
+            c.nav->middle(b.station, s.station_pos);
+            s.at_station = me.area == b.station;
+            s.station_reachable = !stations || !b.feet.no_way();
         }
     }
     if (orphan_of_[i] != -2) {
         const Survivor& t = team_[orphan_of_[i] + 1];
         s.orphan = true;
-        s.orphan_id = orphan_of_[i];
+        s.orphan_id = orphan_of_[i] + 1;
+        s.orphan_human = t.human;
+        s.orphan_for = t.alone_since < 0 ? 0.f : clock_ - t.alone_since;
         memcpy(s.orphan_pos, t.feet, sizeof s.orphan_pos);
         s.orphan_dist = dist3(me.feet, t.feet);
         s.orphan_alive = t.here;
@@ -1583,36 +1628,46 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
         b.legs_was = b.legs.current();
     }
     say(i, lo.speak, ev);
+    if (lo.move != sbot::LegsOut::Away) b.backing = false;
     if (lo.move == sbot::LegsOut::To) {
-        b.backing = false;
-        memcpy(b.legs_goal, lo.to, sizeof b.legs_goal);
-        o->goal = b.legs_goal;
+        o->go_to(lo.to, lo.whom == sbot::LegsOut::kPlace ? 0 : whom(lo.whom - 1), lo.area);
+        o->way.again_lo = lo.again_lo;
+        o->way.again_hi = lo.again_hi;
+        o->stuck = Order::PutOn;
     } else if (lo.move == sbot::LegsOut::Away) {
-        // [Bin] the way back over the nav mesh, found again when it runs out or the threat has
-        // moved more than 50; with nowhere to go, straight off.
-        const bool spent = b.path.count == 0 || (b.path_next == b.path.count - 1 && dist2(b.path.pts[b.path.count - 1], me.feet) < 24.f);
-        if (!b.backing || spent || dist3(b.backed_from, lo.to) > 50.f) {
+        // [Bin] to the area farthest from it, chosen again once it is there or the threat has moved more than 50;
+        // with nowhere to go, straight off.
+        if (!b.backing || b.feet.want.arrived || b.feet.want.lost || dist3(b.backed_from, lo.to) > 50.f) {
+            static navm::Path away;
             memcpy(b.backed_from, lo.to, sizeof b.backed_from);
-            b.path_next = 0;
-            b.ahead_in = 0;
-            if (!nav || !sbot::retreat_path(*c.nav, me.feet, lo.to, lo.range, p.mp.step_height, kClimb, &b.path)) {
+            if (nav && sbot::retreat_path(*c.nav, me.feet, lo.to, lo.range, p.mp.step_height, kClimb, &away)) {
+                memcpy(b.back_to, away.pts[away.count - 1], sizeof b.back_to);
+                b.back_area = away.goal_area;
+            } else {
                 float dx = me.feet[0] - lo.to[0], dy = me.feet[1] - lo.to[1];
                 const float l = hypotf(dx, dy);
                 dx = l > 1.f ? dx / l : 1.f;
                 dy = l > 1.f ? dy / l : 0.f;
-                b.path.count = 1;
-                b.path.climb[0] = 0;
-                b.path.ladder[0] = 0;
-                b.path.pts[0][0] = me.feet[0] + dx * 100.f;
-                b.path.pts[0][1] = me.feet[1] + dy * 100.f;
-                b.path.pts[0][2] = me.feet[2];
+                b.back_to[0] = me.feet[0] + dx * 100.f;
+                b.back_to[1] = me.feet[1] + dy * 100.f;
+                b.back_to[2] = me.feet[2];
+                b.back_area = -1;
             }
             b.backing = true;
         }
-        memcpy(b.legs_goal, b.path.pts[b.path.count - 1], sizeof b.legs_goal);
-        o->goal = b.legs_goal;
+        o->go_to(b.back_to, 0, b.back_area);
     } else {
-        b.backing = false;
+        o->way.paused = lo.paused;
+    }
+    // [Bin] who looks ahead along the way (0x103bd150, 0x103bdf30, 0x103be6a0, 0x103be9c0, 0x103bef00). Every other
+    // errand goes from one point to the next.
+    switch (b.legs.current()) {
+        case sbot::Legs::Retreat:
+        case sbot::Legs::MoveOn:
+        case sbot::Legs::Regroup:
+        case sbot::Legs::CoverOrphan:
+        case sbot::Legs::CoverFriendInCombat: o->way.ahead = tune_.path_lookahead; break;
+        default: break;
     }
 }
 
@@ -1661,6 +1716,7 @@ void SurvivorBots::decide_all(int i, float dt, const Context& c, std::vector<Eve
     Order o;
     phase(kPhaseTargets);
     notice(i, c, dt);
+    aim(i, c);
     phase(kPhaseGoals);
     const bool up = b.p.life == player::Life::Alive;
     // [Bin] a door it has come through, with the whole team past it, is shut 0.5 to 0.7 s later.
@@ -1694,8 +1750,18 @@ void SurvivorBots::decide_all(int i, float dt, const Context& c, std::vector<Eve
             }
         }
         const bool waiting = b.leaving == 1 && clock_ < b.calm_from;
-        if (m.act == Act::None && b.closing < 0 && !waiting) {
-            decide(i, c, ev);
+        // v0.66.3 [Bin] on a lift or a train (0x103abf70, SurvivorElevatorRide): one thought goes to getting on it, one to
+        // finding that it stands still; while it moves the legs wait, and all it does is help. Whatever it is doing it
+        // finishes first, and the two saferooms have their own rules.
+        bool minds = true, walks = true;
+        if (m.act == Act::None && b.closing < 0 && b.leaving != 1 && !(exit_area_ >= 0 && in_end_room(c, me.area))) {
+            const bool on = me.platform >= 0, moves = on && c.ents && c.ents->under_way(me.platform);
+            if (!b.riding && on) b.riding = true, minds = walks = false;
+            else if (b.riding && moves) walks = false;
+            else if (b.riding) b.riding = false, minds = false;
+        }
+        if (m.act == Act::None && b.closing < 0 && !waiting && minds) {
+            decide(i, c, ev, !b.riding);
             // [Bin] before leaving, below 75 health and not on Expert, it heals itself.
             const items::Held& kit = b.inv.slot(items::kKit);
             if (m.act == Act::None && b.leaving == 1 && b.p.health < 75.f && c.difficulty != tune::Difficulty::Impossible && kit.kind &&
@@ -1703,19 +1769,20 @@ void SurvivorBots::decide_all(int i, float dt, const Context& c, std::vector<Eve
                 begin(i, Act::HealSelf, sbot::kNobody, nullptr);
         }
         switch (m.act) {
-            case Act::Help: act_help(i, dt, c, ev, &o); break;
+            case Act::Help: act_help(i, dt, c, ev, &o), o.stuck = Order::PutOn; break;
             case Act::HealFriend:
-            case Act::HealSelf: act_heal(i, dt, c, ev, &o); break;
+            case Act::HealSelf: act_heal(i, dt, c, ev, &o), o.stuck = Order::GiveUp; break;
             case Act::GivePills: act_give(i, c, ev, &o); break;
             case Act::Ambush: act_ambush(i, c, &o); break;
-            case Act::Fetch: act_fetch(i, dt, c, ev, &o); break;
+            case Act::Fetch: act_fetch(i, dt, c, ev, &o), o.stuck = Order::GiveUp; break;
             default: break;
         }
         if (m.act == Act::None && !waiting && !close_door(i, c, ev, &o)) {
-            const bool room = b.leaving != 1 && c.left_safe && end_room(i, c, ev, &o);
-            if (!room && !elevator_duty(i, c, &o)) {
-                move_legs(i, c, ev, &o);
-                if (b.leaving == 1 && !o.goal) start_room(i, c, ev, &o);
+            if (b.leaving == 1) {
+                start_room(i, c, &o);
+            } else if (!(c.left_safe && end_room(i, c, ev, &o))) {
+                if (walks) move_legs(i, c, ev, &o);
+                else o.way.paused = true;
                 // [Bin] the door behind: not in combat, nor with the closest human farther than 750.
                 const int h = closest_human(me.feet);
                 if (me.fighting(clock_) || (h != sbot::kNobody && dist3(team_[h + 1].feet, me.feet) > 750.f)) b.behind = -1;
@@ -1741,10 +1808,5 @@ void SurvivorBots::decide_all(int i, float dt, const Context& c, std::vector<Eve
         }
     }
     if (!me.fighting(clock_)) stared_at(i, c, ev);
-    // The goal's point is kept: it may be one the next thought changes.
     b.order = o;
-    if (o.goal) {
-        memcpy(b.goal, o.goal, sizeof b.goal);
-        b.order.goal = b.goal;
-    }
 }

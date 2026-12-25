@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.60.0 game/campaign_stats.h (the finale's stats crawl) and game/time_scale.h (func_timescale).
 #include <string.h>
 

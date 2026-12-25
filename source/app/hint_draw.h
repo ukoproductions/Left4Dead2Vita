@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0: draws the instructor's hints where game/locator.h puts them. [SDK] hud_locator_target:
 // icons from [Data] scripts/mod_textures.txt, the caption in InstructorTitle with the PC's
 // one-pixel drop shadow. "use_binding" as the icon is the key to press, alone: the game's key

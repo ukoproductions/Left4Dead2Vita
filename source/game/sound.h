@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 26: sound. Plays the game's sound scripts from sound/sounds.vsnd (sndconv): picks one of
 // a script's waves, its volume and pitch in the script's ranges, places it in the world with
 // Source's distance attenuation for its sound level and a stereo pan, and mixes the voices to
@@ -60,7 +63,12 @@ public:
     // memory; every other preloaded wave nobody is playing is freed. Call it with no names before
     // loading a map (frees the last map's), then with the new map's names. Unknown names are
     // skipped. Game thread. Returns the resident bytes.
+    // v0.66.6 [Ours] with no names the waves loaded on demand go too: a new map begins with none of the last one's.
     uint32_t precache(const char* const* names, size_t count);
+    // v0.66.6 [Ours] memory is short: frees waves nobody plays, the longest unused first, those loaded on demand
+    // before the map's own, until `need` bytes are free. They are read again when they are next played. Any
+    // thread; it never waits: *busy when somebody holds the sounds just now (then nothing is freed).
+    size_t give_back(size_t need, bool* busy);
     bool ready() const { return f_ != nullptr; }
     // Returns a voice id (> 0) or 0 (no such script, or no voice free).
     int play(const char* name, const PlayParams& p);
@@ -129,6 +137,8 @@ private:
         bool held = false, begun = false;  // v0.66.0
         uint64_t turned = 0;               // v0.66.0 the frames its loops have gone back so far
     };
+    int oldest(bool resident) const;      // v0.66.6 the clip nobody plays that was used last the longest ago, or -1
+    size_t drop(int clip);                // v0.66.6 its bytes
     void gains(Voice& v) const;
     static void set_level(Voice& v, float soundlevel);
     void release(Voice& v);

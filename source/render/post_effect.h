@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the picture as the game's last pass leaves it while something is wrong with the
 // survivor you watch (game/screen_effect.h): local contrast, blurred and dark edges, the last
 // life's colours, a Boomer's bile running down the view. Clean-room from the game's compiled
@@ -36,6 +39,11 @@ class PostEffect {
     // `colours`: the last life's weight. `bile`: begin_bile was called this frame.
     void apply(const screenfx::Values& v, float colours, bool bile, int w, int h);
 
+    // v0.66.2 The frame as it stands, for what bends the light behind it (the Spitter's acid): its
+    // texture (0: none), where a point of the screen, 0..1 across and up, is found at (x, y x top).
+    // The display is bound again. Its depth is lost unless main.cpp had it kept.
+    unsigned scene(int w, int h, float* top);
+
     // Between these two the bile's blobs are drawn, with the projection `proj` (column by column):
     // anything drawn goes to their picture.
     bool begin_bile(int w, int h, float proj[16]);
@@ -52,6 +60,7 @@ class PostEffect {
     };
     static bool make(Target& t, int w, int h);
     bool targets(int w, int h);
+    void copy(int w, int h);
 
     bool ready_ = false, failed_ = false;
     unsigned luma_ = 0, blur_ = 0, fill_ = 0;

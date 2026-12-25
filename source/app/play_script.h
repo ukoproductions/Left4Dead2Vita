@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0 a round played by a script (bench.txt "play <map> <seconds> ..."): the player walks the
 // map's own route to its end, standing still now and then, so that the bots, the director and the
 // frame rate can be watched in real play and compared between builds. [Ours] diagnostic; nothing
@@ -10,11 +13,75 @@
 #include <psp2/ctrl.h>
 
 #include "bench.h"
+#include "controls.h"
 #include "../platform/input.h"
 #include "../game/navmesh.h"
 #include "../game/player.h"
 
 namespace demo {
+
+// v0.67.0 bench.txt "keys": the pad by the clock, for the menus and for games of more than one Vita.
+class KeyScript {
+public:
+    explicit KeyScript(const bench::Script& s) : s_(s) {}
+    bool on() const { return s_.key_count > 0; }
+    bool over() const {
+        const bench::Key& last = s_.keys[s_.key_count - 1];
+        return t_ > last.at + last.seconds + 1.f;
+    }
+    float time() const { return t_; }
+    // This frame's controls; *shot: a picture is wanted.
+    plat::InputState drive(float dt, bool* shot) {
+        static const struct { const char* name; uint32_t bit; } kButtons[] = {
+            {"up", SCE_CTRL_UP}, {"down", SCE_CTRL_DOWN}, {"left", SCE_CTRL_LEFT}, {"right", SCE_CTRL_RIGHT}, {"cross", SCE_CTRL_CROSS}, {"circle", SCE_CTRL_CIRCLE},
+            {"square", SCE_CTRL_SQUARE}, {"triangle", SCE_CTRL_TRIANGLE}, {"l", SCE_CTRL_LTRIGGER}, {"r", SCE_CTRL_RTRIGGER}, {"start", SCE_CTRL_START}, {"select", SCE_CTRL_SELECT},
+            {"lb", btn::kCrouch}, {"rb", btn::kTurnAround}, {"ls", btn::kSpeak}, {"rs", btn::kZoom}};
+        const float was = t_;
+        t_ += dt;
+        plat::InputState in;
+        *shot = false;
+        for (int i = 0; i < s_.key_count; ++i) {
+            const bench::Key& k = s_.keys[i];
+            if (t_ < k.at || was >= k.at + k.seconds) continue;
+            const bool first = was < k.at;
+            for (const auto& b : kButtons)
+                if (!strcmp(k.what, b.name)) {
+                    in.held |= b.bit;
+                    if (first) in.pressed |= b.bit;
+                }
+            if (!strcmp(k.what, "fwd")) in.ly = -1.f;
+            if (!strcmp(k.what, "back")) in.ly = 1.f;
+            if (!strcmp(k.what, "stepl")) in.lx = -1.f;
+            if (!strcmp(k.what, "stepr")) in.lx = 1.f;
+            if (!strcmp(k.what, "turnl")) in.rx = -0.6f;
+            if (!strcmp(k.what, "turnr")) in.rx = 0.6f;
+            if (!strcmp(k.what, "lookup")) in.ry = -0.5f;
+            if (!strcmp(k.what, "lookdown")) in.ry = 0.5f;
+            if (!strcmp(k.what, "shot") && first) *shot = true;
+            if (!strcmp(k.what, "chapter") && first) chapter_ = true;
+            if (!strcmp(k.what, "lose") && first) lose_ = true;
+        }
+        return in;
+    }
+    // "chapter": the chapter is to be over now; once. Only the test program asks (L4D2VITA_ONLINE_TEST).
+    // v1.0.0 "lose": the whole team is to be dead now; once, and only in a test build.
+    bool take_loss() {
+        const bool l = lose_;
+        lose_ = false;
+        return l;
+    }
+    bool take_chapter() {
+        const bool c = chapter_;
+        chapter_ = false;
+        return c;
+    }
+
+private:
+    const bench::Script& s_;
+    float t_ = 0;
+    bool chapter_ = false;
+    bool lose_ = false;
+};
 
 class PlayScript {
 public:
@@ -25,12 +92,27 @@ public:
         next_ = 0;
         repath_ = still_ = 0;
         shot_at_ = p.shots;
-        dropped_ = put_ = 0;
+        dropped_ = put_ = ran_ = done_ = 0;
         push_ = 0;
-        use_ = 0;
+        use_ = fire_ = 0;
+    }
+    // The trigger, again and again, for this long; or held down.
+    void hold_fire(float seconds, bool down = false) {
+        fire_ = seconds;
+        down_ = down;
     }
     // USE is held down from now on, for this long.
     void hold_use(float seconds) { use_ = seconds; }
+    // v0.67.0 the place it is seen from now (bench::Play::Eye); null: the player's own eye.
+    const bench::Play::Eye* eye() const {
+        const bench::Play::Eye* e = nullptr;
+        for (int i = 0; i < run_.eye_count; ++i)
+            if (t_ >= run_.eyes[i].at) e = &run_.eyes[i];
+        return e;
+    }
+    const bench::Play::Do* do_due() {
+        return done_ < run_.do_count && t_ >= run_.dos[done_].at ? &run_.dos[done_++] : nullptr;
+    }
     // A survivor to put at an edge now (bench::Play::Drop), once each; null: none.
     const bench::Play::Drop* drop_due() {
         if (dropped_ >= run_.drop_count || t_ < run_.drops[dropped_].at) return nullptr;
@@ -44,6 +126,7 @@ public:
         return &run_.puts[put_++];
     }
     bool over() const { return t_ >= run_.seconds; }
+    bool active() const { return run_.map[0] && !over(); }  // v0.67.0
     float time() const { return t_; }
     // In the part of each round where the player walks (the rest of it: stands and looks at `look`).
     bool walking() const { return fmodf(t_, run_.walk + run_.stand) < run_.walk; }
@@ -66,20 +149,33 @@ public:
             return in;
         }
         if (use_ > 0) {
-            in.held = SCE_CTRL_CIRCLE;
-            if (!using_) in.pressed = SCE_CTRL_CIRCLE;
+            in.held = btn::kUse;
+            if (!using_) in.pressed = btn::kUse;
             using_ = true;
             use_ -= dt;
             return in;
         }
         using_ = false;
+        if (fire_ > 0) {
+            fire_ -= dt;
+            const bool pull = down_ || fmodf(fire_ + 1.f, 0.2f) > 0.1f;
+            if (pull) in.held = SCE_CTRL_RTRIGGER;
+            if (pull && !pulls_) in.pressed = SCE_CTRL_RTRIGGER;
+            pulls_ = pull;
+            return in;
+        }
+        if (ran_ < run_.run_count && t_ >= run_.runs[ran_].at) {
+            push_ = run_.runs[ran_].seconds;
+            pl.yaw = run_.runs[ran_++].yaw;
+        }
         if (push_ > 0) {  // straight on, over the edge
             push_ -= dt;
             in.ly = -1.f;
             return in;
         }
         if (!walking() || !goal) {
-            if (look) turn(pl, look, dt);
+            if (run_.look_set) pl.pitch = run_.look;
+            else if (look) turn(pl, look, dt);
             still_ = 0;
             return in;
         }
@@ -104,6 +200,9 @@ public:
         }
         return in;
     }
+    bool looks() const { return run_.look_set; }
+    // Runs straight on just now (bench::Play::Run).
+    bool running() const { return push_ > 0; }
     // Held up since the last call: there may be a door to open.
     bool take_stuck() {
         const bool was = stuck_;
@@ -141,9 +240,10 @@ private:
     }
     bench::Play run_;
     navm::Path way_;
-    int next_ = 0, dropped_ = 0, put_ = 0;
-    float push_ = 0, use_ = 0;
-    bool stuck_ = false, using_ = false;
+    int next_ = 0, dropped_ = 0, put_ = 0, ran_ = 0, done_ = 0;
+    float push_ = 0, use_ = 0, fire_ = 0;
+    bool stuck_ = false, using_ = false, pulls_ = false;
+    bool down_ = false;  // held, not pulled again and again
     float t_ = 0, repath_ = 0, still_ = 0, shot_at_ = 0, was_[3] = {0, 0, 0};
 };
 

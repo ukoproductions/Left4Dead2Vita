@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 [Bin] the uncommon infected: what the game's own maps' commons are apart from the others. Told by the
 // body's type (server.dll 0x10402520, Infected::Spawn), which is one per model.
 //

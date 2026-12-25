@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Sound mix groups, mix layers and their triggers ([Data] scripts/soundmixers.txt, copied by
 // sndconv to sound/soundmixers.txt), combined as engine.dll does ([Bin], read from its code).
 //

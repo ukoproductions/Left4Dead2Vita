@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Copy converted assets into Vita3K's emulated ux0:data/l4d2vita/ and install + launch the
 # viewer VPK.
 #
@@ -10,7 +13,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 V3K="${VITA3K_DIR:-/mnt/k/Emulators/vita 3k}"
-VPK="$ROOT/build/vita/l4d2vita.vpk"
+VPK="$ROOT/build/vita/l4d2vita-full.vpk"  # made below: the app with its pictures
 ASSETS="$ROOT/assets/converted"
 RUN=1
 INSTALL=1
@@ -40,7 +43,7 @@ else
 fi
 
 if [[ $INSTALL == 1 ]]; then
-  [[ -f "$VPK" ]] || { echo "missing $VPK (cmake --build build/vita)"; exit 1; }
+  "$ROOT/build/host/appconv" --app "$ROOT/build/vita/l4d2vita.vpk" -o "$VPK" || { echo "build the app and the host tools first (build/vita, build/host)"; exit 1; }
   if [[ $RUN == 1 ]]; then
     # Installing a .vpk from the command line also boots it.
     (cd "$V3K" && ./Vita3K.exe "$(wslpath -w "$VPK")" >/dev/null 2>&1 &)

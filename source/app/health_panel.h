@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 19: the local survivor's health panel, laid out from the game's own HUD files
 // ([Data] resource/ui/hud/localplayerpanel.res and localplayerpanel_incap.res, placed by
 // scripts/hudlayout.res CHudLocalPlayerDisplay: x r160, y r91, the bottom right), and the

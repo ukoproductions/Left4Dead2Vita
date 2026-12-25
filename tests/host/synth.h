@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Synthetic Valve-format files for tests (VPK v1, VTF 7.2/7.4). Nothing here is derived
 // from game data.
 #pragma once

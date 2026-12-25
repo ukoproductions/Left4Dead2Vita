@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 what the survivor you watch does to the picture: down, pinned, choked, covered in bile,
 // on the last life, on fire, healed. Clean-room from client.dll 0x10272880 (which one, and how
 // long it takes to come up), 0x10271710 and 0x1026fbc0 (the change from one to the next); the

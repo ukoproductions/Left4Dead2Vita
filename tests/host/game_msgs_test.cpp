@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.61.0 the in-game messages (source/net/game_msgs.h): each round-trips; a body cut short,
 // grown by a byte, or random never decodes into anything out of range.
 #include <math.h>
@@ -221,6 +224,12 @@ TEST(fuzz) {
         if (decode(buf, n, &it)) CHECK(static_cast<int>(it.item) < static_cast<int>(ItemUse::kCount));
         MusicMsg mu;
         if (decode(buf, n, &mu)) CHECK(static_cast<int>(mu.cue) < static_cast<int>(Cue::kCount));
+        SpitMsg blob;
+        if (decode(buf, n, &blob)) {
+            CHECK(blob.count <= kNetMaxPieces && blob.age >= 0.f && blob.age <= kMaxSpitAge);
+            for (int k = 0; k < 3; ++k) CHECK(fabsf(blob.pos[k]) <= kMaxCoord && fabsf(blob.vel[k]) <= 4096.f);
+            for (int p = 0; p < blob.count; ++p) CHECK(isfinite(blob.at[p][0]) && isfinite(blob.at[p][1]) && isfinite(blob.at[p][2]));
+        }
     }
 }
 
@@ -304,6 +313,50 @@ TEST(v062_messages) {
     n = encode(es, buf, sizeof buf);
     EntSpawnMsg eso;
     CHECK(!decode(buf, n, &eso));
+}
+
+TEST(a_spit_and_its_pool) {  // v0.66.2
+    uint8_t buf[kMaxMessage];
+    SpitMsg m, o;
+    m.id = 77;
+    m.age = 0.25f;
+    m.pos[0] = -100.f, m.vel[1] = 900.f;
+    m.turn[0] = -10.f, m.turn[1] = 7.5f;
+    m.falls = true;
+    CHECK(strict(m));
+    size_t n = encode(m, buf, sizeof buf);
+    CHECK(decode(buf, n, &o) && o.what == SpitWhat::Flies && o.id == 77 && o.age == 0.25f && o.pos[0] == -100.f && o.vel[1] == 900.f);
+    CHECK(o.turn[0] == -10.f && o.turn[1] == 7.5f && o.falls && !o.slowed);
+    m.vel[1] = 5000.f;  // too fast
+    n = encode(m, buf, sizeof buf);
+    CHECK(!decode(buf, n, &o));
+    m.vel[1] = NAN;
+    n = encode(m, buf, sizeof buf);
+    CHECK(!decode(buf, n, &o));
+    SpitMsg b;
+    b.what = SpitWhat::Burst;
+    b.id = 77;
+    CHECK(strict(b));
+    SpitMsg p;
+    p.what = SpitWhat::Pool;
+    p.id = 78;
+    p.age = 0.9f;
+    p.count = kNetMaxPieces;
+    for (int k = 0; k < p.count; ++k) p.at[k][0] = 60.f * static_cast<float>(k), p.at[k][2] = -8.f;
+    CHECK(strict(p));
+    n = encode(p, buf, sizeof buf);
+    CHECK(decode(buf, n, &o) && o.what == SpitWhat::Pool && o.count == kNetMaxPieces && o.at[9][0] == 540.f && o.at[9][2] == -8.f);
+    p.count = 0;  // a pool of nothing
+    n = encode(p, buf, sizeof buf);
+    CHECK(!decode(buf, n, &o));
+    p.count = 1;
+    p.age = -1.f;
+    n = encode(p, buf, sizeof buf);
+    CHECK(!decode(buf, n, &o));
+    p.age = 1.f;
+    p.at[0][1] = 1e9f;  // off the map
+    n = encode(p, buf, sizeof buf);
+    CHECK(!decode(buf, n, &o));
 }
 
 TEST(v062_fuzz) {

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0: reading the entity lump's text, and rigid transforms, for the entity system's own source
 // files (entities.cpp, entities_small.cpp).
 #pragma once

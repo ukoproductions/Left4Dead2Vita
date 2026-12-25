@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Tiny 3x5 pixel bitmap font for the debug overlay. Original glyph designs for this project.
 // Pure data, no GL: shared by the Vita renderer and host tests.
 //

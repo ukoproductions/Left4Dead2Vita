@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Platform-independent parts of input.h (also compiled into host tests).
 #include <math.h>
 #include <stdio.h>
@@ -22,12 +25,20 @@ void stick_normalize(uint8_t raw_x, uint8_t raw_y, float dead_zone, float* out_x
     *out_y = y / mag * scaled;
 }
 
+uint32_t touch_button(float x, float y) {
+    if (!(x >= 0.f && x <= 1.f && y >= 0.f && y <= 1.f)) return 0;
+    if (x < 0.25f) return y < 0.5f ? kTouchLB : kTouchLS;
+    if (x > 0.75f) return y < 0.5f ? kTouchRB : kTouchRS;
+    return 0;
+}
+
 void buttons_to_string(uint32_t held, char* buf, int size) {
     // Bit values from psp2common/ctrl.h (SCE_CTRL_*), kept local so this file builds on the host.
     static const struct { uint32_t bit; const char* name; } names[] = {
         {0x00000001, "SELECT"}, {0x00000008, "START"},  {0x00000010, "UP"},    {0x00000020, "RIGHT"},
         {0x00000040, "DOWN"},   {0x00000080, "LEFT"},   {0x00000100, "L"},     {0x00000200, "R"},
         {0x00001000, "TRIANGLE"}, {0x00002000, "CIRCLE"}, {0x00004000, "CROSS"}, {0x00008000, "SQUARE"},
+        {kTouchLB, "LB"},       {kTouchRB, "RB"},       {kTouchLS, "LS"},      {kTouchRS, "RS"},
     };
     int n = 0;
     buf[0] = 0;

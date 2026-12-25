@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /* Placeholder kernel module used ONLY to generate taiHEN user/kernel import stubs.
  * vita-elf-export derives NIDs from the symbol names listed in taiHEN's exports.yml,
  * so these empty bodies are never executed; the real taiHEN.skprx on the console

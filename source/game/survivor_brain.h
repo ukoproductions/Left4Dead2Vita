@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0: how a survivor bot judges what is around it and what it does about it: which infected
 // are dangerous, which one to shoot, when to shoot and shove, where to aim, which gun, who needs
 // saving first, who needs healing, how the head turns. Clean-room: the rules and the numbers are

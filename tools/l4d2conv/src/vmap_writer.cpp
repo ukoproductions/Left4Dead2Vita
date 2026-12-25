@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "vmap_writer.h"
 
 #include <algorithm>
@@ -134,11 +137,15 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         if (in.lib && i < in.lib->materials.size()) {
             const assets::MaterialEntry& e = in.lib->materials[i];
             mat.texture = tex_index(e.texture);
-            if (e.vmt.alphatest()) mat.flags |= MAT_ALPHATEST;
-            if (e.vmt.translucent()) mat.flags |= MAT_TRANSLUCENT;
+            // v0.66.4 by the engine's rule (look.h): what is cut out is not blended as well, and an alpha
+            // that is a mask is not looked through.
+            const look::Alpha use = look::alpha_use(e.vmt, e.picture);
+            if (use == look::Alpha::Test) mat.flags |= MAT_ALPHATEST;
+            if (use == look::Alpha::Blend) mat.flags |= MAT_TRANSLUCENT;
             if (e.vmt.base_alpha_is_mask()) mat.flags |= MAT_ALPHA_MASK;
             if (e.vmt.shader == "worldvertextransition") mat.flags |= MAT_BLEND2;
-            if (e.vmt.shader == "unlitgeneric") mat.flags |= MAT_UNLIT;  // v0.64.1 (no flashlight)
+            if (e.vmt.shader == "unlitgeneric" || e.vmt.shader == "unlittwotexture") mat.flags |= MAT_UNLIT;  // v0.64.1 (no flashlight)
+            if (e.vmt.shader == "decalmodulate" && e.texture >= 0) mat.flags = MAT_MOD2X | MAT_TRANSLUCENT | MAT_UNLIT;  // v0.66.6
             if (e.texture >= 0) {
                 const assets::TextureImage& t = in.lib->textures[static_cast<size_t>(e.texture)];
                 if (!t.rgba.empty()) {  // average colour of the decoded mip as flat fallback
@@ -157,6 +164,34 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     if (in.lib)
         for (size_t i = 0; i < materials.size() && i < in.lib->materials.size(); ++i)
             if (materials[i].flags & MAT_BLEND2) materials[i].texture2 = tex_index(in.lib->materials[i].texture2);
+    // v0.66.4 what the materials' own keys do.
+    if (in.lib)
+        for (size_t i = 0; i < materials.size() && i < in.lib->materials.size(); ++i) {
+            const assets::MaterialEntry& e = in.lib->materials[i];
+            if (!e.has_look || materials[i].texture == kNone) continue;
+            vlampfmt::Look l = e.look;
+            l.material = static_cast<uint32_t>(i);
+            if (l.flags & (vlampfmt::kGlowMask | vlampfmt::kTwoPictures)) {
+                materials[i].texture2 = tex_index(e.texture2);
+                if (materials[i].texture2 == kNone) l.flags &= ~uint32_t(vlampfmt::kGlowMask | vlampfmt::kTwoPictures | (l.flags & vlampfmt::kGlowMask ? vlampfmt::kSelfLit | vlampfmt::kPulse : 0u));
+            }
+            if (l.flags & vlampfmt::kFrames) {
+                // One after the other in the table: added here, not shared with another material's.
+                l.first_frame = static_cast<uint32_t>(textures.size());
+                for (int f : e.frames) {
+                    const assets::TextureImage& t = in.lib->textures[static_cast<size_t>(f)];
+                    if (!t.ok) break;
+                    TextureRef r;
+                    r.name = strings.add(t.name);
+                    r.full_width = static_cast<uint16_t>(t.full_w);
+                    r.full_height = static_cast<uint16_t>(t.full_h);
+                    textures.push_back(r);
+                }
+                l.frame_count = static_cast<uint32_t>(textures.size()) - l.first_frame + 1;
+                if (l.frame_count < 2) l.flags &= ~uint32_t(vlampfmt::kFrames);
+            }
+            st.lamp_light.looks.push_back(l);
+        }
     // v0.49: Infected-shader materials: texture2 is the palette, color[0..1] the rows.
     if (in.lib)
         for (size_t i = 0; i < materials.size() && i < in.lib->materials.size(); ++i) {
@@ -190,7 +225,11 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
         int cx = 4, cy = 0, shelf = 4;  // page 0: white block at (0,0)-(4,4)
         pages.emplace_back(static_cast<size_t>(kPage) * kPage * 4, 0);
         for (int y = 0; y < 4; ++y)
-            for (int x = 0; x < 4; ++x) std::memset(&pages[0][(static_cast<size_t>(y) * kPage + x) * 4], 255, 4);
+            for (int x = 0; x < 4; ++x) {
+                uint8_t* t = &pages[0][(static_cast<size_t>(y) * kPage + x) * 4];
+                std::memset(t, bspmesh::tonemap(in.exposure), 3);
+                t[3] = 255;
+            }
         for (size_t i : order) {
             const mesh::Lightmap& lm = m.lightmaps[i];
             const int w = lm.w + 2, h = lm.h + 2;
@@ -262,6 +301,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     std::vector<Chunk> chunks;
     std::vector<uint16_t> chunk_clusters;
     std::vector<int> chunk_model;  // brush model of each chunk (0 = world)
+    std::map<int, std::set<uint32_t>> lamp_chunks;  // v0.66.4 lightmap lit by a lamp with a style -> the chunks that show it
     for (auto& [cell, faces] : cells) {
         // Sort faces by (draw class, material) so each material is one contiguous draw.
         std::stable_sort(faces.begin(), faces.end(), [&](size_t a, size_t b) {
@@ -299,6 +339,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                     cur_lm = lm_tex;
                     first_draw = false;
                 }
+                if (f.lightmap >= 0 && !m.lightmaps[static_cast<size_t>(f.lightmap)].styles.empty()) lamp_chunks[f.lightmap].insert(static_cast<uint32_t>(chunks.size()));
                 std::vector<uint16_t> local(f.idx.size());
                 for (size_t c = 0; c < f.idx.size(); ++c) {
                     const vmf::Vec3& p = m.verts[f.idx[c]];
@@ -357,6 +398,49 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
                 chunk_model.push_back(std::get<0>(cell));
             }
         }
+    }
+
+    // ---- lamps with a style (v0.66.4) ------------------------------------------------
+    // Only the rectangle of each lightmap that its styles light.
+    for (const auto& [li, refs] : lamp_chunks) {
+        const mesh::Lightmap& lm = m.lightmaps[static_cast<size_t>(li)];
+        const Place& pl = place[static_cast<size_t>(li)];
+        int x0 = lm.w, y0 = lm.h, x1 = -1, y1 = -1;
+        std::vector<const mesh::Lightmap::StyleLight*> lit;
+        for (const mesh::Lightmap::StyleLight& sl : lm.styles) {
+            if (sl.rgb.size() != static_cast<size_t>(lm.w) * static_cast<size_t>(lm.h) * 3 || lit.size() >= vlampfmt::kMaxStyles) continue;
+            bool any = false;
+            for (int y = 0; y < lm.h; ++y)
+                for (int x = 0; x < lm.w; ++x) {
+                    const uint8_t* c = &sl.rgb[(static_cast<size_t>(y) * static_cast<size_t>(lm.w) + static_cast<size_t>(x)) * 3];
+                    if (!(c[0] | c[1] | c[2])) continue;
+                    x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+                    any = true;
+                }
+            if (any) lit.push_back(&sl);
+        }
+        if (lit.empty()) continue;
+        vlampfmt::Patch p{};
+        p.page = static_cast<uint32_t>(pl.page);
+        p.x = static_cast<uint16_t>(pl.x + 1 + x0);
+        p.y = static_cast<uint16_t>(pl.y + 1 + y0);
+        p.w = static_cast<uint16_t>(x1 - x0 + 1);
+        p.h = static_cast<uint16_t>(y1 - y0 + 1);
+        p.edges = static_cast<uint8_t>((x0 == 0 ? vlampfmt::kLeft : 0) | (x1 == lm.w - 1 ? vlampfmt::kRight : 0) | (y0 == 0 ? vlampfmt::kTop : 0) |
+                                       (y1 == lm.h - 1 ? vlampfmt::kBottom : 0));
+        p.first_light = static_cast<uint32_t>(st.lamp_light.light.size());
+        p.first_chunk = static_cast<uint32_t>(st.lamp_light.chunk_refs.size());
+        p.chunk_count = static_cast<uint32_t>(refs.size());
+        st.lamp_light.chunk_refs.insert(st.lamp_light.chunk_refs.end(), refs.begin(), refs.end());
+        for (const mesh::Lightmap::StyleLight* sl : lit) {
+            p.styles[p.style_count++] = static_cast<uint8_t>(sl->style);
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x) {
+                    const uint8_t* c = &sl->rgb[(static_cast<size_t>(y) * static_cast<size_t>(lm.w) + static_cast<size_t>(x)) * 3];
+                    st.lamp_light.light.push_back({c[0], c[1], c[2]});
+                }
+        }
+        st.lamp_light.patches.push_back(p);
     }
 
     // ---- collision ----------------------------------------------------------------
@@ -888,6 +972,43 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
             o.entity = pi.entity >= 0 ? static_cast<uint32_t>(pi.entity) : kNone;
             st.prop_entities += pi.entity >= 0;
             for (uint32_t d = 0; d < pm.draw_count; ++d) st.prop_triangles += pdraws[pm.first_draw + d].index_count / 3;
+            if (!pi.style_colors.empty()) {
+                vlampfmt::PropPatch pp{};
+                pp.instance = static_cast<uint32_t>(pinst.size());
+                pp.vertex_count = pm.vertex_count;
+                std::vector<const std::vector<std::array<uint8_t, 3>>*> lit;
+                std::vector<bool> any(pm.vertex_count, false);
+                for (const auto& [style, cols] : pi.style_colors) {
+                    if (lit.size() >= vlampfmt::kMaxStyles || cols.size() != pm.vertex_count || pm.vertex_count > 65535) continue;
+                    bool some = false;
+                    for (size_t k = 0; k < cols.size(); ++k)
+                        if (cols[k][0] | cols[k][1] | cols[k][2]) any[k] = some = true;
+                    if (!some) continue;
+                    pp.styles[pp.style_count++] = static_cast<uint8_t>(style);
+                    lit.push_back(&cols);
+                }
+                if (!lit.empty()) {
+                    // The vertices any of them lights, as runs; gaps of up to 4 are kept in one run.
+                    std::vector<vlampfmt::Run> runs;
+                    for (uint32_t k = 0; k < pm.vertex_count; ++k) {
+                        if (!any[k]) continue;
+                        if (!runs.empty() && k - (uint32_t(runs.back().first) + runs.back().count) <= 4)
+                            runs.back().count = static_cast<uint16_t>(k + 1 - runs.back().first);
+                        else
+                            runs.push_back({static_cast<uint16_t>(k), 1});
+                    }
+                    pp.first_run = static_cast<uint32_t>(st.lamp_light.runs.size());
+                    pp.run_count = static_cast<uint32_t>(runs.size());
+                    pp.first_light = static_cast<uint32_t>(st.lamp_light.light.size());
+                    for (const vlampfmt::Run& r : runs) pp.lit += r.count;
+                    for (const auto* cols : lit)
+                        for (const vlampfmt::Run& r : runs) st.lamp_light.light.insert(st.lamp_light.light.end(), cols->begin() + r.first, cols->begin() + r.first + r.count);
+                    st.lamp_light.runs.insert(st.lamp_light.runs.end(), runs.begin(), runs.end());
+                    st.lamp_light.props.push_back(pp);
+                }
+            }
+            if (pi.paint != std::array<uint8_t, 3>{{255, 255, 255}})
+                st.lamp_light.paints.push_back({static_cast<uint32_t>(pinst.size()), {pi.paint[0], pi.paint[1], pi.paint[2]}, 0});
             pinst.push_back(o);
             all.add(pi.bounds.lo);
             all.add(pi.bounds.hi);
@@ -933,7 +1054,7 @@ bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out_b
     h.coll_brushes = o.put(cbrushes);
     h.coll_planes = o.put(cplanes);
     h.ladder_sides = o.put(ladder_sides);
-    if (in.bsp) h.flags |= VMAP_LADDER_SIDES;
+    if (in.bsp) h.flags |= VMAP_LADDER_SIDES | VMAP_LAMPS_APART;
     h.strings = o.put(strings.data);
     h.vis_nodes = o.put(vis_nodes);
     h.vis_leaves = o.put(vis_leaves);
@@ -1012,21 +1133,50 @@ bool build_vtex_rgba(int w, int h, const std::vector<uint8_t>& rgba, std::vector
     return true;
 }
 
-void hdr_expand(std::vector<uint8_t>& rgba, float scale) {
+SkyLight sky_light(const std::vector<uint8_t>& rgba) {
+    // The brightest channel x alpha of each texel, 0..65025.
+    std::vector<uint32_t> count(255 * 255 + 1, 0);
+    size_t n = 0;
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4, ++n) ++count[static_cast<size_t>(std::max({rgba[i], rgba[i + 1], rgba[i + 2]})) * rgba[i + 3]];
+    size_t top = 0, most = 0, above = 0;
+    for (size_t v = count.size(); v-- > 0;) {
+        if (!count[v]) continue;
+        if (!top) top = v;
+        above += count[v];
+        if (above * 1000 > n) { most = v; break; }  // 99.9 % are no brighter
+    }
+    const float unit = kSkyLight / (255.f * 255.f);
+    SkyLight l;
+    l.white = static_cast<float>(top) * unit;
+    if (most && top > 2 * most) {
+        l.white = static_cast<float>(most) * unit;
+        l.more = std::pow(static_cast<float>(top) / static_cast<float>(most), 1.f / 2.2f) - 1.f;
+    }
+    return l;
+}
+
+void sky_store(std::vector<uint8_t>& rgba, const SkyLight& l) {
+    const auto byte = [](float v) { return static_cast<uint8_t>(v >= 1.f ? 255 : v <= 0.f ? 0 : v * 255.f + 0.5f); };
+    const float unit = kSkyLight / (255.f * 255.f);
     for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
-        const float k = rgba[i + 3] / 255.f * scale;
-        for (int c = 0; c < 3; ++c) {
-            const float v = rgba[i + c] * k;
-            rgba[i + c] = static_cast<uint8_t>(v >= 255.f ? 255 : v + 0.5f);
+        float c[3], m = 0;
+        for (int k = 0; k < 3; ++k) {
+            const float light = static_cast<float>(rgba[i + static_cast<size_t>(k)]) * static_cast<float>(rgba[i + 3]) * unit;
+            c[k] = l.white > 0.f ? std::pow(light / l.white, 1.f / 2.2f) : 0.f;
+            m = std::max(m, c[k]);
         }
-        rgba[i + 3] = 255;
+        // Brighter than white: the texel is taken down to it and the alpha brings it back.
+        const uint8_t a = l.more > 0.f ? byte((std::max(m, 1.f) - 1.f) / l.more) : 255;
+        const float f = l.more > 0.f ? 1.f + l.more * static_cast<float>(a) / 255.f : 1.f;
+        for (int k = 0; k < 3; ++k) rgba[i + static_cast<size_t>(k)] = byte(c[k] / f);
+        rgba[i + 3] = a;
     }
 }
 
-bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err, float hdr_compressed_scale) {
+bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err, const SkyLight* sky) {
     uint32_t fmt = 0;
     bool raw = true;
-    if (hdr_compressed_scale > 0) {  // decode to RGBA8 below, then expand
+    if (sky) {  // decoded to RGBA8 below
         fmt = TEX_RGBA8;
         raw = false;
     } else switch (t.format) {
@@ -1051,7 +1201,7 @@ bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, s
     h.full_height = static_cast<uint16_t>(t.height);
     h.mip_count = static_cast<uint32_t>(last - first + 1);
     const uint32_t onebit = 0x1000, eightbit = 0x2000;  // VTF flags
-    if (hdr_compressed_scale <= 0 && (fmt != TEX_DXT1 || t.format == vtf::DXT1_ONEBITALPHA || (t.flags & (onebit | eightbit))))
+    if (sky ? sky->more > 0.f : (fmt != TEX_DXT1 || t.format == vtf::DXT1_ONEBITALPHA || (t.flags & (onebit | eightbit))))
         h.flags |= TEXF_HAS_ALPHA;
     h.data_offset = static_cast<uint32_t>(sizeof(VtexHeader));
 
@@ -1067,7 +1217,7 @@ bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, s
         } else {
             std::vector<uint8_t> rgba;
             if (!vtf::decode_mip(t, l, rgba, err)) return false;
-            if (hdr_compressed_scale > 0) hdr_expand(rgba, hdr_compressed_scale);
+            if (sky) sky_store(rgba, *sky);
             data.insert(data.end(), rgba.begin(), rgba.end());
         }
     }

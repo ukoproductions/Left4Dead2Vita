@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Valve VPK (v1 and v2) archive reader: directory tree in "<name>_dir.vpk", file data
 // either inline after the tree (archive index 0x7FFF) or in "<name>_NNN.vpk".
 // Read-only; files are read on demand.

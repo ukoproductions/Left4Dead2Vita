@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.50.1: decals on the world: bullet holes by surface and blood behind shot infected.
 //
 // [Data] particles/decals.txt (pcfconv, from scripts/decals_subrect.txt): each group's decals,

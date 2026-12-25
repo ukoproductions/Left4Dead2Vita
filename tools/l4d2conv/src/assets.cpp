@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "assets.h"
 
 #include <cstdlib>
@@ -20,18 +23,23 @@ Library resolve(const gamefs::GameFS& fs, const std::vector<std::string>& names,
     std::map<std::string, int> tex_index;
     vmt::Loader loader{&fs};
     // Loads (once) the VTF for a normalized texture name; returns its index in lib.textures.
-    auto texture = [&](const std::string& name) -> int {
+    // v0.66.4 `frame` > 0: that picture of an animated one, as "<name>_f<frame>".
+    auto texture = [&](const std::string& file, int frame = 0) -> int {
+        const std::string name = frame ? file + "_f" + std::to_string(frame) : file;
         auto it = tex_index.find(name);
         if (it != tex_index.end()) return it->second;
         TextureImage ti;
         ti.name = name;
         std::vector<uint8_t> bytes;
         vtf::Texture t;
-        if (!fs.read("materials/" + name + ".vtf", bytes, &ti.source)) {
+        if (!fs.read("materials/" + file + ".vtf", bytes, &ti.source)) {
             ti.error = "VTF not found";
         } else if (!vtf::parse(std::move(bytes), t, &ti.error)) {
             // error already set
         } else {
+            ti.frame_count = t.frames;
+            ti.alpha = (t.flags & (0x1000 | 0x2000)) != 0;  // [SDK] TEXTUREFLAGS_ONEBITALPHA, _EIGHTBITALPHA
+            if (frame) t = t.frame(frame);
             ti.full_w = t.width;
             ti.full_h = t.height;
             ti.format = t.format;
@@ -133,6 +141,17 @@ Library resolve(const gamefs::GameFS& fs, const std::vector<std::string>& names,
             // Second layer of WorldVertexTransition (blended by displacement vertex alpha).
             const std::string bt2 = me.vmt.basetexture2();
             if (!bt2.empty() && me.vmt.shader == "worldvertextransition") me.texture2 = texture(bt2);
+            // v0.66.4
+            if (me.texture >= 0 && lib.textures[static_cast<size_t>(me.texture)].ok) {
+                const TextureImage& t = lib.textures[static_cast<size_t>(me.texture)];
+                me.picture.alpha = t.alpha;
+                me.picture.frames = t.frame_count;
+            }
+            me.has_look = look::material_look(me.vmt, me.picture, &me.look);
+            const std::string second = me.has_look ? look::second_texture(me.vmt, me.look) : std::string();
+            if (!second.empty() && me.texture2 < 0) me.texture2 = texture(second);
+            if (me.look.flags & vlampfmt::kFrames)
+                for (int f = 1; f < me.picture.frames; ++f) me.frames.push_back(texture(bt, f));
         }
         lib.materials.push_back(std::move(me));
     }

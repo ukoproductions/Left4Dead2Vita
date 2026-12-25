@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Character posing (task 14b): samples .vanm animations onto a .vchr body skeleton and builds
 // the skinning matrices the GPU uses. Platform-independent (no GL, no allocation): used by
 // the Vita runtime and unit-tested on the host against the converter's own decoding.

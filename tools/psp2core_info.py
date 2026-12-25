@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Summarise a PS Vita crash dump (ux0:data/psp2core-*.psp2dmp) without extra dependencies.
 
     python3 -I tools/psp2core_info.py DUMP.psp2dmp [--elf build/vita/l4d2vita] [--module l4d2vita]

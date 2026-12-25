@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // .vsurf: what each collision plane of a map is made of. maps/<name>.vsurf beside
 // maps/<name>.vmap: a header, version 2's table of surfaces and their strings, then one byte per
 // collision plane (VmapHeader::coll_planes order).

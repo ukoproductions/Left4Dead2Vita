@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "pose.h"
 
 #include <math.h>
@@ -452,7 +455,8 @@ void add_layers(const vchrfmt::VanmView& lib, const vchrfmt::VanmSequence& s, fl
         const vchrfmt::VanmLayer& L = lib.layers[s.layer_first + i];
         if (((L.flags & kAlLocal) != 0) != local || L.sequence < 0) continue;
         float lcycle = cycle, lweight = weight;
-        if (L.start != L.end) {
+        // v0.66.6 [Data] in a sequence of one frame the ramp is 0 / 0, not a number (the rescue tug's): it is on all the time.
+        if (L.start != L.end && L.start == L.start && L.end == L.end) {
             const float index = (L.flags & kAlPose) ? (L.pose >= 0 ? params[L.pose] : 0.f) : cycle;
             if (index < L.start || index >= L.end) continue;
             float w = 1.f;

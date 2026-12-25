@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Distance fog maths shared by the Vita shaders' uniforms and the host tests (task 13a).
 //
 // v0.65.0 [Bin] the game's fog, read from its compiled shaders (lightmappedgeneric, water): the

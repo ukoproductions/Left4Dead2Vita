@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "sky_renderer.h"
 #include "shader_cache.h"
 
@@ -6,6 +9,7 @@
 
 #include "../platform/log.h"
 #include "flashlight.h"
+#include "tone.h"
 #include "vmap_format.h"
 
 namespace render {
@@ -25,20 +29,14 @@ void main(
 }
 )";
 
+// v0.66.4 [Bin] stdshader Sky_HDR_DX9 0x10031a60: picture x its alpha x 8 x $color, times the exposure. What the pictures
+// hold is that over a white of each side's own (vlampfmt::SkySide), as display values: uSky.rgb shows that white, and
+// uSky.w is what the alpha adds where the sky is brighter.
 const char* kFs = R"(
-float4 main(float2 vTex : TEXCOORD0, uniform sampler2D uTex) : COLOR
-{
-    return tex2D(uTex, vTex);
-}
-)";
-
-// v0.66.0 the sky while the scene is dimmed (flashlight.h g_scene; [SDK] sky_ps2x.fxc takes the
-// tonemap scale): its own program, so that the usual one stays a plain texture read.
-const char* kFsDim = R"(
-float4 main(float2 vTex : TEXCOORD0, uniform sampler2D uTex, uniform float uScene) : COLOR
+float4 main(float2 vTex : TEXCOORD0, uniform sampler2D uTex, uniform float4 uSky) : COLOR
 {
     float4 t = tex2D(uTex, vTex);
-    return float4(t.rgb * uScene, t.a);
+    return float4(t.rgb * uSky.rgb * (1.0 + t.a * uSky.w), 1.0);
 }
 )";
 
@@ -84,26 +82,10 @@ bool SkyRenderer::init() {
     glGetProgramiv(prog_, GL_LINK_STATUS, &ok);
     mvp_ = glGetUniformLocation(prog_, "uMVP");
     tex_ = glGetUniformLocation(prog_, "uTex");
-    if (!ok || mvp_ == -1) {
+    sky_ = glGetUniformLocation(prog_, "uSky");
+    if (!ok || mvp_ == -1 || sky_ == -1) {
         LOGI("sky program link failed");
         return false;
-    }
-    if (const GLuint fd = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsDim, "dimmed sky fragment")) {
-        dim_ = glCreateProgram();
-        glAttachShader(dim_, vs);
-        glAttachShader(dim_, fd);
-        glBindAttribLocation(dim_, 0, "aPosition");
-        glBindAttribLocation(dim_, 1, "aTexCoord");
-        glLinkProgram(dim_);
-        glGetProgramiv(dim_, GL_LINK_STATUS, &ok);
-        dim_mvp_ = glGetUniformLocation(dim_, "uMVP");
-        dim_tex_ = glGetUniformLocation(dim_, "uTex");
-        dim_scene_ = glGetUniformLocation(dim_, "uScene");
-        if (!ok || dim_mvp_ == -1 || dim_scene_ == -1) {
-            LOGI("dimmed sky program link failed");
-            glDeleteProgram(dim_);
-            dim_ = 0;
-        }
     }
     V verts[36];
     const float corners[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
@@ -117,10 +99,12 @@ bool SkyRenderer::init() {
     return true;
 }
 
-void SkyRenderer::set(const TextureCache& tc, uint32_t first) {
+void SkyRenderer::set(const TextureCache& tc, uint32_t first, const vlampfmt::SkySide* sides, float exposure) {
     has_ = first != vmapfmt::kNone && prog_ != 0;
     if (!has_) return;
     for (int f = 0; f < 6; ++f) {
+        for (int k = 0; k < 3; ++k) white_[f][k] = sides ? tone::shown_light(sides[f].light[k] * exposure) : 1.f;
+        white_[f][3] = sides ? sides[f].more : 0.f;
         faces_[f] = tc.get(first + static_cast<uint32_t>(f));
         if (faces_[f] == tc.white()) has_ = false;  // a face failed to load: keep the clear colour
         glBindTexture(GL_TEXTURE_2D, faces_[f]);
@@ -137,11 +121,9 @@ void SkyRenderer::draw(const rmath::Mat4& vp) const {
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
-    const bool dim = g_scene < 1.f && dim_;
-    glUseProgram(dim ? dim_ : prog_);
-    glUniformMatrix4fv(dim ? dim_mvp_ : mvp_, 1, GL_FALSE, vp.m);
-    glUniform1i(dim ? dim_tex_ : tex_, 0);
-    if (dim) glUniform1f(dim_scene_, g_scene);
+    glUseProgram(prog_);
+    glUniformMatrix4fv(mvp_, 1, GL_FALSE, vp.m);
+    glUniform1i(tex_, 0);
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glEnableVertexAttribArray(0);
@@ -150,6 +132,7 @@ void SkyRenderer::draw(const rmath::Mat4& vp) const {
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void*>(offsetof(V, uv)));
     for (int f = 0; f < 6; ++f) {
         glBindTexture(GL_TEXTURE_2D, faces_[f]);
+        glUniform4f(sky_, white_[f][0] * g_scene, white_[f][1] * g_scene, white_[f][2] * g_scene, white_[f][3]);
         glDrawArrays(GL_TRIANGLES, f * 6, 6);
     }
     glDisableVertexAttribArray(0);

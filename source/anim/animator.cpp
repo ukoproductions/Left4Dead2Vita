@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "animator.h"
 
 #include <math.h>
@@ -232,6 +235,61 @@ void motion_at(const vchrfmt::VanmView& v, const vchrfmt::VanmAnim& a, float fra
 }
 }  // namespace
 
+namespace {
+// [SDK] Studio_AnimPosition: where an animation has carried the body by `cycle`, and how far it has turned it.
+void carried(const vchrfmt::VanmView& v, const vchrfmt::VanmAnim& a, float cycle, float pos[3], float* yaw) {
+    pos[0] = pos[1] = pos[2] = *yaw = 0;
+    const float loops = cycle > 1.f || cycle < 0.f ? floorf(cycle) : 0.f;
+    const float frame = (cycle - loops) * static_cast<float>(a.frames - 1);
+    const vchrfmt::VanmMovement* const m = &v.movements[a.movement_first];
+    float start = 0;
+    for (uint32_t i = 0; i < a.movement_count; ++i) {
+        const float end = static_cast<float>(m[i].end_frame);
+        if (frame > end) {
+            start = end;
+            for (int k = 0; k < 3; ++k) pos[k] = m[i].position[k];
+            *yaw = m[i].angle;
+            continue;
+        }
+        const float f = end > start ? (frame - start) / (end - start) : 1.f;
+        const float d = m[i].v0 * f + 0.5f * (m[i].v1 - m[i].v0) * f * f;
+        for (int k = 0; k < 3; ++k) pos[k] += d * m[i].vector[k];
+        *yaw = *yaw * (1.f - f) + m[i].angle * f;
+        break;
+    }
+    if (loops != 0.f) {
+        const vchrfmt::VanmMovement& last = m[a.movement_count - 1];
+        for (int k = 0; k < 3; ++k) pos[k] += loops * last.position[k];
+        *yaw += loops * last.angle;
+    }
+}
+}  // namespace
+
+bool movement(const Rig& rig, SeqRef s, const float* params, float from, float to, float delta[3], float* turn) {
+    delta[0] = delta[1] = delta[2] = *turn = 0;
+    if (!s.valid()) return false;
+    const vchrfmt::VanmView& v = *rig.lib[s.lib];
+    uint16_t an[4];
+    float w[4];
+    grid_cells(v, s.seq, params, an, w);
+    bool found = false;
+    for (int i = 0; i < 4; ++i) {
+        if (w[i] <= 0) continue;
+        const vchrfmt::VanmAnim& a = v.anims[an[i]];
+        if (a.movement_count == 0 || a.frames < 2) continue;
+        found = true;
+        float p0[3], p1[3], y0, y1;
+        carried(v, a, from, p0, &y0);
+        carried(v, a, to, p1, &y1);
+        const float r = -y0 * 0.017453293f, c = cosf(r), n = sinf(r), dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+        delta[0] += w[i] * (c * dx - n * dy);
+        delta[1] += w[i] * (n * dx + c * dy);
+        delta[2] += w[i] * (p1[2] - p0[2]);
+        *turn += w[i] * (y1 - y0);
+    }
+    return found;
+}
+
 bool root_motion(const Rig& rig, SeqRef s, float cycle, float out[3], float end[3]) {
     out[0] = out[1] = out[2] = 0;
     if (end) end[0] = end[1] = end[2] = 0;
@@ -358,6 +416,14 @@ void Animator::pose(Pose* out, PoseScratch* scratch) const {
         accumulate(*rig_->lib[gest_.ref.lib], gest_.ref.seq, gest_.cycle, 1.f, params_[gest_.ref.lib], rig_->map[gest_.ref.lib], nb, out, scratch);
     if (scene_.ref.valid() && scene_weight_ > 0)
         accumulate(*rig_->lib[scene_.ref.lib], scene_.ref.seq, scene_.cycle, scene_weight_, params_[scene_.ref.lib], rig_->map[scene_.ref.lib], nb, out, scratch);
+}
+
+bool Animator::movement(float dt, float delta[3], float* turn) const {
+    delta[0] = delta[1] = delta[2] = *turn = 0;
+    if (!rig_ || !cur_.ref.valid()) return false;
+    float to = cur_.cycle + dt * cycle_rate();
+    if (!looping() && to > 1.f) to = 1.f;
+    return anim::movement(*rig_, cur_.ref, params_[cur_.ref.lib], cur_.cycle, to, delta, turn);
 }
 
 float Animator::ground_speed() const { return rig_ && cur_.ref.valid() ? anim::ground_speed(*rig_, cur_.ref, params_[cur_.ref.lib]) : 0.f; }

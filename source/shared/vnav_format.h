@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // .vnav: the map's navigation mesh (Valve .nav areas and connections) cropped to the region a
 // .vmap covers (task 14e). Little-endian, 4-byte aligned, all offsets absolute.
 // Built by vmfconv from left4dead2/maps/<map>.nav; read by vnav_reader.h on the host and Vita.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0: what the AI Director keeps of every nav area while a round runs: which survivors can see
 // it, which have it in their active area set, whether it has been cleared, and how many wandering
 // infected it still holds. A clean-room version of the state TerrorNavMesh's areas carry in
@@ -108,6 +111,7 @@ public:
     void update(const Team& team, float spawn_range, bool all = false);
 
     bool potentially_visible(int a) const;                    // to any survivor
+    uint8_t seen_by(int a) const { return static_cast<size_t>(a) < visible_.size() ? visible_[static_cast<size_t>(a)] : 0xFFu; }  // v0.66.3 a bit for each
     bool completely_visible(int a) const { return complete_[static_cast<size_t>(a)] != 0; }
     bool active(int a) const { return active_[static_cast<size_t>(a)] != 0; }   // in somebody's set
     const std::vector<int>& active_set(int slot) const { return set_[slot]; }

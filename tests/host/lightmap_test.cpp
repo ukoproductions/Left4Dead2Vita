@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Lightmaps (task 12): compiled-face surfaces, displacement lightmaps and the atlas.
 #include <algorithm>
 #include <cmath>
@@ -42,6 +45,45 @@ TEST(hdr_samples_decode_and_tonemap) {
     CHECK_EQ(int(bspmesh::tonemap(100.0)), 255);  // clamped
 }
 
+// v0.66.4 The light is stored at the most the map's exposure goes to, for the survivors.
+TEST(the_maps_highest_exposure) {
+    vmf::Map map;
+    const auto add = [&map](std::initializer_list<vmf::KeyValue> keys) {
+        vmf::Entity e;
+        for (const vmf::KeyValue& kv : keys) {
+            if (kv.key == "classname") e.classname = kv.value;
+            e.keys.push_back(kv);
+        }
+        map.entities.push_back(std::move(e));
+    };
+    CHECK_NEAR(bspmesh::most_exposure(map), 8.0, 0);  // the game's own
+    add({{"classname", "env_tonemap_controller"}, {"targetname", "tonemap_global"}});
+    add({{"classname", "env_tonemap_controller_ghost"}, {"targetname", "tonemap_global_ghost"}});
+    add({{"classname", "logic_auto"}, {"OnMapSpawn", "tonemap_global_ghost,SetAutoExposureMax,11,0,-1"}, {"OnMapSpawn", "tonemap_global,SetAutoExposureMin,12,0,-1"}});
+    CHECK_NEAR(bspmesh::most_exposure(map), 8.0, 0);
+    add({{"classname", "logic_auto"}, {"OnMapSpawn", "Tonemap_Global,SetAutoExposureMax,5,0,-1"}});
+    CHECK_NEAR(bspmesh::most_exposure(map), 5.0, 0);
+    add({{"classname", "logic_relay"}, {"OnTrigger", "tonemap_global\x1bSetAutoExposureMax\x1b" "7.5\x1b" "0.03\x1b-1"}, {"OnTrigger", "tonemap_global,SetAutoExposureMax,50,0.01,-1"}});
+    CHECK_NEAR(bspmesh::most_exposure(map), 7.5, 0);  // (50 is a flash of lightning)
+}
+
+TEST(bright_maps_keep_their_brightest_light) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    // The evening sun of c5m1 is 2.5 in red.
+    const struct { const char* file; double most, stored; } maps[] = {{"c1m4_atrium.bsp", 5, 5}, {"c5m1_waterfront.bsp", 5, 1.81}};
+    for (const auto& w : maps) {
+        const bsp::Map bm = bsp::load(bsp_path(w.file));
+        bspmesh::Options o;
+        o.most = bspmesh::most_exposure(bsp::entity_map(bm));
+        CHECK_NEAR(o.most, w.most, 1e-9);
+        mesh::Mesh m;
+        bspmesh::Stats st;
+        bspmesh::add_faces(bm, o, m, st);
+        std::printf("  %s: p99.9 %.3f, stored at %.2f of %.1f\n", w.file, st.p999, st.exposure, o.most);
+        CHECK_NEAR(st.exposure, w.stored, .01);
+    }
+}
+
 // Saferoom surfaces: every drawn face is lit, faces have consistent winding with their normal,
 // and each polygon corner's luxel coordinates are inside its lightmap (+/- half a luxel).
 TEST(saferoom_faces_are_lit_with_coordinates_in_range) {
@@ -55,7 +97,7 @@ TEST(saferoom_faces_are_lit_with_coordinates_in_range) {
     std::printf("  %zu faces (%zu lit, %zu fullbright), exposure %.1fx\n", st.faces, st.lit, st.fullbright, st.exposure);
     CHECK(st.faces > 100);
     CHECK_EQ(st.lit, st.faces);
-    CHECK(st.exposure > 10 && st.exposure <= 32);
+    CHECK(st.exposure > 4 && st.exposure <= 8);  // v0.66.4 no more than the map's, 8 as nothing is said here
     size_t out_of_range = 0, wrong_winding = 0;
     for (const mesh::Face& f : m.faces) {
         const mesh::Lightmap& lm = m.lightmaps[static_cast<size_t>(f.lightmap)];

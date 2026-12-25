@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Collision traces and player movement (source/game) on synthetic worlds built through the
 // real converter path (VMF text -> vmapw::build_vmap -> vmapfmt::parse_vmap -> coll::World),
 // plus walking on the converted c1m1 rooftop and c2m1 terrain when the game is installed.
@@ -400,6 +403,66 @@ TEST(line_traces_match_the_full_scan) {
     tw.world.set_reference_broadphase(false);
     std::printf("  20000 lines, %d hit something, %d differ\n", hits, differ);
     CHECK(hits > 2000);
+    CHECK_EQ(differ, 0);
+}
+
+// v0.66.6: the lines of a falling piece go against what gather() found round it. Everything that counts for the
+// piece (how far, which side, in what) must be what trace() says, in small boxes on brushes and terrain.
+TEST(lines_in_a_gathered_box_match_a_trace) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    vmf::Bounds b;
+    b.lo = {8700, 5800, -1500};
+    b.hi = {12700, 9900, 1000};
+    TestWorld tw;
+    vmapw::Stats st;
+    CHECK(build_real("c2m1_highway.bsp", b, tw, &st));
+    const vmapfmt::VmapView& v = tw.view;
+    uint32_t r = 777;
+    auto u = [&]() {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        return static_cast<float>(r >> 8) / 16777216.f;
+    };
+    // A box made at run time and a brush model that moved, if the map has one, are met as well.
+    const float bmn[3] = {9900, 7000, -1500}, bmx[3] = {10100, 7300, 1000};
+    tw.world.add_box(bmn, bmx, vmapfmt::CONTENTS_SOLID, true);
+    if (tw.world.model_count()) {
+        const float up[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 24};
+        tw.world.set_model(0, up, true);
+    }
+    int lines = 0, hits = 0, in = 0, differ = 0, empties = 0;
+    coll::World::Near near;
+    for (int i = 0; i < 3000; ++i) {
+        const vmapfmt::CollisionBrush& br = v.coll_brushes[static_cast<uint32_t>(u() * static_cast<float>(v.header->coll_brushes.count - 1))];
+        float at[3], lo[3], hi[3];
+        for (int a = 0; a < 3; ++a) at[a] = br.bounds_min[a] + u() * (br.bounds_max[a] - br.bounds_min[a]);
+        if (i % 3) at[2] = br.bounds_max[2] + 20.f * u();
+        if (i % 50 == 0) at[0] = 9900.f + 200.f * u(), at[1] = 7000.f + 300.f * u();
+        const float half = 4.f + 40.f * u();
+        for (int a = 0; a < 3; ++a) lo[a] = at[a] - half, hi[a] = at[a] + half;
+        tw.world.gather(lo, hi, vmapfmt::MASK_SOLID, &near);
+        CHECK(near.holds(lo, hi));
+        empties += near.empty();
+        for (int k = 0; k < 9; ++k) {
+            float s[3], e[3];
+            for (int a = 0; a < 3; ++a) s[a] = lo[a] + u() * (hi[a] - lo[a]), e[a] = lo[a] + u() * (hi[a] - lo[a]);
+            coll::Trace full, fast;
+            tw.world.trace(s, e, kZero, kZero, vmapfmt::MASK_SOLID, &full);
+            tw.world.trace_near(near, s, e, vmapfmt::MASK_SOLID, &fast);
+            ++lines;
+            hits += full.fraction < 1.f;
+            in += full.start_solid;
+            if (near.empty()) differ += full.fraction < 1.f || full.start_solid;
+            // Two brushes met at the very same place: either one's side.
+            const bool same_place = memcmp(&fast.fraction, &full.fraction, sizeof fast.fraction) == 0 && memcmp(fast.end, full.end, sizeof fast.end) == 0;
+            const bool same_side = memcmp(fast.normal, full.normal, sizeof fast.normal) == 0;
+            if (!same_place || fast.start_solid != full.start_solid || fast.all_solid != full.all_solid) ++differ;
+            else if (!same_side && fast.brush == full.brush) ++differ;
+        }
+    }
+    std::printf("  %d lines in 3000 boxes (%d with nothing in them), %d hit something, %d start in something, %d differ\n", lines, empties, hits, in, differ);
+    CHECK(hits > 3000);
     CHECK_EQ(differ, 0);
 }
 

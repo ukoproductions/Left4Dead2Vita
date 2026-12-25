@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.52: the script VM (vscript.h).
 #include "vscript.h"
 
@@ -106,6 +109,10 @@ SQInteger nat_ent_fire_from(HSQUIRRELVM v) {
 }
 
 // v0.56.1 __ent_spawn(cls, keyvalue text) -> index, or -1 (no entities: the converter's VM).
+SQInteger nat_has_ents(HSQUIRRELVM v) {
+    sq_pushbool(v, host_of(v)->ents() ? SQTrue : SQFalse);
+    return 1;
+}
 SQInteger nat_ent_spawn(HSQUIRRELVM v) {
     Host* h = host_of(v);
     sq_pushinteger(v, h->ents() ? h->ents()->spawn(arg_str(v, 2), arg_str(v, 3)) : -1);
@@ -644,7 +651,7 @@ function __v(x) {
     return x;
 }
 function SpawnEntityFromTable(cls, t) {
-    if (cls == "env_physics_blocker") {
+    if (cls == "env_physics_blocker" && !__has_ents()) {  // (tests without a map's entities)
         local o = __v(("origin" in t) ? t.origin : null);
         local mn = __v(("mins" in t) ? t.mins : (("boxmins" in t) ? t.boxmins : null));
         local mx = __v(("maxs" in t) ? t.maxs : (("boxmaxs" in t) ? t.boxmaxs : null));
@@ -675,7 +682,8 @@ function SpawnEntityFromTable(cls, t) {
     }
     if (__spawn_kv(cls, kv)) return null;
     // v0.56.1: weapon spawns are made at run time (c14m2's finale spawns its gas cans).
-    if (cls.len() > 7 && cls.slice(0, 7) == "weapon_") {
+    // v0.67.0 and the clips of the map fixes, which they name, switch and hang on things.
+    if ((cls.len() > 7 && cls.slice(0, 7) == "weapon_") || cls == "env_physics_blocker" || cls == "env_player_blocker") {
         local i = __ent_spawn(cls, kv);
         if (i >= 0) return __handle(i);
     }
@@ -729,6 +737,7 @@ bool Host::init(ent::System* ents) {
     bind(v, "EntFire", nat_ent_fire);
     bind(v, "__ent_fire_from", nat_ent_fire_from);
     bind(v, "__ent_spawn", nat_ent_spawn);
+    bind(v, "__has_ents", nat_has_ents);
     bind(v, "IncludeScript", nat_include);
     bind(v, "__ent_find_name", nat_ent_find_name);
     bind(v, "__ent_find_class", nat_ent_find_class);

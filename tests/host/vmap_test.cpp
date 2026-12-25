@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // .vmap / .vtex writer + reader round-trip tests (fixture and synthetic data; real-install
 // checks live in vmf_realdata_test).
 #include <algorithm>
@@ -539,13 +542,77 @@ TEST(fog_is_written_to_the_header) {
     CHECK_EQ(std::memcmp(&v.header->fog, &f, sizeof f), 0);
 }
 
-TEST(hdr_compressed_expands_by_alpha_and_clamps) {
-    // rgb * (a / 255) * 16: a = 16 gives ~1.0x, a = 8 halves, bright texels clamp at 255.
-    std::vector<uint8_t> px = {200, 100, 50, 16, 200, 100, 50, 8, 200, 100, 50, 255};
-    vmapw::hdr_expand(px, 16.f);
-    CHECK_EQ(int(px[0]), 201); CHECK_EQ(int(px[1]), 100); CHECK_EQ(int(px[3]), 255);
-    CHECK_EQ(int(px[4]), 100); CHECK_EQ(int(px[6]), 25);
-    CHECK_EQ(int(px[8]), 255); CHECK_EQ(int(px[10]), 255);
+// v0.66.4 [Bin] a sky's light is rgb x alpha x 8, linear; stored as display values of its share of the brightest.
+TEST(a_skys_light_comes_back) {
+    const auto light = [](const std::vector<uint8_t>& p, size_t i, int k) { return p[i * 4 + size_t(k)] / 255.0 * p[i * 4 + 3] / 255.0 * 8; };
+    const auto shown = [](const std::vector<uint8_t>& p, size_t i, int k, const vmapw::SkyLight& l) {
+        const double d = p[i * 4 + size_t(k)] / 255.0 * (1 + l.more * p[i * 4 + 3] / 255.0);
+        return std::pow(d, 2.2) * l.white;
+    };
+    // A dim one, all of a kind: no alpha needed.
+    std::vector<uint8_t> dim;
+    for (int i = 0; i < 4000; ++i) dim.insert(dim.end(), {uint8_t(i % 200), uint8_t(i % 90), 40, uint8_t(1 + i % 3)});
+    vmapw::SkyLight l = vmapw::sky_light(dim);
+    CHECK_NEAR(l.white, 199 / 255.0 * 3 / 255.0 * 8, 2e-3);
+    CHECK_NEAR(l.more, 0.f, 1e-9f);
+    std::vector<uint8_t> out = dim;
+    vmapw::sky_store(out, l);
+    for (size_t i = 0; i < 4000; ++i) {
+        CHECK_EQ(int(out[i * 4 + 3]), 255);
+        for (int k = 0; k < 3; ++k) CHECK_NEAR(shown(out, i, k, l), light(dim, i, k), 0.0045 * l.white + 1e-6);
+    }
+    // The same with a moon: the others keep their steps, the moon comes back within a few percent.
+    std::vector<uint8_t> moon = dim;
+    for (int k = 0; k < 4; ++k) moon[size_t(k)] = 255;
+    l = vmapw::sky_light(moon);
+    CHECK_NEAR(l.white, 199 / 255.0 * 3 / 255.0 * 8, 2e-3);
+    CHECK(l.more > 5.f);
+    out = moon;
+    vmapw::sky_store(out, l);
+    CHECK_NEAR(shown(out, 0, 0, l), 8.0, 0.4);
+    for (size_t i = 1; i < 4000; ++i)
+        for (int k = 0; k < 3; ++k) CHECK_NEAR(shown(out, i, k, l), light(moon, i, k), 0.0045 * l.white + 1e-6);
+    // A black side.
+    std::vector<uint8_t> black(64, 0);
+    l = vmapw::sky_light(black);
+    vmapw::sky_store(black, l);
+    CHECK_NEAR(l.white, 0.f, 1e-9f);
+    CHECK_EQ(int(black[0]), 0);
+}
+
+// v0.66.4 each picture of an animated texture, with its mips.
+TEST(frames_of_an_animated_texture) {
+    // An RGBA8 texture 4 x 4, two mips, three frames: the smallest mip first, frames together in a mip.
+    std::vector<uint8_t> f(80, 0);
+    const auto put32 = [&](size_t o, uint32_t v) { std::memcpy(&f[o], &v, 4); };
+    const auto put16 = [&](size_t o, uint16_t v) { std::memcpy(&f[o], &v, 2); };
+    std::memcpy(&f[0], "VTF", 4);
+    put32(4, 7);
+    put32(8, 2);
+    put32(12, 80);
+    put16(16, 4);
+    put16(18, 4);
+    put16(24, 3);
+    put32(52, 0);           // RGBA8888
+    f[56] = 2;              // mips
+    put32(57, 0xFFFFFFFF);  // no thumbnail
+    put16(63, 1);           // depth
+    for (int level = 1; level >= 0; --level)
+        for (int frame = 0; frame < 3; ++frame) f.insert(f.end(), size_t(level ? 2 * 2 : 4 * 4) * 4, uint8_t(100 * level + 10 * frame + 1));
+    vtf::Texture t;
+    std::string e;
+    CHECK(vtf::parse(f, t, &e));
+    CHECK_EQ(t.frames, 3);
+    for (int frame = 0; frame < 3; ++frame) {
+        const vtf::Texture one = t.frame(frame);
+        CHECK_EQ(one.frames, 1);
+        for (int level = 0; level < 2; ++level) {
+            std::vector<uint8_t> px;
+            CHECK(vtf::decode_mip(one, level, px, &e));
+            CHECK_EQ(px.size(), size_t(level ? 16 : 64));
+            CHECK_EQ(int(px[0]), 100 * level + 10 * frame + 1);
+        }
+    }
 }
 
 TEST(vtex_reader_rejects_bad_chain) {
@@ -656,7 +723,31 @@ TEST(model_light_cubes_blend_the_leaf_samples) {
     CHECK_NEAR(out[4][1], 1.0f, 0.01f);  // halfway: the mean
     CHECK(!vlgtfmt::cube_at(v, 1, mid, out));
     CHECK(!vlgtfmt::cube_at(v, 2, mid, out));
+    // v0.66.4 the second cube, for the models that ask for raised ambient light.
+    memset(f.s[0].boosted, 102, sizeof f.s[0].boosted);
+    CHECK(vlgtfmt::cube_at(v, 0, at0, out, true));
+    CHECK_NEAR(out[0][0], 0.8f, 0.01f);
+    CHECK(vlgtfmt::cube_at(v, 0, at0, out));
+    CHECK_NEAR(out[0][0], 0.4f, 0.01f);
     f.l[1] = {2, 1};
     CHECK(!vlgtfmt::parse(&f, sizeof f, &v, &err));
     CHECK(!vlgtfmt::parse(&f, sizeof f - 1, &v, &err));
+    // A file of version 1 has the one cube for everybody.
+    struct Old {
+        vlgtfmt::Header h;
+        vlgtfmt::Leaf l[1];
+        uint8_t s[2][vlgtfmt::kSampleV1];
+    } g{};
+    memcpy(g.h.magic, vlgtfmt::kMagic, 4);
+    g.h.version = 1;
+    g.h.leaf_count = 1;
+    g.h.sample_count = 2;
+    g.l[0] = {0, 2};
+    const int16_t second[3] = {100, 0, 0};
+    memcpy(g.s[1], second, sizeof second);
+    memset(g.s[0] + 6, 51, 18);
+    memset(g.s[1] + 6, 204, 18);
+    CHECK(vlgtfmt::parse(&g, sizeof g, &v, &err));
+    CHECK(vlgtfmt::cube_at(v, 0, mid, out, true));
+    CHECK_NEAR(out[4][1], 1.0f, 0.01f);
 }

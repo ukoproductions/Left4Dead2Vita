@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "hud_draw.h"
 
 #include <ctype.h>
@@ -31,6 +34,7 @@ V g_v[kMaxVerts];
 int g_n = 0;
 Batch g_b[256];
 int g_nb = 0;
+uint64_t g_cover[34];  // v0.66.4 60 x 34 squares of 16 pixels
 
 uint32_t next_cp(const char*& p) {
     const unsigned char c = static_cast<unsigned char>(*p++);
@@ -264,8 +268,35 @@ float hud_text(const HudFont& f, float x, float y, uint32_t c, const char* s, bo
     return end;
 }
 
+namespace {
+// Which squares the frame's quads lie over. What can hardly be seen (a fade that is just beginning) does not count.
+void mark_cover() {
+    for (int q = 0; q + 6 <= g_n; q += 6) {
+        const V* v = g_v + q;
+        float x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
+        int alpha = 0;
+        for (int k = 0; k < 6; ++k) {
+            x0 = fminf(x0, v[k].x), x1 = fmaxf(x1, v[k].x);
+            y0 = fminf(y0, v[k].y), y1 = fmaxf(y1, v[k].y);
+            alpha = v[k].c[3] > alpha ? v[k].c[3] : alpha;
+        }
+        if (alpha < 8 || x1 <= 0.f || y1 <= 0.f || x0 >= 960.f || y0 >= 544.f) continue;
+        const int a = x0 <= 0.f ? 0 : static_cast<int>(x0) >> 4, b = x1 >= 959.f ? 59 : static_cast<int>(x1) >> 4;
+        const int c = y0 <= 0.f ? 0 : static_cast<int>(y0) >> 4, d = y1 >= 543.f ? 33 : static_cast<int>(y1) >> 4;
+        const uint64_t row = (~0ull >> (63 - (b - a))) << a;
+        for (int y = c; y <= d; ++y) g_cover[y] |= row;
+    }
+}
+}  // namespace
+
+void hud_take_cover(uint64_t rows[34]) {
+    memcpy(rows, g_cover, sizeof g_cover);
+    memset(g_cover, 0, sizeof g_cover);
+}
+
 void hud_end() {
     if (g_n > 0) {
+        mark_cover();
         glEnable(GL_TEXTURE_2D);
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_TEXTURE_COORD_ARRAY);

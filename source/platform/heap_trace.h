@@ -1,4 +1,7 @@
-// v0.54.5: newlib heap diagnostics (logging only; nothing is allocated differently).
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// v0.54.5: newlib heap diagnostics. v0.66.6: and what happens when the heap is full (heap_reclaim).
 //
 // The heap is one 128 MB memory block reserved at startup (VitaSDK's default
 // _newlib_heap_size_user, 0x8000000). malloc takes space from its free lists and grows into the
@@ -19,6 +22,8 @@
 // plat::heap_trace_init).
 #pragma once
 
+#include <stddef.h>
+
 namespace plat {
 
 // Logs heap_trace_init's own run-time address (the reference for the caller addresses).
@@ -28,6 +33,10 @@ void heap_trace_tag(const char* tag);
 // Logs this window's heap: in use, the grown size and how much it grew, the largest requests and
 // the growth by caller. Main thread, once per perf report.
 void heap_trace_report();
+// v0.66.6 [Ours] who gives memory back when the heap has none for a request: called by the thread that
+// asked, in the middle of whatever it was doing, so it may only try its locks. Returns the bytes it freed;
+// the request is then tried again, until it fits or nothing more comes back.
+void heap_reclaim(size_t (*give)(void* who, size_t need), void* who);
 // Logs the heap in use now and the change since the last mark: "heap: +N KB for <step>".
 // Called between the map load's steps.
 void heap_mark(const char* step);

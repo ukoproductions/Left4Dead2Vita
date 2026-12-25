@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Regression tests on the user's own compiled maps (task 16b). Everything the converter reads
 // comes from the install at L4D2_GAME_DIR; nothing from Valve is in the repository. Cases print
 // SKIP when the install is absent.
@@ -459,6 +462,23 @@ TEST(region_fog_comes_from_the_right_controller) {
         CHECK_NEAR(f->fog.end, c.end, 1e-3);
         CHECK_NEAR(f->fog.far_z, c.far_z, 1e-3);
         CHECK_NEAR(f->fog.color[0] * 255, c.r, 1e-3);
+    }
+}
+
+// v1.0.0 [Data] "HDRColorScale": the fog's colour is dimmed by it, as the game does with HDR.
+TEST(fog_has_the_strength_the_map_gives_it) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    struct Case { const char* map; const char* controller; double rgb[3]; };
+    for (const Case& c : {Case{"c10m1_caves", "fogexteriorcontroller", {21 * .5, 60 * .5, 81 * .5}}, Case{"c9m1_alleys", "fog_master", {24 * .6, 54 * .6, 68 * .6}},
+                          Case{"c2m1_highway", "fog_master", {18, 0, 0}}}) {
+        Loaded l;
+        CHECK(load_map(c.map, &l));
+        const auto f = fog::pick(bsp::entity_map(l.bm), std::nullopt);
+        CHECK(f.has_value());
+        if (!f) continue;
+        CHECK_EQ(f->controller, std::string(c.controller));
+        for (int i = 0; i < 3; ++i)
+            if (c.rgb[i] > 0) CHECK_NEAR(f->fog.color[i] * 255, c.rgb[i], 1e-3);
     }
 }
 

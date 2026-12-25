@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.43: common infected population sets (source/game/population.*) on the game's own
 // scripts/population.txt, read from the local install.
 #include <cstdio>

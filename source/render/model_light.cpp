@@ -1,9 +1,13 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "model_light.h"
 
 #include <math.h>
 #include <stdio.h>
 
 #include "../platform/log.h"
+#include "lamp_light.h"
 
 namespace render {
 
@@ -50,11 +54,14 @@ void ModelLight::fallback(float out[6][3]) {
     }
 }
 
-void ModelLight::cube_at(const float p[3], float out[6][3]) const {
+void ModelLight::cube_at(const float p[3], float out[6][3], bool boosted, const float* other) const {
     if (view_.header) {
-        for (int k = 0; k < 3; ++k) {
-            const float q[3] = {p[0], p[1], p[2] + 16.f * static_cast<float>(k)};
-            if (vlgtfmt::cube_at(view_, vmapfmt::vis_find_leaf(*vmap_, q), q, out)) return;
+        for (int k = 0; k < (other ? 4 : 3); ++k) {
+            const float* at = k == 3 ? other : p;
+            const float q[3] = {at[0], at[1], at[2] + (k == 3 ? 0.f : 16.f * static_cast<float>(k))};
+            if (!vlgtfmt::cube_at(view_, vmapfmt::vis_find_leaf(*vmap_, q), q, out, boosted)) continue;
+            if (g_lamp_light && world_) g_lamp_light->light_at(q, *world_, out);  // v0.66.4
+            return;
         }
     }
     fallback(out);

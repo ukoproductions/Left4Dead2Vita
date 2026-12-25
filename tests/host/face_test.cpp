@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.63.0: the survivors' faces: the converter's files (tools/l4d2conv/src/faces.*) from the
 // game's own models and scenes, and how source/game/face.* moves them.
 #include <cmath>

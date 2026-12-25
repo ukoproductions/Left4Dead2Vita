@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // TrueType fonts for the HUD (task 24b): Valve's .vfont wrapper, the glyph outlines (glyf,
 // quadratic contours, compound glyphs), metrics (hhea, hmtx) and the character map (cmap
 // format 4 or 12), and an anti-aliased rasteriser (non-zero winding, exact horizontal coverage

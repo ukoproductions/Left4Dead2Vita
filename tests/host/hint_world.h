@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A small world for the instructor's tests: survivors, map entities and things put in by hand.
 #pragma once
 

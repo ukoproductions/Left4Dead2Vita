@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the infected that wander about a map before anyone is there, and the places where a Witch or
 // a Tank waits. A clean-room version of server.dll's TerrorNavMesh (PlaceWanderingPopulation
 // 0x1035f480, MaintainWanderingPopulation 0x102f0ba0, the area's share 0x102ef010, the threat areas)

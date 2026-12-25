@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // 0.55.3: the per-pixel fill test. A diagnostic, run once at start-up when
 // "ux0:data/l4d2vita/filltest.txt" exists. It measures what one alpha-blended pixel costs the GPU
 // for several fragment program variants, before any shader is changed for speed. [Ours]

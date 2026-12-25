@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Draws the menus of menu.h with the HUD drawer (render/hud_draw.h): the game's own images and
 // fonts as converted by hudconv, laid out by the .res files' positions.
 //

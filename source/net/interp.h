@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.5: showing another Vita's survivors and infected smoothly. [SDK, from memory] Source
 // draws other players a short time in the past (cl_interp), between two snapshots it already
 // has, so every frame lands between real positions instead of chasing the newest one. This is

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "pixel_vis.h"
 #include "shader_cache.h"
 
@@ -113,7 +116,7 @@ float PixelVis::fraction(uint32_t key, const float origin[3], float size) {
     Set& s = sets_[static_cast<size_t>(i)];
     s.last_used = frame_;
     memcpy(s.pos, origin, sizeof s.pos);
-    if (s.pair < 0) {
+    if (s.pair < 0 || counts_nothing_) {
         // [SDK] PixelVisibility_FractionVisible without hardware queries: GlowSightDistance with
         // a trace from the view origin, stopped 4 units short; 1 when clear, else 0.
         ++stats_.no_query;
@@ -132,8 +135,17 @@ float PixelVis::fraction(uint32_t key, const float origin[3], float size) {
             GLuint v = 0, c = 0;
             glGetQueryObjectuiv(p.vis, GL_QUERY_RESULT, &v);  // ready: no wait
             glGetQueryObjectuiv(p.count, GL_QUERY_RESULT, &c);
-            pixels = static_cast<int>(v);
-            possible = static_cast<int>(c);
+            counted_ = counted_ || c != 0;
+            if (pixelvis::unwritten(s.q, static_cast<int>(c))) {
+                ++stats_.not_ready;
+            } else {
+                if (!counted_ && s.q.clip >= pixelvis::kSurelyDrawn && ++blank_ == pixelvis::kBlankSquares) {
+                    counts_nothing_ = true;
+                    LOGI("pixel visibility: this GPU counts no pixels; glows use the engine's sight trace");
+                }
+                pixels = static_cast<int>(v);
+                possible = static_cast<int>(c);
+            }
         } else {
             ++stats_.not_ready;
         }
@@ -143,7 +155,7 @@ float PixelVis::fraction(uint32_t key, const float origin[3], float size) {
 }
 
 void PixelVis::end_view(const rmath::Mat4& vp, const float eye[3], const float right[3], const float up[3], int viewport_h) {
-    if (!ready_ || sets_.empty()) return;
+    if (!ready_ || sets_.empty() || counts_nothing_) return;
     const uint64_t t0 = plat::now_us();
     // The sets to test: used this frame or the last, with a query pair. One whose last test
     // the GPU has not finished is left for a later frame (see take_pair). [Ours]
@@ -220,6 +232,7 @@ void PixelVis::end_scene() {
 
 PixelVis::Stats PixelVis::take_stats() {
     Stats s = stats_;
+    s.counts = counted_ ? "the GPU counts" : counts_nothing_ ? "the GPU counts nothing" : "nothing counted yet";
     stats_.issued = stats_.no_query = stats_.not_ready = 0;
     stats_.end_view_ms = 0;
     stats_.end_view_ms_max = 0;

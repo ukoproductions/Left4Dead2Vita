@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // 0.55.8: the per-draw CPU cost test. A diagnostic, run once at start-up when
 // "ux0:data/l4d2vita/drawtest.txt" exists. It measures what one glDrawElements costs the CPU
 // through vitaGL, and what each kind of state change adds to it, before any draw path is changed

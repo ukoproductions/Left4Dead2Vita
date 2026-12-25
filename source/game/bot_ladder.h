@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.8 how a survivor bot uses a ladder on its path: to the edge above it or straight at its
 // face, then along it looking up or down. [Ours] the steps; the climb itself is move::update's.
 #pragma once

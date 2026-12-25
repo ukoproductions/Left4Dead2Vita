@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Breakable props' pieces and surface properties (glass shatter).
 //
 // [Data] A model's .phy ends with a key-value text: "solid { ... "surfaceprop" "glass" }" and,

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Source studio model animation data (task 14): sequences, animations, events, pose
 // parameters, attachments and include models, decoded from .mdl v49 (+ its .ani animation
 // blocks). Layouts follow the public Source SDK studio.h; everything is bounds-checked.

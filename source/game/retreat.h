@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0: where a survivor bot backs off to from a Tank, a Boomer, a Witch or a crowd, over the
 // nav mesh. [SDK] RetreatPathBuilder (NextBotRetreatPath.h): a search outward from the bot's area
 // that prefers short, level steps and adds danger near the threat, ending at the area farthest

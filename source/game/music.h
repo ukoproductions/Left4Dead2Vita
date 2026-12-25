@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the music, in the game's two halves:
 //
 // - Player ([Bin] server.dll's class Music, one for every survivor): what happens to a survivor and

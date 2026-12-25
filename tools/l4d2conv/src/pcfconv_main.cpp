@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // pcfconv (task 25): the game's particle systems to <out>/particles/effects.vpcf, and their
 // materials' textures to <out>/textures/. Always the systems the viewer itself starts; with
 // --map, also every effect_name of the map's info_particle_system entities.

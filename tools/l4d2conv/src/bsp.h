@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Read-only reader for Left 4 Dead 2 compiled maps (VBSP version 21).
 //
 // L4D2's lump directory entry is {version, fileofs, filelen, fourCC} (version FIRST, unlike

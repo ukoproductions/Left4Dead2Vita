@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 26: soundscapes ([Data] scripts/soundscapes_*.txt, as sndconv writes the ones a map uses
 // to sound/soundscapes.txt; [SDK] env_soundscape). The map's env_soundscape entities choose the
 // player's soundscape; it plays its looping beds and its random one-shots (wind gusts, groans,

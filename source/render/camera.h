@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Free-fly ("noclip") first-person camera in Source world coordinates (inches, Z-up).
 // Yaw 0 = +X, 90 = +Y (counter-clockwise seen from above); positive pitch looks down,
 // matching Source/Hammer angles. Pure header: unit-tested on the host.

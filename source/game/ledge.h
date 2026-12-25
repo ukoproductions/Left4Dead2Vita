@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0 hanging from ledges: when a survivor in the air catches hold of an edge, and where it
 // then hangs, stands and drops ([Bin] server.dll, docs/SPEC_ledges.md; the rules are the game's,
 // the code is ours). player::update asks for it; the hanging itself is in game/player.

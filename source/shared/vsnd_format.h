@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 26: sounds. The game's sound scripts ([Data] scripts/game_sounds_manifest.txt and the
 // files it lists) and their wave files, converted by tools/l4d2conv sndconv into one bank,
 // sound/sounds.vsnd: each script entry's channel, volume, pitch and sound level ranges and its

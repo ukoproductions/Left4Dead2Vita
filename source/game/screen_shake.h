@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the screen shake: env_shake, explosions, a Tank's steps, a Charger's blows. Our own code from
 // [SDK] CViewEffects (AddShake, CalcShake, ApplyShake) and UTIL_ScreenShake / ComputeShakeAmplitude;
 // [Bin] the game's own (client.dll 0x101c1560, 0x101c0ba0; server.dll 0x1020c4a0) work the same.

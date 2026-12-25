@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // [Ours] See socket_vita.h.
 #include "socket_vita.h"
 
@@ -7,8 +10,11 @@
 #include <psp2/pspnet_adhocctl.h>
 #include <psp2/netcheck_dialog.h>
 #include <psp2/sysmodule.h>
+#include <psp2/kernel/threadmgr.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <atomic>
 
 #include "../platform/log.h"
 #include "wire.h"
@@ -21,6 +27,45 @@ void* s_pool = nullptr;
 bool s_net = false, s_ctl = false, s_adhoc = false;
 bool s_linked = false, s_dialog = false;  // v0.59.2: joined the ad hoc link; its dialog open
 Traffic s_traffic;
+
+// v0.67.0 looking up names (vita_resolve).
+constexpr int kNames = 8;
+const NamedPlace* s_names = nullptr;
+int s_names_n = 0, s_names_read = 0;
+Address s_named[kNames];
+std::atomic<int> s_named_n{0};      // written by the thread, read by the app
+std::atomic<bool> s_names_stop{false};
+std::atomic<int> s_resolver{-1};
+SceUID s_names_thread = -1;
+
+int resolve_entry(SceSize, void*) {
+    const int rid = sceNetResolverCreate("l4d2vita_names", nullptr, 0);
+    if (rid >= 0) {
+        s_resolver = rid;
+        for (int k = 0; k < s_names_n && !s_names_stop; ++k) {
+            SceNetInAddr a;
+            memset(&a, 0, sizeof a);
+            if (sceNetResolverStartNtoa(rid, s_names[k].host, &a, 0, 0, 0) < 0 || !a.s_addr) continue;  // the system's own times
+            const int n = s_named_n;
+            s_named[n].ip = sceNetNtohl(a.s_addr);
+            s_named[n].port = s_names[k].port;
+            s_named_n = n + 1;
+        }
+        s_resolver = -1;
+        sceNetResolverDestroy(rid);
+    }
+    return 0;
+}
+
+void end_resolve() {
+    if (s_names_thread < 0) return;
+    s_names_stop = true;
+    const int rid = s_resolver;
+    if (rid >= 0) sceNetResolverAbort(rid, 0);
+    sceKernelWaitThreadEnd(s_names_thread, nullptr, nullptr);
+    sceKernelDeleteThread(s_names_thread);
+    s_names_thread = -1;
+}
 
 int count_send(int r, size_t n) {
     if (r == static_cast<int>(n) || (r >= 0 && n == 0)) {
@@ -159,7 +204,29 @@ bool vita_net_up() {
     return true;
 }
 
+void vita_resolve(const NamedPlace* places, int n) {
+    end_resolve();
+    s_names = places;
+    s_names_n = n < kNames ? n : kNames;
+    s_names_read = 0;
+    s_named_n = 0;
+    s_names_stop = false;
+    s_names_thread = sceKernelCreateThread("net_names", resolve_entry, 0x10000100 + 20, 0x10000, 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, nullptr);
+    if (s_names_thread < 0 || sceKernelStartThread(s_names_thread, 0, nullptr) < 0) {
+        LOGI("net: no thread to look up names");
+        if (s_names_thread >= 0) sceKernelDeleteThread(s_names_thread);
+        s_names_thread = -1;
+    }
+}
+
+bool vita_resolved(Address* out) {
+    if (s_names_read >= s_named_n) return false;
+    *out = s_named[s_names_read++];
+    return true;
+}
+
 void vita_net_down() {
+    end_resolve();
     if (s_dialog) {
         sceNetCheckDialogAbort();
         sceNetCheckDialogTerm();
@@ -214,6 +281,9 @@ Socket* open_udp(uint16_t port) {
     a.sin_family = SCE_NET_AF_INET;
     a.sin_port = sceNetHtons(port);
     a.sin_addr.s_addr = 0;  // any
+#ifdef L4D2VITA_ONLINE_TEST  // v0.67.0 a test program in an emulator (never a release): nothing leaves that computer
+    a.sin_addr.s_addr = sceNetHtonl(0x7F000001u);
+#endif
     if (sceNetBind(fd, reinterpret_cast<SceNetSockaddr*>(&a), sizeof a) < 0) {
         LOGI("net: UDP port %u is taken", static_cast<unsigned>(port));
         sceNetSocketClose(fd);

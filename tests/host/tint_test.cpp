@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.49: infected skins coloured by the GPU (source/shared/infected_tint.h). The shader's
 // palette lookup must land on the texel the converter's bake (infmat::bake) used, the variant
 // table must be the one the baked variants used, and the DXT5 encoder must round-trip.

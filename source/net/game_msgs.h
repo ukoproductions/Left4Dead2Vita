@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.61.0 the in-game messages: what a client sends up (its survivor's movement and look, its
 // hits, shoves, uses and items) and what the host sends down (the survivors, the infected, the
 // map's entity inputs, map changes and the campaign's statistics). [Ours]
@@ -44,6 +47,7 @@ enum class GameMsg : uint8_t {
     Feed,              // reliable: a kill feed line
     Skip,              // reliable: everyone voted: the outro ends
     Music,             // v0.66.0 reliable: what the music of every player answers to
+    Spit,              // v0.66.2 reliable: a Spitter's spit in the air, a pool of her acid
     kLast
 };
 
@@ -282,6 +286,22 @@ struct MusicMsg {
     uint8_t spawn = 25, stop = 8, scan = 3;  // State: how many commons make a horde (music::World)
 };
 
+// v0.66.2 a Spitter's spit as it flies (each Vita flies it on), its end, or a pool of her acid: sent when it
+// comes and again with every piece it gains. Each Vita ends a pool by its age. Whom it hurts the host decides.
+enum class SpitWhat : uint8_t { Flies, Burst, Pool, kCount };
+constexpr int kNetMaxPieces = 10;      // fire::kAcid's
+constexpr float kMaxSpitAge = 60.f;    // seconds
+struct SpitMsg {
+    SpitWhat what = SpitWhat::Flies;
+    uint32_t id = 0;
+    float age = 0;                             // Flies, Pool
+    float pos[3] = {}, vel[3] = {};            // Flies
+    float turn[2] = {};                        // Flies: how it tumbles, degrees a second
+    bool falls = false, slowed = false;        // Flies: spit::Blob's
+    uint8_t count = 0;                         // Pool: 1..kNetMaxPieces
+    float at[kNetMaxPieces][3] = {};
+};
+
 // Each writes the body (false: it did not fit); each read fails unless the body is exactly one
 // well-formed message.
 bool write(Writer& w, const CmdMsg& m);
@@ -308,6 +328,7 @@ bool write(Writer& w, const EntSpawnMsg& m);
 bool write(Writer& w, const SpeakMsg& m);
 bool write(Writer& w, const FeedMsg& m);
 bool write(Writer& w, const MusicMsg& m);
+bool write(Writer& w, const SpitMsg& m);
 bool read(Reader& r, CmdMsg* m);
 bool read(Reader& r, HitsMsg* m);
 bool read(Reader& r, ShoveMsg* m);
@@ -332,6 +353,7 @@ bool read(Reader& r, EntSpawnMsg* m);
 bool read(Reader& r, SpeakMsg* m);
 bool read(Reader& r, FeedMsg* m);
 bool read(Reader& r, MusicMsg* m);
+bool read(Reader& r, SpitMsg* m);
 
 // How many NetInput fit in one message after the ones already counted (the host batches).
 size_t input_size(const NetInput& in);

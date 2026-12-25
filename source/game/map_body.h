@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the dead bodies a map lays out (prop_ragdoll): the pose one starts in, before it drops.
 //
 // [SDK] CRagdollProp (physics_prop_ragdoll.cpp); [Bin] the game's own does the same (server.dll Spawn

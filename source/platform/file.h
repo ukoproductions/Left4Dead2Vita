@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Whole-file reads into 16-byte-aligned memory (the .vmap/.vtex readers need >= 4).
 #pragma once
 
@@ -9,7 +12,8 @@ namespace plat {
 struct FileData {
     uint8_t* data = nullptr;
     size_t size = 0;
-    void release();  // frees data
+    bool lent = false;  // v0.66.6 data is somebody else's: release() only forgets it
+    void release();     // frees data
 };
 
 // v0.49: reads from an open file through one reusable window, for streaming big sections

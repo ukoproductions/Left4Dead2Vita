@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The survivor's flashlight as the renderers see it (v0.51.2: placed by game/flashlight_aim).
 //
 // [Bin] its state for a survivor (client.dll): fov 53, near 4 + 0.3 x the pull-back, far 750,

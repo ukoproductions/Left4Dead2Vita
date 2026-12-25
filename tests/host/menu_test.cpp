@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The front end's state and navigation (source/app/menu.h) on the game's own strings and the
 // campaigns hudconv lists (assets/converted, when converted).
 #include <cstdio>
@@ -37,10 +40,12 @@ menu::Input press(const char* what) {
     return in;
 }
 
-// X on a mode: v0.59.0 its flyout opens (on Single Player), and X again takes that.
+// X on a mode: v0.59.0 its flyout opens, and Single Player is taken from it.
 void enter(menu::Menu& m) {
     m.update(press("x"), 0.016f);
-    if (m.mode_flyout_open()) m.update(press("x"), 0.016f);
+    if (!m.mode_flyout_open()) return;
+    m.update(press("down"), 0.016f);  // v0.67.0 it opens on Quick Match, the file's first
+    m.update(press("x"), 0.016f);
 }
 
 // Two campaigns: the first with nothing converted, the second with its second chapter only.
@@ -125,7 +130,11 @@ TEST(the_game_strings_name_every_menu_entry) {
     for (const char* t : menu::kModeFlyoutTips) CHECK(known(t));
     for (const char* t : {"#L4D360UI_GameSettings_Create_Lobby", "#L4D360UI_GameSettings_Tooltip_Create_Lobby",
                           "#L4D360UI_Lobby_Change_GameAccess", "#L4D360UI_Lobby_Character", "#L4D360UI_Lobby_StartMatchmacking",
-                          "#L4D360UI_Lobby_RequestStartMatchmacking", "#L4D360UI_Lobby_LeaveLobby", "#L4D360UI_FoundGames_JoinGame",
+                          "#L4D360UI_Lobby_RequestStartMatchmacking", "#L4D360UI_Lobby_LeaveLobby", "#L4D360UI_Back_Caps", "#L4D360UI_Tooltip_Back",
+                          "#L4D360UI_Access_Private", "#L4D360UI_Access_Tooltip_Invite", "#L4D360UI_Lobby_Change_GameSettings_Tip",
+                          "#L4D360UI_Lobby_Change_GameSettings_DisabledTip", "#L4D360UI_Lobby_Change_GameAccess_Tip", "#L4D360UI_Lobby_Change_GameAccess_Disabled_Tip",
+                          "#L4D360UI_Lobby_Change_GameAccess_Disabled_Syslink_Tip", "#L4D360UI_Lobby_StartMatchmacking_Tip", "#L4D360UI_Lobby_RequestStartMatchmacking_Tip",
+                          "#L4D360UI_Lobby_InviteFriends_Tip", "#L4D360UI_FoundGames_JoinGame",
                           "#L4D360UI_FoundGames_NoGamesFound", "#L4D360UI_FoundGames_Searching", "#L4D360UI_WaitScreen_SystemLinkFailed"})
         CHECK(known(t));
     CHECK(!strcmp(s.get_pc("#L4D360UI_Access_LAN"), "LAN Game"));
@@ -246,14 +255,27 @@ TEST(main_menu_opens_single_player_and_the_rest_are_coming_soon) {
     CHECK(m.screen() == menu::Screen::Solo);
     // The settings open on the first campaign with a converted chapter, at that chapter.
     CHECK(m.campaign() == 1 && m.chapter() == 1);
-    // O goes back to the main menu; Options says coming soon; Quit quits.
+    // O goes back to the main menu; Options switches the frame rate (v0.67.0); Add-ons says coming soon; Quit quits.
     m.update(press("o"), 0.016f);
     CHECK(m.screen() == menu::Screen::Main);
     m.update(press("down"), 0.016f);
     m.update(press("down"), 0.016f);
     CHECK(m.focus() == menu::kRowOptions);
+    CHECK(!m.lock30() && m.update(press("x"), 0.016f) == menu::Action::FrameRate && m.lock30());
+    CHECK(m.notice() <= 0 && m.screen() == menu::Screen::Main && m.ui_sound() == menu::UISound::Accept);
+    m.update(press("down"), 0.016f);
     m.update(press("x"), 0.016f);
-    CHECK(m.notice() > 0 && m.screen() == menu::Screen::Main);
+    CHECK(m.focus() == menu::kRowAddons && m.notice() > 0 && m.lock30());
+    m.update(press("up"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::FrameRate && !m.lock30());
+    {   // The pause menu's row does the same and stays open.
+        menu::Menu p;
+        p.open(menu::Screen::Pause);
+        p.update(press("down"), 0.016f);
+        p.update(press("down"), 0.016f);
+        CHECK(p.focus() == menu::kRowPauseOptions && p.update(press("x"), 0.016f) == menu::Action::FrameRate);
+        CHECK(p.lock30() && p.screen() == menu::Screen::Pause);
+    }
     m.update(press("up"), 0.016f);
     m.update(press("up"), 0.016f);
     m.update(press("up"), 0.016f);  // wraps to Quit
@@ -351,13 +373,12 @@ TEST(play_online_creates_a_lobby) {
     m.open(menu::Screen::Main);
     m.update(press("right"), 0.016f);  // Campaign
     m.update(press("x"), 0.016f);
-    CHECK(m.mode_flyout_open() && m.mode_flyout_item() == menu::kFlySinglePlayer);
-    m.update(press("up"), 0.016f);  // Quick Match: no service yet
-    m.update(press("x"), 0.016f);
-    CHECK(m.mode_flyout_open() && m.notice() > 0 && m.ui_sound() == menu::UISound::Invalid);
+    CHECK(m.mode_flyout_open() && m.mode_flyout_item() == menu::kFlyQuickMatch);
     m.update(press("o"), 0.016f);
     CHECK(!m.mode_flyout_open() && m.screen() == menu::Screen::Main);
     m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.mode_flyout_item() == menu::kFlySinglePlayer);
     m.update(press("down"), 0.016f);
     CHECK(m.mode_flyout_item() == menu::kFlyCustomMatch);
     m.update(press("x"), 0.016f);
@@ -366,7 +387,11 @@ TEST(play_online_creates_a_lobby) {
     m.update(press("down"), 0.016f);
     m.update(press("down"), 0.016f);
     m.update(press("down"), 0.016f);
-    CHECK(m.focus() == menu::kRowAccess && m.access() == menu::kAccessLan);
+    CHECK(m.focus() == menu::kRowAccess && m.access() == menu::kAccessPublic);  // v0.67.0 Public first
+    m.update(press("right"), 0.016f);
+    CHECK(m.access() == menu::kAccessPrivate);  // v1.0.0
+    m.update(press("right"), 0.016f);
+    CHECK(m.access() == menu::kAccessLan);
     m.update(press("right"), 0.016f);
     CHECK(m.access() == menu::kAccessPublic);
     m.update(press("x"), 0.016f);  // its dropdown
@@ -416,11 +441,15 @@ TEST(found_games_are_joined_by_name_or_address) {
     m.open(menu::Screen::Main);
     m.update(press("right"), 0.016f);
     m.update(press("x"), 0.016f);
-    m.update(press("down"), 0.016f);
-    m.update(press("down"), 0.016f);
-    CHECK(m.update(press("x"), 0.016f) == menu::Action::Browse);
+    for (int i = 0; i < 3; ++i) m.update(press("down"), 0.016f);
+    CHECK(m.mode_flyout_item() == menu::kFlyFriends);
+    // v0.67.0 Public comes first, and going online is asked about; here: no, only this Wi-Fi.
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking() && m.ask_yes());
+    CHECK(m.update(press("o"), 1.f) == menu::Action::Browse && !m.asking() && !m.online());
+    CHECK(m.screen() == menu::Screen::Browse && m.browse_access() == menu::kAccessPublic && m.browse_rows() == 2);
+    CHECK(m.update(press("left"), 0.016f) == menu::Action::Browse);
     // v0.59.2: with no games the list holds only Create New Lobby.
-    CHECK(m.screen() == menu::Screen::Browse && m.browse_access() == menu::kAccessLan && m.browse_rows() == 1);
+    CHECK(m.browse_access() == menu::kAccessLan && m.browse_rows() == 1);
     menu::FoundGame g;
     g.host = "Zoey_PSN";
     m.games.push_back(g);
@@ -445,11 +474,12 @@ TEST(found_games_are_joined_by_name_or_address) {
     CHECK(m.update(press("o"), 0.016f) == menu::Action::LeaveLobby);
     // Public: Join by address after Create New Lobby.
     m.update(press("x"), 0.016f);
-    m.update(press("down"), 0.016f);
-    m.update(press("down"), 0.016f);
-    m.update(press("x"), 0.016f);
+    for (int i = 0; i < 3; ++i) m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::Browse && m.browse_access() == menu::kAccessLan);  // as it was left
     m.games.clear();
-    CHECK(m.update(press("right"), 0.016f) == menu::Action::Browse && m.browse_access() == menu::kAccessPublic);
+    // v0.67.0 asked again after a no; this time yes.
+    CHECK(m.update(press("right"), 0.016f) == menu::Action::None && m.asking());
+    CHECK(m.update(press("x"), 1.f) == menu::Action::Browse && m.online() && m.browse_access() == menu::kAccessPublic);
     CHECK(m.browse_rows() == 2 && m.browse_game() == -1 && m.browse_create_row() == 0);
     m.update(press("down"), 0.016f);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::JoinByAddress);
@@ -457,6 +487,176 @@ TEST(found_games_are_joined_by_name_or_address) {
     m.update(press("up"), 0.016f);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::LeaveLobby && m.screen() == menu::Screen::Solo);
     CHECK(m.creating() && m.access() == menu::kAccessPublic);
+}
+
+// v0.67.0: nobody goes online without having been asked, and only once.
+TEST(going_online_is_asked_once) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.mode_flyout_item() == menu::kFlyQuickMatch && menu::mode_flyout_item_works(menu::kFlyQuickMatch));
+    // Quick Match: the question first. Up and down go between its two buttons, nothing else gets through.
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking() && m.ask_yes() && !m.online());
+    CHECK(m.update(press("left"), 0.016f) == menu::Action::None && m.asking());
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking());  // pressed twice in a hurry: no answer
+    CHECK(m.update(press("down"), 0.016f) == menu::Action::None && !m.ask_yes() && m.ui_sound() == menu::UISound::Focus);
+    // No: it goes on all the same, on this Wi-Fi alone.
+    CHECK(m.update(press("x"), 1.f) == menu::Action::QuickMatch && !m.online() && m.screen() == menu::Screen::Lobby);
+    CHECK(m.access() == menu::kAccessPublic && std::string(m.start_map()) == "b2");
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::LeaveLobby);
+    // Again, and yes.
+    m.update(press("x"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking() && m.ask_yes());
+    CHECK(m.update(press("x"), 1.f) == menu::Action::QuickMatch && m.online());
+    m.update(press("o"), 0.016f);
+    // From now on it does not ask: a public lobby, a public list.
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.mode_flyout_item() == menu::kFlyCustomMatch);
+    m.update(press("x"), 0.016f);
+    m.update(press("up"), 0.016f);
+    CHECK(m.focus() == menu::kRowStart && m.access() == menu::kAccessPublic);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::CreateLobby && !m.asking());
+    m.update(press("o"), 0.016f);
+    // LAN never asks.
+    menu::Menu n;
+    n.campaigns = sample();
+    n.open(menu::Screen::Main);
+    n.update(press("right"), 0.016f);
+    n.update(press("x"), 0.016f);
+    n.update(press("down"), 0.016f);
+    n.update(press("down"), 0.016f);
+    n.update(press("x"), 0.016f);
+    n.update(press("up"), 0.016f);
+    n.update(press("up"), 0.016f);
+    CHECK(n.focus() == menu::kRowAccess);
+    n.update(press("left"), 0.016f);
+    n.update(press("down"), 0.016f);
+    CHECK(n.update(press("x"), 0.016f) == menu::Action::CreateLobby && !n.asking() && !n.online());
+}
+
+// v0.67.0: the host goes to the players with right, and can send one away.
+TEST(the_host_can_kick_a_player) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Lobby);
+    menu::LobbyView& v = m.lobby;
+    v.state = menu::LobbyView::State::In;
+    v.host = true;
+    v.you = 0;
+    v.players[0].present = true;
+    v.players[0].name = "Me";
+    CHECK(m.update(press("right"), 0.016f) == menu::Action::None && m.lobby_player() == -1);  // nobody there
+    v.players[1].present = v.players[3].present = true;
+    v.players[1].name = "One";
+    v.players[3].name = "Three";
+    v.players[1].character = v.players[3].character = 4;
+    m.update(press("right"), 0.016f);
+    CHECK(m.lobby_player() == 1 && !m.kick_open() && m.ui_sound() == menu::UISound::Focus);
+    m.update(press("down"), 0.016f);
+    CHECK(m.lobby_player() == 3);
+    m.update(press("down"), 0.016f);
+    CHECK(m.lobby_player() == 1);
+    m.update(press("up"), 0.016f);
+    CHECK(m.lobby_player() == 3);
+    m.update(press("x"), 0.016f);
+    CHECK(m.kick_open());
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::None && !m.kick_open() && m.lobby_player() == 3);
+    m.update(press("x"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyKick && m.kick_slot() == 3 && m.lobby_player() == -1);
+    v.players[3] = menu::LobbyView::Player();
+    // Somebody else has taken the place meanwhile: they are not the one that was meant.
+    m.update(press("right"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.lobby_player() == 1 && m.kick_open());
+    v.players[1].name = "Another";
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.lobby_player() == -1 && !m.kick_open());
+    // Circle goes back to the rows first, then out of the lobby. A guest never gets there.
+    m.update(press("right"), 0.016f);
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::None && m.lobby_player() == -1 && m.screen() == menu::Screen::Lobby);
+    v.host = false;
+    v.you = 1;
+    m.update(press("right"), 0.016f);
+    CHECK(m.lobby_player() == -1);
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::LeaveLobby);
+}
+
+// v1.0.0 the leader changes the lobby's settings and who may join. A guest does not, nor anybody a LAN game's access.
+TEST(the_leader_edits_the_lobby) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.campaigns[1].chapters[0].available = true;
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);  // Campaign
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("x"), 0.016f);  // Play Online
+    CHECK(m.creating() && !m.editing());
+    for (int i = 0; i < 4; ++i) m.update(press("down"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.asking() && m.update(press("o"), 1.f) == menu::Action::CreateLobby && !m.online());
+    CHECK(std::string(m.start_map()) == "b1" && m.difficulty() == 1);
+    menu::LobbyView& v = m.lobby;
+    v.state = menu::LobbyView::State::In;
+    v.host = true;
+    v.you = 0;
+    v.access = m.access();
+    v.players[0].present = true;
+    // EDIT GAME SETTINGS: mission, chapter, difficulty, BACK.
+    CHECK(m.focus() == menu::kLobbySettings);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.editing() && m.screen() == menu::Screen::Solo && m.focus() == menu::kRowMission);
+    m.update(press("down"), 0.016f);
+    m.update(press("right"), 0.016f);
+    CHECK(m.focus() == menu::kRowChapter && std::string(m.start_map()) == "b2");
+    m.update(press("down"), 0.016f);
+    m.update(press("right"), 0.016f);
+    CHECK(m.focus() == menu::kRowDifficulty && m.difficulty() == 2);
+    m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kRowStart);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbySettings && m.screen() == menu::Screen::Lobby && !m.editing());
+    CHECK(std::string(m.start_map()) == "b2" && m.difficulty() == 2 && m.focus() == menu::kLobbySettings);
+    // Nothing changed: nothing to tell.
+    m.update(press("x"), 0.016f);
+    CHECK(m.editing() && m.update(press("o"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Lobby);
+    // A chapter that is not on the card is refused; left all the same, the lobby keeps what it had.
+    m.campaigns[1].chapters[0].available = false;
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("left"), 0.016f);
+    CHECK(std::string(m.start_map()) == "b1");
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.editing() && m.notice() > 0);
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Lobby && std::string(m.start_map()) == "b2");
+    // PERMISSIONS: private and public.
+    for (int i = 0; i < 3; ++i) m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kLobbyAccess);
+    m.update(press("x"), 0.016f);
+    CHECK(m.flyout() == menu::kRowAccess && m.flyout_item() == 1);
+    m.update(press("up"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyAccess && m.access() == menu::kAccessPrivate && m.flyout() == -1);
+    v.access = m.access();
+    m.update(press("x"), 0.016f);
+    CHECK(m.flyout_item() == 0 && m.update(press("x"), 0.016f) == menu::Action::None && m.flyout() == -1);  // as it is
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking());  // public again: online?
+    CHECK(m.update(press("x"), 1.f) == menu::Action::LobbyAccess && m.online() && m.access() == menu::kAccessPublic);
+    v.access = menu::kAccessLan;
+    m.update(press("x"), 0.016f);
+    CHECK(m.flyout() == -1 && m.notice() > 0);
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbyAccess, v)) == "#L4D360UI_Lobby_Change_GameAccess_Disabled_Syslink_Tip");
+    v.access = menu::kAccessPublic;
+    v.host = false;
+    m.update(press("x"), 0.016f);
+    CHECK(m.flyout() == -1);
+    for (int i = 0; i < 3; ++i) m.update(press("up"), 0.016f);
+    CHECK(m.focus() == menu::kLobbySettings && m.update(press("x"), 0.016f) == menu::Action::None && !m.editing() && m.notice() > 0);
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbySettings, v)) == "#L4D360UI_Lobby_Change_GameSettings_DisabledTip");
 }
 
 TEST(game_settings_pick_and_start_a_converted_chapter) {

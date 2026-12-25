@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 // v0.49 (phase 10): which of up to kSlots threads is running the current code, so shared query
 // structures (coll::World trace stamps, navm::NavMesh search scratch) keep one scratch set per

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A parallel loop over the Vita's CPU cores (task 14d). Worker threads pinned to cores 1 and 2,
 // and (optionally) one on core 3, the system core, wait on semaphores. parallel_for() wakes them, the
 // calling thread joins in as worker 0, and the items are handed out one at a time from a

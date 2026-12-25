@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the music's pieces (music.h) through the mixer (sound.h): made ready ahead of their beat, their
 // clocks the mixer's own.
 //

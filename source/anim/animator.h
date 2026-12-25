@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 14c: sequence playback for one character instance. Platform-independent (no GL, no
 // file I/O, no allocation), host-tested in chr_test.
 //
@@ -71,6 +74,11 @@ void viewmodel_family(const Rig& rig, char* out, size_t n);
 // Studio_AnimPosition). `end` (optional) gets the position at cycle 1. False if it has none.
 bool root_motion(const Rig& rig, SeqRef s, float cycle, float out[3], float end[3] = nullptr);
 
+// v0.66.6 [SDK] Studio_SeqMovement: how far the sequence carries the body from cycle `from` to `to` (either
+// may lie past 1: a looping clip goes on), in the body's own axes as it stood at `from`, and by how many
+// degrees it turns it (to the left). The grid's cells are blended. False when it moves nobody.
+bool movement(const Rig& rig, SeqRef s, const float* params, float from, float to, float delta[3], float* turn);
+
 // Ground speed (units/s) of a sequence at the given pose parameters: the grid cells' total
 // planar movement over their duration, blended with the grid weights. 0 for in-place sequences.
 float ground_speed(const Rig& rig, SeqRef s, const float* params);
@@ -142,6 +150,8 @@ public:
     void set_gesture_cycle(float c) { gest_.cycle = c < 0 ? 0 : c > 1 ? 1 : c; }
     float fade() const { return fade_len_ > 0 ? fade_t_ / fade_len_ : 1.f; }  // 0..1 (1 = done)
     float ground_speed() const;  // of the current sequence
+    // v0.66.6 [SDK] CBaseAnimating::GetIntervalMovement: what the current sequence does in the next `dt` seconds.
+    bool movement(float dt, float delta[3], float* turn) const;
     float cycle_rate() const;    // v0.63.5 cycles a second of the current sequence (with the rate)
 
 private:

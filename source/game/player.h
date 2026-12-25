@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The survivor the player controls (task 17, docs/SPEC_player.md): movement, view angles,
 // and the game's health rules (permanent and temporary health, incapacitation, death), with
 // the view effects a hit causes. Platform-independent and host-tested; the app turns input
@@ -8,6 +11,7 @@
 
 #include "collision.h"
 #include "damage.h"
+#include "held.h"
 #include "ledge.h"
 #include "movement.h"
 #include "stress.h"
@@ -30,7 +34,9 @@ struct Input {
     float forward = 0, right = 0;  // -1..1
     float look_x = 0, look_y = 0;  // right stick: +x turn right, +y look down
     bool jump = false;
+    bool turn_around = false;                // v1.0.0 pressed: the quick half turn (Player::spin_left)
     bool duck = false;                       // held
+    bool auto_duck = false;                  // v0.66.3 move::Input::auto_duck
     bool walk = false;                       // v0.66.0 held: no faster than Survivor::walk_speed (a map's walking area)
     const move::Ladder* ladders = nullptr;   // the map's ladders
     int ladder_count = 0;
@@ -68,8 +74,17 @@ struct Player {
     // v0.56.0 [Bin] z_witch_always_kills (0; realism sets 1): see take_damage.
     bool witch_always_kills = false;
     float mob_hit_wait = 0;  // v0.56.0: seconds before a common's hit can hurt again (mob_hit_allowed)
+    bool sawing = false;     // v0.66.1: a chainsaw cuts in its hands
+    bool bot = false;        // v0.66.1: nobody plays it (acid does half to it)
+    bool keeps_pace = false;  // v0.66.1 [Bin] a bot in a gauntlet: commons do not slow it
+    // v0.66.1 [Bin] 0x1030b070: what commons took from it in the last tune::kCommonWindow seconds, a second.
+    struct CommonHit { float amount = 0, left = 0; } common_hits[32];
+    int common_next = 0;
+    float common_dps = 0;
 
     float yaw = 0, pitch = 0;      // degrees, Source convention
+    float spin_left = 0;           // v1.0.0 seconds left of the quick half turn
+    float last_turn = 0;           // ... and which way the last turn went (+ left)
 
     Life life = Life::Alive;
     float health = 100;            // permanent health
@@ -104,9 +119,16 @@ struct Player {
     // v0.63.5 [SDK] SmoothViewOnStairs: the height the eye follows, and the eye height it was
     // measured with (see stair_view_offset).
     float view_old_z = 0, view_old_offset = 0;
-    // v0.51.1: thrown by a Tank's punch: no control in the air, then getting up (seconds left).
+    // v0.51.1: thrown: no control in the air, then getting up (seconds left). v0.66.1 also after a Charger's
+    // slam and after what held it lets go (held::Rise): `rise_t` seconds of the clip that goes with it.
     bool flung = false;
     float getup = 0;
+    held::Rise rise = held::Rise::None;
+    float rise_t = 0;
+    float body_yaw = 0;            // slammed: which way the body lies (body_held: not its own view's way)
+    bool body_held = false;
+    float seen_from_outside = 0;   // [Bin] thrown: 3 s
+    held::Pin held_by = held::Pin::None;  // in the last step (note_hold)
 
     uint32_t rng = 0x9E3779B9u;
 };
@@ -137,7 +159,17 @@ Result take_damage(Player& p, const dmg::Info& d);
 // units when the hull fits. The survivor has no control until landing, then `getup` seconds
 // (the caller's ACT_TERROR_TANKPUNCH_LAND clip).
 void fling(Player& p, const float from[3], float force, float getup, const coll::World& w);
+// v0.66.6 [Bin] 0x10411ec1: a running common pushes it aside: it goes where its velocity and the push together point,
+// as fast as their sum but no faster than 220 units a second, and never slower than it went already.
+void run_aside(Player& p, const float push[3]);
 bool controlled(const Player& p);  // not flung and not getting up
+// v0.66.1 the same along `dir` (unit length), with the clips of `how`: a Charger's too.
+void hurl(Player& p, const float dir[3], float force, held::Rise how, float getup, const coll::World& w);
+// It lies where it is for `secs`: slammed, or getting up from what held it.
+void lie(Player& p, held::Rise how, float secs);
+// What holds it now, once a step. True when a hold has just ended, and `*was` is the one: [Bin] after all but
+// a Charger's carry two seconds follow in which only a fall hurts it.
+bool note_hold(Player& p, held::Pin now, held::Pin* was);
 
 // One step: looking, moving (not while down or dead), health decay, view effects.
 void update(Player& p, const Input& in, float dt, const coll::World& w);

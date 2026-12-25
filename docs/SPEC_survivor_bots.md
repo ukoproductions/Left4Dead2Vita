@@ -22,8 +22,8 @@ A suspended behaviour does not run until it resumes.
 on, and its buttons stay as they were.
 
 **[Bin]** What the main behaviour looks at, in this order: the first saferoom (section 10), the end saferoom, a
-lift; then, while free to help, friends in trouble (every time), the calmer check (every 1 to 2 s, section 8)
-and the door behind it. The calmer check has a fifth part we have not read.
+platform it stands on (section 16); then, while free to help, friends in trouble (every time), the calmer check
+(every 1 to 2 s, section 8) and the door behind it. The calmer check has a fifth part we have not read.
 
 ## 2. Legs (phase 1, v0.48)
 
@@ -38,12 +38,8 @@ stands still until one of the checks below sets it off.
 2. The end saferoom is near: **change to MoveOn.** "Near" means this bot, or any living human,
    is within 1500 flow of the largest nav area of the end saferoom.
 3. A pipe bomb is near: **suspend for Retreat.** **[Ours]** not used yet; bots don't throw.
-4. The rescue vehicle is coming or here: move to meet it, then enter it. **[Ours]** waits for
-   the finales.
-5. The team leader is on an elevator platform: approach it (SurvivorLegsApproachElevator,
-   0.51.5). It walks toward the leader and finishes with "No leader", "Leader not on an
-   elevator", or "I'm on the elevator with the team leader", which is when the bot stands on
-   the same elevator.
+4. The rescue vehicle is coming or here: move to meet it, then enter it (section 16, 0.66.3).
+5. The team leader is on a platform, a lift or a train, and this bot is not: approach it (section 16).
 6. The primary threat is dangerous, in sight, and within its class's danger range: **suspend
    for Retreat** ("Retreating from dangerous threat!").
 7. The closest human is farther than `sb_separation_danger_min_range` (200) + 10 × the bot's
@@ -60,8 +56,9 @@ stands still until one of the checks below sets it off.
 1. **On start:** speaks `SurvivorBotRegroupWithTeam`.
 2. **No living teammate to go to:** finish ("No reachable teammates left alive").
 3. **Arrival:** within the same 200 + 10 × character range, with a teammate in sight within
-   the last 0.5 s. It speaks `SurvivorBotHasRegroupedWithTeam` and finishes ("Near our team
-   again").
+   the last 0.5 s, standing on the ground and not on a ladder (0x103be740). It speaks
+   `SurvivorBotHasRegroupedWithTeam` and finishes ("Near our team again"). It is the same
+   distance that sent it off, with no margin: at the edge of the range a bot goes to and fro.
 4. **Otherwise:** walk to the human along a nav path.
 
 ### CoverFriendInCombat
@@ -80,8 +77,9 @@ Otherwise it walks to the friend while farther than 75.
 
 It finishes when:
 - the threat is gone;
-- the threat is out of sight (speaks `SurvivorBotRetreatedOutOfSight`);
-- the threat is more than 1.5 × its danger range away.
+- the threat is more than 1.5 × its danger range away;
+- the threat is out of sight (speaks `SurvivorBotRetreatedOutOfSight`). [Bin] 0x103bda30, 0.66.1: each retreat has a timer
+  of its own for this, which starts with it and starts again whenever the threat is seen.
 
 A more dangerous threat replaces the one it is retreating from.
 
@@ -99,12 +97,16 @@ It finishes when its duration has elapsed.
 
 ### MoveOn
 
-1. **Regroup:** the closest human is farther than `sb_separation_danger_max_range` (600) + 48,
+1. **Regroup:** the closest human is farther than `sb_separation_danger_max_range` (600),
    or no teammate has been in sight for 3 s: **suspend for Regroup**.
 2. **Cover:** a friend is in combat and this bot is not: **suspend for CoverFriendInCombat**.
 3. **Pace:** with `sb_allow_leading` 0, a bot ahead of the humans in flow stops for a random
-   1 to 2 s ("Pace == STOP").
+   1 to 2 s ("Pace == STOP"). **[Bin]** (0x103be070, 0.66.3) Not near the end saferoom, in versus-like modes or
+   on an all-bot team. Until 0.66.2 ours paused there too, so the player had to go into the room first.
 4. **Otherwise:** walk to the end saferoom.
+
+"Near" the end saferoom: the bot or any living friend is within 1500 flow of the room's largest area. A map
+without one never counts as near.
 
 ### Danger ranges by threat class [Bin]
 
@@ -352,11 +354,15 @@ Then it goes on with what it did.
 
 ### Before anyone has left the first one
 
-For the first 2 to 4 s they do nothing. Then they walk about in it, walking, not running.
+For the first 2 to 4 s they do nothing. Then they walk about in it, walking, not running. (0x103ab5d0,
+0x103b3760.) While this lasts their ordinary leg behaviours are set aside: nobody regroups, whatever the
+distance (0.67.0; before that ours ran both, and called back or moved a bot that had strolled 300 units away).
 - With the nearest teammate, human or bot, within 50 and in view (cosine 0.5) a bot stands, and waits 1 to 3 s
   more.
 - Otherwise every 3 to 20 s it picks a neighbouring nav area of the saferoom at random, without a door
-  and at about the same height, looks at a random point in it, and walks there.
+  and at about the same height, looks at a random point in it, and walks there. Within 20 units of it, it
+  stands. Stuck on the way, it is put on by the rule of section 12.
+- Touching a door makes it drop where it was going and wait 1 to 3 s. While a human plays it does not open it.
 - It helps, heals and takes things as usual, at every decision. Below 75 health with a kit, and not on Expert,
   it heals itself. The room's kits it leaves alone until every human has one and is at 75 or more.
 - It ends when it is outside, or anyone has left (`SurvivorBotLeavingCheckpoint`).
@@ -427,18 +433,80 @@ k is 5 on a ladder or held, 2 while moving, else 1.
   and 6 standing still, the head at 20.
 
 **Not done:** the end of a ladder has a clip of its own; zooming, and a flag of the director's, also end the
-calm; the movement by eight buttons (**[SDK]** `PlayerLocomotion::Approach`), where ours keeps the exact
-direction **[Ours]**.
+calm.
 
-## 12. What a way costs **[Bin]**, not done
+## 12. Finding a way and walking it (0.66.3)
 
-Ours takes the shortest way, climbs at most 48 units and knows no limit for a drop. The game's:
+Code: `game/bot_path.*` (the way and the walker), `game/bot_feet.*` (when a way is worked out anew),
+`navmesh.cpp` `search`. **[SDK]** is Valve's public NextBot code (Path, PathFollower, ChasePath,
+PlayerLocomotion, the stuck monitor of ILocomotion); **[Bin]** is what server.dll does otherwise.
+
+### Its measures **[Bin]**
+
+32 wide, 71 standing, 36 crouched; steps 18, jumps 57, drops 200 at most. It runs at 230 (the survivors' own
+speed rules still apply) and walks at 85.
+
+### What a way costs **[Bin]** (0x1038e000)
+
 - **Never:** up more than 75, down more than 200, areas marked for clips or blocked for the team.
 - **Up:** 100 times the length above 57 units, twice above 18. Ladders count twice their length.
-- **Down** more than 18: times 1 + (drop − 18) / 82.
-- **Dearer places,** the largest one counts: marked dangerous 100; water deeper than 18 units 10 to 20, deeper
-  than 57 100; no teammate in sight 10; unlit places. To it comes up to 20 more, different for each bot and
-  area, so that they do not all take the same way.
+- **Down** more than 18: times 1 + (drop - 18) / 82.
+- **Dearer places,** the largest one counts: where fire or acid lies 100; water deeper than 18 units 10 to 20,
+  deeper than 57 100; no living human in sight of it 10; places darker than 0.4 up to 3. To it comes up to 20
+  more, different for each bot and area, so that they do not all take the same way.
+- The search is A* over the areas, their links, ladders and lifts. With no way there, the bot goes as near as
+  it can.
+
+### The points it walks to **[SDK]** (ComputePathDetails, [Bin] 0x104b3250)
+
+- Through the part two areas share, as straight as it goes, half a body away from the ends.
+- Up more than a step: a climb. Down more than a step: a point beyond the edge, one body out. A step too wide
+  to walk: a gap to jump.
+- A way holds 256 points; a longer one is worked out again on the way.
+
+### Following it **[Bin]** (0x104b9180), ten times a second; its keys stay pressed in between
+
+- It walks from one point to the next.
+- **Only five behaviours look ahead** (0.67.0): Retreat, MoveOn, Regroup, CoverOrphan and CoverFriendInCombat set
+  200 units (`sb_path_lookahead_range`; 0x103bd150, 0x103bdf30, 0x103be6a0, 0x103be9c0, 0x103bef00). A way has none by
+  itself (-1, 0x104b6310), and no infected sets one. Who looks ahead leaves out up to three points at a time, ten
+  times a second (0x104b65c0): each nearer than that, not a sharp turn from the way it is going, 1.25 times that
+  in all, with nothing in between and a floor all the way. (In the game only one bot does so in any one frame;
+  ours need not take turns.)
+- It presses the four movement keys as a player does, so it goes in one of eight directions from where it looks.
+- **Round corners:** two feelers, one on each side, reach 50 units ahead. It turns away from the one that meets
+  something nearer. When both meet it at the same distance, it does nothing (and is stuck a little later). On the
+  way to the last point it has no feelers. A point counts as reached once it is past it, even with a wall in
+  between, so a bot carried past a doorway can end up pushing at the wall beside it, in the game too.
+- **Over things:** when something no higher than 57 is in the way and there is room on top, it jumps up. Onto
+  things that move or can be broken it climbs at any time.
+- **Ladders:** it lines up within 50 units, climbs to the end and steps off toward the next area.
+- **Things in the way:** a closed door it can open, and what a blow breaks, do not count when it judges a way.
+  Something it can break right before its eyes it looks at and shoves.
+- **Fire:** when the next area burns, its own does not and it was burnt within 10 s, it waits 2 to 3 s.
+
+### When a way is worked out anew **[Bin]**
+
+- To somebody (0x103ba280): when they are farther from the way's end than a third of their distance from the
+  bot, at most twice a second. With no way there it waits 0.005 s for each unit of the distance.
+- To a place (0x103ba930): when the way has ended, or after a time the behaviour gives, unless the point it walks
+  to is in the area it stands in.
+
+### Stuck **[SDK]** (StuckMonitor, [Bin] 0x104af7f0) and what follows **[Bin]** (0x1038cdb0)
+
+- Stuck: it wants to walk and stays within 100 units for longer than 100 units take at a tenth of its speed
+  (4.3 s when it runs). It is told so again every second while that lasts.
+- What it does then depends on the behaviour. Going to help, to fetch or to a place for the team: it is put on
+  farther. Healing, using or collecting something: it gives up. Staying close, retreating and waiting: nothing.
+- Put on farther: to the first of the next three points of its way that is more than 50 units off and has room;
+  with none, behind a teammate whose own place has room (any order). Not within 1 s of being hurt, and not in
+  survival or during the escape.
+
+### [Ours]
+
+- A bot "too far away and out of sight" is brought back as before (section 2, `sb_enforce_proximity_range`).
+- The pace rule (0x1038ee30: when a bot walks instead of running) is not done. Bots run, unless a behaviour asks
+  for a walk.
 
 ## 13. What bots say **[Data]**
 
@@ -452,8 +520,32 @@ Only these of their own calls have recorded lines: `NoteHumanAttention` (and `Ne
 
 - Rescue closets, mounted guns, looking into the places infected may come from, stepping aside for a clear
   shot, throwing, flashlights.
-- Backing away from a ladder with infected on it (`EscapeLadderAmbush`), the rescue vehicle's details.
+- Backing away from a ladder with infected on it (`EscapeLadderAmbush`).
 - Being shoved by a human (`SurvivorBotWasShoved`, 1 to 2 s later) and answering a human's calls.
-- Ways chosen by section 12.
-- While following, a bot can change between StayClose and Regroup twice within half a second. The cause is not
-  known.
+- The pace rule (section 12), and the finales of type "None" that also count as "vehicle coming".
+
+## 15. The team, as each bot sees it **[Bin]** (0x103a6100, 0.66.3)
+
+- **The leader:** whoever is farthest along the way, by flow plus character number: the leading human if they
+  are at least as far as the leading bot, else that bot. With one kind only, that one.
+- **Cut off** (0x1034da40): every 0.5 s each survivor looks for friends in sight within `sb_neighbor_range`
+  (300). One who has seen nobody for `sb_min_orphan_time_to_cover` (1 s) is an orphan.
+- **Who goes to them** (0x103a7060): every 1 to 2 s, the friend whose way there plus character number is the
+  shortest.
+
+## 16. Platforms, the end and the rescue (0.66.3) **[Bin]**
+
+**A platform** is a lift or a train a survivor stands on (0x102fc0b0): `func_elevator`, `func_tracktrain`,
+`func_tanktrain`. Until 0.66.2 ours were lifts only, so nobody followed the player onto c3m1's ferry.
+
+- **Going there** (0x103bf440): the leader stands on one and this bot does not. It walks to the leader, and is
+  done when it stands on the same platform, the leader has left it, or there is no leader.
+- **On it** (0x103abf70): while the platform moves the bot stands still, but helps friends in trouble. It goes
+  on when it has left the platform or it has stopped.
+- **The button** (0x103b7990): a bot presses it only when all living friends are bots.
+- **The rescue vehicle is coming** (0x103bad80, 0x103bc6c0): the finale is at its escape stage and the vehicle
+  has not come. The bot goes to a waiting place: the first area outside the rescue area within 2000 units.
+- **It is here** (0x103bc0c0): the bot goes to the rescue area's middle, then along the areas' escape steps. It
+  goes when no human has to be waited for: a human is there already (or within 480 units), or only bots are left.
+- **Hurry** (0x1039e370): during the escape, a Tank fight, a panic event, near the end room, or on the way to a
+  friend in trouble.

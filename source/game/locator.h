@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The locator (v0.63.0): where the instructor's hints are drawn. [SDK] Alien Swarm SDK
 // hud_locator_target.cpp; its convars' defaults checked against L4D2's client.dll [Bin]:
 // locator_fade_time 0.3, locator_lerp_rest 2.25, locator_lerp_time 1.75, locator_lerp_speed 5,

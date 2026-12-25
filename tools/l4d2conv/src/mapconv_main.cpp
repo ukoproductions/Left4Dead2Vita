@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // mapconv: convert one of the game's compiled maps (or a region of it) into Vita runtime files.
 //
 //   mapconv <map name | path/to/map.bsp> [--bbox x0,y0,z0,x1,y1,z1] [--name NAME] [-o OUTDIR]
@@ -38,6 +41,7 @@
 #include "proplight.h"
 #include <memory>
 #include "vmap_reader.h"
+#include "lampfile.h"
 #include "vlgt_format.h"
 #include "vsurf_format.h"
 #include "water.h"
@@ -70,6 +74,7 @@ void usage() {
                  "  --light-only              only the model lighting file (maps/NAME.vlgt) for a map converted before\n"
                  "  --surf-only               only the surface and water files (maps/NAME.vsurf: impact decals and footsteps;\n"
                  "                            maps/NAME.vwtr and the water's textures); quick, the .vmap is not written\n"
+                 "  --fog-only                only the fog of a map converted before, put right in its .vmap; quick\n"
                  "  --name NAME               output name (default: the map name)\n"
                  "  -o OUTDIR                 output root (default " L4D2CONV_DEFAULT_OUT_DIR ")\n"
                  "  --game-dir DIR            game root (default $L4D2_GAME_DIR or the build default)\n"
@@ -130,6 +135,7 @@ int main(int argc, char** argv) {
     bool lightmaps = true;
     bool light_only = false;  // v0.50: only maps/<name>.vlgt
     bool surf_only = false;   // v0.50.1: only maps/<name>.vsurf
+    bool fog_only = false;    // v1.0.0: only the fog in maps/<name>.vmap
     bool use_nav = true;
     bool addons = false;
     bool lump_files = true;
@@ -164,6 +170,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-props") with_props = false;
         else if (a == "--light-only") light_only = true;
         else if (a == "--surf-only") surf_only = true;
+        else if (a == "--fog-only") fog_only = true;
         else if (a == "--baked-props") baked_props = true;
         else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--no-collision") vopt.collision = false;
@@ -288,6 +295,33 @@ int main(int argc, char** argv) {
     }
     bsp_bytes.clear();
     bsp_bytes.shrink_to_fit();
+    // v1.0.0 a map converted before the fog's strength was read: its fog is put right in the file as it is. A file
+    // that is right already is not touched, so that nobody copies it to the Vita again for nothing.
+    if (fog_only) {
+        const auto fc = fog::pick(bsp::entity_map(bmap), std::nullopt);
+        const vmapfmt::Fog want = fc ? fc->fog : vmapfmt::Fog{};
+        const fs::path file = fs::path(out_dir) / "maps" / (name + ".vmap");
+        vmapfmt::VmapHeader h;
+        std::fstream io(file, std::ios::in | std::ios::out | std::ios::binary);
+        if (!io || !io.read(reinterpret_cast<char*>(&h), sizeof h) || std::memcmp(h.magic, vmapfmt::kVmapMagic, 4) != 0 || h.version != vmapfmt::kVmapVersion) {
+            std::fprintf(stderr, "%s.vmap: missing, or made by another version: convert the map\n", name.c_str());
+            return 2;
+        }
+        if (std::memcmp(&h.fog, &want, sizeof want) == 0) {
+            std::printf("fog             %s: right already\n", name.c_str());
+            return 0;
+        }
+        io.seekp(offsetof(vmapfmt::VmapHeader, fog));
+        io.write(reinterpret_cast<const char*>(&want), sizeof want);
+        io.close();
+        if (!io) {
+            std::fprintf(stderr, "%s.vmap: can't be written\n", name.c_str());
+            return 2;
+        }
+        std::printf("fog             %s: colour %.0f %.0f %.0f -> %.0f %.0f %.0f\n", name.c_str(), h.fog.color[0] * 255, h.fog.color[1] * 255, h.fog.color[2] * 255,
+                    want.color[0] * 255, want.color[1] * 255, want.color[2] * 255);
+        return 0;
+    }
     // v0.53.6 [Data] the Last Stand update's map fixes (mapspawn.nut -> anv_mapfixes.nut) spawn
     // props and decals when the round starts. The engine on the Vita makes no entities at run
     // time, so the same scripts run here and what they spawn is written into the map's entities
@@ -348,6 +382,7 @@ int main(int argc, char** argv) {
         bspmesh::Options lo;
         lo.bbox = bopt.bbox;
         lo.lightmaps = lightmaps;  // (surf_only too: the water is lit by them)
+        lo.most = bspmesh::most_exposure(map);
         // 0.55.13: faces are left out only when their material is never seen by a survivor
         // ([Bin] L4D2's teams: 2 survivors, 3 infected; the proxies' PlayerTeam compares with it).
         std::map<std::string, bool> hidden_cache;
@@ -367,7 +402,7 @@ int main(int argc, char** argv) {
         std::printf("displacements   %zu (%zu lit, %zu failed)\n", ls.disp_surfaces, ls.disp_lit, ls.disp_unmatched);
         std::printf("no cluster      %zu world faces, %zu brush entity faces, %zu displacement triangles (always drawn)\n",
                     ls.no_cluster_world, ls.no_cluster_entity, ls.no_cluster_disp);
-        if (lightmaps) std::printf("lighting        p90 %.3f linear, exposure %.1fx\n", ls.p90, ls.exposure);
+        if (lightmaps) std::printf("lighting        p90 %.3f, p99.9 %.3f linear; the map's exposure goes to %.1f, stored at %.2f\n", ls.p90, ls.p999, lo.most, ls.exposure);
         lm_exposure = ls.exposure;
         if (lightmaps && textures && gfs_ok && !surf_only) prop_lighting = std::make_unique<proplight::Lighting>(bmap, gfs, bopt.bbox);
     }
@@ -396,14 +431,17 @@ int main(int argc, char** argv) {
                     }
                     // The cube at the sample's own position (its leaf: the sample alone weighs
                     // most there) with the lights it sees.
-                    float cube[6][3];
-                    if (!prop_lighting->light_cube(p, cube)) continue;
+                    float cube[6][3], boosted[6][3];
+                    if (!prop_lighting->light_cube(p, cube, boosted)) continue;
                     vlgtfmt::Sample sm{};
                     sm.pos[0] = static_cast<int16_t>(std::lround(std::clamp(p.x, -32768.0, 32767.0)));
                     sm.pos[1] = static_cast<int16_t>(std::lround(std::clamp(p.y, -32768.0, 32767.0)));
                     sm.pos[2] = static_cast<int16_t>(std::lround(std::clamp(p.z, -32768.0, 32767.0)));
                     for (int f = 0; f < 6; ++f)
-                        for (int c = 0; c < 3; ++c) sm.cube[f][c] = bspmesh::tonemap(cube[f][c] * lm_exposure);
+                        for (int c = 0; c < 3; ++c) {
+                            sm.cube[f][c] = bspmesh::tonemap(cube[f][c] * lm_exposure);
+                            sm.boosted[f][c] = bspmesh::tonemap(boosted[f][c] * lm_exposure);
+                        }
                     samples.push_back(sm);
                 }
                 L.count = static_cast<uint32_t>(samples.size()) - L.first;
@@ -517,14 +555,16 @@ int main(int argc, char** argv) {
         std::printf("                %zu awake physics props came to rest (%zu moved, %zu still moving), %zu left alone; %zu debris props without collision\n",
                     pst.settled, pst.settled_moved, pst.settle_restless, pst.settle_left, pst.coll_debris_flag);
         if (prop_lighting) {
-            std::printf("prop lighting   %zu baked (.vhv, scale %.2fx from %zu props), %zu engine-lit (ambient cube + world lights), %zu unlit\n",
-                        prop_lighting->baked, prop_lighting->baked_scale(), prop_lighting->baked_calibration_props(), prop_lighting->ambient,
-                        prop_lighting->unlit);
-            std::printf("                %zu world lights; check: baked / (ambient + lights) median %.2f over %zu static props; %zu engine-lit matched to neighbours\n",
-                        bmap.worldlights.size(), prop_lighting->engine_check_ratio, prop_lighting->engine_check_props, prop_lighting->matched_local);
+            std::printf("prop lighting   %zu baked (.vhv), %zu engine-lit (ambient cube + world lights), %zu unlit\n", prop_lighting->baked,
+                        prop_lighting->ambient, prop_lighting->unlit);
+            std::printf("                %zu world lights; checks: ground / baked prop beside it %.2f (%zu props), baked / engine-lit %.2f (%zu props)\n",
+                        bmap.worldlights.size(), prop_lighting->ground_check_ratio, prop_lighting->ground_check_props, prop_lighting->engine_check_ratio,
+                        prop_lighting->engine_check_props);
         }
         std::printf("                %zu entity props breakable (health from prop_data or their key); %zu break pieces placed, %zu not placed\n",
                     pst.breakable, pst.break_pieces, pst.break_pieces_failed);
+        if (pst.unseen || pst.lit_elsewhere)
+            std::printf("                %zu never drawn (render mode), %zu lit from their \"lightingorigin\"\n", pst.unseen, pst.lit_elsewhere);
         for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
         for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
         (void)faces_before;
@@ -554,9 +594,9 @@ int main(int argc, char** argv) {
     mesh::compute_uvs(m, lib.uv_sizes());
 
     // 2D skybox from worldspawn "skyname": materials/skybox/<name>{rt,lf,bk,ft,up,dn}.vmt.
-    // L4D2's skies only have $hdrcompressedtexture (no LDR $basetexture), which is decoded as
-    // rgb * alpha * 16 (Source's compressed-HDR scale) and clamped to 8 bits.
-    struct SkyTex { vtf::Texture vtf; float hdr_scale = 0; std::string name; };
+    // L4D2's skies only have $hdrcompressedtexture (no LDR $basetexture). v0.66.4: written as
+    // skylight/<name>.vtex, how bright they are in maps/<name>.vlamp (vmapw::sky_light).
+    struct SkyTex { vtf::Texture vtf; bool hdr = false; float color[3] = {1, 1, 1}; vmapw::SkyLight light; std::string file, name; };
     std::vector<SkyTex> sky_tex;
     if (textures && sky) {  // (surf_only: the water reflects it)
         const std::string skyname = vmt::normalize_texture(map.world_get("skyname"));
@@ -572,22 +612,30 @@ int main(int argc, char** argv) {
                 if (!mt.found) { why = "missing material skybox/" + skyname + suf; break; }
                 SkyTex st;
                 auto it = mt.params.find("$hdrcompressedtexture");
-                if (it != mt.params.end()) st.hdr_scale = 16.f;
+                if (it != mt.params.end()) st.hdr = true;
                 else it = mt.params.find("$basetexture");
                 if (it == mt.params.end()) { why = mt.name + ": no $hdrcompressedtexture or $basetexture"; break; }
-                st.name = vmt::normalize_texture(it->second);
-                std::vector<uint8_t> bytes;
+                st.file = vmt::normalize_texture(it->second);
+                mt.vector("$color", st.color, 3);
+                std::vector<uint8_t> bytes, px;
                 std::string e;
-                if (!gfs.read("materials/" + st.name + ".vtf", bytes) || !vtf::parse(std::move(bytes), st.vtf, &e)) {
-                    why = "cannot read " + st.name + ".vtf " + e;
+                if (!gfs.read("materials/" + st.file + ".vtf", bytes) || !vtf::parse(std::move(bytes), st.vtf, &e) || !vtf::decode_mip(st.vtf, 0, px, &e)) {
+                    why = "cannot read " + st.file + ".vtf " + e;
                     break;
                 }
+                if (st.hdr) st.light = vmapw::sky_light(px);
+                else st.light.white = 1.f;
+                // Under a name of its own: maps converted before 0.66.4 share the old pictures.
+                st.name = st.hdr ? "skylight/" + st.file.substr(st.file.rfind('/') + 1) : st.file;
                 sky_tex.push_back(std::move(st));
             }
             if (sky_tex.size() == 6) {
                 for (const SkyTex& st : sky_tex) vin.sky.push_back({st.name, st.vtf.width, st.vtf.height});
                 std::printf("sky             %s (%dx%d sides, %s)\n", skyname.c_str(), sky_tex[0].vtf.width, sky_tex[0].vtf.height,
-                            sky_tex[0].hdr_scale > 0 ? "compressed HDR -> RGBA8" : "LDR");
+                            sky_tex[0].hdr ? "compressed HDR" : "LDR");
+                for (const SkyTex& st : sky_tex)
+                    if (st.hdr) std::printf("                %s: white is a light of %.3f, up to %.1f times that shown; $color %g %g %g\n", st.name.c_str(), st.light.white,
+                                            1 + st.light.more, st.color[0], st.color[1], st.color[2]);
             } else {
                 std::printf("sky             %s skipped: %s\n", skyname.c_str(), why.c_str());
                 sky_tex.clear();
@@ -635,6 +683,7 @@ int main(int argc, char** argv) {
     if (!prop_instances.list.empty()) vin.instances = &prop_instances;
     vin.map = &map;
     vin.bsp = &bmap;
+    vin.exposure = lm_exposure;
     vin.bbox = bopt.bbox;
     vin.source_name = name;
     if (fog) {
@@ -696,7 +745,13 @@ int main(int argc, char** argv) {
     // v0.65.0: the water (maps/<name>.vwtr) and its textures.
     if (textures && gfs_ok) {
         std::vector<water::SkySide> sides;
-        for (const SkyTex& t : sky_tex) sides.push_back({&t.vtf, t.hdr_scale});
+        for (const SkyTex& t : sky_tex) {
+            water::SkySide s;
+            s.vtf = &t.vtf;
+            s.hdr = t.hdr;
+            for (int k = 0; k < 3; ++k) s.light[k] = (t.hdr ? vmapw::kSkyLight : 1.f) * t.color[k] * static_cast<float>(lm_exposure);
+            sides.push_back(s);
+        }
         std::vector<water::LightPage> pages;
         for (const vmapw::Stats::LightmapPage& pg : vst.lightmap_pages) pages.push_back({pg.texture, pg.size, pg.rgba.data()});
         std::vector<uint8_t> wb;
@@ -778,6 +833,64 @@ int main(int argc, char** argv) {
 
     if (const int rc = write_vlgt()) return rc;
 
+    // v0.66.4: what lamps with a style add (switched and blinking ones), and the glows drawn over
+    // lamps, as <name>.vlamp.
+    {
+        const fs::path lamp_path = fs::path(out_dir) / "maps" / (name + ".vlamp");
+        std::vector<uint8_t> lb;
+        lampfile::Sprites sprites;
+        if (textures && gfs_ok) sprites = lampfile::sprites(map, gfs);
+        for (const std::string& w : sprites.warnings) std::printf("warning         %s\n", w.c_str());
+        for (const std::string& tn : sprites.textures) {
+            std::vector<uint8_t> tb, vt;
+            vtf::Texture tex;
+            std::string e;
+            if (!gfs.read("materials/" + tn + ".vtf", tb) || !vtf::parse(std::move(tb), tex, &e) || !vmapw::build_vtex(tex, tex_max, vt, &e) ||
+                !write_file(fs::path(out_dir) / "textures" / (tn + ".vtex"), vt, &e))
+                std::printf("warning         sprite texture %s: %s\n", tn.c_str(), e.c_str());
+        }
+        vlampfmt::SkySide sides[6] = {};
+        for (size_t f = 0; f < 6 && sky_tex.size() == 6; ++f) {
+            for (int k = 0; k < 3; ++k) sides[f].light[k] = sky_tex[f].color[k] * sky_tex[f].light.white;
+            sides[f].more = sky_tex[f].light.more;
+        }
+        vmapw::Stats::LampLight ll = std::move(vst.lamp_light);
+        if (!lightmaps) {
+            vmapw::Stats::LampLight bare;
+            bare.looks = std::move(ll.looks);
+            bare.paints = std::move(ll.paints);
+            ll = std::move(bare);
+        }
+        lb = lampfile::build(ll, sprites, sky_tex.size() == 6 ? sides : nullptr, bmap, lm_exposure, view.header->file_size,
+                             vst.lightmap_pages.empty() ? 512 : vst.lightmap_pages[0].size);
+        if (lb.empty()) {
+            fs::remove(lamp_path, fec);
+            std::printf("changing lamps  none, no sprites, sky, looks or paint\n");
+        } else {
+            std::vector<uint32_t> aligned((lb.size() + 3) / 4);
+            std::memcpy(aligned.data(), lb.data(), lb.size());
+            vlampfmt::View lv;
+            const char* lerr = nullptr;
+            if (!vlampfmt::parse(aligned.data(), lb.size(), &lv, &lerr)) {
+                std::fprintf(stderr, "internal error: written .vlamp fails validation: %s\n", lerr);
+                return 3;
+            }
+            if (!write_file(lamp_path, lb, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+            std::printf("changing lamps  %u lamps with a style, %u lightmaps and %u props they light; %u sprite materials; %zu bytes\n", lv.header->lamps.count,
+                        lv.header->patches.count, lv.header->props.count, lv.header->sprites.count, lb.size());
+            uint32_t glow = 0, masked = 0, moving = 0, adds = 0;
+            for (uint32_t i = 0; i < lv.header->looks.count; ++i) {
+                const uint32_t f = lv.looks[i].flags;
+                glow += (f & vlampfmt::kSelfLit) != 0;
+                masked += (f & vlampfmt::kPaintByAlpha) != 0;
+                moving += (f & (vlampfmt::kMoves | vlampfmt::kFrames | vlampfmt::kPulse)) != 0;
+                adds += (f & vlampfmt::kAdds) != 0;
+            }
+            std::printf("looks           %u materials with keys of their own (%u glow, %u take paint by a mask, %u move, %u add light), %u painted props\n", lv.header->looks.count,
+                        glow, masked, moving, adds, lv.header->paints.count);
+        }
+    }
+
     // Task 14e: the map's navigation mesh, cropped to the region, as <name>.vnav.
     if (use_nav && gfs_ok) {
         // Like the map: beside a .bsp given by path, else maps/<name>.nav in the search paths.
@@ -851,7 +964,7 @@ int main(int argc, char** argv) {
                     vst.lightmap_pages[0].size);
     for (const SkyTex& st : sky_tex) {
         std::vector<uint8_t> vt;
-        if (!vmapw::build_vtex(st.vtf, tex_max, vt, &err, st.hdr_scale)) { std::fprintf(stderr, "vtex %s: %s\n", st.name.c_str(), err.c_str()); return 3; }
+        if (!vmapw::build_vtex(st.vtf, tex_max, vt, &err, st.hdr ? &st.light : nullptr)) { std::fprintf(stderr, "vtex %s: %s\n", st.name.c_str(), err.c_str()); return 3; }
         vmapfmt::VtexView tv;
         if (!vmapfmt::parse_vtex(vt.data(), vt.size(), &tv, &perr)) {
             std::fprintf(stderr, "internal error: %s.vtex fails validation: %s\n", st.name.c_str(), perr);

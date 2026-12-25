@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // .vfnt: a HUD font rasterised by the converter (tools/l4d2conv hudconv) from the game's own
 // font files, for one pixel size. The glyph images are in a texture atlas (.vtex, white with
 // coverage in alpha) named by `texture`. Little-endian POD, shared by host and Vita.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "texture_cache.h"
 
 #include <string>
@@ -11,6 +14,7 @@
 #include "../platform/file.h"
 #include "../platform/log.h"
 #include "../platform/timer.h"
+#include "lamp_light.h"
 
 // vitaGL's CPU swizzlers (utils/texture_swizzler.c, linked from libvitaGL.a). Sizes are in
 // 4x4 blocks; these are the same calls vitaGL makes for BC textures on its non-transfer path.
@@ -111,7 +115,12 @@ unsigned upload_vtex_swizzled(const vmapfmt::VtexView& v, const char* name, TexF
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     apply_filter(t, filter);
-    vglSetupTexture(GL_TEXTURE_2D, mem, gfmt, SCE_GXM_TEXTURE_SWIZZLED, h.width, h.height, static_cast<GLsizei>(h.mip_count));
+    // v0.66.4 [Obs] Vita3K is damaged by levels lower or narrower than one 4x4 block (0xc0000374, some seconds
+    // after they are first drawn): there, and only there, the chain ends before them.
+    uint32_t levels = h.mip_count;
+    if (plat::emulated())
+        while (levels > 1 && ((h.width >> (levels - 1)) < 4 || (h.height >> (levels - 1)) < 4)) --levels;
+    vglSetupTexture(GL_TEXTURE_2D, mem, gfmt, SCE_GXM_TEXTURE_SWIZZLED, h.width, h.height, static_cast<GLsizei>(levels));
     const GLenum err = glGetError();
     if (err != GL_NO_ERROR) {
         LOGI("texture %s: vglSetupTexture GL error 0x%04X", name, err);
@@ -130,6 +139,8 @@ uint32_t& rgb_saved_bytes() {
     return n;
 }
 
+bool is_lightmap(const char* name) { return strncmp(name, "lightmaps/", 10) == 0; }
+
 // v0.49 (VRAM audit phase 3): an RGBA8 texture whose alpha nobody reads is kept as 3 bytes a
 // texel (SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR: bytes R, G, B, as vitaGL's own GL_RGB uses it). Lossless:
 // lightmaps (the world shaders read only .rgb of them) and textures whose alpha is 255 everywhere.
@@ -138,7 +149,7 @@ bool rgba8_alpha_unused(const vmapfmt::VtexView& v, const char* name) {
     // Single-level only: vglSetupTexture refused a mipmapped U8U8U8 linear texture on the Vita
     // (concrete/concrete_floor_10, GL error 0x0501, 0.49 c1m3 log). Lightmaps have one level.
     if (h.mip_count != 1) return false;
-    if (strncmp(name, "lightmaps/", 10) == 0) return true;
+    if (is_lightmap(name)) return true;
     for (uint32_t l = 0; l < h.mip_count; ++l) {
         uint32_t off, sz, w, hh;
         if (!v.mip(l, &off, &sz, &w, &hh)) return false;
@@ -185,6 +196,8 @@ unsigned upload_vtex_linear_rgba8(const vmapfmt::VtexView& v, const char* name, 
         dst += stride * hh;
     }
     if (rgb) rgb_saved_bytes() += total / 3;  // the alpha bytes not stored
+    if (g_lamp_light && rgb && is_lightmap(name))  // v0.66.4 its lamps that change are lit in place
+        if (const char* n = strrchr(name, '_')) g_lamp_light->page(static_cast<uint32_t>(atoi(n + 1)), v.data, h.width, h.height, mem, (h.width < 8u ? 8u : h.width) * 3u);
     GLuint t = 0;
     glGenTextures(1, &t);
     glBindTexture(GL_TEXTURE_2D, t);
@@ -368,8 +381,9 @@ unsigned acquire_vtex(const char* data_dir, const char* name, TexFilter filter, 
     plat::FileData f;
     if (!read_vtex(data_dir, name, &f, read_ms)) return 0;
     const uint64_t hsh = content_hash(f.data, f.size);
+    const bool own = is_lightmap(name);  // v0.66.4 a page is lit in place: it is nobody else's
     for (SharedTex& e : v)
-        if (e.filter == filter && e.clamp == clamp && e.hash == hsh) {
+        if (!own && e.filter == filter && e.clamp == clamp && e.hash == hsh) {
             LOGI("texture %s: same contents as %s, shared", name, e.name.c_str());
             ++shared_vtex_same_content();
             f.release();

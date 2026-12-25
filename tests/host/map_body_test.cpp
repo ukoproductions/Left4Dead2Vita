@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the maps' dead bodies (source/game/map_body.h): their starting pose, and the real ones of a
 // converted map dropped onto it with the game's own models.
 #include <cmath>
@@ -193,8 +196,8 @@ TEST(the_maps_bodies_come_to_rest) {
         CHECK_EQ(static_cast<int>(st.laid.size()), k.bodies);
         CHECK(st.warnings.empty());
         for (const bodies::Laid& l : st.laid) {
-            std::printf("  %-12s %-52s %s still after %4.1f s, %5.1f along, %6.1f down, %s\n", k.map, l.model.c_str(), l.own_angles ? "angles" : "      ", l.seconds, l.along, l.down,
-                        l.ground ? "on something" : "ON NOTHING");
+            std::printf("  %-12s %-52s %s still after %4.1f s, %5.1f along, %6.1f down, %2d limbs on something\n", k.map, l.model.c_str(), l.own_angles ? "angles" : "      ", l.seconds, l.along, l.down,
+                        l.limbs_down);
             CHECK(l.asleep);
             CHECK(l.ground);
             CHECK(l.down < k.most_down);

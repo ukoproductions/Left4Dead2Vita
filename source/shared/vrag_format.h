@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 maps/<name>.vrag: a map's dead bodies (prop_ragdoll) as they lie once they have dropped and come
 // to rest. The game drops them as the map starts, with its physics; here the converter does it once
 // (tools/l4d2conv/src/bodies.*), so every console has them the same and none spends time on it.

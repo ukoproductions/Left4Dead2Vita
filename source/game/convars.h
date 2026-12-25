@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.56.0: the game's console variables that the current game mode sets ([Data]
 // scripts/gamemodes.txt "convar" blocks) and the scripts read and set (Convars.GetFloat /
 // GetStr / SetValue). A value is stored only once something sets it; a reader passes the

@@ -45,12 +45,10 @@ are.
 - **[Bin] use.** The cvars are `player_use_radius`, `player_incap_use_radius` and
   `z_use_tolerance` (0.82). The radius is 96. Since 0.66.0 the whole search is the game's:
   `docs/SPEC_use.md`.
-- **[Data] c1m1 positions.** The car's faces span z ±4 around its origin (2460), and
-  `top` = 2464 is its floor surface. So a floor marker's z is the car's floor surface, and the
-  car moves until origin z + 4 = marker z. [Obs] from the data; the exact server rule is not
-  confirmed.
-  - `OnReachedBottom` and `OnReachedTop` fire when the car stops at or beyond the `bottom` or
-    `top` key. [Ours] until confirmed.
+- **[Bin] positions** (1.0.0; `docs/SPEC_entities.md`, section 12). `MoveToFloor` moves the lift's origin to the floor
+  entity's height, or to the lift's own `top` or `bottom`. (Until 0.66.6 the car's floor surface went there. That was a
+  guess from c1m1's car, wrong for cars with walls and for drawbridges.)
+  - 0.75 s after the lift stands, `OnReachedTop`, `OnReachedBottom` or the floor entity's `OnReachedFloor` fires.
 
 ## 3. Format: `.vmap` version 10
 
@@ -96,6 +94,9 @@ are.
     now);
   - `prop_dynamic` (`Enable`, `Disable`, `Skin`).
 - **Parenting.** A child follows its parent's movement.
+  - v0.66.4: also the one made before the map starts. The converter lets physics props come to rest (`settle.h`), and the
+    place in the map file is that one. What is attached to such a prop (a car's glass, light bar, sprites, beams) is moved
+    by the same transform, `System::set_up_rests`. 29 parts in 6 maps.
 - **Other inputs** (sound, shake, fade, glow, director, game events, orator, nav blockers) are
   accepted and counted, not acted on. The log lists them so nothing is silently lost.
 - **Movers:**
@@ -103,7 +104,7 @@ are.
     start and end shifted by the model's offset.
   - The player rides what it stands on: the ground brush's model moves the player with it.
   - Movers push what stands in the way since 0.66.0 (`docs/SPEC_entities.md`, section 3).
-- **Use.** CIRCLE in walk mode; respawn moves to SELECT+CIRCLE.
+- **Use.** Square in walk mode (Circle before 1.0.0). In test builds SELECT+Circle starts the round again.
   - A ray from the eye up to 96 units against usable models' brushes.
   - Failing that, the nearest usable entity within the radius whose direction from the eye is
     within `z_use_tolerance` 0.82 of the view direction.
@@ -134,7 +135,7 @@ are.
   [Ours] debt.
 - **Props.** A placed entity prop with `StartDisabled 1` is now converted (hidden until
   `Enable`) instead of dropped. Its collision stays out. [Ours]
-- **Respawn** (SELECT+CIRCLE) restarts the map's entities, so the scripts start over with
+- **Respawn** (a lost round, or SELECT+Circle in a test build) restarts the map's entities, so the scripts start over with
   the player.
 - **trigger_push** gives a base velocity since 0.66.0, as in Source. `func_rotating` and
   `func_tracktrain` move since then too. All of that is in `docs/SPEC_entities.md`.
@@ -162,7 +163,7 @@ floor. Do the doors opening and closing".
   ways (away from the user [Ours] rule: the side that takes the door's middle farther from
   them), 1 forward, 2 backward; `spawnpos`; `returndelay`; flags 2048 locked, 8192 use
   closes, 32768 ignore use. `func_door_rotating`: its own axis flags (64 x, 128 y), 2
-  reverse, 16 one-way, 1 starts open, 256 use opens, `wait`. Inputs `Open`, `OpenAwayFrom`,
+  reverse, 16 one-way, 1 or `spawnpos` 1 starts open ([SDK] CRotDoor::Spawn; 20 in the maps), 256 use opens, `wait`. Inputs `Open`, `OpenAwayFrom`,
   `Close`, `Toggle`, `Lock`, `Unlock`, `SetSpeed`, `SetRotationDistance`; outputs `OnOpen`,
   `OnClose`, `OnFullyOpen`, `OnFullyClosed`, `OnLockedUse`.
 - **Transforms.** Entities, brush models and props now carry a rigid transform (rotation and

@@ -13,9 +13,10 @@ param.sfo
 # Converted Valve game assets: copyrighted, never commit
 /assets/converted/
 /maps/converted/
-# The boot image and loading screen made from the game's start-up screen (tools/make_boot_images_from_game.py)
-/assets/app/pic0.png
-/assets/app/loading.rgba
+# The app's pictures are the game's: the converter (appconv) makes them from the user's own copy
+*.rgba
+*.rgb565
+/sce_sys/**/*.png
 *.vtf
 *.vmt
 *.bsp

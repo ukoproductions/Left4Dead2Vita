@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Deploy to a real PS Vita over VitaShell's FTP server (VitaShell: press SELECT to start FTP;
 # it shows ftp://<ip>:1337).
 #
@@ -65,6 +68,7 @@ if [[ $MODE == eboot ]]; then
   curl -sS --fail -T "$ROOT/build/vita/eboot.bin" "$FTP/ux0:/app/$TITLE/eboot.bin"
   echo "replaced ux0:app/$TITLE/eboot.bin"
 else
-  curl -sS --fail --ftp-create-dirs -T "$ROOT/build/vita/l4d2vita.vpk" "$FTP/ux0:/downloads/l4d2vita.vpk"
+  "$ROOT/build/host/appconv" --app "$ROOT/build/vita/l4d2vita.vpk" -o "$ROOT/build/vita/l4d2vita-full.vpk"  # with its pictures
+  curl -sS --fail --ftp-create-dirs -T "$ROOT/build/vita/l4d2vita-full.vpk" "$FTP/ux0:/downloads/l4d2vita.vpk"
   echo "uploaded ux0:downloads/l4d2vita.vpk - install it with VitaShell"
 fi

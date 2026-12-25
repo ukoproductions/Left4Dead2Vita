@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.61.0 playing together (docs/PLAN_multiplayer.md). [Ours]
 //
 // The host runs the game as it does alone: the director, the scripts, the map's entities, the
@@ -166,6 +169,10 @@ private:
     double wait_until_ = 0;
     std::string map_;
     std::vector<uint32_t> sent_uids_;           // infected whose appearance has gone out
+    // v0.66.2 the spits and pools the clients know of, with the pool's pieces.
+    struct SentSpit { uint32_t id; int pieces; };
+    std::vector<SentSpit> sent_spits_, sent_pools_;
+    void host_spits();
     // v0.62.0 each client's reliable messages in order (inputs, spawns, items, lines, ...),
     // sent as its queue has room.
     struct Queued {

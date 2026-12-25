@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.44: weapons and items lying in the world, and picking them up.
 //
 // [Data] the map's spawns: weapon_<name>_spawn, weapon_spawn ("weapon_selection"),
@@ -93,6 +96,7 @@ public:
         float pos[3];
         int upgrade = 0;  // v0.62.8 a launcher's grenade: the rounds it was fired with
         int by = kNobody;  // v0.66.0 whose it is
+        float normal[3] = {0, 0, 1}, push[3] = {0, 0, 0};  // v0.66.2 a Burst: what it struck, and how it came
     };
     // Moves what flies (gravity, bounces), burns pipe bomb fuses. Events: a live molotov or bile
     // jar hitting something (Burst), a pipe bomb's blast (Explode), its beeps, bounces.
@@ -212,6 +216,7 @@ private:
         bool placed = false, falls = false, rests = false;
         bool flying = false, live = false;
         float vel[3] = {0, 0, 0};
+        float thrown[3] = {0, 0, 0};  // v0.66.2 the velocity it was thrown with
         float spin = 0;            // degrees/s about the up axis while flying ([Ours])
         float fuse = -1, beep = 0; // pipe bomb: seconds to the blast, to the next beep
         float beep_iv = 0;
@@ -223,6 +228,13 @@ private:
         std::vector<float> skin;   // its rest pose in the world (items do not move), made on first draw
         float skin_at[3] = {0, 0, 0};  // where it was made (a carried entity's position may change)
     };
+    // v0.67.0 destroyed gas cans whose spawners make another, and when.
+    struct Back {
+        int spawner;
+        float left;
+    };
+    std::vector<Back> back_;
+    void bring_back(int spawner);
     int looked_ = -1;              // v0.66.0 look_at
     float looked_rgb_[3] = {0, 0, 0};
     // Its own glow, whatever anybody looks at.

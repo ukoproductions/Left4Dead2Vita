@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Builds .vmap / .vtex runtime files (source/shared/vmap_format.h) from the converter's
 // intermediate data: mesh::Mesh (render faces), assets::Library (materials/textures) and the
 // vmf::Map (collision brushes, spawn point).
@@ -11,6 +14,7 @@
 #include "bsp.h"
 #include "mesh.h"
 #include "props.h"
+#include "vlamp_format.h"
 #include "vmap_format.h"
 #include "vmf.h"
 #include "vmf_stats.h"
@@ -48,6 +52,7 @@ struct Input {
     // "gamematerial" in surfaceproperties, a letter such as 'C' concrete; 0 unknown). Fills
     // Stats::plane_materials, one per collision plane.
     const std::vector<uint8_t>* texinfo_gamematerial = nullptr;  // v0.65.0: a breakmodels::SurfaceTable number
+    double exposure = 1.0;  // v0.66.4 of the lightmaps: a face without one is lit by 1 at it
 };
 
 struct Options {
@@ -85,6 +90,17 @@ struct Stats {
         std::vector<uint8_t> rgba;
     };
     std::vector<LightmapPage> lightmap_pages;
+    // v0.66.4 what lamps with a style add (the lists of maps/<name>.vlamp, see lamp_file).
+    struct LampLight {
+        std::vector<vlampfmt::Patch> patches;
+        std::vector<uint32_t> chunk_refs;
+        std::vector<vlampfmt::PropPatch> props;
+        std::vector<vlampfmt::Run> runs;
+        std::vector<std::array<uint8_t, 3>> light;
+        std::vector<vlampfmt::Look> looks;
+        std::vector<vlampfmt::Paint> paints;
+    };
+    LampLight lamp_light;
     size_t lightmaps_packed = 0;
     std::vector<uint8_t> plane_materials;  // v0.50.1: per collision plane, game material or 0
     std::string coll_source;  // "bsp" or "vmf"
@@ -94,16 +110,24 @@ struct Stats {
 
 bool build_vmap(const Input& in, const Options& opt, std::vector<uint8_t>& out, Stats* stats, std::string* err);
 
+// v0.66.4 a side of a sky ($hdrcompressedtexture: rgb times a brightness in alpha). [Bin] stdshader's Sky_HDR_DX9
+// shows rgb x alpha x 8, linear light.
+constexpr float kSkyLight = 8.f;
+struct SkyLight {
+    float white = 0;  // the light a stored texel of 1 stands for
+    float more = 0;   // vlampfmt::SkySide::more
+};
+// `rgba`: the decoded side. A few texels far brighter than all the rest (a moon) don't take the steps from the
+// others: they go into the alpha.
+SkyLight sky_light(const std::vector<uint8_t>& rgba);
+// The side's texels as the .vtex holds them (vlampfmt::SkySide).
+void sky_store(std::vector<uint8_t>& rgba, const SkyLight& l);
+
 // Converts a parsed VTF to .vtex, keeping mips <= max_dim (0 = all). DXT1/3/5 blocks are
-// copied unchanged; other formats are decoded to RGBA8.
-// hdr_compressed_scale > 0: the VTF is Source "compressed HDR" (BGRA8888 with a brightness
-// factor in alpha, as used by $hdrcompressedtexture skies). Each texel becomes
-// rgb * (a / 255) * scale, clamped, opaque RGBA8.
-bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err, float hdr_compressed_scale = 0);
+// copied unchanged; other formats are decoded to RGBA8. `sky`: a sky's side, stored by sky_store.
+bool build_vtex(const vtf::Texture& t, int max_dim, std::vector<uint8_t>& out, std::string* err, const SkyLight* sky = nullptr);
 // RGBA8 image (rows top first) as a single-mip RGBA8 .vtex (lightmap pages).
 bool build_vtex_rgba(int w, int h, const std::vector<uint8_t>& rgba, std::vector<uint8_t>& out);
-// The per-texel expansion used above (exposed for tests).
-void hdr_expand(std::vector<uint8_t>& rgba, float scale);
 
 // Collision contents (Source CONTENTS_* bits) guessed from a VMF brush's side materials;
 // 0 = non-solid (skip). Only used when no compiled BSP is available.

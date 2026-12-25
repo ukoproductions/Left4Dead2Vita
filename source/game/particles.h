@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 25: particle systems from the game's .pcf definitions (converted to .vpcf by pcfconv).
 // An effect is a system and its children, started at a control point (position and axes:
 // x forward, y left, z up, [SDK] the control point's matrix). Each frame the emitters add
@@ -5,6 +8,12 @@
 // the parameters from the files ([Data]) and the operators' meaning from the Source SDK's
 // particle library [SDK]. Noise-driven initializers draw uniform random values in the same
 // ranges instead of the engine's noise field [Ours].
+//
+// v0.66.2 [Bin] client.dll 0x1036d340: a new particle is set up in two rounds. In the first run
+// the initializers that give an attribute its value, in the file's order, each only while one of
+// the attributes it writes has none yet; in the second those that change one (offsets, warps,
+// added velocity, remaps, the ground), all of them, in the file's order. A control point is taken
+// where it was when the particle was made, so what flies leaves an even trail.
 //
 // Platform-independent (host tests and the Vita); render/particle_renderer draws the result.
 #pragma once
@@ -40,6 +49,9 @@ struct Particle {
     int32_t osc_op;             //   values the hash gives each step), for op osc_op; -1 none
     float fade_in;              // Alpha Fade In Random: this particle's fade-in time
     int32_t seq;
+    float life0;                // v0.66.2 the lifetime it was made with
+    float glow[4];              // field 22 (and 23): its outline's colour and alpha
+    bool flip;                  // Rotation Yaw Flip Random: seen from behind, so mirrored
 };
 
 struct Instance {
@@ -60,7 +72,14 @@ struct Instance {
     uint32_t uid = 0;           // unique per instance, never 0: keys its pixel visibility query
     uint32_t next_id = 0;
     int cp_count = 1;           // control points supplied (the highest is cp_count - 1)
-    ControlPoint cp[vpcf::kMaxControlPoints], cp_prev[vpcf::kMaxControlPoints];
+    std::vector<ControlPoint> cp, cp_prev;  // cp_count each; now, and at the last update
+    float from = 0, span = 0;   // v0.66.2 this update: the time it began at, and its length
+    float h = 0;                // this step's length
+    uint32_t parent = 0;        // the uid of the system it is a child of, 0: none
+    uint32_t parent_next = 0;   // the parent's particle whose turn it is
+    uint32_t fresh = 0;         // the first particle made in this update
+    bool begun = false;         // its initial particles are there
+    float flock[4] = {0, 0, 0, 0};  // Movement Match Particle Velocities: the last step's direction and speed
     std::vector<Particle> p;
     bool done() const;
 };
@@ -95,11 +114,20 @@ public:
     bool alive(int effect) const;
     const std::vector<Instance>& instances() const { return inst_; }
     int particle_count() const;
+    // v0.66.2 the map, for what is put on the ground: how far the way from a to b is clear
+    // (1: all of it), water counting as ground when `water`.
+    using TraceFn = float (*)(void* ctx, const float a[3], const float b[3], bool water);
+    void set_world(TraceFn fn, void* ctx) { trace_ = fn, trace_ctx_ = ctx; }
 
 private:
-    void add(int sys, int effect, float delay, const ControlPoint* cps, int count, bool view_model);
+    void add(int sys, int effect, float delay, const ControlPoint* cps, int count, bool view_model, uint32_t parent);
+    const Instance* parent_of(const Instance& in) const;
+    void initialize(Instance& in, Particle& p, const vpcf::Op& o);
+    void move(Instance& in, const vpcf::Op& o, float h);
+    void hold(Instance& in, bool fresh);
+    void sweep(bool (*gone)(const System&, const Instance&, int), int arg);
     float strength(const vpcf::Op& o, const Instance& in) const;
-    void step(Instance& in, float h, bool lock);
+    void step(Instance& in, float h, bool first, bool last);
     void spawn(Instance& in, int n, float t0, float t1);
     void init_particle(Instance& in, Particle& p);
     float rnd();                // 0..1
@@ -111,10 +139,14 @@ private:
     bool have_view_ = false;
     float eye_[3] = {0, 0, 0}, planes_[6][4] = {};
     int next_effect_ = 1;
+    TraceFn trace_ = nullptr;
+    void* trace_ctx_ = nullptr;
+    std::vector<float> accel_;  // move()'s, three a particle
 };
 
-// The renderer op that draws system `s` (sprites or a trail), or nullptr.
-const vpcf::Op* draw_op(const vpcf::View& v, const vpcf::System& s);
+// The first renderer op that draws system `s` (sprites, a trail or a rope), or nullptr; `after`: the
+// next one after it (v0.66.2: a system is drawn once by each).
+const vpcf::Op* draw_op(const vpcf::View& v, const vpcf::System& s, const vpcf::Op* after = nullptr);
 // render_screen_velocity_rotate's op for system `s`, or nullptr.
 const vpcf::Op* screen_rotate_op(const vpcf::View& v, const vpcf::System& s);
 

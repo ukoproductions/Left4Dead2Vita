@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Character runtime formats (task 14), shared by the host converter (tools/l4d2conv) and the
 // Vita runtime. Same conventions as vmap_format.h: little-endian POD structs, absolute section
 // offsets aligned to 16 bytes, loaded with one read and used in place. Source units, Z-up.
@@ -100,6 +103,11 @@ enum VchrMaterialFlags : uint32_t {
     // variant, VchrMaterial::reserved the string offset of the palette texture's name, and
     // variant k uses tintfmt::variant_rows(k, ...). Older files keep VCHRM_VARIANTS.
     VCHRM_TINTED      = 1u << 4,
+    // v0.66.6 VCHRM_SIDES: the file says which materials show from both sides (VCHRM_NOCULL, $nocull). In one that
+    // does not, see-through parts do and solid ones do not. VCHRM_ADDS: $additive.
+    VCHRM_NOCULL      = 1u << 5,
+    VCHRM_SIDES       = 1u << 6,
+    VCHRM_ADDS        = 1u << 7,
 };
 
 struct VchrMaterial {

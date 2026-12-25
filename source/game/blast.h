@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 what an explosion does, and to whom ([Bin] server.dll, facts only; the numbers are the game's).
 //
 // - How much arrives (0x1023d490): measured from 1 unit above the blast to the middle of whoever it is, the

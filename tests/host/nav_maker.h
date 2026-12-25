@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 a made-up nav mesh for the tests, built the way the converter builds one.
 #pragma once
 

@@ -35,11 +35,14 @@ Tags as in `docs/PLAN_faithful_port.md`. [Bin] values are the defaults in the in
 | Revived with temporary health | `survivor_revive_health` 30, after `survivor_revive_duration` 5 s |
 | Hanging from a ledge | `survivor_ledge_grab_health` 300 |
 | Limping below | `survivor_limp_health` 40, running at 150; at the last health point 85 |
-| Slowed when hit by an infected | to a quarter (`survivor_damage_speed_factor` 0.25), back at a third a second while on the ground; not with adrenaline |
+| Slowed when hit by a common or a teammate | to a quarter (`survivor_damage_speed_factor` 0.25), back at a third a second while on the ground; not with adrenaline, under a Jockey, or a bot in a gauntlet finale (0x10331ae0) |
+| Hit by a special, or hurt by anything else | full speed again (0x10331ae0) |
 | Fall damage | ((speed − 560) ÷ 160)² × 100 |
 | Eye height | hanging 85, on a tongue 40, incapacitated 24, under a Hunter 12 |
-| Hit from behind | `z_hit_from_behind_factor` 0.5, behind meaning a cosine below `z_hit_from_behind_cosine` 0 |
-| Hit while incapacitated | `z_hit_incap_factor_<difficulty>`: easy 0.1, others 1.0 |
+| Hit from behind by a common | `z_hit_from_behind_factor` 0.5, behind meaning a cosine below `z_hit_from_behind_cosine` 0 |
+| Hit by a common while a chainsaw cuts in hand | `z_hit_chainsawer_factor` 0.5, on top of that |
+| Hit by a common while incapacitated | `z_hit_incap_factor_<difficulty>`: easy 0.1, others 1.0 (alone) |
+| Hit by a special | never scaled by these (0x1032a010) |
 | Damage screen flash | `z_damage_screen_fade_alpha` 30, `z_damage_screen_fade_duration` 0.5 s |
 | View kick on a claw hit | `z_claw_hit_pitch` −20..20, `z_claw_hit_yaw` −20..20 |
 | Difficulty | `z_difficulty` Easy / Normal / Hard / Impossible |
@@ -65,6 +68,18 @@ Crouching and ladders came with 0.39.0.
 **Walking [Bin] 0x102c9e80 (0.66.0).** A survivor who walks goes 85 units a second at most, whoever it is; crouched it stays
 75. The Vita has no walk button. Some places in a map make everybody walk, crouch or keep their feet on the ground
 (`docs/SPEC_entities.md`, section 4).
+
+**Steps [Bin] 0x102d8300, 0x102d7f30, 0x100f6640 (0.66.3).** One movement tries the straight way first. When something
+stops it, it tries again 18 units higher and comes down; of the two it keeps the one that got farther, unless the floor it
+comes down on is steeper than one can stand on (a normal under 0.7). After walking it is drawn down to a floor at most 18
+units below.
+
+**Ducking by itself [Bin] 0x102d3d10, 0x102c8920 (0.66.3).** When a standing survivor is stopped by something a crouched
+one fits under, they crouch, and stand up 0.75 s after the last such place. Bots always do this; people only inside a
+`trigger_auto_crouch`.
+
+**Being inside something [Bin] 0x100f8830 (0.66.3).** Whoever is inside a solid thing is moved to the nearest free place of
+54 around them, 27 at each look, a look every 0.05 s.
 
 **Ladders [Bin] 0x102d2f00, 0x100fbfbd (0.66.0).**
 - A `func_simpleladder` is climbed on the side its `normal` gives, or on every side when that points up. Its `team` says by

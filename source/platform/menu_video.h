@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.59.2: the main menu's background video, played by the Vita's hardware decoder
 // (sceAvPlayer). [vitaGL source] samples/video_playback: each decoded frame is shown as a GL
 // texture without a copy. v0.63.4: the decoder's memory is its own contiguous blocks, free

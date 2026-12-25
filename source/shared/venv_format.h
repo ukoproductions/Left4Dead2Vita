@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 // v0.49: a map's environment reflections, "maps/<name>.venv", beside its .vmap.
 //

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.52: the screen fade of env_fade (and anything else that fades the view).
 //
 // [SDK] CEnvFade (spawnflags: 1 fade in, "from" the colour to clear; 2 modulate; 4 only the

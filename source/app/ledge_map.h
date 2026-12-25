@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0 what the rules of hanging from ledges (game/ledge.h) ask of the map, answered by its
 // entities: for the player's survivor and for the bots alike.
 #pragma once

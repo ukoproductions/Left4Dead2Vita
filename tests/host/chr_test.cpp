@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Character conversion (task 14): Infected palette bake, DXT1 encoder, and .vchr / .vanm
 // round trips through the shared readers (real game data; skipped without the install).
 #include <algorithm>

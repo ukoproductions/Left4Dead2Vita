@@ -92,11 +92,16 @@ The input and output system itself is in `docs/DESIGN_entity_io.md`. Buttons and
 
 [Bin] The trace masks are 0x201420b for survivors, 0x202420b for special infected and 0x202400b for common infected.
 
-- `env_player_blocker` and `env_physics_blocker` are invisible boxes. `BlockType` 0 stops all players, 1 survivors, 3
-  special infected, 4 physics. Common infected and the Witch walk through every one of them. [Data] 56 of them; No Mercy's
-  subway alone has 39.
+- `env_player_blocker` and `env_physics_blocker` are invisible boxes. [Bin] 0x100b8a50: `BlockType` 0 stops all players, 1
+  survivors, 2 infected that people play, 3 all special infected; from 4 on (4 is for physics too) all players again. Common
+  infected and the Witch walk through every one of them. [Data] 56 of them; No Mercy's subway alone has 39.
+  - The game's fix scripts (`make_clip` in `anv_functions.nut`) make up to about 40 more per map when the round starts. They
+    are entities like the map's own: named, turned by their `angles` (186 of 1,268), and `SetParent` hangs them on something.
+    `c8m4_elevatorfix.nut` hangs one under the floor of No Mercy 4's lift, down the whole shaft, so that nobody falls through.
 - `func_playerinfected_clip` only stops infected that people play, so it is left out.
-- `func_nav_blocker` closes nav areas. `teamToBlock` −1 closes them to everybody, 2 to survivors, 3 to infected.
+- `func_nav_blocker` and `script_nav_blocker` close nav areas. `teamToBlock` −1 closes them to everybody, 2 to survivors, 3 to infected.
+  - [Bin] 0x1048c840, 0x1048c930: they **start open**, whatever the map says, until `BlockNav` (0x1048bd70); `UnblockNav` 0x1048c520. The public SDK's class starts shut. Taking that one closed 283 of them in 43 maps that the game leaves open (up to 0.66.6).
+  - `affectsFlow` 1 (76 of them, in 25 maps): the way to the end does not lead through while it is shut (0x102ee100). Three seconds after one of these changes, the flow and the main route are worked out again (0x102e64a0, 0x102e6550).
 - `func_nav_connection_blocker` (one, on c5m5) is only used when the nav file is made. There is nothing to do at run time.
 - `func_nav_avoidance_obstacle` (15 on five maps) marks areas as costly for bots. See `docs/SPEC_survivor_bots.md`.
 
@@ -155,10 +160,39 @@ The input and output system itself is in `docs/DESIGN_entity_io.md`. Buttons and
 [Bin] 0x10264510 to 0x10271140. `CreateNewJournal`, `WriteToJournal` and `ExecuteJournal` carry inputs from one map to
 another. [Data] c4m1 writes what the survivors opened, and c4m4, the same streets in the storm, plays it back once.
 
-## 12. Left out
+## 12. Lifts (`func_elevator`)
+
+- [Bin] 0x100e5310 `MoveToFloor`: `top` and `bottom` are the lift's own keys (heights of its own origin); any other word is an entity's name, whose height counts. The origin of the lift itself goes there, not its floor's surface.
+- It starts `after` the input's delay, speeds up and brakes with `acceleration` (0: the same number as `speed`) and is there as soon as it would be without braking (0x100e5f70). 0.75 s after it stands, `OnReachedTop`, `OnReachedBottom` or the floor entity's `OnReachedFloor` fires (0x100e5750).
+- [Bin] 0x102fc0b0: a bot counts as "on a platform" only while the lift itself is under its feet. When the team's leader stands on one, the bots come along (docs/SPEC_survivor_bots.md, section 16).
+- Not done: waking the loose props inside, `blockdamage`.
+
+## 13. Collision that hangs on a bone
+
+- [Bin] 0x101969d0, 0x1013fbf0: a `prop_dynamic` whose model names `bone_followers` (or whose collision has more than one solid) is itself not solid. Each named bone carries a solid that is moved along every 0.1 s and pushes nobody. A name that is no bone of the model has no collision.
+- 13 models with one solid are done since 0.67.0 (source/game/bone_follower.h): the cage doors of Hard Rain's lift, the tanker's rear, two awnings, the APC, the forklift, both bridge trains, the rescue helicopter, the race car, the lever and the van.
+- Left: models with several solids (the C-130, the tanker's front, a fence, the burger signs) have no collision in converted maps; the props baked into the world (cage doors in c6m2 and c13m2) have theirs where the model's origin puts it.
+
+## 14. Doors that meet somebody
+
+- [Bin] 0x101441a0: every door is a pusher. What it meets is taken along if there is room, else the door is held up.
+- A prop door held up fires `OnBlockedClosing` or `OnBlockedOpening` and tries again after `z_door_retry_interval` 1 s. One that was opening shuts; one that was shutting opens away from whoever is in the way; after `sv_prop_door_max_close_attempts` 8 tries it shuts through them.
+- A door in the end saferoom that shuts on a common infected takes 25 health from it each time.
+- A brush door (0x100a61c0) deals its `dmg` and turns back at once with all doors of its name; one with `wait` −1, or `forceclosed`, stays and goes on when it is free.
+- When a player opens a door whose swing is not free on their far side, it opens the other way. Volumes without collision (fog, rain) do not count.
+
+## 15. The gas cans (`weapon_scavenge_item_spawn`, `game_scavenge_progress_display`)
+
+- [Data] c1m4 (35 places, 13 cans; 8 when alone), c6m3 (16) and c14m2. The map's `logic_case` draws the places with `PickRandomShuffle`: [Bin] 0x10112150, no place comes twice before all have come.
+- [Bin] A poured can is a point for the team (0x1025dab0) and fires the `info_director`'s `OnTeamScored`. The survivor says `PlayerPourFinished` with `Score` and `ToWin`.
+- [Bin] 0x103cda00: a can that is destroyed comes back where it was made after `scavenge_item_respawn_delay` 20 s. A can remembers its place while it is carried, put down or thrown.
+- The counter on the screen: shown between `TurnOn` and `TurnOff`; its goal is `max` until `SetTotalItems`. [Data] resource/ui/hud/hudscavengeprogress.res.
+- Not done: a can that is shot burns for 10 to 15 s first; the Spitter's acid sets cans alight.
+
+## 16. Left out
 
 - `phys_convert` and the two mini-games that need it: the strength tester (c2m4) and the shooting gallery (c2m2).
 - `env_entity_maker` with props (c1m3's mannequins).
 - `env_weaponfire` (gunfire heard far off on c7m1), `env_airstrike_indoors` (c5m4), `func_ragdoll_fader`.
-- Seen only: `env_sprite`, `beam_spotlight`, `point_spotlight`, ropes, sparks, steam, `env_fire`, rain volumes, and the
-  fog, colour and exposure volumes. `KNOWN_ISSUES.md` lists them.
+- Seen only: ropes, sparks, steam, `env_fire`, rain volumes, and the fog and colour volumes. `KNOWN_ISSUES.md` lists
+  them. (Lamps, their glows and beams, and the exposure are in since 0.66.4: docs/SPEC_light.md.)

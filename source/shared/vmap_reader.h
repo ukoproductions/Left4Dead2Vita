@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Zero-copy validating readers for .vmap / .vtex buffers. Header-only, no allocation,
 // no STL, no exceptions: used by the Vita viewer and by host round-trip tests.
 //
@@ -318,13 +321,16 @@ inline void gpu_section_sizes(uint32_t out5[5], uint32_t version = kVmapVersion)
     out5[3] = sizeof(uint16_t);
     out5[4] = 4;
 }
-// Every section of the header (22), for offset rewriting.
+// Every section of the header, for offset rewriting. v0.66.3 ladder_sides was left out before: every map
+// with such a side was refused by the game (15 of the 62), so the count is checked against the header.
 inline int all_sections(VmapHeader* h, Section** out) {
     Section* l[] = {&h->vertices, &h->indices, &h->draws, &h->chunks, &h->materials, &h->textures, &h->coll_brushes,
-                    &h->coll_planes, &h->strings, &h->vis_nodes, &h->vis_leaves, &h->pvs, &h->chunk_clusters,
+                    &h->coll_planes, &h->strings, &h->ladder_sides, &h->vis_nodes, &h->vis_leaves, &h->pvs, &h->chunk_clusters,
                     &h->prop_vertices, &h->prop_indices, &h->prop_draws, &h->prop_models, &h->prop_instances,
                     &h->prop_colors, &h->entities, &h->brush_models, &h->prop_breaks};
     const int n = static_cast<int>(sizeof l / sizeof l[0]);
+    // What is no section: magic to spawn_yaw_deg, source_name, sky_texture, fog, vis_root, cluster_count.
+    static_assert(sizeof(VmapHeader) == sizeof l / sizeof l[0] * sizeof(Section) + 56 + 8 + sizeof(Fog) + 8, "a section is missing here");
     for (int i = 0; i < n; ++i) out[i] = l[i];
     return n;
 }
@@ -367,6 +373,27 @@ inline bool vis_pvs_row(const VmapView& v, int c, uint8_t* bits) {
         while (run-- && k < row) bits[k++] = 0;
     }
     while (k < row) bits[k++] = 0;
+    return true;
+}
+
+// v0.66.6 Is cluster `to` in the PAS of cluster `from` (what could be heard there)? [SDK] the second offset of each
+// cluster. True when either is no cluster or the map has none.
+inline bool vis_heard(const VmapView& v, int from, int to) {
+    if (!v.pvs || !v.vis_nodes || from < 0 || to < 0 || uint32_t(from) >= v.header->cluster_count || uint32_t(to) >= v.header->cluster_count) return true;
+    const uint32_t size = v.header->pvs.count, want = uint32_t(to) >> 3;
+    int32_t off;
+    if (8u + uint32_t(from) * 8 + 4 > size) return true;
+    memcpy(&off, v.pvs + 8 + uint32_t(from) * 8, 4);
+    for (uint32_t p = uint32_t(off), k = 0; p < size;) {
+        const uint8_t b = v.pvs[p++];
+        if (b) {
+            if (k++ == want) return (b >> (to & 7)) & 1;
+            continue;
+        }
+        if (p >= size) break;
+        k += v.pvs[p++];
+        if (want < k) return false;
+    }
     return true;
 }
 

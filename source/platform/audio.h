@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 26: the Vita's sound output. An audio thread pulls 48 kHz stereo from snd::Sounds::mix()
 // into an SceAudio BGM port; a loader thread runs snd::Sounds::service() (wave loading and
 // streaming from the memory card) so the game thread never waits on file reads.

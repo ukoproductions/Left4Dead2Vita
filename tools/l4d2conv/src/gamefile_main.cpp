@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // gamefile: copies files from the user's own install, byte for byte, as the game's file system
 // finds them (search paths, VPKs), into OUTDIR at the same relative path. Task 24b uses it for
 // the game instructor's lessons and the English text the Vita reads at start-up.

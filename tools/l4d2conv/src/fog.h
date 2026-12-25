@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Distance fog for a converted region (task 13a).
 //
 // L4D2 maps set fog with env_fog_controller entities. The one flagged "Master" (spawnflags 1)

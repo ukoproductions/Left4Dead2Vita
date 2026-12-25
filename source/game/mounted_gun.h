@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.8 The mounted guns: prop_mounted_machine_gun (the 50-calibre) and prop_minigun /
 // prop_minigun_l4d1 (the minigun).
 //

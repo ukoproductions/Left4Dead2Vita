@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A damage event, in the spirit of Source's CTakeDamageInfo ([SDK]): who did how much of what
 // kind, from where. The victim applies its own rules (player.h). Platform-independent.
 #pragma once
@@ -17,6 +20,8 @@ enum Type : uint32_t {
     kBlast = 1u << 6,
     kClub = 1u << 7,
     kShock = 1u << 8,
+    kAcid = 1u << 10,   // v0.66.1 [Bin] what marks the Spitter's acid (DMG_ENERGYBEAM)
+    kDowns = 1u << 15,  // v0.66.1 [Bin] whoever it hits goes down, whatever health is left
 };
 
 enum class Attacker : uint8_t { World, Infected, Survivor, Debug };
@@ -26,6 +31,7 @@ struct Info {
     uint32_t type = kGeneric;
     Attacker attacker = Attacker::World;
     bool from_witch = false; // v0.56.0: the Witch's slash (player::take_damage's witch rule)
+    bool common = false;     // v0.66.1: a common infected's hit (only theirs are scaled: take_damage)
     bool has_from = false;   // from[] is valid: the attacker's position (direction of the hit)
     float from[3] = {0, 0, 0};
 };

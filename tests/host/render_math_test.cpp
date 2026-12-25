@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Host tests for source/render/mat4.h and camera.h: projection conventions, front-face
 // winding, frustum culling and free-fly controls.
 #include "camera.h"
@@ -5,6 +8,8 @@
 #include "mat4.h"
 #include "pixel_vis_math.h"
 #include "prop_cull.h"
+
+#include <vector>
 #include "prop_fade.h"
 #include "../shared/vmap_format.h"
 #include "test.h"
@@ -200,6 +205,55 @@ TEST(prop_quick_cull_gathers_a_word_of_blocks) {
 
 // Task 13a: Source's linear fog, as the shaders get it.
 // v0.65.0 [Bin] the game's fog: the square of the distance ramp, the ramp at most the max density.
+// v0.67.0 the grouped look: the same answer as looking at every box, for any number of boxes and from anywhere.
+TEST(prop_groups_say_what_every_box_says) {
+    uint32_t rng = 77;
+    auto rnd = [&](float lo, float hi) {
+        rng = rng * 1664525u + 1013904223u;
+        return lo + (hi - lo) * static_cast<float>(rng >> 8) / 16777216.f;
+    };
+    for (const uint32_t count : {1u, 3u, 31u, 32u, 33u, 127u, 1024u, 1025u, 2683u}) {
+        std::vector<float> box(count * 6);
+        for (uint32_t i = 0; i < count; ++i)
+            for (int a = 0; a < 3; ++a) {
+                const float at = rnd(a == 2 ? -600.f : -9000.f, a == 2 ? 900.f : 9000.f), half = rnd(0.5f, i % 40 ? 90.f : 1500.f);
+                box[i * 6 + a] = at - half;
+                box[i * 6 + 3 + a] = at + half;
+            }
+        render::BoxGroups groups;
+        groups.make(count, [&](uint32_t i, float mn[3], float mx[3]) {
+            memcpy(mn, &box[i * 6], 12);
+            memcpy(mx, &box[i * 6 + 3], 12);
+        });
+        CHECK(groups.ok());
+        std::vector<uint32_t> keep((count + 31) / 32);
+        uint32_t differs = 0, lost = 0, kept = 0;
+        for (int view = 0; view < 60; ++view) {
+            rcam::Camera cam;
+            cam.pos = {rnd(-9000, 9000), rnd(-9000, 9000), rnd(-500, 800)};
+            cam.yaw_deg = rnd(-180, 180);
+            cam.pitch_deg = rnd(-80, 80);
+            const Frustum fr = frustum_from(clip_for(cam));
+            const render::Frustum4 f = render::prepare4(fr);
+            std::fill(keep.begin(), keep.end(), ~0u);
+            groups.look(f, keep.data());
+            for (uint32_t i = 0; i < count; ++i) {
+                const bool in = keep[i / 32] >> (i % 32) & 1u;
+                const float* b = &box[i * 6];
+                render::Box4 one{};
+                one.mnx[0] = b[0], one.mny[0] = b[1], one.mnz[0] = b[2], one.mxx[0] = b[3], one.mxy[0] = b[4], one.mxz[0] = b[5];
+                differs += in == ((render::outside4(one, f) & 1u) != 0);
+                lost += !in && !rmath::aabb_outside(fr, b, b + 3);
+                kept += in;
+            }
+            for (uint32_t i = count; i < keep.size() * 32; ++i) CHECK(!(keep[i / 32] >> (i % 32) & 1u));
+        }
+        CHECK_EQ(lost, 0u);
+        CHECK_EQ(differs, 0u);
+        if (count > 1000) CHECK(kept > 100);
+    }
+}
+
 TEST(fog_amount_is_squared_and_capped) {
     float p[3];
     rmath::fog_params(true, 300, 3000, 1, p);
@@ -395,6 +449,32 @@ TEST(pixel_vis_read_fades_and_waits) {
     CHECK_NEAR(pixelvis::read(q, 50, 100, dt, rate), 0.f, 1e-6f);
     pixelvis::issued(q, 5, false, 1.f);
     CHECK_NEAR(pixelvis::read(q, 0, 0, dt, rate), 0.f, 1e-6f);  // nothing possible: 0 at once
+}
+
+// v0.66.4 a total of nothing for a square that is on the screen: the counts were not written yet.
+TEST(pixel_vis_counts_that_came_too_early) {
+    const float dt = 1.f / 30.f, rate = pixelvis::fade_rate(pixelvis::kFadeTime);
+    pixelvis::QueryState q;
+    q.brightness = 1.f;
+    pixelvis::issued(q, 1, false, 1.f);
+    CHECK(pixelvis::unwritten(q, 0));
+    CHECK_NEAR(pixelvis::read(q, -1, -1, dt, rate), 1.f, 1e-6f);  // it keeps shining; the same test is read again
+    CHECK(q.flags & pixelvis::kFailed);
+    pixelvis::issued(q, 2, true, 0.f);
+    CHECK(!pixelvis::unwritten(q, 40));
+    CHECK_EQ(static_cast<int>(q.blank), 0);
+    CHECK_NEAR(pixelvis::read(q, 40, 40, dt, rate), 1.f, 1e-6f);
+    // Almost or wholly off the screen it may well be nothing.
+    pixelvis::issued(q, 3, false, 0.1f);
+    CHECK(!pixelvis::unwritten(q, 0));
+    pixelvis::issued(q, 4, false, 0.f);
+    CHECK(!pixelvis::unwritten(q, 0));
+    // Not for ever: after eight in a row it is believed, and it starts anew.
+    pixelvis::issued(q, 5, false, 1.f);
+    int waited = 0;
+    while (pixelvis::unwritten(q, 0)) ++waited;
+    CHECK_EQ(waited, pixelvis::kMaxBlank);
+    CHECK(pixelvis::unwritten(q, 0));
 }
 
 TEST_MAIN()

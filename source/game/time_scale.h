@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.60.0 func_timescale: the game's time scale, blended toward a wanted value ([Bin] server.dll,
 // facts only; c1m4's escape slows to 0.035 for the car's jump: [Data] timeScalein
 // "desiredTimescale" .035, "acceleration" 0.1, "minBlendRate" 0.033, "blendDeltaMultiplier" 3).

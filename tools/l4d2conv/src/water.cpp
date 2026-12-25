@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // See water.h.
 #include "water.h"
 
@@ -62,6 +65,16 @@ struct Params {
         return v ? vmt::normalize_texture(*v) : std::string();
     }
 };
+
+// A side as the eye gets it: display values.
+void sky_shown(const SkySide& s, std::vector<uint8_t>& px) {
+    for (size_t i = 0; i + 3 < px.size(); i += 4)
+        for (size_t k = 0; k < 3; ++k) {
+            const float v = float(px[i + k]) / 255.f;
+            const float l = (s.hdr ? v * float(px[i + 3]) / 255.f : std::pow(v, 2.2f)) * s.light[k];
+            px[i + k] = uint8_t(std::min(255.f, 255.f * std::pow(l, 1.f / 2.2f) + 0.5f));
+        }
+}
 
 // The sky's colour along a direction (mapconv's side order; the sides hold the upper half when
 // they are half as tall as wide), 0..255.
@@ -352,7 +365,7 @@ bool build(const gamefs::GameFS& fs, const vmapfmt::VmapView& v, const std::vect
         for (size_t f = 0; f < 6 && ok; ++f) {
             std::string e;
             ok = vtf::decode_mip(*sky[f].vtf, 0, px[f], &e);
-            if (ok && sky[f].hdr_scale > 0) vmapw::hdr_expand(px[f], sky[f].hdr_scale);
+            if (ok) sky_shown(sky[f], px[f]);
         }
         if (ok) {
             cube_size = 128;

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Reconverts the three prototype regions into assets/converted/ (git-ignored) from the user's
 # own compiled maps. Needs build/host (cmake -S tools/l4d2conv -B build/host) and the game install.
 set -euo pipefail

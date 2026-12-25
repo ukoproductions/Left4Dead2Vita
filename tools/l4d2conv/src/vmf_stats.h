@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Statistics over a loaded VMF, used by the vmfinfo tool and by tests.
 #pragma once
 

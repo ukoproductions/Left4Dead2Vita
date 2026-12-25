@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Zero-copy validating readers for .vchr / .vanm buffers (vchr_format.h). Header-only, no
 // allocation, no STL, no exceptions: used by the Vita runtime and by host round-trip tests.
 // The buffer must be 4-byte aligned; views point into it.
@@ -349,8 +352,10 @@ inline bool parse_vanm(const void* data, size_t size, VanmView* v, const char** 
         if (!detail::str_ok(v->events[i].name, ss, sp) || !detail::str_ok(v->events[i].options, ss, sp))
             return (*err = "vanm: bad event", false);
     for (uint32_t i = 0; i < h->layers.count; ++i)
-        if (v->layers[i].sequence < -1 || v->layers[i].sequence >= int32_t(h->sequences.count) || v->layers[i].pose < -1 ||
-            v->layers[i].pose >= int32_t(h->pose_params.count))
+        // v0.66.6 a layer that is ramped by the cycle has any number for its pose parameter (the rescue vehicles', 0 with
+        // none in the model): only what is used counts.
+        if (v->layers[i].sequence < -1 || v->layers[i].sequence >= int32_t(h->sequences.count) ||
+            ((v->layers[i].flags & VANML_POSE) && (v->layers[i].pose < -1 || v->layers[i].pose >= int32_t(h->pose_params.count))))
             return (*err = "vanm: bad layer", false);
     for (uint32_t i = 0; i < h->pose_params.count; ++i)
         if (!detail::str_ok(v->pose_params[i].name, ss, sp)) return (*err = "vanm: bad pose parameter name", false);

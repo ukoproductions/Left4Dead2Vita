@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // vmapinfo: validate and summarize a .vmap using the same reader as the Vita viewer, and
 // check that every referenced .vtex exists and validates.
 //

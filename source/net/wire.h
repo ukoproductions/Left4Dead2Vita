@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The wire codec: a writer and a reader over fixed buffers, little-endian, byte-aligned. [Ours]
 //
 // The reader is the security boundary for everything that comes off the network

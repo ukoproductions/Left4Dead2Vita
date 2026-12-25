@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 source/game/use_search.h: what USE acts on and what is outlined, by the game's rules
 // (docs/SPEC_use.md). The eye is 62 above the origin and looks along +x.
 #include <cmath>

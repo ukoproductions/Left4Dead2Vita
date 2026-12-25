@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.8: which item spawns a round uses (game/item_placement.h), on a made-up nav mesh: a
 // corridor of 40 areas, 600 x 600 units each, the first the start, the last five a finale.
 #include <string.h>

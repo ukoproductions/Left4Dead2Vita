@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "prop_anims.h"
 
 #include <math.h>
@@ -126,6 +129,21 @@ int PropAnims::model_index(const char* stem, const char* data_dir, render::TexFi
 void PropAnims::setup(ent::System& ents, const char* data_dir, render::TexFilter filter, void (*log)(const char*, ...)) {
     clear();
     if (!ready_) return;
+    auto place = [&](int e, Prop& p) {
+        float org[3] = {0, 0, 0}, ang[3] = {0, 0, 0};
+        sscanf(ents.value(e, "origin").c_str(), "%f %f %f", &org[0], &org[1], &org[2]);
+        sscanf(ents.value(e, "angles").c_str(), "%f %f %f", &ang[0], &ang[1], &ang[2]);
+        angle_matrix(ang, org, p.place);
+    };
+    auto hang = [&](Prop& p, const char* stem) {
+        const follow::Model* f = follow::find(stem);
+        if (!f || ents.model_of(p.entity) < 0) return;
+        const vchrfmt::VchrView& v = models_[p.model].body.view;
+        for (uint32_t b = 0; f->bone && b < v.header->bones.count; ++b)
+            if (strcasecmp(v.str(v.bones[b].name), f->bone) == 0) p.bone = static_cast<int>(b);
+        if (p.bone >= 0) follow(ents, p);
+        else ents.set_follower(p.entity, nullptr);
+    };
     for (int e : ents.animated_props()) {
         if (prop_count_ == kMaxProps) break;
         char stem[64];
@@ -138,17 +156,13 @@ void PropAnims::setup(ent::System& ents, const char* data_dir, render::TexFilter
         p.entity = e;
         p.model = mi;
         p.anim.reset(&models_[mi].rig);
-        float org[3] = {0, 0, 0}, ang[3] = {0, 0, 0};
-        sscanf(ents.value(e, "origin").c_str(), "%f %f %f", &org[0], &org[1], &org[2]);
-        sscanf(ents.value(e, "angles").c_str(), "%f %f %f", &ang[0], &ang[1], &ang[2]);
-        angle_matrix(ang, org, p.place);
-        const std::string da = ents.value(e, "DefaultAnim");
-        if (!da.empty()) p.def = anim::find_sequence(models_[mi].rig, da.c_str());
-        if (!p.def.valid()) p.def = anim::find_sequence(models_[mi].rig, "idle");
-        if (!p.def.valid()) p.def = anim::SeqRef{0, 0};  // [SDK] sequence 0 when nothing else
+        place(e, p);
+        p.def = default_clip(ents, e, models_[mi].rig);
         p.anim.play(p.def);
+        hang(p, stem);
         // [SDK] "lightingorigin": the point a prop whose own origin is in a wall is lit from
         // (c1m2's gun shop slot was black without it).
+        p.paint = ents.paint(e);
         const std::string lo = ents.value(e, "lightingorigin");
         const int le = lo.empty() ? -1 : ents.find(lo.c_str());
         if (le >= 0) {
@@ -157,7 +171,50 @@ void PropAnims::setup(ent::System& ents, const char* data_dir, render::TexFilter
         }
         ents.set_anim_drawn(e, true);
     }
+    // v0.67.0 the ones that stand still: once.
+    for (int e = 0; e < static_cast<int>(ents.count()); ++e) {
+        if (ents.model_of(e) < 0 || !ents.is_class(e, "prop_dynamic")) continue;
+        char stem[64];
+        stem_of(ents.value(e, "model"), stem, sizeof stem);
+        const follow::Model* f = follow::find(stem);
+        if (!f) continue;
+        bool ours = false;
+        for (int i = 0; i < prop_count_; ++i) ours = ours || props_[i].entity == e;
+        const int mi = ours ? -1 : model_index(stem, data_dir, filter, log);
+        if (mi < 0) continue;
+        Prop p;
+        p.entity = e;
+        p.model = mi;
+        p.anim.reset(&models_[mi].rig);
+        place(e, p);
+        p.anim.play(default_clip(ents, e, models_[mi].rig));
+        hang(p, stem);
+    }
     if (log && prop_count_) log("animated props: %d (%d models)", prop_count_, model_count_);
+}
+
+anim::SeqRef PropAnims::default_clip(ent::System& ents, int e, const anim::Rig& rig) const {
+    anim::SeqRef s;
+    const std::string da = ents.value(e, "DefaultAnim");
+    if (!da.empty()) s = anim::find_sequence(rig, da.c_str());
+    if (!s.valid()) s = anim::find_sequence(rig, "idle");
+    return s.valid() ? s : anim::SeqRef{0, 0};  // [SDK] sequence 0 when nothing else
+}
+
+// v0.67.0 The map has its collision as if the bone lay in the prop's origin: P x p for the prop's place P. Now it is P x B x p.
+void PropAnims::follow(ent::System& ents, Prop& p) {
+    posed_ = -1;
+    p.anim.pose(&pose_, &scratch_);
+    anim::skin_matrices(models_[p.model].body.view, pose_, p.place, skin_, &scratch_);
+    float back[12], to[12];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) back[r * 4 + c] = p.place[c * 4 + r];
+        back[r * 4 + 3] = -(p.place[r] * p.place[3] + p.place[4 + r] * p.place[7] + p.place[8 + r] * p.place[11]);
+    }
+    anim::mul34(scratch_.world + p.bone * 12, back, to);
+    if (memcmp(to, p.hung, sizeof to) == 0) return;
+    memcpy(p.hung, to, sizeof to);
+    ents.set_follower(p.entity, to);
 }
 
 void PropAnims::update(float dt, ent::System& ents) {
@@ -195,6 +252,11 @@ void PropAnims::update(float dt, ent::System& ents) {
             // [SDK] back to the default animation when the map gave one; else the last frame holds.
             if (!ents.value(p.entity, "DefaultAnim").empty() && p.def.valid()) p.anim.play(p.def);
         }
+        if (p.bone >= 0 && (p.follow_in -= dt) <= 0 && !(p.rests && p.anim.finished())) {
+            p.follow_in = follow::kEvery;
+            p.rests = p.anim.finished();
+            follow(ents, p);
+        }
     }
 }
 
@@ -230,6 +292,7 @@ void PropAnims::draw(const rmath::Mat4& vp, const float fog[3], const float fog_
         }
         const float at[3] = {world[3], world[7], world[11]};  // v0.50: lit at its origin
         renderer_.light_at(p.lit_at ? p.light : at);
+        renderer_.paint(p.paint);
         renderer_.draw(m.body, skin_, 0, stats);
     }
     if (begun) renderer_.end();
@@ -254,6 +317,26 @@ bool PropAnims::origin(int e, ent::System& ents, float pos[3], float axis[3][3])
             for (int c = 0; c < 3; ++c) axis[c][r] = w[r * 4 + c];
         }
         return true;
+    }
+    return false;
+}
+
+bool PropAnims::middle(int e, ent::System& ents, float pos[3]) {
+    for (int i = 0; i < prop_count_; ++i) {
+        Prop& p = props_[i];
+        if (p.entity != e) continue;
+        const vchrfmt::VchrView& v = models_[p.model].body.view;
+        float world[12];
+        anim::mul34(ents.transform(p.entity).m, p.place, world);
+        p.anim.pose(&pose_, &scratch_);
+        anim::skin_matrices(v, pose_, world, skin_, &scratch_);
+        posed_ = i;
+        memcpy(posed_at_, world, sizeof world);
+        const uint32_t n = v.header->bones.count;
+        for (int a = 0; a < 3; ++a) pos[a] = 0;
+        for (uint32_t b = 0; b < n; ++b)
+            for (int a = 0; a < 3; ++a) pos[a] += scratch_.world[b * 12 + a * 4 + 3] / static_cast<float>(n);
+        return n > 0;
     }
     return false;
 }

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The game's tuning values used by the player rules (task 17, docs/SPEC_player.md).
 //
 // [Bin]: the default of the named convar in the install's server.dll (read 2026-12-03),
@@ -37,6 +40,28 @@ inline float common_claw_damage(Difficulty d, bool victim_incapacitated) {
 inline float mob_hit_interval(Difficulty d) {
     static const float k[4] = {0.5f, 0.33f, 0.5f, 1.f};
     return k[static_cast<int>(d)];
+}
+
+// v0.66.1 [Bin] the Spitter's acid (CInsectSwarm): the health it takes a second at `age` seconds, between
+// whole ones in proportion (0x10383050, its table 0x107b4b04); on Easy half of the whole second's number. It
+// is a kind of fire: it builds up over its first 2 s and hurts every 0.2 s (0x103856d0).
+constexpr float kAcidLife = 7.f, kAcidTick = 0.2f;
+inline float acid_dps(float age, Difficulty d) {
+    static const float k[9] = {0.f, 5.f, 10.f, 20.f, 30.f, 30.f, 20.f, 7.f, 0.f};
+    if (age < 0.f || age >= 8.f) return 0.f;
+    const int i = static_cast<int>(age);
+    const float whole = d == Difficulty::Easy ? k[i] * 0.5f : k[i];
+    return (whole + (k[i + 1] - k[i]) * (age - static_cast<float>(i))) * (age < 2.f ? age * 0.5f : 1.f);
+}
+// v0.66.1 [Bin] 0x1032a504: what is left of that for a human from whom commons took `dps` health a second over
+// the last kCommonWindow seconds (common_dps_window): less, the more they took, but never under 1.
+constexpr float kCommonWindow = 10.f;
+inline float acid_beside_commons(float amount, float dps, Difficulty d) {
+    static const float k[4] = {2.f, 6.f, 10.f, 20.f};
+    const float share = dps / k[static_cast<int>(d)];
+    if (share <= 0.5f) return amount;
+    amount *= share >= 1.f ? 0.35f : 1.f - (share - 0.5f) * 1.3f;  // from all of it down to spit_scaling_min_scale
+    return amount < 1.f ? 1.f : amount;
 }
 
 // v0.56.0 [Bin] survivor_burn_factor_<difficulty> ("Flame damage multiplier"; easy 0.2, normal
@@ -105,6 +130,7 @@ struct Survivor {
     float hit_from_behind_factor = 0.5f;   // [Bin] z_hit_from_behind_factor
     float hit_from_behind_cosine = 0.f;    // [Bin] z_hit_from_behind_cosine
     float hit_incap_factor[4] = {0.1f, 1.f, 1.f, 1.f};  // [Bin] z_hit_incap_factor_easy/normal/hard/expert
+    float hit_chainsawer_factor = 0.5f;   // [Bin] z_hit_chainsawer_factor
     float claw_hit_pitch[2] = {-20.f, 20.f};  // [Bin] z_claw_hit_pitch_min/max
     float claw_hit_yaw[2] = {-20.f, 20.f};    // [Bin] z_claw_hit_yaw_min/max
     float screen_fade_alpha = 30.f;        // [Bin] z_damage_screen_fade_alpha (of 255)

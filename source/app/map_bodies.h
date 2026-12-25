@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 the dead bodies the maps lay out (prop_ragdoll: No Mercy's officers, Crash Course's soldiers, ...),
 // skinned as the converter left them at rest (shared/vrag_format.h; tools/l4d2conv/src/bodies.*).
 //

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A datagram transport: where packets go and come from. [Ours]
 //
 // Implementations: the Vita's UDP socket (Direct IP and LAN), the Vita's ad hoc PDP socket
@@ -31,6 +34,9 @@ struct Address {
 bool parse_address(const char* text, uint16_t default_port, Address* out);
 // "a.b.c.d:port", or "aa:bb:cc:dd:ee:ff/port" for ad hoc, into out (at least 24 bytes).
 void format_address(const Address& a, char* out, size_t cap);
+// v0.67.0 whether a stranger on the internet can have this address: not one of a home network, of the machine
+// itself, of many at once or a reserved one, and no port below 1024 (where well-known services are).
+bool on_internet(const Address& a);
 
 class Socket {
 public:

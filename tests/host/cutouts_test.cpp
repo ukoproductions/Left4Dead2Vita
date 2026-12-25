@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.50.2: wounds (source/game/cutouts.*) on the game's own scripts/damagecutout*.txt, read
 // from the local install, and the [Bin] rules for adding them.
 #include <cstdio>

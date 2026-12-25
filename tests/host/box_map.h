@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A map made of boxes, for the tests of what moves, triggers and buttons: a static world, brush models
 // that belong to entities, and the entity lump, as a converted map would have them (no drawing, no props).
 #pragma once

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 25: draws particles::System. SpriteCard materials ([SDK] spritecard shader, the .vmt
 // values from pcfconv): camera-facing sprites turned by the particle's roll, or trails along
 // the velocity (render_sprite_trail); the sheet frame for the particle's age, blended with the
@@ -5,6 +8,12 @@
 // colour x $overbrightfactor (colour and fog passed at half precision, 0.55.7); alpha blended,
 // additive, or $addself; sprites limited to $maxsize of the screen and faded between
 // $startfadesize and $endfadesize. Depth tested, not written. Fog as the world's.
+//
+// v0.66.2 [Bin] spritecard_vs20, client.dll 0x103c9910: sprites that stand upright and turn round
+// their axis toward the camera (orientation_type 1), or lie flat as a control point does (2);
+// $distancealpha materials cut where their alpha says half, with an outline round it (the Spitter's
+// spit in the air); the goo of its acid, a Refract material: the picture behind it bent by a normal
+// map and turned green. An effect with several renderers is drawn by each.
 #pragma once
 
 #include <stdint.h>
@@ -24,6 +33,9 @@ struct ParticleView {
     float tan_half_vfov;          // of the projection drawn with
     float fog[3] = {0, 0, 0};     // as WorldRenderer (rmath::fog_params)
     float fog_color[3] = {0, 0, 0};
+    // v0.66.2 the picture behind (PostEffect::scene), for what bends it. 0: not drawn.
+    unsigned scene = 0;
+    float scene_top = 1.f;
 };
 
 struct ParticleDrawStats {
@@ -46,14 +58,22 @@ public:
     // 0.55.11: the pixel visibility the renderers' pixel input reads (nullptr: counts as fully
     // visible; main.cpp sets it).
     void set_pixel_vis(PixelVis* pv) { pixel_vis_ = pv; }
+    // v0.66.2 whether an effect needs ParticleView::scene; `seen`: one in view with something to draw.
+    bool bends_light(const particles::System& s, bool seen) const;
 
 private:
     struct Prog {
         unsigned id = 0;
         int vp = -1, fog = -1, fog_color = -1, tex = -1, params = -1;
+        int edge = -1, scene = -1, noise = -1;  // v0.66.2 the cut sprites', the goo's
     };
+    bool build(Prog& p, unsigned vs, const char* fs, const char* what);
     bool build_set(int half);     // compiles and links one precision's six programs
     Prog progs_[2][2][3];         // [half inputs][$blendframes][vpcf::Blend: alpha, additive, addself]
+    Prog cut_[2];                 // v0.66.2 [blended, additive]
+    Prog mod_;                    // v0.66.2 vpcf::BLEND_MOD2X
+    Prog goo_;
+    std::vector<unsigned> noise_;  // per material: the goo's second texture
     bool ready_ = false;
     bool half_ok_ = false;        // the half set compiled and linked
     bool float_ok_ = false;       // the float set compiled and linked (built on demand)

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // See water_renderer.h.
 #include "water_renderer.h"
 #include "shader_cache.h"
@@ -8,6 +11,7 @@
 #include <vitaGL.h>
 
 #include "../platform/log.h"
+#include "flashlight.h"
 #include "fog_math.h"
 #include "texture_cache.h"
 
@@ -320,6 +324,10 @@ void WaterRenderer::draw(const rmath::Mat4& vp, const float eye[3], const float 
                 float rt[3], wf[3];
                 linear(b.reflect_tint, rt);
                 linear(b.fog_color, wf);
+                for (int k = 0; k < 3; ++k) {  // v0.66.4 as bright as the rest of the scene is shown
+                    rt[k] *= g_scene * g_scene;
+                    wf[k] *= g_scene * g_scene;
+                }
                 glUniform3f(p.reflect, rt[0], rt[1], rt[2]);
                 glUniform3f(p.wfog, wf[0], wf[1], wf[2]);
                 glUniform3f(p.fog_color, fog_color[0], fog_color[1], fog_color[2]);

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.43: the response system (source/game/talker.*) on the game's own talker files, read from
 // the local install through the game file system.
 #include <cstdio>

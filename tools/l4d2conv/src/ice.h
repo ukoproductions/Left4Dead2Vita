@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.52: the ICE block cipher (Matthew Kwan, 1997; a published, public-domain algorithm),
 // "thin" variant (level 0: 8 rounds), as the game uses it for its .nuc scripts.
 //

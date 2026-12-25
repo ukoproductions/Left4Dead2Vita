@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.9: where a physics prop comes to rest. In the game an awake prop_physics falls, tips over
 // and lies down in the first moments of a map. [Ours] a small rigid-body solver (not VPhysics
 // itself) does that here, once, so the map holds each prop the way it ends up.

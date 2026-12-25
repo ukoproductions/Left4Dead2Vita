@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 // v0.49: environment reflections for a map (source/shared/venv_format.h): the cubemaps its
 // materials name and their envmap parameters.

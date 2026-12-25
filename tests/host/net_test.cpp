@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Our multiplayer protocol (source/net) over an in-memory network that loses, repeats, delays
 // and reorders packets; and fuzzing of every decoder. Built with AddressSanitizer and UBSan.
 #include <cstdio>
@@ -338,6 +341,47 @@ TEST(players_join_the_lobby_and_the_fifth_is_turned_away) {
     for (MemSocket* s : socks) delete s;
 }
 
+// v0.67.0 whoever the host sends away stays out of that lobby, from another port too; the others don't notice.
+TEST(a_kicked_player_stays_out) {
+    Hub hub;
+    MemSocket hs(&hub, kHostIp, net::kDefaultPort), a(&hub, 0xCB007110u, 50000), b(&hub, 0xCB007120u, 50000), again(&hub, 0xCB007110u, 50001);
+    net::Host host;
+    CHECK(host.start(&hs, host_config(), 0));
+    net::Client ca, cb, cc;
+    ca.connect(&a, host_addr(), client_config("Nuisance", 5), 0);
+    cb.connect(&b, host_addr(), client_config("Friend", 6), 0);
+    auto both = [&](double now) {
+        host.update(now);
+        ca.update(now);
+        cb.update(now);
+        cc.update(now);
+    };
+    run(hub, 1.0, both);
+    CHECK_EQ(host.lobby().count(), 3);
+    host.kick(0, hub.now);  // the host's own place, an empty one: nothing happens
+    host.kick(3, hub.now);
+    host.kick(9, hub.now);
+    CHECK_EQ(host.lobby().count(), 3);
+    host.kick(ca.slot(), hub.now);
+    run(hub, 1.0, both);
+    CHECK(ca.state() == net::Client::State::Disconnected && ca.disconnect_reason() == net::DisconnectReason::Kicked);
+    CHECK(host.lobby().count() == 2 && cb.state() == net::Client::State::Connected);
+    cc.connect(&again, host_addr(), client_config("Somebody else", 7), hub.now);
+    run(hub, 1.0, both);
+    CHECK(cc.state() == net::Client::State::Rejected && cc.reject_reason() == net::RejectReason::Kicked);
+    CHECK(host.lobby().count() == 2 && cb.state() == net::Client::State::Connected);
+    // Another lobby lets them in again.
+    host.stop(hub.now);
+    net::Host next;
+    CHECK(next.start(&hs, host_config(), hub.now));
+    cc.connect(&again, host_addr(), client_config("Nuisance", 8), hub.now);
+    run(hub, 1.0, [&](double now) {
+        next.update(now);
+        cc.update(now);
+    });
+    CHECK(cc.state() == net::Client::State::Connected);
+}
+
 TEST(a_different_build_is_refused) {
     Hub hub;
     MemSocket hs(&hub, kHostIp, net::kDefaultPort), cs(&hub, 0x0A000002u, 50000);
@@ -615,6 +659,65 @@ TEST(a_flush_sends_every_snapshot_of_the_frame) {
     CHECK_EQ(got_rel, 30);
 }
 
+// v0.67.0 a program that loads a map cannot update(): it sends a sign of life instead (net::Host::still_here), over a
+// network that loses the packet with the start of the game.
+TEST(a_long_load_loses_nobody) {
+    for (int lost = 0; lost < 2; ++lost) {
+        Hub hub;
+        MemSocket hs(&hub, kHostIp, net::kDefaultPort), cs(&hub, 0xC0A80030u, 50000);
+        net::Host host;
+        host.start(&hs, host_config(), 0);
+        net::Client c;
+        c.connect(&cs, host_addr(), client_config("C", 1), 0);
+        run(hub, 1.0, [&](double now) {
+            host.update(now);
+            c.update(now);
+        });
+        CHECK(c.state() == net::Client::State::Connected);
+        // The host starts the game and loads for 70 s; the first packets with the start are lost.
+        net::Start st;
+        strcpy(st.mode, "coop");
+        strcpy(st.map, "c1m1_hotel");
+        host.start_game(st);
+        host.set_timeout(net::kGameTimeout);
+        hub.loss = lost ? 1.f : 0.f;
+        host.update(hub.now);
+        run(hub, 2.5, [&](double now) {
+            if (now > 2.0) host.still_here(now);
+            c.update(now);
+        });
+        hub.loss = 0;
+        net::Start got;
+        run(hub, 2.0, [&](double now) {
+            host.still_here(now);
+            c.update(now);
+        });
+        CHECK(c.state() == net::Client::State::Connected);
+        CHECK(c.take_start(&got) && !strcmp(got.map, "c1m1_hotel"));
+        c.set_timeout(net::kGameTimeout);
+        // Now both load, the guest far longer than anybody waits for one that is silent.
+        const uint32_t before = hub.sent;
+        run(hub, 65.0, [&](double now) {
+            host.still_here(now);
+            c.still_here(now);
+        });
+        CHECK(hub.sent - before >= 125 && hub.sent - before <= 135);  // one a second each
+        run(hub, net::kGameTimeout + 20, [&](double now) {
+            host.update(now);
+            c.still_here(now);
+        });
+        CHECK_EQ(host.lobby().count(), 2);
+        run(hub, 1.0, [&](double now) {
+            host.update(now);
+            c.update(now);
+        });
+        CHECK(c.state() == net::Client::State::Connected && host.connected(1));
+        // Without it the host lets it go.
+        run(hub, net::kGameTimeout + 1, [&](double now) { host.update(now); });
+        CHECK_EQ(host.lobby().count(), 1);
+    }
+}
+
 TEST(silence_and_quitting_end_connections) {
     Hub hub;
     MemSocket hs(&hub, kHostIp, net::kDefaultPort), cs(&hub, 0xC0A80030u, 50000), ds(&hub, 0xC0A80031u, 50000);
@@ -693,6 +796,42 @@ TEST(the_browser_finds_games_on_the_link) {
     CHECK_EQ(br.games().size(), static_cast<size_t>(1));
 }
 
+// v1.0.0 a private game is on nobody's list. Who has its address gets in, and the leader's changes reach them.
+TEST(a_private_lobby_is_joined_by_its_address_only) {
+    Hub hub;
+    MemSocket hs(&hub, 0xC0A80001u, net::kDefaultPort), cs(&hub, 0xC0A80002u, 50000), bs(&hub, 0xC0A80009u, 50001);
+    net::Host h;
+    h.start(&hs, host_config(), 0);
+    net::Browser br;
+    br.start(&bs, net::kDefaultPort, 0);
+    net::Client c;
+    auto all = [&](double now) {
+        h.update(now);
+        br.update(now);
+        if (c.state() != net::Client::State::Idle) c.update(now);
+    };
+    run(hub, 1.5, all);
+    CHECK_EQ(br.games().size(), static_cast<size_t>(1));
+    h.lobby().listed = false;
+    h.lobby_changed();
+    run(hub, 6.0, all);
+    CHECK_EQ(br.games().size(), static_cast<size_t>(0));
+    CHECK(c.connect(&cs, hs.local(), client_config("Friend", 7), hub.now));
+    run(hub, 2.0, all);
+    CHECK(c.state() == net::Client::State::Connected && !c.lobby().listed);
+    CHECK_EQ(br.games().size(), static_cast<size_t>(0));
+    strcpy(h.lobby().map, "c5m1_waterfront");
+    h.lobby().difficulty = 3;
+    h.lobby_changed();
+    run(hub, 1.0, all);
+    CHECK(!strcmp(c.lobby().map, "c5m1_waterfront") && c.lobby().difficulty == 3);
+    h.lobby().listed = true;
+    h.lobby_changed();
+    run(hub, 2.0, all);
+    CHECK_EQ(br.games().size(), static_cast<size_t>(1));
+    CHECK(c.lobby().listed && c.state() == net::Client::State::Connected);
+}
+
 // v0.59.2: a browser lists only games made on the network it looks on (a LAN game answering a
 // Wi-Fi search is left out).
 TEST(the_browser_keeps_to_its_network) {
@@ -746,6 +885,7 @@ TEST(fuzzed_packets_are_dropped_safely) {
         ac.slot = 1;
         to_client.push_back(std::vector<uint8_t>(p, p + net::write_oob(p, sizeof p, ac)));
     }
+    to_host.push_back(std::vector<uint8_t>(p, p + net::write_oob(p, sizeof p, net::Knock())));  // v0.67.0
     const int kRounds = 200000;
     for (int i = 0; i < kRounds; ++i) {
         std::vector<uint8_t> pkt;

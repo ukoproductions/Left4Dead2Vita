@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.62.8: which of a map's item spawns a round uses, and where they rest.
 //
 // [Bin] server.dll's scavenge item manager (on round_start_post_nav), re-written from its rules:

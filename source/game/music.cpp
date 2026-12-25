@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0: see music.h. Addresses are server.dll's class Music and client.dll's music tracks.
 #include "music.h"
 

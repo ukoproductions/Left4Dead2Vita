@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "particle_renderer.h"
 #include "shader_cache.h"
 
@@ -60,10 +63,12 @@ const char* kVsHalf =
     "    vTex2 = aTexCoord2;\n"
     "}\n";
 
-// uParams: x $overbrightfactor, y $addself. [SDK] spritecard: texture x vertex colour, the
-// colour scaled by the overbright factor. Alpha blended sprites fog towards the fog colour,
-// additive ones fade out in fog. $addself draws premultiplied (ONE, ONE_MINUS_SRC_ALPHA) with
-// the colour scaled by $addself [Ours: the exact $addself shader terms are not known to us].
+// v0.66.2 [Bin] spritecard_ps20b (static 0, 384), spritecard_vs20 and stdshader_dx9.dll (0x10034fe0): in linear
+// light, texture x vertex colour x $overbrightfactor; $addself: x alpha x (1 + $addself) too, drawn premultiplied
+// (ONE, ONE_MINUS_SRC_ALPHA). A product stays one in display space with the factor to the 1/2.2: uParams.x.
+// The blending is the game's in linear light too, ours on the display's values: what is faint and bright (the
+// edge of a flame) comes out too dark. [Ours] uParams.y and z lift its alpha: a (y - z a), fitted to the exact
+// result over dark pictures (light_of). Alpha blended sprites fog towards the fog colour, others fade out in fog.
 //
 // 0.55.5: two sets. A material with $blendframes reads this frame and the next and blends them.
 // One without reads its frame once: its blend is always 0 (particles::frame_uv), and
@@ -83,8 +88,8 @@ const char* kVsHalf =
     "    float4 t2 = tex2D(uTex, vTex2);\n"                                                             \
     "    t = lerp(t, t2, vMisc.x);\n" PR_FS_TAIL
 #define PR_FS_ALPHA "    return float4(lerp(rgb, uFogColor, vMisc.y * vMisc.y), c.a);\n}\n"
-#define PR_FS_ADD "    return float4(rgb * (1.0 - vMisc.y * vMisc.y), c.a);\n}\n"
-#define PR_FS_ADDSELF "    return float4(rgb * (c.a * uParams.y * (1.0 - vMisc.y * vMisc.y)), c.a);\n}\n"
+#define PR_FS_ADD "    return float4(rgb * (1.0 - vMisc.y * vMisc.y), c.a * (uParams.y - uParams.z * c.a));\n}\n"
+#define PR_FS_ADDSELF "    return float4(rgb * (c.a * (uParams.y - uParams.z * c.a) * (1.0 - vMisc.y * vMisc.y)), c.a);\n}\n"
 const char* kFs[2][3] = {
     {PR_FS_ONE PR_FS_ALPHA, PR_FS_ONE PR_FS_ADD, PR_FS_ONE PR_FS_ADDSELF},  // one frame
     {PR_FS_TWO PR_FS_ALPHA, PR_FS_TWO PR_FS_ADD, PR_FS_TWO PR_FS_ADDSELF},  // $blendframes
@@ -104,8 +109,8 @@ const char* kFs[2][3] = {
     "    half4 t2 = tex2D(uTex, vTex2);\n"                                                              \
     "    t = lerp(t, t2, vMisc.x);\n" PR_FH_TAIL
 #define PR_FH_ALPHA "    return half4(lerp(rgb, half3(uFogColor), vMisc.y * vMisc.y), c.a);\n}\n"
-#define PR_FH_ADD "    return half4(rgb * (half(1.0) - vMisc.y * vMisc.y), c.a);\n}\n"
-#define PR_FH_ADDSELF "    return half4(rgb * (c.a * half(uParams.y) * (half(1.0) - vMisc.y * vMisc.y)), c.a);\n}\n"
+#define PR_FH_ADD "    return half4(rgb * (half(1.0) - vMisc.y * vMisc.y), c.a * (half(uParams.y) - half(uParams.z) * c.a));\n}\n"
+#define PR_FH_ADDSELF "    return half4(rgb * (c.a * (half(uParams.y) - half(uParams.z) * c.a) * (half(1.0) - vMisc.y * vMisc.y)), c.a);\n}\n"
 const char* kFsHalf[2][3] = {
     {PR_FH_ONE PR_FH_ALPHA, PR_FH_ONE PR_FH_ADD, PR_FH_ONE PR_FH_ADDSELF},
     {PR_FH_TWO PR_FH_ALPHA, PR_FH_TWO PR_FH_ADD, PR_FH_TWO PR_FH_ADDSELF},
@@ -125,6 +130,92 @@ const char* kFsHalf[2][3] = {
 #undef PR_FS_ADD
 #undef PR_FS_ADDSELF
 
+// v0.66.2 [Bin] spritecard_ps20b with $distancealpha: the texture where its alpha is a half or more,
+// nothing elsewhere; the outline between its four edges, rising and falling smoothly; worked out in
+// linear light. The outline's colour comes in the next frame's place (these don't blend frames).
+// uParams: $overbrightfactor (as shown), $outlinealpha, $outline. uEdge: $outlinestart0,
+// 1 / (start1 - start0), 1 / (end1 - end0), $outlineend1.
+#define PR_CUT                                                                                            \
+    "half4 main(half4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vTex2 : TEXCOORD1, half2 vMisc : TEXCOORD2,\n" \
+    "    uniform sampler2D uTex, uniform float4 uParams, uniform float4 uEdge, uniform float3 uFogColor) : COLOR\n"  \
+    "{\n"                                                                                                \
+    "    float4 t = tex2D(uTex, vTex);\n"                                                               \
+    "    float inside = step(0.5, t.a);\n"                                                              \
+    "    float3 c = pow(max(t.rgb * vColor.rgb, float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) * inside;\n" \
+    "    float a = t.a * inside;\n"                                                                      \
+    "    float u = saturate((t.a - uEdge.x) * uEdge.y);\n"                                              \
+    "    float v = saturate((uEdge.w - t.a) * uEdge.z);\n"                                              \
+    "    float f = min(u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v)) * uParams.z;\n"                \
+    "    float3 o = pow(max(float3(vTex2.x, vTex2.y, vMisc.x), float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2));\n" \
+    "    c = c + (o - c) * f;\n"                                                                        \
+    "    a = a + (uParams.y - a) * f;\n"                                                                \
+    "    float3 rgb = pow(max(c, float3(0.000001, 0.000001, 0.000001)), float3(0.4545455, 0.4545455, 0.4545455)) * uParams.x;\n" \
+    "    float fog = vMisc.y * vMisc.y;\n"
+const char* kFsCut[2] = {
+    PR_CUT "    return half4(half3(lerp(rgb, uFogColor, fog)), half(a * vColor.a));\n}\n",
+    PR_CUT "    return half4(half3(rgb * (1.0 - fog)), half(a * vColor.a));\n}\n",
+};
+#undef PR_CUT
+
+// v0.66.2 [Bin] spritecard_ps20b static 1152 ($mod2x: DST_COLOR, SRC_COLOR): twice what is behind it times this,
+// in linear light: one half leaves it as it is. Display values: the root of twice that, halved.
+const char* kFsMod2x =
+    "half4 main(half4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vTex2 : TEXCOORD1, half2 vMisc : TEXCOORD2,\n"
+    "    uniform sampler2D uTex, uniform float4 uParams) : COLOR\n"
+    "{\n"
+    "    float4 c = tex2D(uTex, vTex) * vColor;\n"
+    "    float3 rgb = pow(max(c.rgb, float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) * uParams.x;\n"
+    "    float a = c.a * (1.0 - vMisc.y * vMisc.y);\n"
+    "    rgb = 1.0 + (rgb * 2.0 - 1.0) * a;\n"
+    "    rgb = pow(max(rgb, float3(0.0001, 0.0001, 0.0001)), float3(0.4545455, 0.4545455, 0.4545455)) * 0.5;\n"
+    "    return half4(half3(rgb), half(c.a));\n"
+    "}\n";
+
+// uParams of a sprite's program: see above.
+void light_of(const vpcf::Material& m, float out[4]) {
+    const float k = m.overbright * (m.blend == vpcf::BLEND_ADDSELF ? 1.f + m.addself : 1.f), l2 = log2f(fmaxf(k, 1.f));
+    float lift = 1.f;
+    if (m.blend == vpcf::BLEND_ADDSELF) lift = 1.13f + 0.2f * l2;
+    else if (m.blend == vpcf::BLEND_ADDITIVE) lift = fmaxf(1.f, 0.55f + 0.35f * l2);
+    out[0] = powf(fmaxf(k, 0.f), 1.f / 2.2f);
+    out[1] = lift;
+    out[2] = lift - 1.f;
+    out[3] = 0;
+}
+
+// v0.66.2 the goo: [Bin] refract_ps20b, the combination with $spitternoisetexture. The picture
+// behind, pushed by the normal map x its alpha x $refractamount x the particle's alpha; times the
+// particle's colour in linear light; its green lifted, the more the darker it is, by a noise laid
+// over the world (200 units a tile). No fog ($nofog). uParams: the push across and up; the share of
+// the picture's texture that is the screen.
+const char* kVsGoo =
+    "void main(float3 aPosition, float2 aTexCoord, float4 aColor,\n"
+    "    uniform float4x4 uVP, uniform float4 uParams,\n"
+    "    float4 out gl_Position : POSITION, half4 out vColor : COLOR, float2 out vTex : TEXCOORD0,\n"
+    "    float3 out vAt : TEXCOORD1, float2 out vNoise : TEXCOORD2)\n"
+    "{\n"
+    "    float4 p = mul(float4(aPosition, 1.0), uVP);\n"
+    "    gl_Position = p;\n"
+    "    vAt = float3((p.x + p.w) * 0.5, (p.y + p.w) * 0.5 * uParams.z, p.w);\n"
+    "    vNoise = aPosition.xy * 0.005;\n"
+    "    vColor = half4(aColor);\n"
+    "    vTex = aTexCoord;\n"
+    "}\n";
+const char* kFsGoo =
+    "half4 main(half4 vColor : COLOR, float2 vTex : TEXCOORD0, float3 vAt : TEXCOORD1, float2 vNoise : TEXCOORD2,\n"
+    "    uniform sampler2D uTex, uniform sampler2D uScene, uniform sampler2D uNoise, uniform float4 uParams) : COLOR\n"
+    "{\n"
+    "    float4 n = tex2D(uTex, vTex);\n"
+    "    float2 at = vAt.xy / vAt.z + (n.xy * 2.0 - 1.0) * uParams.xy * (n.a * vColor.a);\n"
+    "    float3 s = tex2D(uScene, at).rgb;\n"
+    "    float3 c = pow(max(s, float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) * vColor.rgb;\n"
+    "    float avg = (c.r + c.g + c.b) * 0.333333;\n"
+    "    float k = tex2D(uNoise, vNoise).r * 3.0;\n"
+    "    c.g = c.g * max(1.0, k * (4.0 - 3.0 * saturate(avg * 50.0))) + k * (0.0125 - 0.0125 * saturate(avg * 5.0));\n"
+    "    float3 rgb = pow(max(c, float3(0.000001, 0.000001, 0.000001)), float3(0.4545455, 0.4545455, 0.4545455));\n"
+    "    return half4(half3(rgb), half(n.a * vColor.a));\n"
+    "}\n";
+
 inline float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
 }  // namespace
@@ -142,6 +233,15 @@ bool ParticleRenderer::init() {
         float_ok_ = build_set(0);
         if (!float_ok_) return false;
     }
+    // v0.66.2 If one of these fails its sprites are drawn as the others are, the goo not at all.
+    if (half_ok_) {
+        const GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVsHalf, "particle half vertex"),
+                     vg = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVsGoo, "goo vertex");
+        build(cut_[0], vs, kFsCut[0], "cut sprite");
+        build(cut_[1], vs, kFsCut[1], "cut additive sprite");
+        build(mod_, vs, kFsMod2x, "brightening sprite");
+        build(goo_, vg, kFsGoo, "goo");
+    }
     ready_ = true;
     LOGI("particle programs ready in %.0f ms (one texture read for materials without $blendframes; %s)", (plat::now_us() - t0) / 1000.0,
          half_ok_ ? "half-precision inputs" : "half-precision programs UNAVAILABLE: float inputs");
@@ -158,6 +258,34 @@ bool ParticleRenderer::prepare_capture() {
     return float_ok_;
 }
 
+bool ParticleRenderer::build(Prog& p, unsigned vs, const char* source, const char* what) {
+    const GLuint fs = vs ? compile_shader(GL_CG_FRAGMENT_SHADER_EXT, source, what) : 0;
+    if (!fs) return false;
+    p.id = glCreateProgram();
+    glAttachShader(p.id, vs);
+    glAttachShader(p.id, fs);
+    static const char* names[5] = {"aPosition", "aTexCoord", "aTexCoord2", "aColor", "aBlend"};
+    for (GLuint i = 0; i < 5; ++i) glBindAttribLocation(p.id, i, names[i]);
+    glLinkProgram(p.id);
+    GLint ok = 0;
+    glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        LOGI("particle %s program link failed", what);
+        glDeleteProgram(p.id);
+        p.id = 0;
+        return false;
+    }
+    p.vp = glGetUniformLocation(p.id, "uVP");
+    p.fog = glGetUniformLocation(p.id, "uFog");
+    p.fog_color = glGetUniformLocation(p.id, "uFogColor");
+    p.tex = glGetUniformLocation(p.id, "uTex");
+    p.params = glGetUniformLocation(p.id, "uParams");
+    p.edge = glGetUniformLocation(p.id, "uEdge");
+    p.scene = glGetUniformLocation(p.id, "uScene");
+    p.noise = glGetUniformLocation(p.id, "uNoise");
+    return true;
+}
+
 bool ParticleRenderer::build_set(int h) {
     static const char* names[3] = {"alpha", "additive", "addself"};
     static const char* frames[2] = {"one-frame", "blended-frame"};
@@ -171,31 +299,7 @@ bool ParticleRenderer::build_set(int h) {
     for (int k = 0; k < 6; ++k) {
         const int b = k / 3, m = k % 3;
         snprintf(what, sizeof what, "particle %s %s %s fragment", prec[h], frames[b], names[m]);
-        GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, h ? kFsHalf[b][m] : kFs[b][m], what);
-        if (!fs) return false;
-        Prog& p = progs_[h][b][m];
-        p.id = glCreateProgram();
-        glAttachShader(p.id, vs);
-        glAttachShader(p.id, fs);
-        glBindAttribLocation(p.id, 0, "aPosition");
-        glBindAttribLocation(p.id, 1, "aTexCoord");
-        glBindAttribLocation(p.id, 2, "aTexCoord2");
-        glBindAttribLocation(p.id, 3, "aColor");
-        glBindAttribLocation(p.id, 4, "aBlend");
-        glLinkProgram(p.id);
-        GLint ok = 0;
-        glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
-        if (!ok) {
-            LOGI("particle %s %s %s program link failed", prec[h], frames[b], names[m]);
-            glDeleteProgram(p.id);
-            p.id = 0;
-            return false;
-        }
-        p.vp = glGetUniformLocation(p.id, "uVP");
-        p.fog = glGetUniformLocation(p.id, "uFog");
-        p.fog_color = glGetUniformLocation(p.id, "uFogColor");
-        p.tex = glGetUniformLocation(p.id, "uTex");
-        p.params = glGetUniformLocation(p.id, "uParams");
+        if (!build(progs_[h][b][m], vs, h ? kFsHalf[b][m] : kFs[b][m], what)) return false;
     }
     return true;
 }
@@ -220,7 +324,25 @@ void ParticleRenderer::load(const char* data_dir, const vpcf::View& v) {
         tex_[i] = acquire_vtex(data_dir, name, TexFilter::Bilinear, nullptr, nullptr, nullptr, nullptr, nullptr, true);
         LOGI("particles: material %s -> %s %s", v.str(v.materials[i].name), name, tex_[i] ? "loaded" : "MISSING");
     }
+    noise_.assign(tex_.size(), 0u);  // v0.66.2
+    for (size_t i = 0; v.looks && i < noise_.size(); ++i)
+        if (v.looks[i].look == vpcf::LOOK_REFRACT) {
+            noise_[i] = acquire_vtex(data_dir, v.str(v.looks[i].noise), TexFilter::Bilinear);
+            LOGI("particles: material %s bends the picture behind it, noise %s %s", v.str(v.materials[i].name), v.str(v.looks[i].noise),
+                 noise_[i] ? "loaded" : "MISSING");
+        }
     glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+bool ParticleRenderer::bends_light(const particles::System& s, bool seen) const {
+    const vpcf::View& v = s.view();
+    if (!ready_ || !goo_.id || !v.looks) return false;
+    for (const particles::Instance& in : s.instances()) {
+        const vpcf::System& d = v.systems[in.def];
+        if (d.material == vpcf::kNone || v.looks[d.material].look != vpcf::LOOK_REFRACT) continue;
+        if (!seen || (in.visible && !in.dormant && !in.p.empty())) return true;
+    }
+    return false;
 }
 
 void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, bool view_model, ParticleDrawStats* stats) {
@@ -238,14 +360,16 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
     const int hp = half_ok_ && (half_inputs_ || !float_ok_) ? 1 : 0;  // the program set in use
     float fog_u[12];
     rmath::fog_uniforms(pv.view_proj, pv.fog, fog_u);  // v0.65.0 the game's fog (fog_math.h)
+    auto set_up = [&](const Prog& p) {
+        glUseProgram(p.id);
+        glUniformMatrix4fv(p.vp, 1, GL_FALSE, pv.view_proj.m);
+        if (p.fog != -1) glUniform4fv(p.fog, 3, fog_u);
+        if (p.fog_color != -1) glUniform3f(p.fog_color, pv.fog_color[0], pv.fog_color[1], pv.fog_color[2]);
+        glUniform1i(p.tex, 0);
+    };
     for (auto& row : progs_[hp])
-        for (Prog& p : row) {
-            glUseProgram(p.id);
-            glUniformMatrix4fv(p.vp, 1, GL_FALSE, pv.view_proj.m);
-            glUniform4fv(p.fog, 3, fog_u);
-            glUniform3f(p.fog_color, pv.fog_color[0], pv.fog_color[1], pv.fog_color[2]);
-            glUniform1i(p.tex, 0);
-        }
+        for (Prog& p : row) set_up(p);
+    bool special[4] = {false, false, false, false};  // v0.66.2 the cut, goo and mod2x programs, set up when first used
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -260,8 +384,12 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         if (in.p.empty() || in.dormant || !in.visible || d.material == vpcf::kNone || in.view_model != view_model) continue;
         if (d.material >= tex_.size() || !tex_[d.material]) continue;
         const vpcf::Material& m = v.materials[d.material];
-        const vpcf::Op* r = particles::draw_op(v, d);
-        if (!r) continue;  // [SDK] a system without a renderer draws nothing
+        const vpcf::MaterialLook* look = v.looks ? &v.looks[d.material] : nullptr;
+        const bool goo = look && look->look == vpcf::LOOK_REFRACT;
+        const bool cut = look && look->look == vpcf::LOOK_CUT && m.blend <= vpcf::BLEND_ADDITIVE && cut_[m.blend].id;
+        if (goo && (!pv.scene || !goo_.id || !noise_[d.material])) continue;
+        // [SDK] a system without a renderer draws nothing; v0.66.2 one with several is drawn by each.
+        for (const vpcf::Op* r = particles::draw_op(v, d); r; r = particles::draw_op(v, d, r)) {
         // 0.55.11: [Bin] the renderer's visibility inputs (particles::vis_scales): its pixel
         // input reads the point's pixel visibility (render/pixel_vis) each frame it is drawn.
         particles::VisScales vis;
@@ -278,6 +406,20 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         const vpcf::Op* rot_op = particles::screen_rotate_op(v, d);
         const float rot_cos = rot_op ? cosf(rot_op->p[1] * 0.017453292f) : 1.f;
         const float rot_sin = rot_op ? sinf(rot_op->p[1] * 0.017453292f) : 0.f;
+        // v0.66.2 [Bin] the sprite's own axes: the camera's; for one lying flat (2) the control
+        // point's, or the world's without one. (3, along its normal: one system in the game, drawn
+        // as 0. [Ours])
+        const int orient = r->type == vpcf::RENDER_SPRITES ? static_cast<int>(r->p[2]) : 0;
+        float flat[2][3] = {{-1, 0, 0}, {0, 1, 0}};
+        if (orient == 2) {
+            const particles::ControlPoint world;
+            const int want = v.v6() ? static_cast<int>(r->p[vpcf::kOrientCp]) : -1;
+            const particles::ControlPoint& cp = want < 0 ? world : in.cp[static_cast<size_t>(want < in.cp_count ? want : in.cp_count - 1)];
+            for (int k = 0; k < 3; ++k) {
+                flat[0][k] = goo ? cp.axis[1][k] : -cp.axis[0][k];
+                flat[1][k] = goo ? cp.axis[0][k] : cp.axis[1][k];
+            }
+        }
         const bool trail = r->type == vpcf::RENDER_TRAIL;
         const bool rope = r->type == vpcf::RENDER_ROPE;  // v0.62.8
 
@@ -357,15 +499,30 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
             }
             // [SDK] spritecard: sizes are shares of the distance to the eye. The radius is at
             // least $minsize of it; past $startfadesize the sprite fades out, gone at
-            // $endfadesize; then it is held to $maxsize.
+            // $endfadesize; then it is held to $maxsize. v0.66.2 [Bin] spritecard_vs20: one lying
+            // flat keeps its own size; an upright one fades from its radius to half of it before the
+            // eye; both fades darken the colour too. The goo's shader has none of this.
             const float l = sqrtf(dot3(rel, rel));
-            radius = fmaxf(radius, m.minsize * l);
-            if (radius > m.startfadesize * l) {
-                if (radius > m.endfadesize * l) continue;
-                alpha *= 1.f - (radius - m.startfadesize * l) / ((m.endfadesize - m.startfadesize) * l);
+            float dim = 1.f;
+            if (goo) {
+                if (orient == 2 && l < radius * 0.5f) continue;
+            } else {
+                const float own = radius;
+                radius = fmaxf(radius, m.minsize * l);
+                if (radius > m.startfadesize * l) {
+                    if (radius > m.endfadesize * l) continue;
+                    dim = 1.f - (radius - m.startfadesize * l) / ((m.endfadesize - m.startfadesize) * l);
+                }
+                radius = orient == 2 ? own : fminf(radius, m.maxsize * l);
+                if (orient == 1 && l < radius) {
+                    const float t = l / (radius * 0.5f) - 1.f;
+                    if (t <= 0.f) continue;
+                    dim *= t * t * (3.f - 2.f * t);
+                }
             }
-            radius = fminf(radius, m.maxsize * l);
+            alpha *= dim;
             if (alpha <= 0.f || radius <= 0.f) continue;
+            const float shade = dim < 1.f ? powf(dim, 1.f / 2.2f) : 1.f;
             float uv[4], uv2[4];
             const float blend = particles::frame_uv(v, m, r, p, uv, uv2);
             float c[3][3];  // corner offsets: a = first edge, b = second edge, o = base point
@@ -392,7 +549,22 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                     corner[3][k] = tail - side[k];
                 }
             } else {
-                // Camera-facing, turned by the particle's roll.
+                // Camera-facing (or standing, or lying), turned by the particle's roll.
+                const float *right = pv.right, *up = pv.up;
+                float own_right[3];
+                static const float kUp[3] = {0, 0, 1};
+                if (orient == 1) {
+                    const float n = sqrtf(rel[0] * rel[0] + rel[1] * rel[1]);
+                    if (n < 1e-6f) continue;
+                    own_right[0] = rel[1] / n;
+                    own_right[1] = -rel[0] / n;
+                    own_right[2] = 0.f;
+                    right = own_right;
+                    up = kUp;
+                } else if (orient == 2) {
+                    right = flat[0];
+                    up = flat[1];
+                }
                 float cs, sn;
                 if (rot_op) {
                     // atan2(vy, vx) + the forward angle, as its cosine and sine directly:
@@ -404,16 +576,18 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                     sn = (sy * rot_cos + cx * rot_sin) * radius;
                 } else if (p.rot != 0.f) {
                     cs = cosf(p.rot) * radius;
-                    sn = sinf(p.rot) * radius;
+                    sn = (goo && orient == 2 ? -sinf(p.rot) : sinf(p.rot)) * radius;
                 } else {
                     cs = radius;
                     sn = 0.f;
                 }
-                // [SDK] $cropfactor scales the sprite's x and y before it is turned.
-                const float crx = m.crop[0], cry = m.crop[1];
+                // [SDK] $cropfactor scales the sprite's x and y before it is turned. v0.66.2 seen from
+                // behind (Rotation Yaw Flip Random) left and right change places. [Bin] spritecard_vs20;
+                // not for one lying flat, nor the goo.
+                const float crx = m.crop[0], cry = m.crop[1], side = p.flip && !goo && orient != 2 ? -1.f : 1.f;
                 for (int k = 0; k < 3; ++k) {
-                    c[0][k] = (cs * pv.right[k] + sn * pv.up[k]) * crx;   // the sprite's x
-                    c[1][k] = (-sn * pv.right[k] + cs * pv.up[k]) * cry;  // the sprite's y
+                    c[0][k] = (cs * side * right[k] + sn * up[k]) * crx;   // the sprite's x
+                    c[1][k] = (-sn * side * right[k] + cs * up[k]) * cry;  // the sprite's y
                 }
                 for (int k = 0; k < 3; ++k) {
                     corner[0][k] = p.pos[k] - c[0][k] + c[1][k];
@@ -427,19 +601,23 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
             const float u0 = 0.5f - 0.5f * cu, v0 = 0.5f - 0.5f * cv;
             const float us[4] = {u0, u0 + cu, u0 + cu, u0}, vs[4] = {v0, v0, v0 + cv, v0 + cv};
             const float a1 = fminf(1.f, alpha);
+            // v0.66.2 a cut sprite's outline goes where the next frame would.
+            float edge_rgb[3] = {0, 0, 0};
+            if (cut)
+                for (int k = 0; k < 3; ++k) edge_rgb[k] = look->outline_color[k] * (look->outline_own ? p.glow[k] : 1.f) * shade;
             for (int i = 0; i < 4; ++i) {
                 out[0] = corner[i][0];
                 out[1] = corner[i][1];
                 out[2] = corner[i][2];
                 out[3] = uv[0] + (uv[2] - uv[0]) * us[i];
                 out[4] = uv[1] + (uv[3] - uv[1]) * vs[i];
-                out[5] = uv2[0] + (uv2[2] - uv2[0]) * us[i];
-                out[6] = uv2[1] + (uv2[3] - uv2[1]) * vs[i];
-                out[7] = p.color[0];
-                out[8] = p.color[1];
-                out[9] = p.color[2];
+                out[5] = cut ? edge_rgb[0] : uv2[0] + (uv2[2] - uv2[0]) * us[i];
+                out[6] = cut ? edge_rgb[1] : uv2[1] + (uv2[3] - uv2[1]) * vs[i];
+                out[7] = p.color[0] * shade;
+                out[8] = p.color[1] * shade;
+                out[9] = p.color[2] * shade;
                 out[10] = a1;
-                out[11] = blend;
+                out[11] = cut ? edge_rgb[2] : blend;
                 out += kFloats;
             }
             if (stats) ++stats->particles;
@@ -459,12 +637,43 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         switch (m.blend) {
             case vpcf::BLEND_ADDITIVE: glBlendFunc(GL_SRC_ALPHA, GL_ONE); break;
             case vpcf::BLEND_ADDSELF: glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
+            case vpcf::BLEND_MOD2X:
+                if (mod_.id) {
+                    glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+                    break;
+                }
+                // fall through
             default: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
         }
-        const Prog& pg = progs_[hp][m.blendframes ? 1 : 0][m.blend <= vpcf::BLEND_ADDSELF ? m.blend : 0];
+        const bool mod = m.blend == vpcf::BLEND_MOD2X && mod_.id;
+        const Prog& pg = goo ? goo_ : cut ? cut_[m.blend & 1] : mod ? mod_ : progs_[hp][m.blendframes ? 1 : 0][m.blend <= vpcf::BLEND_ADDSELF ? m.blend : 0];
+        if (const int k = goo ? 2 : cut ? static_cast<int>(m.blend) : mod ? 3 : -1; k >= 0 && !special[k]) {
+            special[k] = true;
+            set_up(pg);
+        }
         glUseProgram(pg.id);
-        // v0.66.0 [SDK] spritecard takes the scene's tonemap scale.
-        glUniform4f(pg.params, m.overbright * g_scene, m.addself, 0.f, 0.f);
+        if (goo) {
+            glUniform4f(pg.params, look->refract, -look->refract * pv.scene_top, pv.scene_top, 0.f);
+            glUniform1i(pg.scene, 1);
+            glUniform1i(pg.noise, 2);
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, noise_[d.material]);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, pv.scene);
+            glActiveTexture(GL_TEXTURE0);
+        } else if (cut) {
+            const float* e = look->outline_at;
+            auto over = [](float x) { return x > 1e-6f ? 1.f / x : 1e6f; };
+            glUniform4f(pg.params, powf(m.overbright, 1.f / 2.2f) * g_scene, look->outline_color[3], look->outline ? 1.f : 0.f, 0.f);
+            glUniform4f(pg.edge, e[0], over(e[1] - e[0]), over(e[3] - e[2]), e[3]);
+        } else if (mod) {
+            glUniform4f(pg.params, m.overbright, 0.f, 0.f, 0.f);
+        } else {
+            // v0.66.0 [SDK] spritecard takes the scene's tonemap scale.
+            float light[4];
+            light_of(m, light);
+            glUniform4f(pg.params, light[0] * g_scene, light[1], light[2], 0.f);
+        }
         glBindTexture(GL_TEXTURE_2D, tex_[d.material]);
         const GLsizei stride = kFloats * sizeof(float);
         // 16-bit indices reach kMaxQuads quads; more go in further draws, in order.
@@ -479,8 +688,14 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n * 6), GL_UNSIGNED_SHORT, quad_idx_.data());
             if (stats) ++stats->draws;
         }
+        }  // each renderer
     }
 
+    if (special[2])
+        for (int t = 2; t >= 0; --t) {
+            glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + t));
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
     for (int i = 0; i < 5; ++i) glDisableVertexAttribArray(static_cast<GLuint>(i));
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);

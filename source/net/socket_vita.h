@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The Vita's transports for our protocol (source/net/socket.h). [Ours]
 //
 // - UDP over Wi-Fi: Direct IP and LAN games (an access point's network).
@@ -45,5 +48,15 @@ struct Traffic {
 };
 Traffic traffic();
 void close_socket(Socket* s);
+
+// v0.67.0 the addresses of up to 8 computers known by name, looked up on a thread of its own (the system's call
+// waits for the answer). vita_resolved: each frame, the next address found; false: none (yet). Only `places` of
+// static storage. vita_net_down() ends it.
+struct NamedPlace {
+    const char* host;
+    uint16_t port;
+};
+void vita_resolve(const NamedPlace* places, int n);
+bool vita_resolved(Address* out);
 
 }  // namespace net

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Skinned characters (task 14b): .vchr models on static GPU buffers, .vanm animation
 // libraries in RAM, and a GPU skinning program (3 bone weights per vertex, bone palette as
 // uniform rows). Poses are built on the CPU by source/anim/pose.h as world-space skinning
@@ -107,13 +110,17 @@ public:
     void end();
     // v0.50: light the next draws as the map lights a model at p (render::g_model_light; the
     // fixed light without one). begin() resets to the fixed light.
-    void light_at(const float p[3]);
+    // v0.66.4 `boosted`, `other`: ModelLight::cube_at.
+    void light_at(const float p[3], bool boosted = false, const float* other = nullptr);
+    // v0.66.4 after light_at: the next draws in a prop's own colour (ent::PropState::paint; 0 none), which is the
+    // same as that much less light.
+    void paint(uint32_t color);
     // v0.50.2: wounds. The next draws cut away the parts of the mesh (in its bind pose) inside
     // these ellipsoids (cutout::rows, 12 floats each, n <= 2); n = 0 stops cutting.
     void set_cuts(const float* rows, int n);
     bool can_cut() const { return cutp_.id != 0; }
-    // v0.66.0 the next draws at this opacity (1 = solid): a body fading out with distance. Blended without
-    // writing depth, as the game draws anything it fades, and not lit by the flashlight (it is far off).
+    // v0.66.0 the next draws at this opacity (1 = solid): a body fading out. Blended without writing depth, as the game
+    // draws anything it fades (v0.67.0 with the flashlight on it as before).
     void set_opacity(float a) { opacity_ = a; }
     // v0.50: glow outlines (the game's item glow): a ring a few pixels wide round each model
     // drawn between outline_begin() and outline_end() (after begin(), with no draw() between),
@@ -135,7 +142,7 @@ public:
         // v0.64.1 the same-pass flashlight programs only
         int flash_tex = -1, flash_pos = -1, atten = -1, flash_far = -1, cookie = -1;
         int flash_rgb = -1;       // v0.66.0 the light on a held survivor only
-        int fade = -1;            // v0.66.0 the fading programs only
+        int fade = -1;            // v0.66.0 its opacity
     };
 
 private:
@@ -153,7 +160,18 @@ private:
     // `cinematic`), when it is on in the flashlight's place.
     Program ci_[4];
     bool have_cine_ = false, flash_cine_ = false;
-    Program fade_[2];  // v0.66.0 prog_ and tint_ with an opacity (optional: without them a model fades at once)
+    Program see_;  // v0.66.6 see-through parts
+    // v0.66.6 see-through parts wait for end().
+    struct Late {
+        const CharacterModel* m = nullptr;
+        size_t skin = 0;  // in late_skin_
+        uint32_t variant = 0, body = 0;
+        float opacity = 1.f, depth = 0, cube[6][3] = {};
+    };
+    std::vector<Late> late_;
+    std::vector<float> late_skin_;
+    bool see_through(const CharacterModel& m, uint32_t mesh) const;
+    void draw_late();
     float opacity_ = 1.f;
     void scene_cube();
     const Program* base(int i) const { return i == 0 ? &prog_ : i == 1 ? &tint_ : i == 2 ? &cutp_ : &cutt_; }

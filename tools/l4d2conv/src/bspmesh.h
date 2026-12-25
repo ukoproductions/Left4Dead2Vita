@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Drawn surfaces of a compiled map (tasks 12, 16b).
 //
 // vbsp splits every Hammer side into several faces and gives each its own lightmap, so a
@@ -73,12 +76,13 @@ std::vector<BrushEntity> brush_entities(const bsp::Map& bm);
 
 struct Options {
     std::optional<vmf::Bounds> bbox;  // region; faces are clipped to it
-    // Scale applied to linear lighting before tone mapping. <= 0: automatic per region, in the
-    // spirit of the game's auto exposure: the region's 90th-percentile luxel maps to
-    // auto_target (linear), clamped to [1, 32]. Retail L4D2 HDR lightmaps are dark (c1m4
-    // saferoom median 0.005), so a fixed scale shows indoor and night areas almost black.
+    // Scale applied to linear lighting before it is stored in 8 bits (tonemap). The Vita shows it at the game's
+    // own exposure, which changes all the time (source/game/auto_exposure.h), so this one only decides what is
+    // lost: too low and dark places get coarse steps, too high and bright ones are cut off at tonemap's 4.59.
+    // <= 0: [Ours] v0.66.4 the most the map's exposure goes to, or less where the brightest thousandth of the
+    // light would be cut off (c13m3's sun: 2.4 of 5).
     double exposure = 0;
-    double auto_target = 0.6;
+    double most = 8;  // most_exposure() of the map
     bool displacements = true;
     // false: no baked lighting (every surface kFakeLit).
     bool lightmaps = true;
@@ -105,13 +109,17 @@ struct Stats {
     size_t no_cluster_world = 0, no_cluster_entity = 0, no_cluster_disp = 0;
     size_t separate_models = 0;  // task 24: brush entities kept apart
     double exposure = 1;        // scale actually used
-    double p90 = 0;             // region's 90th-percentile linear luxel value
+    double p90 = 0, p999 = 0;   // linear light: the luxels' 90th percentile, their brightest channel's 99.9th
 };
 
 // Linear HDR value of one ColorRGBExp32 sample channel.
 double luxel_linear(uint8_t c, int8_t exponent);
 // 8-bit lightmap value for a linear intensity: gamma 2.2, stored at half (shader doubles).
 uint8_t tonemap(double linear);
+
+// v0.66.4 The most a survivor's exposure goes to in this map: the largest SetAutoExposureMax the map sends its
+// env_tonemap_controller, the 50 of c4m3's and c6m1's lightning apart. [Bin] server.dll 0x100c1500: 8 without any.
+double most_exposure(const vmf::Map& map);
 
 void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& st);
 

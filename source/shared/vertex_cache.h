@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Triangle reordering for the GPU's post-transform vertex reuse (task 14d). Same triangles, same
 // winding, new order, so the picture is identical. It is a greedy pass after Tom Forsyth's
 // published "Linear-Speed Vertex Cache Optimisation" (2006): each vertex is scored by its

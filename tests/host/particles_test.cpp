@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 25: the particle simulation (source/game/particles.cpp) on the game's own systems, converted
 // by pcf_convert from the install's .pcf files.
 #include <algorithm>
@@ -373,6 +376,7 @@ TEST(visibility_inputs_convert_and_scale) {
     CHECK(particles::vis_enabled(v, *op));
     CHECK(!particles::vis_uses_pixels(*op));
     particles::Instance in;
+    in.cp.resize(3);
     in.cp_count = 1;
     in.cp[0].pos[0] = 100.f;
     const float near_eye[3] = {-200, 0, 0}, mid_eye[3] = {-600, 0, 0}, far_eye[3] = {-900, 0, 0};
@@ -398,6 +402,240 @@ TEST(visibility_inputs_convert_and_scale) {
     CHECK_NEAR(particles::vis_point(*op, in)[0], in.cp[1].pos[0], 1e-6f);
     CHECK_NEAR(particles::vis_scales(*op, in, near_eye, 0.4f).alpha, 0.4f, 1e-5f);
     CHECK_NEAR(particles::vis_scales(*op, in, near_eye, 0.f).alpha, 0.f, 1e-6f);
+}
+
+// v0.66.2 the Spitter's spit and acid (docs/SPEC_infected_behaviour.md section 9).
+namespace {
+Fixture& spit_fixture() {
+    static Fixture f;
+    static bool tried = false;
+    if (tried) return f;
+    tried = true;
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return f;
+    if (!pcfc::convert(fs, {"spitter_projectile", "spitter_areaofdenial", "molotov_groundfire", "tanker_fireball"}, &f.r, &err)) {
+        std::printf("  convert: %s\n", err.c_str());
+        return f;
+    }
+    for (const std::string& w : f.r.warnings) std::printf("  converter: %s\n", w.c_str());
+    const char* e = nullptr;
+    f.ok = f.sys.load(f.r.vpcf.data(), f.r.vpcf.size(), &e);
+    if (!f.ok) std::printf("  load: %s\n", e ? e : "?");
+    return f;
+}
+const particles::Instance* instance_of(const particles::System& s, const char* name) {
+    const int d = s.view().find(name);
+    for (const auto& in : s.instances())
+        if (in.def == d) return &in;
+    return nullptr;
+}
+// A floor at height 0, except where x > 60: there it falls away.
+float floor_trace(void*, const float a[3], const float b[3], bool) {
+    if (a[0] > 60.f || a[2] < 0.f || b[2] >= 0.f) return 1.f;
+    return a[2] / (a[2] - b[2]);
+}
+}  // namespace
+
+TEST(the_goo_and_the_spit_have_their_materials) {
+    Fixture& f = spit_fixture();
+    CHECK(f.ok);
+    if (!f.ok) return;
+    const vpcf::View& v = f.sys.view();
+    CHECK(v.looks != nullptr);
+    if (!v.looks) return;
+    const vpcf::System& goo = v.systems[v.find("spitter_areaofdenial_base_refract")];
+    CHECK(goo.material != vpcf::kNone);
+    const vpcf::MaterialLook& g = v.looks[goo.material];
+    CHECK_EQ(g.look, static_cast<uint32_t>(vpcf::LOOK_REFRACT));
+    CHECK_NEAR(g.refract, 0.07625f, 1e-6f);
+    CHECK(std::strcmp(v.str(g.noise), "liquids/water_noise") == 0);
+    CHECK(std::strcmp(v.str(v.materials[goo.material].texture), "particle/warp_pool_01_normal") == 0);
+    CHECK_EQ(vpcf::initial_particles(goo), 2u);
+    // Drawn twice: facing the camera, and flat on the ground.
+    const vpcf::Op* a = particles::draw_op(v, goo);
+    const vpcf::Op* b = a ? particles::draw_op(v, goo, a) : nullptr;
+    CHECK(a && b && !particles::draw_op(v, goo, b));
+    if (a && b) {
+        CHECK_NEAR(a->p[2], 0.f, 1e-6f);
+        CHECK_NEAR(b->p[2], 2.f, 1e-6f);
+        CHECK_NEAR(b->p[vpcf::kOrientCp], -1.f, 1e-6f);
+    }
+    const vpcf::System& spit = v.systems[v.find("spitter_projectile")];
+    const vpcf::MaterialLook& c = v.looks[spit.material];
+    CHECK_EQ(c.look, static_cast<uint32_t>(vpcf::LOOK_CUT));
+    CHECK_EQ(c.outline, 1u);
+    CHECK_NEAR(c.outline_color[3], 0.25f, 1e-6f);
+    CHECK_NEAR(c.outline_at[0], 0.415f, 1e-6f);
+    CHECK_NEAR(c.outline_at[3], 0.5f, 1e-6f);
+    // What brightens instead of covering ($mod2x): the glow over burning ground.
+    const int glow = v.find("molotov_groundfire_child_glow");
+    CHECK(glow >= 0);
+    if (glow >= 0) CHECK_EQ(v.materials[v.systems[glow].material].blend, static_cast<uint32_t>(vpcf::BLEND_MOD2X));
+    bool noise = false, normal = false;
+    for (const std::string& t : f.r.textures) noise |= t == "liquids/water_noise", normal |= t == "particle/warp_pool_01_normal";
+    CHECK(noise && normal);
+}
+
+TEST(the_spit_leaves_an_even_trail) {
+    Fixture& f = spit_fixture();
+    if (!f.ok) return;
+    particles::System& s = f.sys;
+    particles::ControlPoint cp;
+    const int id = s.start("spitter_projectile", cp);
+    CHECK(id > 0);
+    for (int frame = 0; frame < 18; ++frame) {
+        cp.pos[0] += 30.f;  // 900 units a second at 30 frames
+        s.move(id, cp);
+        s.update(1.f / 30.f);
+        s.drawn();
+        CHECK(finite_particles(s));
+    }
+    const particles::Instance* blob = instance_of(s, "spitter_projectile");
+    const particles::Instance* rope = instance_of(s, "spitter_projectile_trail");
+    CHECK(blob && rope);
+    if (!blob || !rope) return;
+    CHECK(blob->p.size() >= 8);
+    // The rope's particles in the order they were made: evenly along the way, not in a clump a frame.
+    std::vector<particles::Particle> q = rope->p;
+    std::sort(q.begin(), q.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    float widest = 0;
+    int clumps = 0;
+    for (size_t i = 1; i < q.size(); ++i) {
+        const float gap = q[i].pos[0] - q[i - 1].pos[0];
+        widest = std::max(widest, gap);
+        clumps += std::fabs(gap) < 0.01f;
+    }
+    float ahead = -1e9f, behind = 1e9f;
+    for (const auto& p : blob->p) ahead = std::max(ahead, p.pos[0] - cp.pos[0]), behind = std::min(behind, p.pos[0] - cp.pos[0]);
+    std::printf("  blob: %d particles, %.0f to %.0f from the spit; rope: %d, widest gap %.1f, %d in one place\n", static_cast<int>(blob->p.size()),
+                behind, ahead, static_cast<int>(q.size()), widest, clumps);
+    CHECK(q.size() > 6);
+    CHECK(clumps == 0);
+    CHECK(widest < 60.f);
+    s.kill(id);
+}
+
+TEST(the_acid_covers_its_pieces_and_goes) {
+    Fixture& f = spit_fixture();
+    if (!f.ok) return;
+    particles::System& s = f.sys;
+    s.set_world(floor_trace, nullptr);
+    particles::ControlPoint cp;
+    // Another effect started before it and ended first: the pool's parts stay behind their parent.
+    const int other = s.start("tanker_fireball", cp);
+    const int id = s.start("spitter_areaofdenial", cp);
+    CHECK(id > 0);
+    s.kill(other);
+    float piece[10][3];
+    int pieces = 1;
+    piece[0][0] = piece[0][1] = piece[0][2] = 0;
+    int puddles = 0, bubbles = 0, steam = 0, drops = 0, all = 0, near_none = 0, in_air = 0, past_edge = 0;
+    float t = 0, green = 0;
+    for (int frame = 0; frame < 30 * 14 && s.alive(id); ++frame) {
+        if (frame % 6 == 5 && pieces < 10) {
+            const float a = static_cast<float>(pieces) * 0.698f;
+            piece[pieces][0] = 90.f * std::cos(a);
+            piece[pieces][1] = 90.f * std::sin(a);
+            piece[pieces][2] = 0;
+            std::memcpy(cp.pos, piece[pieces], sizeof cp.pos);
+            s.move(id, pieces++, cp);
+        }
+        if (frame == 30 * 7) s.stop(id);
+        s.update(1.f / 30.f);
+        s.drawn();
+        t += 1.f / 30.f;
+        CHECK(finite_particles(s));
+        const auto size_of = [&](const char* n) {
+            const particles::Instance* in = instance_of(s, n);
+            return in ? static_cast<int>(in->p.size()) : 0;
+        };
+        puddles = std::max(puddles, size_of("spitter_areaofdenial_base_refract"));
+        bubbles = std::max(bubbles, size_of("spitter_areaofdenial_low"));
+        steam = std::max(steam, size_of("spitter_areaofdenial_base4"));
+        all = std::max(all, s.particle_count());
+        for (const auto& in : s.instances())
+            if (in.def == s.view().find("spitter_areaofdenial_cloud")) drops = std::max(drops, static_cast<int>(in.p.size()));
+        if (const particles::Instance* in = instance_of(s, "spitter_areaofdenial_base_refract"))
+            for (const auto& p : in->p) {
+                float best = 1e9f;
+                for (int k = 0; k < pieces; ++k) best = std::min(best, std::hypot(p.pos[0] - piece[k][0], p.pos[1] - piece[k][1]));
+                near_none += best > 40.01f;
+                in_air += std::fabs(p.pos[2] - 1.5f) > 0.01f;
+                past_edge += p.pos[0] > 60.f;
+                green = std::max(green, p.color[1]);
+            }
+    }
+    std::printf("  at most %d puddles, %d bubbles, %d puffs of steam, %d drops, %d in all; gone after %.1f s\n", puddles, bubbles, steam, drops, all, t);
+    CHECK(puddles > 100 && puddles < 260);
+    CHECK(bubbles > 100 && bubbles <= 800);
+    CHECK(steam > 20);
+    CHECK(drops > 50);
+    CHECK_EQ(near_none, 0);
+    CHECK_EQ(in_air, 0);     // each on the ground, 1.5 above it
+    CHECK_EQ(past_edge, 0);  // none where there is no ground within 48 units
+    CHECK_NEAR(green, 1.f, 1e-4f);
+    CHECK(!s.alive(id));
+    CHECK(t > 7.f && t < 12.f);
+    s.set_world(nullptr, nullptr);
+}
+
+// [Bin] 0x103bf8b0: the sheet runs by the second, whatever the particle's lifetime.
+TEST(sheets_run_by_the_second) {
+    Fixture& f = spit_fixture();
+    if (!f.ok) return;
+    const vpcf::View& v = f.sys.view();
+    const vpcf::System& d = v.systems[v.find("spitter_projectile_trail_2")];
+    const vpcf::Material& m = v.materials[d.material];
+    vpcf::Op op = *particles::draw_op(v, d);
+    CHECK(m.seq_count > 0);
+    particles::Particle p{};
+    p.seq = 0;
+    const vpcf::Sequence& q = v.sequences[m.seq_first];
+    CHECK(q.frame_count > 8);
+    op.p[0] = 0.5f;  // half a pass a second
+    op.p[1] = 0.f;
+    float uv[4], uv2[4], want[4];
+    p.age = 1.f;
+    p.life = 2.f;
+    particles::frame_uv(v, m, &op, p, want, uv2);
+    p.life = 50.f;
+    particles::frame_uv(v, m, &op, p, uv, uv2);
+    CHECK(std::memcmp(uv, want, sizeof uv) == 0);
+    const vpcf::Frame& half = v.frames[q.frame_first + q.frame_count / 2];
+    CHECK_NEAR(uv[0], half.uv[0], 1e-6f);
+    CHECK_NEAR(uv[1], half.uv[1], 1e-6f);
+    op.p[0] = static_cast<float>(q.frame_count) / 4.f;  // as FPS: a quarter of the frames in a second
+    op.p[1] = 1.f;
+    particles::frame_uv(v, m, &op, p, uv, uv2);
+    CHECK_NEAR(uv[0], v.frames[q.frame_first + q.frame_count / 4].uv[0], 1e-6f);
+}
+
+// A file from the last converter: the same without what version 6 added.
+TEST(files_of_the_version_before_still_load) {
+    Fixture& f = spit_fixture();
+    if (!f.ok) return;
+    std::vector<uint8_t> old = f.r.vpcf;
+    vpcf::Header h;
+    std::memcpy(&h, old.data(), sizeof h);
+    CHECK_EQ(h.version, 6u);
+    CHECK(h.looks != 0);
+    h.version = 5;
+    std::memcpy(old.data(), &h, sizeof h);
+    particles::System s;
+    const char* e = nullptr;
+    CHECK(s.load(old.data(), old.size(), &e));
+    CHECK(s.view().looks == nullptr);
+    particles::ControlPoint cp;
+    const int id = s.start("molotov_groundfire", cp);
+    CHECK(id > 0);
+    for (int i = 0; i < 60; ++i) {
+        s.update(1.f / 30.f);
+        s.drawn();
+        CHECK(finite_particles(s));
+    }
+    CHECK(s.particle_count() > 0);
 }
 
 TEST_MAIN()

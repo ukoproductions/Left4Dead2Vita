@@ -1,5 +1,8 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // L4D2VitaConverter: the converter window for Windows. It runs the converter tools that sit
-// beside it (mapconv, sndconv, pcfconv, chrconv, hudconv, gamefile) over the user's own Left 4
+// beside it (mapconv, sndconv, pcfconv, chrconv, hudconv, gamefile, appconv) over the user's own Left 4
 // Dead 2 install and writes the folder to copy to ux0:data/ on the Vita:
 //
 //   <output>/l4d2vita/maps, textures, sound, particles, characters, weapons, fonts, scripts, ...
@@ -32,9 +35,6 @@ enum : int {
     kIdLog, kIdProgress, kIdStatus, kIdRedo, kIdQuiet,
 };
 constexpr UINT kMsgLog = WM_APP + 1, kMsgStep = WM_APP + 2, kMsgDone = WM_APP + 3;
-
-// [Ours] the maps the Vita has been tried with; ticked by default.
-const wchar_t* const kTested[] = {L"c1m1_hotel"};
 
 HWND g_wnd, g_game, g_out, g_maps, g_log, g_progress, g_status, g_convert, g_open, g_all, g_none, g_game_btn, g_out_btn, g_redo, g_quiet;
 HFONT g_font;
@@ -220,12 +220,15 @@ struct Job {
 // step was run with (the tool's output version and its arguments). A step whose record matches
 // is skipped. When a tool's output changes in a new version, its version here changes too, so
 // those steps run again.
+constexpr const wchar_t* kAppVersion = L"1.0.0";  // of the app this converter comes with (source/app/main.cpp)
+
 const wchar_t* tool_version(const std::wstring& tool) {
-    if (tool == L"mapconv") return L"mapconv 0.66.0";
+    if (tool == L"mapconv") return L"mapconv 0.66.4";
     if (tool == L"sndconv") return L"sndconv 0.63.0";
     if (tool == L"chrconv") return L"chrconv 0.63.0";
-    if (tool == L"pcfconv") return L"pcfconv 0.66.0";
-    if (tool == L"hudconv") return L"hudconv 0.66.0";
+    if (tool == L"pcfconv") return L"pcfconv 0.66.2";
+    if (tool == L"hudconv") return L"hudconv 1.0.0";
+    if (tool == L"appconv") return L"appconv 1.0.0";
     return L"gamefile 0.53.1";
 }
 
@@ -260,6 +263,8 @@ void write_small(const std::wstring& path, const std::string& s) {
 void convert(Job job) {
     const std::wstring& G = job.game;
     const std::wstring O = job.out + L"\\l4d2vita";
+    // v0.67.0 somebody who deleted the converted files wants them made again: without them no step counts as done.
+    const bool nothing_there = !dir_exists(O);
     CreateDirectoryW(job.out.c_str(), nullptr);
     CreateDirectoryW(O.c_str(), nullptr);
     struct Step {
@@ -278,6 +283,10 @@ void convert(Job job) {
         }
     };
     std::vector<Step> steps;
+    // v1.0.0 the app itself: its files are beside this program, its pictures come out of the player's game. It takes
+    // less than a second, so it is made every time.
+    const std::wstring vpk = job.out + L"\\l4d2vita-" + kAppVersion + L".vpk";
+    steps.push_back({L"The app", L"appconv", {L"--app", g_exe_dir + L"\\app\\l4d2vita.app", L"--game-dir", G, L"-o", vpk}});
     for (const std::wstring& m : job.maps) steps.push_back({L"Map " + m, L"mapconv", {m, L"--game-dir", G, L"-o", O}, m});
     std::vector<std::wstring> snd = {L"--game-dir", G, L"-o", O}, pcf = snd;
     for (const std::wstring& m : job.maps) {
@@ -292,6 +301,10 @@ void convert(Job job) {
     for (const std::wstring& m : job.maps)
         steps.push_back(Step{L"Map " + m + L": surfaces and water", L"mapconv", {L"--surf-only", m, L"--game-dir", G, L"-o", O}}
                             .quick((L"Map " + m).c_str(), L"mapconv surfaces and water 0.65.0"));
+    // v1.0.0 the fog's strength, put right in maps converted before it (a second a map).
+    for (const std::wstring& m : job.maps)
+        steps.push_back(Step{L"Map " + m + L": fog", L"mapconv", {L"--fog-only", m, L"--game-dir", G, L"-o", O}}
+                            .quick((L"Map " + m).c_str(), L"mapconv fog 1.0.0"));
     steps.push_back({L"Sounds, music and voices", L"sndconv", snd});
     steps.push_back(Step{L"Footsteps", L"sndconv", {L"--footsteps-only", L"--game-dir", G, L"-o", O}}
                         .quick(L"Sounds, music and voices", L"sndconv footsteps and falls 0.65.0"));
@@ -318,6 +331,9 @@ void convert(Job job) {
                                               L"models/infected/hulk_l4d1.mdl", L"models/infected/hulk_dlc3.mdl",
                                               L"models/infected/witch_bride.mdl", L"models/infected/hunter_l4d1.mdl",
                                               L"models/infected/smoker_l4d1.mdl", L"models/infected/boomer_l4d1.mdl"}});
+    // v0.66.2 the lump the Spitter spits. Its own short step, so the infected are not made again with it.
+    steps.push_back({L"The Spitter's spit", L"chrconv", {L"--game", G, L"--out", O, L"--variants", L"1", L"models/infected/limbs/exploded_boomer_steak1.mdl"}});
+    steps.back().ver = L"chrconv the Spitter's spit 0.66.2";
     // v0.45: the survivors' models and animations, for the bots.
     // v0.65.0 with all their animations (hanging from ledges, ...): its own version, so that the
     // infected and the weapons are not made again with it.
@@ -351,7 +367,9 @@ void convert(Job job) {
         for (wchar_t c : st.title) file += (iswalnum(c) || c == L'_' || c == L'-') ? c : L'_';
         const std::wstring done_path = done_dir + L"\\" + file + L".done";
         const std::string rec8 = utf8(rec);
-        const bool done = read_small(done_path) == rec8;
+        bool done = !nothing_there && read_small(done_path) == rec8;
+        if (st.tool == L"appconv") done = false;
+        if (done && st.tool == L"mapconv" && st.title == L"Map " + st.args[0]) done = file_exists(O + L"\\maps\\" + st.args[0] + L".vmap");  // v0.67.0
         if (done && !job.redo) {
             ++skipped;
             post_log(L"[" + std::to_wstring(i + 1) + L"/" + std::to_wstring(steps.size()) + L"] " + st.title + L": already done, skipped");
@@ -386,12 +404,15 @@ void convert(Job job) {
     if (g_cancel) post_log(L"Cancelled.");
     else if (failed) post_log(L"Finished with " + std::to_wstring(failed) + L" failed step(s); see the lines marked !! above.");
     else
-        post_log(L"Done in " + std::to_wstring(secs / 60) + L" min " + std::to_wstring(secs % 60) + L" s. Copy the folder " + O +
-                 L" to ux0:data\\ on your Vita (VitaShell: FTP or USB), so it becomes ux0:data\\l4d2vita.");
+    {
+        post_log(L"Done in " + std::to_wstring(secs / 60) + L" min " + std::to_wstring(secs % 60) + L" s. On your Vita (VitaShell: FTP or USB):");
+        post_log(L"1. Copy the folder " + O + L" to ux0:data\\, so that it becomes ux0:data\\l4d2vita.");
+        post_log(L"2. Copy " + vpk + L" to the Vita as well, and press X on it there to install the app.");
+    }
     PostMessageW(g_wnd, kMsgDone, failed || g_cancel ? 0 : 1, static_cast<LPARAM>(steps.size()));
 }
 
-// The install's maps (mapconv --list-maps), ticking the tested ones.
+// The install's maps (mapconv --list-maps).
 void fill_maps() {
     ListView_DeleteAllItems(g_maps);
     const std::wstring root = game_root(get_text(g_game));
@@ -440,11 +461,10 @@ void fill_maps() {
         it.iItem = row;
         it.pszText = &w[0];
         ListView_InsertItem(g_maps, &it);
-        for (const wchar_t* t : kTested)
-            if (w == t) ListView_SetCheckState(g_maps, row, TRUE);
+        ListView_SetCheckState(g_maps, row, TRUE);  // v1.0.0 all of them to begin with: a campaign needs its chapters in a row
         ++row;
     }
-    SetWindowTextW(g_status, row ? (std::to_wstring(row) + L" maps found. c1m1_hotel is the map the Vita build is tested with; others may not fit in memory yet.").c_str()
+    SetWindowTextW(g_status, row ? (std::to_wstring(row) + L" maps found. All of them together take about 8.5 GB. Untick the campaigns you don't want.").c_str()
                                  : L"No maps found in that folder.");
 }
 
@@ -674,7 +694,7 @@ LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_running = false;
         set_busy(false);
         EnableWindow(g_open, dir_exists(get_text(g_out) + L"\\l4d2vita"));
-        SetWindowTextW(g_status, wp ? L"Finished. Copy the l4d2vita folder in the output folder to ux0:data on your Vita."
+        SetWindowTextW(g_status, wp ? L"Finished. The end of the log says what to copy to your Vita."
                                     : L"Stopped. See the log for the step that failed.");
         {
             FLASHWINFO fi = {sizeof fi, hwnd, FLASHW_ALL | FLASHW_TIMERNOFG, 5, 0};

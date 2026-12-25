@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "bspmesh.h"
 
 #include "disp.h"
@@ -20,6 +23,28 @@ uint8_t tonemap(double linear) {
     return static_cast<uint8_t>(std::lround(std::clamp(g, 0.0, 1.0) * 255.0));
 }
 
+double most_exposure(const vmf::Map& map) {
+    const auto same = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
+    };
+    std::vector<std::string> names;
+    for (const vmf::Entity& e : map.entities)
+        if (same(e.classname, "env_tonemap_controller")) names.emplace_back(e.get("targetname"));
+    double most = 0;
+    for (const vmf::Entity& e : map.entities)
+        for (const vmf::KeyValue& kv : e.keys) {
+            // An output: "target,input,parameter,delay,times", the separator 0x1b in newer maps.
+            const std::string_view v = kv.value;
+            const char sep = v.find('\x1b') != std::string_view::npos ? '\x1b' : ',';
+            const size_t a = v.find(sep), b = a == std::string_view::npos ? a : v.find(sep, a + 1);
+            if (b == std::string_view::npos || !same(v.substr(a + 1, b - a - 1), "SetAutoExposureMax")) continue;
+            if (std::none_of(names.begin(), names.end(), [&](const std::string& n) { return same(n, v.substr(0, a)); })) continue;
+            const double to = std::atof(std::string(v.substr(b + 1)).c_str());
+            if (to < 20 && to > most) most = to;
+        }
+    return most > 0 ? most : 8;
+}
+
 namespace {
 
 // Brush entities drawn: model N of "*N" and where it stands. `separate` (task 24): the faces are
@@ -29,6 +54,31 @@ using BrushModelRef = BrushEntity;
 }  // namespace
 
 namespace {
+// v0.66.4 [SDK] A face's light after its first style: one block a style, of 1 page or, for a bumped face,
+// 4 (the flat one first). Blocks that are black everywhere are left out.
+struct StyleLinear { int style = 0; std::vector<float> lin; };
+std::vector<StyleLinear> styled_light(const bsp::Map& bm, const bsp::Face& f, uint32_t surf_flags, size_t samples) {
+    std::vector<StyleLinear> out;
+    const size_t block = samples * 4 * ((surf_flags & bsp::SURF_BUMPLIGHT) ? 4 : 1);
+    for (size_t k = 1; k < 4 && f.styles[k] != 255; ++k) {
+        const size_t at = static_cast<size_t>(f.light_ofs) + k * block;
+        if (at + samples * 4 > bm.lighting.size()) break;
+        StyleLinear s;
+        s.style = f.styles[k];
+        s.lin.resize(samples * 3);
+        bool any = false;
+        for (size_t i = 0; i < samples; ++i) {
+            const uint8_t* src = &bm.lighting[at + i * 4];
+            const int8_t e = static_cast<int8_t>(src[3]);
+            for (size_t c = 0; c < 3; ++c) {
+                s.lin[i * 3 + c] = static_cast<float>(luxel_linear(src[c], e));
+                any = any || src[c];
+            }
+        }
+        if (any && s.style != 0) out.push_back(std::move(s));
+    }
+    return out;
+}
 // [SDK] Whether a brush entity's brushes block a survivor when the map starts.
 //  - func_brush: "Solidity" 0 = toggles with the entity (solid unless StartDisabled), 1 = never,
 //    2 = always.
@@ -164,6 +214,7 @@ bool place_brush(const bsp::Map& bm, int brush, const BrushEntity& be, PlacedBru
 void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& st) {
     // Linear samples are collected first (exposure needs the whole region), tone-mapped at the end.
     std::vector<std::vector<float>> linear;  // per new lightmap: (w*h*3) linear RGB
+    std::vector<std::vector<StyleLinear>> styled;  // v0.66.4 beside it: the lamps with a style
     const size_t first_lightmap = out.lightmaps.size();
     std::vector<BrushModelRef> models(1);
     // Merged static brush entities and (task 24) separate ones, which keep their model number.
@@ -259,6 +310,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
                     const int8_t e = static_cast<int8_t>(src[k * 4 + 3]);
                     for (size_t c = 0; c < 3; ++c) lin[k * 3 + c] = static_cast<float>(luxel_linear(src[k * 4 + c], e));
                 }
+                styled.push_back(styled_light(bm, f, static_cast<uint32_t>(ti.flags), samples));
                 linear.push_back(std::move(lin));
                 mf.lightmap = static_cast<int>(out.lightmaps.size());
                 out.lightmaps.push_back(std::move(lm));
@@ -349,6 +401,7 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
                     lm.h = lh;
                     lightmap = static_cast<int>(out.lightmaps.size());
                     out.lightmaps.push_back(std::move(lm));
+                    styled.push_back(styled_light(bm, f, static_cast<uint32_t>(ti.flags), samples));
                     linear.push_back(std::move(lin));
                     ++st.disp_lit;
                     st.luxels += samples;
@@ -407,21 +460,36 @@ void add_faces(const bsp::Map& bm, const Options& opt, mesh::Mesh& out, Stats& s
     }
 
     // Exposure and tone mapping.
-    std::vector<float> lum;
+    std::vector<float> lum, top;
     for (const auto& lin : linear)
-        for (size_t k = 0; k + 2 < lin.size(); k += 3) lum.push_back((lin[k] + lin[k + 1] + lin[k + 2]) / 3.0f);
-    if (!lum.empty()) {
-        const size_t q = (lum.size() - 1) * 9 / 10;
-        std::nth_element(lum.begin(), lum.begin() + static_cast<std::ptrdiff_t>(q), lum.end());
-        st.p90 = lum[q];
-    }
-    st.exposure = opt.exposure > 0 ? opt.exposure : std::clamp(st.p90 > 0 ? opt.auto_target / st.p90 : 32.0, 1.0, 32.0);
+        for (size_t k = 0; k + 2 < lin.size(); k += 3) {
+            lum.push_back((lin[k] + lin[k + 1] + lin[k + 2]) / 3.0f);
+            top.push_back(std::max({lin[k], lin[k + 1], lin[k + 2]}));
+        }
+    const auto part = [](std::vector<float>& v, double at) {
+        if (v.empty()) return 0.0;
+        const auto q = v.begin() + static_cast<std::ptrdiff_t>(static_cast<double>(v.size() - 1) * at);
+        std::nth_element(v.begin(), q, v.end());
+        return static_cast<double>(*q);
+    };
+    st.p90 = part(lum, .9);
+    st.p999 = part(top, .999);
+    const double fits = st.p999 > 0 ? std::pow(2.0, 2.2) / st.p999 : opt.most;  // tonemap's 255 is a light of 2^2.2
+    st.exposure = opt.exposure > 0 ? opt.exposure : std::clamp(std::min(opt.most, fits), 1.0, 32.0);
     for (size_t i = 0; i < linear.size(); ++i) {
         mesh::Lightmap& lm = out.lightmaps[first_lightmap + i];
         lm.rgba.resize(static_cast<size_t>(lm.w) * static_cast<size_t>(lm.h) * 4);
         for (size_t k = 0; k * 3 + 2 < linear[i].size(); ++k) {
             for (size_t c = 0; c < 3; ++c) lm.rgba[k * 4 + c] = tonemap(linear[i][k * 3 + c] * st.exposure);
             lm.rgba[k * 4 + 3] = 255;
+        }
+        for (const StyleLinear& sl : styled[i]) {
+            mesh::Lightmap::StyleLight o;
+            o.style = sl.style;
+            o.rgb.resize(sl.lin.size());
+            bool any = false;
+            for (size_t k = 0; k < sl.lin.size(); ++k) any = (o.rgb[k] = tonemap(sl.lin[k] * st.exposure)) || any;
+            if (any) lm.styles.push_back(std::move(o));
         }
     }
 }

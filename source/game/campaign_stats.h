@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.60.0 the campaign's gameplay statistics and the finale's stats crawl.
 //
 // [Data] scripts/stats_crawl.txt: "Params" (scroll and title timing, colours, the title image)

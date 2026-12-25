@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds vitaGL and its dependencies from the git submodules in third_party/
 # into a PROJECT-LOCAL prefix (third_party/vita-prefix). Nothing is written to $VITASDK.
 #

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "hint_draw.h"
 
 #include <math.h>
@@ -7,19 +10,21 @@
 namespace demo {
 
 namespace {
-// [Ours] the Vita's controls (docs/CONTROLS): what each of the game's bindings is here.
+// v1.0.0 the 360's bindings (controls.h) on the Vita's buttons. A small letter is a corner of the screen.
 const struct {
     const char* bind;
     HintKey key;
 } kKeys[] = {
-    {"+use", {"icon_key_generic", "", 'O'}},      {"+attack", {"icon_key_generic", "R", 0}},
-    {"+attack2", {"icon_key_generic", "L", 0}},   {"+reload", {"icon_key_generic", "", 'S'}},
-    {"+jump", {"icon_key_generic", "", 'X'}},     {"+duck", {"icon_key_down", "", 0}},
-    {"impulse 100", {"icon_key_up", "", 0}},      {"+invnext", {"icon_key_right", "", 0}},
-    {"+invprev", {"icon_key_left", "", 0}},       {"lastinv", {"icon_key_left", "", 0}},
-    {"slot1", {"icon_key_right", "", 0}},         {"slot2", {"icon_key_right", "", 0}},
-    {"slot3", {"icon_key_right", "", 0}},         {"slot4", {"icon_key_right", "", 0}},
-    {"slot5", {"icon_key_right", "", 0}},
+    {"+use", {"icon_key_generic", "", 'S'}},      {"+attack", {"icon_key_generic", "R", 0}},
+    {"+attack2", {"icon_key_generic", "L", 0}},   {"+reload", {"icon_key_generic", "", 'O'}},
+    {"+jump", {"icon_key_generic", "", 'X'}},     {"lastinv", {"icon_key_generic", "", 'T'}},
+    {"+invnext", {"icon_key_generic", "", 'T'}},  {"+invprev", {"icon_key_generic", "", 'T'}},
+    {"slot1", {"icon_key_generic", "", 'T'}},     {"slot2", {"icon_key_generic", "", 'T'}},
+    {"slot3", {"icon_key_left", "", 0}},          {"slot4", {"icon_key_right", "", 0}},
+    {"slot5", {"icon_key_down", "", 0}},          {"impulse 100", {"icon_key_up", "", 0}},
+    {"+duck", {"icon_key_generic", "", 'a'}},     {"toggle_duck", {"icon_key_generic", "", 'a'}},
+    {"+lookspin", {"icon_key_generic", "", 'b'}}, {"vocalize smartlook", {"icon_key_generic", "", 'c'}},
+    {"+zoom", {"icon_key_generic", "", 'd'}},
 };
 
 void sign(char shape, float cx, float cy, float r, uint32_t c) {
@@ -36,6 +41,15 @@ void sign(char shape, float cx, float cy, float r, uint32_t c) {
         render::hud_line(cx, cy - r, cx + r, cy + r * 0.8f, w, c);
         render::hud_line(cx + r, cy + r * 0.8f, cx - r, cy + r * 0.8f, w, c);
         render::hud_line(cx - r, cy + r * 0.8f, cx, cy - r, w, c);
+    } else if (shape >= 'a' && shape <= 'd') {  // [Ours] the Vita's screen, with the corner to touch filled in
+        const float hx = r * 1.5f, hy = r * 0.9f, thin = fmaxf(1.f, w * 0.6f);
+        render::hud_line(cx - hx, cy - hy, cx + hx, cy - hy, thin, c);
+        render::hud_line(cx + hx, cy - hy, cx + hx, cy + hy, thin, c);
+        render::hud_line(cx + hx, cy + hy, cx - hx, cy + hy, thin, c);
+        render::hud_line(cx - hx, cy + hy, cx - hx, cy - hy, thin, c);
+        const bool right = shape == 'b' || shape == 'd', low = shape == 'c' || shape == 'd';
+        const float x = right ? cx + hx * 0.5f : cx - hx, y = low ? cy + hy * 0.5f : cy - hy * 0.5f;
+        render::hud_line(x, y, x + hx * 0.5f, y, hy, c);
     } else if (shape == 'O') {
         for (int i = 0; i < 12; ++i) {
             const float a = static_cast<float>(i) * 0.5235988f, b = a + 0.5235988f;

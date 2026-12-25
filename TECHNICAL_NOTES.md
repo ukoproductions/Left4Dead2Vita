@@ -232,14 +232,14 @@ Raw logs are in `build/hwlog/log_task8*.txt`. Vsync on: 59.9 fps locked througho
 - `libSceKernelModuleMgr_stub` is not in this VitaSDK and is not needed.
 
 ## Vita3K testing
-- Vita3K is at `K:\Emulators\vita 3k`. Its data (pref-path) is `K:/Roms/Sony PS Vita`, which already
+- Vita3K's data folder (pref-path) is the one its first start asks for; ours already
   contains firmware and `ur0/data/libshacccg.suprx`.
 - Install and run a VPK from WSL:
   ```
-  cd "/mnt/k/Emulators/vita 3k" && ./Vita3K.exe "$(wslpath -w build/vita/l4d2vita.vpk)"
+  cd "<your Vita3K folder>" && ./Vita3K.exe "$(wslpath -w build/vita/l4d2vita.vpk)"
   ```
   `-r LFDV00010` runs an already-installed title.
-- The log is `K:\Emulators\vita 3k\vita3k.log` (log-level 0 = trace). The on-disk file lags behind
+- The log is `vita3k.log` in Vita3K's folder (log-level 0 = trace). The on-disk file lags behind
   the in-app log panel.
 - Default keyboard mapping: START is Enter.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0: what stands in the way of an infected or a survivor bot, and what is done about it.
 //
 // The game has one test for "this can be smashed" that commons, specials, the Tank, the Witch and

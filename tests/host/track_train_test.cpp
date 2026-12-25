@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 Trains on their paths (game/track_train.h) and what turns on the spot (game/rotating.h), with
 // the numbers of the maps that use them [Data].
 #include <cmath>

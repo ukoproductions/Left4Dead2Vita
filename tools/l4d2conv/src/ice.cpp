@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.52: the ICE block cipher, thin variant (ice.h). Written from the published description
 // of the algorithm: S-boxes built from Galois-field exponentiation (x^7 mod a per-box
 // polynomial), a 32-bit permutation, and a 20-bit "keyed permutation" in the round function.

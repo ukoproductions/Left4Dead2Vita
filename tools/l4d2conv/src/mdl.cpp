@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "mdl.h"
 
 #include <algorithm>
@@ -179,6 +182,7 @@ bool parse(const std::vector<uint8_t>& mdl_bytes, const std::vector<uint8_t>& vv
         std::memcpy(name, mdl_bytes.data() + kHdrName, 64);
         out->name = name;
     }
+    out->illum = h.vec(kHdrHullMin - 12);
     out->hull_min = h.vec(kHdrHullMin);
     out->hull_max = h.vec(kHdrHullMax);
     out->view_min = h.vec(kHdrViewMin);

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.52: the script VM (game/vscript.h) without a map: printing, the math, Vector,
 // IncludeScript and a scope.
 #include "game/convars.h"

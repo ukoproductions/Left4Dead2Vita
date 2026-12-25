@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.52: the script VM, running the game's own VScripts (Squirrel 3, third_party/squirrel3)
 // as the game does. The converter writes the user's scripts/vscripts/*.nuc as plain .nut.
 //

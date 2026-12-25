@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Decoding one frame of a .vanm animation into per-bone local transforms (parent space).
 // Header-only, no allocation; shared by the Vita runtime and host tests.
 #pragma once

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 What USE acts on, and what is outlined for being looked at: one search for both ([Bin]
 // client.dll 0x102832e0, the server has the same; the facts are in docs/SPEC_use.md). The callers list
 // everything that is usable at all, find() picks one of them.

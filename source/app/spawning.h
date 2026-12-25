@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 where the director's infected appear and disappear, on the host: the rules of game/director,
 // game/area_state, game/mob_areas and game/wanderers put to work on the app's map, survivors and crowd.
 //
@@ -39,6 +42,10 @@ public:
     void prepare(navm::NavMesh* nav, ent::System& ents, const coll::World& world, const char* map, const float feet[3]);
     // More of the map's marking volumes, when an input asks for them later in the round.
     void apply_regions(navm::NavMesh* nav, ent::System& ents, const coll::World& world);
+    // v0.67.0 the map's walk blockers as they are now (ent::System::take_nav_blockers). Where one of them bars the way to
+    // the end, remeasure measures it anew a while later, asked every frame. True: it just did.
+    void set_blockers(navm::NavMesh* nav, const std::vector<float>& boxes);
+    bool remeasure(navm::NavMesh* nav, float dt);
 
     struct Scene {
         InfectedCrowd* crowd;
@@ -68,6 +75,7 @@ public:
     Did step(const Scene& s, const director::Orders& o, float fog_end, bool left_start, float dt);
 
     const areas::State& state() const { return state_; }
+    const uint8_t* light() const { return sights_.light(); }  // v0.66.3 each area's brightness, 255 = 1; null: not known
     const wander::Population& population() const { return population_; }
     uint8_t take_vistas() { return state_.take_vistas(); }  // the survivors before whom much of the map opened up
     // Can anything in area `to` be seen from anywhere in area `from`? -1: this map has no list of that.
@@ -88,6 +96,7 @@ private:
     mobarea::Places places_;
     wander::Population population_;
     uint32_t rng_ = 1;
+    float remeasure_in_ = -1.f;  // v0.67.0 seconds; below 0: nothing to measure
     float now_ = 0;
     float look_in_[areas::kMaxSlots] = {};
     float lines_in_ = 0;       // (without a visibility file)

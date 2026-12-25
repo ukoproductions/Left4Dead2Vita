@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "player.h"
 
 #include <math.h>
@@ -195,6 +198,10 @@ void pass_time(Player& p, const Input& in, float dt) {
     p.enemy_seen_ago += dt;
     if (p.flash > 0) p.flash -= dt;
     if (p.mob_hit_wait > 0) p.mob_hit_wait -= dt;
+    float sum = 0;
+    for (Player::CommonHit& h : p.common_hits)
+        if (h.left > 0 && (h.left -= dt) > 0) sum += h.amount;
+    p.common_dps = sum / tune::kCommonWindow;
 }
 
 // [SDK] CGameMovement::CheckWater: in water at the feet. Looked at ten times a second ([Ours], each
@@ -361,15 +368,29 @@ Result take_damage(Player& p, const dmg::Info& d) {
     // v0.56.0 [Bin] fire on a survivor: times survivor_burn_factor_<difficulty>.
     if ((d.type & dmg::kBurn) && !(d.type & dmg::kBullet)) amount *= tune::survivor_burn_factor(p.difficulty);
     const bool infected = d.attacker == dmg::Attacker::Infected;
-    if (infected && d.has_from) {
-        // From behind: the attacker lies behind the survivor's facing.
-        const float to[2] = {d.from[0] - p.mv.pos[0], d.from[1] - p.mv.pos[1]};
-        const float len = sqrtf(to[0] * to[0] + to[1] * to[1]);
-        const float yr = p.yaw * 3.14159265f / 180.f;
-        if (len > 1e-3f && (to[0] * cosf(yr) + to[1] * sinf(yr)) / len < p.tune.hit_from_behind_cosine)
-            amount *= p.tune.hit_from_behind_factor;
+    // [Bin] 0x1032a010: a common's hit on a downed survivor goes by the difficulty. On any other it does half
+    // from behind (the way they look), and half again while a chainsaw cuts in their hands. A special's is
+    // never scaled (until v0.66.1 every infected's was: a Tank's or a Witch's hit in the back did half).
+    if (infected && d.common) {
+        if (p.life == Life::Incapacitated) {
+            amount *= p.tune.hit_incap_factor[static_cast<int>(p.difficulty)];
+        } else {
+            const float to[2] = {d.from[0] - p.mv.pos[0], d.from[1] - p.mv.pos[1]};
+            const float len = sqrtf(to[0] * to[0] + to[1] * to[1]);
+            const float yr = p.yaw * 3.14159265f / 180.f;
+            if (d.has_from && len > 1e-3f && (to[0] * cosf(yr) + to[1] * sinf(yr)) / len < p.tune.hit_from_behind_cosine)
+                amount *= p.tune.hit_from_behind_factor;
+            if (p.sawing) amount *= p.tune.hit_chainsawer_factor;
+        }
+        p.common_hits[p.common_next] = {d.amount, tune::kCommonWindow};  // as dealt
+        p.common_next = (p.common_next + 1) % 32;
     }
-    if (infected && p.life == Life::Incapacitated) amount *= p.tune.hit_incap_factor[static_cast<int>(p.difficulty)];
+    // [Bin] 0x1032a504: acid does 1 at a time to whoever is down or under a Hunter or a Charger, half to a bot.
+    if (d.type & dmg::kAcid) {
+        if (p.life == Life::Incapacitated || p.held_by == held::Pin::Pounce || p.held_by == held::Pin::Pound) amount = 1.f;
+        else if (p.bot) amount *= 0.5f;
+        else amount = tune::acid_beside_commons(amount, p.common_dps, p.difficulty);
+    }
     r.taken = amount;
     p.damage_taken += amount;  // v0.60.0 the stats' damage taken
     if (infected) p.attacked_ago = 0;
@@ -390,7 +411,7 @@ Result take_damage(Player& p, const dmg::Info& d) {
         p.temp_health -= from_temp;
         p.health -= amount - from_temp;
         const bool always = d.from_witch && p.witch_always_kills && p.difficulty != tune::Difficulty::Easy;
-        if (p.health + p.temp_health <= 0 || always) {
+        if (p.health + p.temp_health <= 0 || always || (d.type & dmg::kDowns)) {
             if (d.from_witch && (p.difficulty == tune::Difficulty::Impossible || always)) {
                 die(p);  // the Witch kills instead of putting the survivor down
                 r.died = true;
@@ -412,10 +433,10 @@ Result take_damage(Player& p, const dmg::Info& d) {
             }
         }
     }
-    // v0.65.0 [Bin] (0x10331ae0) an infected's hit leaves a quarter of the speed, though not with
-    // adrenaline; any other hurt gives it back.
-    if (!infected) p.slowed = 1.f;
-    else if (p.adrenaline <= 0) p.slowed = p.tune.damage_speed_factor;
+    // [Bin] 0x10331ae0: a common's hit leaves a quarter of the speed, and so does a teammate's, though not with
+    // adrenaline or under a Jockey. Any other hurt gives it back, a special's too (until v0.66.1 theirs slowed).
+    if (!(infected && d.common) && d.attacker != dmg::Attacker::Survivor) p.slowed = 1.f;
+    else if (p.adrenaline <= 0 && p.held_by != held::Pin::Ride && !p.keeps_pace) p.slowed = p.tune.damage_speed_factor;
     if (infected) {
         // View kick ([Bin] z_claw_hit ranges, [SDK] spring; see tune::ViewPunch).
         p.punch_vel[0] += frand(p.rng, p.tune.claw_hit_pitch[0], p.tune.claw_hit_pitch[1]) * p.punch_tune.punch_scale;
@@ -438,15 +459,59 @@ void fling(Player& p, const float from[3], float force, float getup, const coll:
     d[1] /= l;
     d[2] = 0.2f;
     l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    for (int k = 0; k < 3; ++k) p.mv.vel[k] = d[k] / l * force;
+    for (int k = 0; k < 3; ++k) d[k] /= l;
+    hurl(p, d, force, held::Rise::TankThrown, getup, w);
+}
+
+void run_aside(Player& p, const float push[3]) {
+    float* v = p.mv.vel;
+    const float had = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    float n[3];
+    for (int k = 0; k < 3; ++k) n[k] = v[k] + push[k];
+    const float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (l < 1e-3f) return;
+    const float capped = l < 220.f ? l : 220.f, now = capped > had ? capped : had;
+    for (int k = 0; k < 3; ++k) v[k] = n[k] / l * now;
+}
+
+void hurl(Player& p, const float dir[3], float force, held::Rise how, float getup, const coll::World& w) {
+    for (int k = 0; k < 3; ++k) p.mv.vel[k] = dir[k] * force;
     coll::Trace tr;
     const float up[3] = {p.mv.pos[0], p.mv.pos[1], p.mv.pos[2] + 18.f};
     const float hmax[3] = {p.mp.hull_maxs[0], p.mp.hull_maxs[1], move::hull_height(p.mv, p.mp)};
     w.trace(p.mv.pos, up, p.mp.hull_mins, hmax, p.mp.mask, &tr);
     if (!tr.start_solid && tr.fraction >= 1.f) memcpy(p.mv.pos, tr.end, sizeof tr.end);
     p.mv.on_ground = false;
+    p.mv.ladder = -1;
+    lie(p, how, getup);
     p.flung = true;
-    p.getup = getup;
+    p.seen_from_outside = 3.f;
+}
+
+void lie(Player& p, held::Rise how, float secs) {
+    p.flung = false;
+    p.getup = secs;
+    p.rise = how;
+    p.rise_t = 0;
+    p.body_held = false;
+}
+
+bool note_hold(Player& p, held::Pin now, held::Pin* was) {
+    using P = held::Pin;
+    const P before = p.held_by;
+    p.held_by = now;
+    if (now == before) return false;
+    if (now != P::None && now != P::Slam) {  // whoever grabs it ends that
+        p.flung = false;
+        p.getup = 0;
+        p.rise = held::Rise::None;
+        p.body_held = false;
+        return false;
+    }
+    if (now != P::None || before == P::Slam) return false;
+    *was = before;
+    if (before != P::Carry) p.safe_for = fmaxf(p.safe_for, p.tune.rescued_time);
+    return true;
 }
 
 bool controlled(const Player& p) { return !p.flung && p.getup <= 0; }
@@ -503,8 +568,19 @@ void avoid_teammates(const Player& p, bool self_bot, const Mate* mates, int n, c
 
 void update(Player& p, const Input& in, float dt, const coll::World& w) {
     // Looking (the same rates as the fly camera).
-    p.yaw -= in.look_x * 150.f * dt;
-    p.pitch += in.look_y * 110.f * dt;
+    // v1.0.0 [Bin] client 0x101364a4 "+lookspin": half a turn in joy_lookspin_default (0.35 s), the way the last turn went; the
+    // stick turns nothing until it is over.
+    constexpr float kSpinTime = 0.35f;
+    if (in.turn_around && p.spin_left <= 0) p.spin_left = kSpinTime;
+    if (p.spin_left > 0) {
+        const float step = fminf(dt, p.spin_left);
+        p.spin_left -= step;
+        p.yaw += (p.last_turn >= 0 ? 180.f : -180.f) / kSpinTime * step;
+    } else {
+        if (in.look_x != 0) p.last_turn = -in.look_x;
+        p.yaw -= in.look_x * 150.f * dt;
+        p.pitch += in.look_y * 110.f * dt;
+    }
     if (p.pitch > 89.f) p.pitch = 89.f;
     if (p.pitch < -89.f) p.pitch = -89.f;
     while (p.yaw >= 360.f) p.yaw -= 360.f;
@@ -521,13 +597,16 @@ void update(Player& p, const Input& in, float dt, const coll::World& w) {
 
     // Moving: down or dead survivors only fall; v0.51.1 nor do the flung, nor while getting up.
     move::Input mi;
-    if (p.flung && p.mv.on_ground && p.mv.vel[2] <= 0) p.flung = false;  // landed: getting up
+    p.rise_t += dt;
+    if (p.seen_from_outside > 0) p.seen_from_outside -= dt;
+    if (p.flung && p.mv.on_ground && p.mv.vel[2] <= 0) p.flung = false, p.rise_t = 0;  // landed: getting up
     else if (!p.flung && p.getup > 0) p.getup -= dt;
     if (p.life == Life::Alive && controlled(p)) {
         mi.forward = in.forward;
         mi.right = in.right;
         mi.jump = in.jump;
         mi.duck = in.duck;
+        mi.auto_duck = in.auto_duck;
     }
     mi.yaw_deg = p.yaw;
     mi.pitch_deg = p.pitch;
@@ -543,7 +622,6 @@ void update(Player& p, const Input& in, float dt, const coll::World& w) {
     const float fall_speed = -p.mv.vel[2];
     move::update(p.mv, mi, dt, w, p.mp);
     if (p.life != Life::Alive) p.mv.vel[0] = p.mv.vel[1] = 0;
-    if (!p.flung && p.getup > 0 && p.mv.on_ground) p.mv.vel[0] = p.mv.vel[1] = 0;  // getting up: still
     if (airborne && p.mv.on_ground) land(p, fall_speed, w);
     view_spring(p, dt);
 }

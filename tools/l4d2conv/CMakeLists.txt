@@ -1,3 +1,6 @@
+# Copyright (C) 2026 UKO_Productions
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # l4d2conv: host-side (PC / WSL) map conversion tools. Builds with the native compiler,
 # NOT the Vita toolchain.
 #
@@ -42,6 +45,8 @@ add_library(l4d2conv_core STATIC
   src/settle.cpp
   src/breakmodels.cpp
   src/spawnpick.cpp
+  src/lampfile.cpp
+  src/look.cpp
   src/proplight.cpp
   src/mesh.cpp
   src/preview.cpp
@@ -79,7 +84,7 @@ file(GLOB SQUIRREL_SOURCES ${L4D2VITA_ROOT}/third_party/squirrel3/squirrel/*.cpp
 add_library(squirrel3 STATIC ${SQUIRREL_SOURCES})
 target_include_directories(squirrel3 PUBLIC ${L4D2VITA_ROOT}/third_party/squirrel3/include)
 target_compile_options(squirrel3 PRIVATE -w)
-add_executable(mapconv src/mapconv_main.cpp src/water.cpp src/bodies.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp
+add_executable(mapconv src/mapconv_main.cpp src/water.cpp src/bodies.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
   ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/animator.cpp)
 target_include_directories(mapconv PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/shared
   ${L4D2VITA_ROOT}/source/platform)
@@ -101,6 +106,12 @@ target_link_libraries(hudconv PRIVATE l4d2conv_core)
 target_compile_options(hudconv PRIVATE -Wall -Wextra)
 target_compile_definitions(hudconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
   L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+
+# v1.0.0 the app's package (VPK), with pictures from the user's install.
+add_executable(appconv src/appconv_main.cpp src/packing.cpp)
+target_link_libraries(appconv PRIVATE l4d2conv_core)
+target_compile_options(appconv PRIVATE -Wall -Wextra)
+target_compile_definitions(appconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}")
 
 # Task 25: particle systems.
 add_executable(pcfconv src/pcfconv_main.cpp)
@@ -142,7 +153,7 @@ if(L4D2CONV_TESTS)
   enable_testing()
   set(TEST_DIR "${L4D2VITA_ROOT}/tests/host")
 
-  foreach(t kv_test vmf_test geom_test assets_test vmap_test bsp_realdata_test)
+  foreach(t kv_test vmf_test geom_test assets_test look_test vmap_test bsp_realdata_test)
     add_executable(${t} ${TEST_DIR}/${t}.cpp)
     target_include_directories(${t} PRIVATE ${TEST_DIR})
     target_link_libraries(${t} PRIVATE l4d2conv_core)
@@ -150,6 +161,7 @@ if(L4D2CONV_TESTS)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
 
+  target_include_directories(look_test PRIVATE ${L4D2VITA_ROOT}/source/render)
   target_compile_definitions(vmf_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data")
   target_compile_definitions(geom_test PRIVATE TEST_DATA_DIR="${L4D2VITA_ROOT}/tests/data"
     TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -159,6 +171,12 @@ if(L4D2CONV_TESTS)
   set_tests_properties(bsp_realdata_test PROPERTIES TIMEOUT 900)
 
   # Platform-independent parts of the Vita runtime (source/), compiled for the host.
+  # v1.0.0 what the converter packs the app with.
+  add_executable(packing_test ${TEST_DIR}/packing_test.cpp src/packing.cpp)
+  target_include_directories(packing_test PRIVATE ${TEST_DIR} src)
+  target_compile_options(packing_test PRIVATE -Wall -Wextra)
+  add_test(NAME packing_test COMMAND packing_test)
+
   add_executable(platform_test ${TEST_DIR}/platform_test.cpp ${L4D2VITA_ROOT}/source/platform/input_common.cpp)
   target_include_directories(platform_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/platform ${L4D2VITA_ROOT}/source/render)
   target_compile_options(platform_test PRIVATE -Wall -Wextra)
@@ -168,6 +186,12 @@ if(L4D2CONV_TESTS)
   target_include_directories(render_math_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/render)
   target_compile_options(render_math_test PRIVATE -Wall -Wextra)
   add_test(NAME render_math_test COMMAND render_math_test)
+
+  # v0.66.4 how bright the scene is shown (source/game/auto_exposure.h).
+  add_executable(exposure_test ${TEST_DIR}/exposure_test.cpp)
+  target_include_directories(exposure_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_compile_options(exposure_test PRIVATE -Wall -Wextra)
+  add_test(NAME exposure_test COMMAND exposure_test)
 
   # v0.66.0 the file of compiled shaders (source/shared/shader_store.h).
   add_executable(shader_store_test ${TEST_DIR}/shader_store_test.cpp)
@@ -200,7 +224,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME screen_shake_test COMMAND screen_shake_test)
 
   # Collision + movement (source/game) on worlds built through the converter.
-  add_executable(movement_test ${TEST_DIR}/movement_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp
+  add_executable(movement_test ${TEST_DIR}/movement_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
   target_include_directories(movement_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(movement_test PRIVATE l4d2conv_core)
@@ -229,6 +253,30 @@ if(L4D2CONV_TESTS)
   target_compile_options(player_test PRIVATE -Wall -Wextra)
   add_test(NAME player_test COMMAND player_test)
 
+  # v0.66.3: how a survivor bot finds its way and walks it.
+  add_executable(bot_path_test ${TEST_DIR}/bot_path_test.cpp ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/bot_feet.cpp
+    ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp
+    ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
+  target_include_directories(bot_path_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(bot_path_test PRIVATE l4d2conv_core)
+  target_compile_options(bot_path_test PRIVATE -Wall -Wextra)
+  add_test(NAME bot_path_test COMMAND bot_path_test)
+
+  # v0.67.0: how many dead infected stay.
+  add_executable(body_limit_test ${TEST_DIR}/body_limit_test.cpp)
+  target_include_directories(body_limit_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_compile_options(body_limit_test PRIVATE -Wall -Wextra)
+  add_test(NAME body_limit_test COMMAND body_limit_test)
+
+  # v0.66.5: the legs of the commons and the Witch, and what a way costs the infected.
+  add_executable(zombie_loco_test ${TEST_DIR}/zombie_loco_test.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp ${L4D2VITA_ROOT}/source/game/infected_way.cpp
+    ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(zombie_loco_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(zombie_loco_test PRIVATE l4d2conv_core)
+  target_compile_options(zombie_loco_test PRIVATE -Wall -Wextra)
+  add_test(NAME zombie_loco_test COMMAND zombie_loco_test)
+
   # Task 18: the pistol and shove rules.
   add_executable(weapon_test ${TEST_DIR}/weapon_test.cpp ${L4D2VITA_ROOT}/source/game/weapon.cpp)
   target_include_directories(weapon_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
@@ -238,7 +286,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME weapon_test COMMAND weapon_test)
 
   # Task 24: map scripting (entity I/O) on hand-written lumps and c1m1's elevator.
-  add_executable(entities_test ${TEST_DIR}/entities_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp
+  add_executable(entities_test ${TEST_DIR}/entities_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
     ${L4D2VITA_ROOT}/source/game/instructor.cpp
     ${L4D2VITA_ROOT}/source/game/locator.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
@@ -250,7 +298,7 @@ if(L4D2CONV_TESTS)
   set_tests_properties(entities_test PROPERTIES TIMEOUT 300)
 
   # v0.66.0: its smaller classes (buttons, scenes, what hangs on a prop, box volumes).
-  add_executable(entities_small_test ${TEST_DIR}/entities_small_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp
+  add_executable(entities_small_test ${TEST_DIR}/entities_small_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp)
   target_include_directories(entities_small_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(entities_small_test PRIVATE l4d2conv_core)
@@ -259,7 +307,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME entities_small_test COMMAND entities_small_test)
 
   # v0.63.0: the game instructor on the game's lessons.
-  add_executable(instructor_test ${TEST_DIR}/instructor_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp
+  add_executable(instructor_test ${TEST_DIR}/instructor_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
     ${L4D2VITA_ROOT}/source/game/instructor.cpp ${L4D2VITA_ROOT}/source/game/locator.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
   target_include_directories(instructor_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(instructor_test PRIVATE l4d2conv_core)
@@ -301,7 +349,8 @@ if(L4D2CONV_TESTS)
 
   add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp
     ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
-    ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
+    ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp
+    ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
   target_include_directories(infected_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
   find_package(Threads REQUIRED)
   target_link_libraries(infected_test PRIVATE l4d2conv_core Threads::Threads)
@@ -312,7 +361,7 @@ if(L4D2CONV_TESTS)
 
   # v0.66.0 the maps' dead bodies
   add_executable(map_body_test ${TEST_DIR}/map_body_test.cpp src/bodies.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/animator.cpp
-    ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp)
+    ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp)
   target_include_directories(map_body_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(map_body_test PRIVATE l4d2conv_core)
   target_compile_options(map_body_test PRIVATE -Wall -Wextra)
@@ -326,7 +375,7 @@ if(L4D2CONV_TESTS)
   target_compile_options(tint_test PRIVATE -Wall -Wextra)
   add_test(NAME tint_test COMMAND tint_test)
 
-  add_executable(vscript_test ${TEST_DIR}/vscript_test.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp
+  add_executable(vscript_test ${TEST_DIR}/vscript_test.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp)
   target_include_directories(vscript_test PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared
     ${L4D2VITA_ROOT}/source/platform)
@@ -335,7 +384,7 @@ if(L4D2CONV_TESTS)
 
   # v0.56.1: a diagnostic, not a test: every converted map's game scripts run as the runtime
   # runs them (script_audit <converted data dir> [map ...]).
-  add_executable(script_audit ${TEST_DIR}/script_audit.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp
+  add_executable(script_audit ${TEST_DIR}/script_audit.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
     ${L4D2VITA_ROOT}/source/game/collision.cpp)
   target_include_directories(script_audit PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared
     ${L4D2VITA_ROOT}/source/platform)
@@ -405,6 +454,13 @@ if(L4D2CONV_TESTS)
   target_link_options(net_test PRIVATE -fsanitize=address,undefined)
   add_test(NAME net_test COMMAND net_test)
 
+  # 0.67.0: online games: the DHT's client, and hosts and seekers behind home routers.
+  add_executable(online_test ${TEST_DIR}/online_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/dht.cpp ${L4D2VITA_ROOT}/source/net/online.cpp)
+  target_include_directories(online_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
+  target_compile_options(online_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(online_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME online_test COMMAND online_test)
+
   # 0.61.0: the in-game messages: round trips and every truncation / random body rejected.
   add_executable(game_msgs_test ${TEST_DIR}/game_msgs_test.cpp ${L4D2VITA_ROOT}/source/net/game_msgs.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp)
   target_include_directories(game_msgs_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
@@ -463,6 +519,21 @@ if(L4D2CONV_TESTS)
   target_compile_options(items_test PRIVATE -Wall -Wextra)
   target_compile_definitions(items_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME items_test COMMAND items_test)
+
+  # v0.66.4: lamps that change, their file and the glows over lamps.
+  add_executable(lamp_test ${TEST_DIR}/lamp_test.cpp)
+  target_include_directories(lamp_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/render ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(lamp_test PRIVATE l4d2conv_core)
+  target_compile_options(lamp_test PRIVATE -Wall -Wextra)
+  add_test(NAME lamp_test COMMAND lamp_test)
+
+  # v0.66.2: the Spitter's spit in the air, and its acid on a map's floor.
+  add_executable(spit_test ${TEST_DIR}/spit_test.cpp ${L4D2VITA_ROOT}/source/game/spit.cpp ${L4D2VITA_ROOT}/source/game/inferno.cpp
+    ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(spit_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(spit_test PRIVATE l4d2conv_core)
+  target_compile_options(spit_test PRIVATE -Wall -Wextra)
+  add_test(NAME spit_test COMMAND spit_test)
   add_executable(survivor_bot_test ${TEST_DIR}/survivor_bot_test.cpp ${TEST_DIR}/survivor_legs_test.cpp ${TEST_DIR}/survivor_brain_test.cpp
     ${L4D2VITA_ROOT}/source/game/survivor_bot.cpp ${L4D2VITA_ROOT}/source/game/survivor_legs.cpp ${L4D2VITA_ROOT}/source/game/survivor_brain.cpp
     ${L4D2VITA_ROOT}/source/game/retreat.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/weapon.cpp)

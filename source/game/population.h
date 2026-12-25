@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.43: who the common infected are, by place ([Data] scripts/population.txt: named sets of
 // common models with weights). A nav area's place name picks its set; an area without a
 // matching place uses the .nav's region name (the L4D2 header string, e.g. "c1streets"), else

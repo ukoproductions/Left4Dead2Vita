@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 where the director's infected come from: mobs, special infected and event Tanks. A
 // clean-room version of server.dll's ZombieManager (CollectSpawnAreas 0x1035d590 and its filter
 // 0x1035cd40, ChooseMobSpawnAreas 0x1035ddf0, ChooseAdjacentMobSpawnArea 0x1035dc50, the mob part of

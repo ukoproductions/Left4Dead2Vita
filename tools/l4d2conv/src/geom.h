@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Brush polygonization: turns a VMF solid (a set of planes) into convex face polygons.
 //
 // Plane convention (verified on hand-made and decompiled brushes, see tests):

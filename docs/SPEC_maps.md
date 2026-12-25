@@ -31,13 +31,14 @@ the `third_party/left4dead2_decompiled_maps` submodule.
 | BSP data ([SDK] `bspfile.h`, L4D2 lump order) | Used for |
 |---|---|
 | Faces of model 0 and of static brush entities, texinfo, texdata | Drawn surfaces, materials, planar UVs (`bspmesh`) |
-| `LIGHTING_HDR` with `FACES_HDR` | Lightmaps, tone-mapped (`bspmesh`) |
+| `LIGHTING_HDR` with `FACES_HDR` | Lightmaps (`bspmesh`); light of lamps with a style apart, in `.vlamp` (docs/SPEC_light.md) |
 | `DISPINFO` (26), `DISP_VERTS` (33), `DISP_TRIS` (48) | Displacement surfaces and collision (`disp::build_bsp`) |
 | `BRUSHES`, `BRUSHSIDES`, `PLANES`, `LEAFBRUSHES`, nodes, leaves | Collision brushes with vbsp's bevel planes |
-| Leaf ambient lighting | Lighting for props without baked vertex light |
+| Leaf ambient lighting, `WORLDLIGHTS` | Light on props without baked light and on what moves (`.vlgt`) |
 | Game lump `sprp` (version 9, 72-byte records) | Static props (`prop_static`) |
 | `ENTITIES` (0), or its lump file | Every other entity: spawn, fog, sky, dynamic and physics props, brush entities |
 | `PAKFILE` | Materials the map patches (cubemaps), baked prop lighting `sp_hdr_N.vhv` |
+| The materials' own keys (colours, light of their own, moving pictures) | `.vlamp` (`look`) |
 
 ### Displacements
 
@@ -63,6 +64,20 @@ the `third_party/left4dead2_decompiled_maps` submodule.
 - **[Obs]** The lightmap is laid out over the grid, not by the face's lightmap vectors. Luxel
   s = v·size[0] and t = u·size[1], with u and v in the file's own winding. This was measured in
   task 12 by lighting continuity on c2m1, and is unchanged.
+
+- **Collision (0.66.3, [Bin] engine.dll 0x10163060, the same as the SDK's `SweepAABBTriIntersect`):** a moving
+  box is swept against the triangles themselves. Until 0.66.2 each triangle was a wedge 4 units thick; walkers
+  caught on the wedges' edges, most of all where two displacements meet. A box that does not move is "inside"
+  when it overlaps a triangle.
+
+### Sweeping a box (0.66.3)
+
+- **[Bin]** engine.dll 0x1014d640: a brush is passed when the box starts and ends in front of one of its planes, or
+  leaves it before it enters another. A box stops 1/32 unit short of what it meets.
+- **[Bin]** A trace meets the world first. An entity's hit replaces the world's only when it is nearer, so with a
+  lift level with the floor it is the floor that is stood on.
+- Physics props without a name that nothing can break are part of the world here. They still count as things that
+  move when somebody climbs over them (`loose_prop`).
 
 ### Static props
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "pcf_convert.h"
 
 #include <algorithm>
@@ -36,7 +39,7 @@ struct OpDef {
 
 // [Bin] client.dll's unpack table for the sprite and trail renderers: the visibility attributes
 // and their defaults (the strings the table gives), in vpcf::VisParam order.
-std::vector<Param> with_vis(std::vector<Param> p) {
+std::vector<Param> with_vis(std::vector<Param> p, const std::vector<Param>& more = {}) {
     static const Param vis[VIS_COUNT] = {
         {"Visibility input minimum", 1, {0}},           {"Visibility input maximum", 1, {1}},
         {"Visibility Alpha Scale minimum", 1, {0}},     {"Visibility Alpha Scale maximum", 1, {1}},
@@ -47,6 +50,7 @@ std::vector<Param> with_vis(std::vector<Param> p) {
     };
     if (p.size() != static_cast<size_t>(kVisFirst)) throw std::logic_error("pcf: renderer params before the visibility inputs");
     for (const Param& v : vis) p.push_back(v);
+    p.insert(p.end(), more.begin(), more.end());
     return p;
 }
 
@@ -56,7 +60,10 @@ const std::vector<OpDef>& op_defs() {
         {"emit_instantaneously", KIND_EMITTER, EMIT_INSTANT, {{"num_to_emit", 1, {100}}, {"emission_start_time", 1, {0}}}},
         {"emit_continuously", KIND_EMITTER, EMIT_CONTINUOUS,
          {{"emission_rate", 1, {100}}, {"emission_duration", 1, {0}}, {"emission_start_time", 1, {0}},
-          {"scale emission to used control points", 1, {0}}}},
+          {"scale emission to used control points", 1, {0}},
+          // v0.66.2, as everything marked so: read only from version 6 on (vpcf::View::v6).
+          {"use parent particles for emission scaling", 1, {0}}, {"emission count scale control point", 1, {-1}},
+          {"emission count scale control point field", 1, {0}}}},
         {"Position Within Sphere Random", KIND_INIT, INIT_SPHERE,
          {{"distance_min", 1, {0}}, {"distance_max", 1, {0}}, {"distance_bias", 3, {1, 1, 1}},
           {"distance_bias_absolute_value", 3, {0, 0, 0}}, {"bias in local system", 1, {0}}, {"speed_min", 1, {0}},
@@ -65,7 +72,8 @@ const std::vector<OpDef>& op_defs() {
           {"randomly distribute to highest supplied Control Point", 1, {0}}, {"randomly distribution growth time", 1, {0}}}},
         {"Lifetime Random", KIND_INIT, INIT_LIFETIME,
          {{"lifetime_min", 1, {0}}, {"lifetime_max", 1, {0}}, {"lifetime_random_exponent", 1, {1}}}},
-        {"Color Random", KIND_INIT, INIT_COLOR, {{"color1", 4, {255, 255, 255, 255}}, {"color2", 4, {255, 255, 255, 255}}}},
+        {"Color Random", KIND_INIT, INIT_COLOR,
+         {{"color1", 4, {255, 255, 255, 255}}, {"color2", 4, {255, 255, 255, 255}}, {"output field", 1, {6}}}},  // v0.66.2 22: the outline's
         {"Alpha Random", KIND_INIT, INIT_ALPHA, {{"alpha_min", 1, {255}}, {"alpha_max", 1, {255}}, {"alpha_random_exponent", 1, {1}}}},
         {"Radius Random", KIND_INIT, INIT_RADIUS, {{"radius_min", 1, {1}}, {"radius_max", 1, {1}}, {"radius_random_exponent", 1, {1}}}},
         {"Rotation Random", KIND_INIT, INIT_ROTATION,
@@ -83,7 +91,7 @@ const std::vector<OpDef>& op_defs() {
           {"offset proportional to radius 0/1", 1, {0}}}},
         {"Position Modify Warp Random", KIND_INIT, INIT_WARP,
          {{"warp min", 3, {1, 1, 1}}, {"warp max", 3, {1, 1, 1}}, {"warp transition time (treats min/max as start/end sizes)", 1, {0}},
-          {"control_point_number", 1, {0}}}},
+          {"control_point_number", 1, {0}}, {"warp transition start time", 1, {0}}, {"reverse warp (0/1)", 1, {0}}}},  // v0.66.2 the last two
         {"Remap Noise to Scalar", KIND_INIT, INIT_NOISE_SCALAR,
          {{"output minimum", 1, {0}}, {"output maximum", 1, {1}}, {"output field", 1, {3}}}},
         {"remap initial scalar", KIND_INIT, INIT_REMAP_SCALAR,
@@ -94,7 +102,8 @@ const std::vector<OpDef>& op_defs() {
         {"remap scalar to vector", KIND_INIT, INIT_REMAP_VECTOR,
          {{"input field", 1, {8}}, {"output field", 1, {0}}, {"input minimum", 1, {0}}, {"input maximum", 1, {1}},
           {"output minimum", 3, {0, 0, 0}}, {"output maximum", 3, {1, 1, 1}}, {"emitter lifetime start time (seconds)", 1, {-1}},
-          {"emitter lifetime end time (seconds)", 1, {-1}}, {"use local system", 1, {1}}, {"control_point_number", 1, {0}}}},
+          {"emitter lifetime end time (seconds)", 1, {-1}}, {"use local system", 1, {1}}, {"control_point_number", 1, {0}},
+          {"output is scalar of initial random range", 1, {0}}}},  // v0.66.2
         {"Velocity Set from Control Point", KIND_INIT, INIT_VELOCITY_CP,
          {{"control point number", 1, {1}}, {"velocity scale", 1, {1}}, {"local space control point number", 1, {-1}}}},
         {"lifetime from sequence", KIND_INIT, INIT_LIFETIME_SEQUENCE, {{"Frames Per Second", 1, {30}}}},
@@ -122,7 +131,25 @@ const std::vector<OpDef>& op_defs() {
          {{"distance minimum", 1, {0}}, {"distance maximum", 1, {128}}, {"output field", 1, {3}}, {"output minimum", 1, {0}},
           {"output maximum", 1, {1}}, {"starting control point", 1, {0}}, {"ending control point", 1, {1}},
           {"output is scalar of initial random range", 1, {0}}}},
-        {"Movement Basic", KIND_OP, OP_MOVE, {{"gravity", 3, {0, 0, 0}}, {"drag", 1, {0}}}},
+        // v0.66.2 [Bin] client.dll's own defaults.
+        {"Position From Parent Particles", KIND_INIT, INIT_PARENT,
+         {{"Inherited Velocity Scale", 1, {0}}, {"Random Parent Particle Distribution", 1, {0}}}},
+        {"Position Modify Place On Ground", KIND_INIT, INIT_GROUND,
+         {{"offset", 1, {0}}, {"max trace length", 1, {128}}, {"kill on no collision", 1, {0}}, {"include water", 1, {0}}}},
+        {"Remap Speed to Scalar", KIND_OP, OP_REMAP_SPEED,
+         {{"output field", 1, {3}}, {"input minimum", 1, {0}}, {"input maximum", 1, {128}}, {"output minimum", 1, {0}},
+          {"output maximum", 1, {1}}, {"output is scalar of initial random range", 1, {0}}}},
+        {"Movement Match Particle Velocities", KIND_OP, OP_MATCH_VELOCITY,
+         {{"Direction Matching Strength", 1, {0.25f}}, {"Speed Matching Strength", 1, {0.25f}},
+          {"Control Point to Broadcast Speed and Direction To", 1, {-1}}}},
+        {"Movement Max Velocity", KIND_OP, OP_MAX_VELOCITY, {{"Maximum Velocity", 1, {0}}}},
+        {"random force", KIND_FORCE, FORCE_RANDOM, {{"min force", 3, {0, 0, 0}}, {"max force", 3, {0, 0, 0}}}},
+        {"Pull towards control point", KIND_FORCE, FORCE_PULL,
+         {{"amount of force", 1, {0}}, {"falloff power", 1, {2}}, {"control point number", 1, {0}}}},
+        {"Prevent passing through a plane", KIND_CONSTRAINT, CONSTRAINT_PLANE,
+         {{"plane point", 3, {0, 0, 0}}, {"plane normal", 3, {0, 0, 1}}, {"control point number", 1, {0}}, {"global origin", 1, {0}},
+          {"global normal", 1, {0}}}},
+        {"Movement Basic", KIND_OP, OP_MOVE, {{"gravity", 3, {0, 0, 0}}, {"drag", 1, {0}}, {"max constraint passes", 1, {3}}}},
         {"Lifespan Decay", KIND_OP, OP_DECAY, {}},
         {"Alpha Fade and Decay", KIND_OP, OP_ALPHA_FADE_DECAY,
          {{"start_alpha", 1, {1}}, {"end_alpha", 1, {0}}, {"start_fade_in_time", 1, {0}}, {"end_fade_in_time", 1, {0.5f}},
@@ -134,12 +161,15 @@ const std::vector<OpDef>& op_defs() {
          {{"fade in time min", 1, {0.25f}}, {"fade in time max", 1, {0.25f}}, {"fade in time exponent", 1, {1}},
           {"proportional 0/1", 1, {1}}}},
         {"Color Fade", KIND_OP, OP_COLOR_FADE,
-         {{"color_fade", 4, {255, 255, 255, 255}}, {"fade_start_time", 1, {0}}, {"fade_end_time", 1, {1}}}},
+         {{"color_fade", 4, {255, 255, 255, 255}}, {"fade_start_time", 1, {0}}, {"fade_end_time", 1, {1}}, {"ease_in_and_out", 1, {1}},
+          {"output field", 1, {6}}}},  // v0.66.2 the last two
         {"Radius Scale", KIND_OP, OP_RADIUS_SCALE,
          {{"start_time", 1, {0}}, {"end_time", 1, {1}}, {"radius_start_scale", 1, {1}}, {"radius_end_scale", 1, {1}},
           {"scale_bias", 1, {0.5f}}, {"ease_in_and_out", 1, {0}}}},
         {"Cull Random", KIND_OP, OP_CULL_RANDOM, {{"Cull Start Time", 1, {0}}, {"Cull End Time", 1, {1}}, {"Cull Percentage", 1, {0.5f}}}},
-        {"Movement Lock to Control Point", KIND_OP, OP_LOCK_CP, {{"control_point_number", 1, {0}}, {"lock rotation", 1, {0}}}},
+        {"Movement Lock to Control Point", KIND_OP, OP_LOCK_CP,
+         {{"control_point_number", 1, {0}}, {"lock rotation", 1, {0}}, {"start_fadeout_min", 1, {1}}, {"start_fadeout_max", 1, {1}},
+          {"start_fadeout_exponent", 1, {1}}, {"end_fadeout_min", 1, {1}}, {"end_fadeout_max", 1, {1}}, {"end_fadeout_exponent", 1, {1}}}},
         {"Rotation Spin Roll", KIND_OP, OP_SPIN, {{"spin_rate_degrees", 1, {0}}, {"spin_stop_time", 1, {0}}, {"spin_rate_min", 1, {0}}}},
         {"Oscillate Scalar", KIND_OP, OP_OSCILLATE,
          {{"oscillation field", 1, {7}}, {"oscillation rate min", 1, {0}}, {"oscillation rate max", 1, {0}},
@@ -152,9 +182,10 @@ const std::vector<OpDef>& op_defs() {
           {"start time min", 1, {0}}, {"start time max", 1, {0}}, {"end time min", 1, {1}}, {"end time max", 1, {1}},
           {"start/end proportional", 1, {1}}, {"oscillation multiplier", 1, {2}}, {"oscillation start phase", 1, {0.5f}}}},
         // Both renderers' visibility inputs follow their own four (vpcf::kVisFirst, VisParam).
+        // v0.66.2 the control point a sprite lying flat turns with (-1: the world) comes after them.
         {"render_animated_sprites", KIND_RENDER, RENDER_SPRITES,
          with_vis({{"animation rate", 1, {0.1f}}, {"use animation rate as FPS", 1, {0}}, {"orientation_type", 1, {0}},
-                   {"animation_fit_lifetime", 1, {0}}})},
+                   {"animation_fit_lifetime", 1, {0}}}, {{"orientation control point", 1, {-1}}})},
         {"render_sprite_trail", KIND_RENDER, RENDER_TRAIL,
          with_vis({{"animation rate", 1, {0.1f}}, {"length fade in time", 1, {0}}, {"min length", 1, {0}}, {"max length", 1, {2000}}})},
         {"render_rope", KIND_RENDER, RENDER_ROPE,
@@ -263,6 +294,7 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     std::vector<Child> children;
     std::vector<Op> ops;
     std::vector<Material> mats;
+    std::vector<MaterialLook> looks;  // v0.66.2 one a material
     std::vector<Sequence> seqs;
     std::vector<Frame> frames;
     std::map<std::string, uint32_t> sys_index, mat_index;
@@ -278,22 +310,31 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         if (it != mat_index.end()) return it->second;
         vmt::Loader ld{&fs};
         const vmt::Material vm = ld.load(n);
-        if (!vm.found || vm.basetexture().empty()) {
+        // v0.66.2 the goo of the Spitter's acid: a Refract material has a normal map, no base texture. [Ours]
+        // the others of that shader (heat haze, rain) are still left out.
+        const auto noise = vm.params.find("$spitternoisetexture");
+        const bool refract = vm.found && vm.shader == "refract" && noise != vm.params.end() && vm.params.count("$normalmap");
+        if (!vm.found || (!refract && vm.basetexture().empty())) {
             warn("material " + n + " not found or without a base texture");
             return mat_index[n] = kNone;
         }
         Material m{};
         m.name = st.add(n);
-        std::string tex = vm.basetexture();
-        if (tex.size() > 4 && tex.compare(tex.size() - 4, 4, ".vtf") == 0) tex.resize(tex.size() - 4);
+        auto plain = [](std::string t) {
+            t = vmt::normalize_material(t);
+            if (t.size() > 4 && t.compare(t.size() - 4, 4, ".vtf") == 0) t.resize(t.size() - 4);
+            return t;
+        };
+        const std::string tex = refract ? plain(vm.params.at("$normalmap")) : plain(vm.basetexture());
         m.texture = st.add(tex);
         auto pf = [&](const char* k, float d) {
             auto i = vm.params.find(k);
             return i == vm.params.end() ? d : std::strtof(i->second.c_str(), nullptr);
         };
-        // [SDK] SpriteCard: alpha blended unless $additive; $addself adds the texture scaled by it.
+        // [SDK] SpriteCard: alpha blended unless $additive; $addself adds the texture scaled by it; [Bin]
+        // stdshader_dx9.dll 0x10034281: $mod2x before either.
         m.addself = pf("$addself", 0.f);
-        m.blend = m.addself > 0 ? BLEND_ADDSELF : vm.flag("$additive") ? BLEND_ADDITIVE : BLEND_ALPHA;
+        m.blend = vm.flag("$mod2x") ? BLEND_MOD2X : m.addself > 0 ? BLEND_ADDSELF : vm.flag("$additive") ? BLEND_ADDITIVE : BLEND_ALPHA;
         m.overbright = pf("$overbrightfactor", 1.f);
         m.maxsize = pf("$maxsize", 20.f);
         m.startfadesize = pf("$startfadesize", 10.f);
@@ -308,6 +349,35 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             if (std::sscanf(cv.c_str(), "%f %f", &x, &y) == 2) { m.crop[0] = x; m.crop[1] = y; }
         }
         m.blendframes = pf("$blendframes", 1.f) != 0.f ? 1u : 0u;
+        MaterialLook look{};
+        if (refract) {
+            look.look = LOOK_REFRACT;
+            look.refract = pf("$refractamount", 2.f);
+            const std::string nt = plain(noise->second);
+            look.noise = st.add(nt);
+            out->textures.push_back(nt);
+            m.blendframes = 0;
+            m.maxsize = m.startfadesize = 1e6f;  // [Bin] 0x103c3e10, 0x103c2ca0: no size rules but the card's
+            m.endfadesize = 2e6f;
+        } else if (vm.flag("$distancealpha")) {
+            // [Bin] spritecard_ps20b static 6144 n: the texture's alpha is a distance: cut at a half,
+            // with an outline round it. These variants don't blend frames. ($softedges: none has it.)
+            look.look = LOOK_CUT;
+            look.outline = vm.flag("$outline") ? 1u : 0u;
+            look.outline_own = vm.flag("$perparticleoutline") ? 1u : 0u;
+            for (float& c : look.outline_color) c = 1.f;
+            if (auto i = vm.params.find("$outlinecolor"); i != vm.params.end()) {
+                std::string cv = i->second;
+                for (char& ch : cv) if (ch == '[' || ch == ']' || ch == '{' || ch == '}') ch = ' ';
+                std::sscanf(cv.c_str(), "%f %f %f", &look.outline_color[0], &look.outline_color[1], &look.outline_color[2]);
+            }
+            look.outline_color[3] = pf("$outlinealpha", 0.f);
+            const char* at[4] = {"$outlinestart0", "$outlinestart1", "$outlineend0", "$outlineend1"};
+            for (int k = 0; k < 4; ++k) look.outline_at[k] = pf(at[k], 0.f);
+            if (vm.flag("$softedges")) warn("material " + n + ": $softedges (the sprite is cut at a half instead)");
+            m.blendframes = 0;
+        }
+        looks.push_back(look);
         if (vm.flag("$dualsequence")) warn("material " + n + ": $dualsequence (the second sequence is not drawn)");
         m.seq_first = static_cast<uint32_t>(seqs.size());
         m.seq_count = 0;
@@ -390,6 +460,7 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         s.alpha = col && col->num.size() == 4 ? col->num[3] / 255.f : 1.f;
         if (num(e, "view model effect", 0) != 0) s.flags |= SYS_VIEW_MODEL;
         if (num(e, "Sort particles", 1) != 0) s.flags |= SYS_SORT;
+        s.flags |= static_cast<uint32_t>(std::min(65535.f, std::max(0.f, num(e, "initial_particles", 0.f)))) << 16;  // v0.66.2
         s.max_dt = num(e, "maximum sim tick rate", 0.f);
         s.min_frames = static_cast<uint32_t>(std::max(0.f, num(e, "minimum rendered frames", 0.f)));
         // [Data] the systems' own level of detail ([SDK] defaults).
@@ -398,9 +469,11 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         s.min_step = num(e, "minimum simulation time step", 0.f);
         const dmx::Value* mv = e.get("material");
         s.material = mv && !mv->str.empty() && !mv->str[0].empty() ? material(mv->str[0]) : kNone;
-        // Operators: emitters, initializers, operators, renderers.
+        // Operators: emitters, initializers, operators, renderers, and since v0.66.2 forces and constraints.
         s.op_first = static_cast<uint32_t>(ops.size());
-        for (const char* list : {"emitters", "initializers", "operators", "renderers"}) {
+        const std::pair<const char*, int> lists[] = {{"emitters", KIND_EMITTER}, {"initializers", KIND_INIT},     {"operators", KIND_OP},
+                                                     {"renderers", KIND_RENDER}, {"forces", KIND_FORCE}, {"constraints", KIND_CONSTRAINT}};
+        for (const auto& [list, want] : lists) {
             const dmx::Value* lv = e.get(list);
             if (!lv) continue;
             for (int oi : lv->elements) {
@@ -410,7 +483,6 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
                 const std::string f = fn && !fn->str.empty() ? fn->str[0] : oe.name;
                 // v0.62.8: an initializer and an operator can share a name (the remaps): the one
                 // of the list's own kind.
-                const int want = list[0] == 'e' ? KIND_EMITTER : list[0] == 'i' ? KIND_INIT : list[0] == 'o' ? KIND_OP : KIND_RENDER;
                 const OpDef* def = nullptr;
                 for (const OpDef& od : op_defs())
                     if (static_cast<int>(od.kind) == want && kv::iequals(f, od.function)) def = &od;  // the files differ in case
@@ -481,6 +553,7 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     h.materials = o.put(mats);
     h.sequences = o.put(seqs);
     h.frames = o.put(frames);
+    h.looks = o.put(looks).offset;
     h.strings = o.put(st.data);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());

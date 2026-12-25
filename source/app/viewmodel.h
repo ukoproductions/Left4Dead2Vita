@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 18: the survivor's first-person weapon. The weapon's viewmodel (scripts/weapon_<name>.txt
 // "viewmodel", [Data]) with the character's arms (scripts' CharacterViewmodelAddon, [Data]),
 // both converted by chrconv into <data>/weapons/. [SDK] the arms are bone-merged: each arms

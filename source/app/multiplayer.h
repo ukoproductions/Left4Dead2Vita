@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.59.0: the menus' multiplayer: one socket, and our host, client or game finder on it
 // (source/net), feeding the menu's found games and lobby (menu::FoundGame, menu::LobbyView).
 // [Ours]
@@ -11,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "../net/online.h"
 #include "../net/session.h"
 #include "menu.h"
 
@@ -20,10 +24,17 @@ class Multiplayer {
 public:
     // The build number both ends must share, and this Vita's PSN name.
     void set_identity(uint32_t build, const std::string& name);
+    // v0.67.0 where the addresses to begin at the next time are kept (net/online.h).
+    void set_data_dir(const char* dir) { places_ = std::string(dir) + "/online.dat"; }
     bool active() const { return role_ != Role::None; }
 
     // The menu's actions.
-    void browse(int access, double now);            // Action::Browse
+    // v0.67.0 `online`: the player agreed to go on the internet (menu::Menu::online()); else Public is this Wi-Fi.
+    void browse(int access, bool online, double now);  // Action::Browse
+    bool quick_match(const menu::Menu& m, double now);  // Action::QuickMatch
+    void kick(int slot, double now);                    // Action::LobbyKick
+    void change_settings(const menu::Menu& m);          // v1.0.0 Action::LobbySettings
+    void change_access(const menu::Menu& m, double now);  // v1.0.0 Action::LobbyAccess
     bool host(const menu::Menu& m, double now);     // Action::CreateLobby (m.access(), its settings)
     bool join_found(int index, double now);         // Action::Join (an index into the games shown)
     bool join_address(const char* text, double now);  // after Action::JoinByAddress's dialog
@@ -31,6 +42,11 @@ public:
     void leave(double now);                         // Action::LeaveLobby
     // Every frame while active(): runs the network and fills m->games or m->lobby.
     void update(double now, menu::Menu* m);
+
+    // v1.0.0 the maps on this Vita's card. Quick Match passes over games on others, and a lobby whose leader picks
+    // one of those is left with the game's own message. Without a list every map counts as there.
+    void add_map(const char* name) { maps_.push_back(name); }
+    bool has_map(const char* name) const;
 
     // v0.61.0 the game itself (app/net_game.h).
     bool hosting() const { return role_ == Role::Hosting && pending_ == Pending::None; }
@@ -46,6 +62,8 @@ public:
     bool take_start(net::Start* out, int* character);
     // In a game: the network alone (the menu is not shown).
     void update_game(double now);
+    // v0.67.0 while a map loads and nothing else runs: a sign of life, once a second (net::Host::still_here).
+    void still_here(double now);
     // v0.62.8 the PSN name of the player playing survivor `character` (0..3), "" = a bot.
     const char* name_of(int character);
     int players();  // in the lobby / game, the host included
@@ -56,15 +74,21 @@ private:
     enum class Pending { None, Browse, Host };
     bool open_socket(int access, bool hosting);
     bool start_host(double now);
+    // v0.67.0 the internet, over the socket that is open (net/online.h).
+    void go_online(net::Online::Role role, double now);
+    void leave_online();
+    std::string online_line() const;  // how it goes, in words
+    void quick_update(double now, menu::Menu* m);
     void log_traffic(double now);
     void close_socket();
     void start_client(const net::Address& to, const std::string& host_name, double now);
 
     uint32_t build_ = 0;
     std::string name_ = "Player";
+    std::vector<std::string> maps_;
     Role role_ = Role::None;
     net::Socket* socket_ = nullptr;
-    int access_ = menu::kAccessLan;
+    int access_ = menu::kAccessLan;  // the network: LAN (ad hoc) or Public (Wi-Fi), a private game's too
     bool socket_hosting_ = false;
     net::Host host_;
     net::Client client_;
@@ -78,6 +102,18 @@ private:
     std::string host_mode_, host_map_;
     int host_difficulty_ = 1, host_access_ = menu::kAccessLan;
     double traffic_at_ = 0;
+    // v0.67.0
+    net::Online online_;       // around socket_: the sessions below use it
+    bool allowed_ = false;     // the player agreed to go online
+    std::string places_;
+    double looking_since_ = 0, clock_ = 0;
+    std::string share_;        // a Public host's own address, and when to look at it again
+    double share_at_ = 0;
+    // Quick Match: until when to look, and the hosts that turned it down.
+    bool quick_ = false;
+    double quick_until_ = 0, quick_seen_ = 0;
+    std::vector<net::Address> quick_no_;
+    net::Address joining_;
     bool have_start_ = false;  // v0.61.0 a client: the host's start, kept for take_start
     net::Start start_;
 };

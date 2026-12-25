@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Binary DMX reader (task 25), enough for the game's .pcf particle files ("<!-- dmx encoding
 // binary 2..5 format pcf N -->"). [SDK] layout (dmserializerbinary): the header line, a string
 // dictionary (version 2+: element types and attribute names; 4+: element names and string

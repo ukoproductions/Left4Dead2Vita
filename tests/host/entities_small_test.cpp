@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 The entity system's smaller classes (source/game/entities_small.cpp, map_scene.h): buttons,
 // buttons to hold, box-shaped volumes, what hangs on an animated prop, scenes, the journal, and the
 // triggers and hazards only a few chapters use. On maps made of boxes, then on the real ones if converted
@@ -351,8 +354,12 @@ TEST(boxes_for_brushes) {
     CHECK(st.start());
     std::vector<float> boxes;
     CHECK(st.s.take_nav_blockers(&boxes));
-    CHECK_EQ(boxes.size(), size_t{7});
-    CHECK(boxes.size() == 7 && boxes[1] == 480.f && boxes[4] == 520.f && boxes[5] == 30.f && boxes[6] == -1.f);
+    CHECK(boxes.empty());  // v0.67.0 [Bin] every one starts open, whatever "StartDisabled" says
+    st.s.post("nb", "BlockNav", "", 0);
+    st.tick(0.1f);
+    CHECK(st.s.take_nav_blockers(&boxes));
+    CHECK_EQ(boxes.size(), size_t{8});
+    CHECK(boxes.size() == 8 && boxes[1] == 480.f && boxes[4] == 520.f && boxes[5] == 30.f && boxes[6] == -1.f && boxes[7] == 0.f);
     st.at(60, -60, 0);  // a corner of its upright bounds, outside of it
     st.tick(0.3f);
     CHECK(is(st.take(), ""));
@@ -706,6 +713,68 @@ TEST(what_the_map_does_to_the_world) {
     CHECK(is(st.take(), "dead"));
 }
 
+// v0.67.0 [Data] No Mercy 4's fix hangs a box under the floor of the lift, all down the shaft. It goes along: once the
+// lift is down its cage is free, and what is below its floor is not. A turned box is met where it is.
+TEST(a_box_the_scripts_make_goes_along) {
+    Stage st;
+    const float lo[3] = {400, -100, 1000}, hi[3] = {600, 100, 1008};
+    const int lift = st.map.entity(kv({"classname", "func_elevator", "targetname", "lift", "origin", "500 0 1000", "speed", "400", "acceleration", "4000", "top", "500 0 1000", "bottom",
+                      "500 0 200"}), lo, hi);
+    CHECK(st.start());
+    st.at(-900, 0, 0);
+    st.tick(0.2f);
+    const int e = st.s.spawn("env_physics_blocker", kv({"targetname", "under", "BlockType", "1", "initialstate", "1", "boxmins", "-100 -100 -2000", "boxmaxs", "100 100 0", "origin",
+                                                        "500 0 1000", "angles", "0 0 0"}).c_str());
+    CHECK(e > 0 && st.s.blockers() == 1);
+    st.s.post("under", "SetParent", "lift", 0);
+    st.tick(0.2f);
+    const float zero[3] = {0, 0, 0};
+    coll::Trace t;
+    auto free_at = [&](float z, uint32_t mask) {  // along x, through the shaft
+        const float a[3] = {300, 0, z}, b[3] = {500, 0, z};
+        st.world.trace(a, b, zero, zero, mask, &t);
+        return t.fraction == 1.f;
+    };
+    CHECK(!free_at(600, vmapfmt::MASK_PLAYERSOLID) && !free_at(300, vmapfmt::MASK_PLAYERSOLID));
+    CHECK(free_at(600, vmapfmt::MASK_NPCSOLID));  // the survivors alone
+    st.s.post("lift", "MoveToFloor", "bottom", 0);
+    float top = 1000;
+    bool level = true;
+    for (int i = 0; i < 200; ++i) {
+        st.tick();
+        const float o = 1000 + st.s.offset(lift)[2];
+        level = level && free_at(o + 0.5f, vmapfmt::CONTENTS_PLAYERCLIP) && !free_at(o - 0.5f, vmapfmt::CONTENTS_PLAYERCLIP);
+        top = o;
+    }
+    CHECK_NEAR(top, 200.f, 0.01f);
+    CHECK(level);  // in step with the lift's own floor all the way
+    CHECK(free_at(600, vmapfmt::MASK_PLAYERSOLID) && free_at(300, vmapfmt::MASK_PLAYERSOLID) && !free_at(150, vmapfmt::MASK_PLAYERSOLID));
+    st.s.post("under", "Disable", "", 0);
+    st.tick(0.1f);
+    CHECK(free_at(150, vmapfmt::MASK_PLAYERSOLID));
+    st.s.post("under", "Enable", "", 0);
+    st.tick(0.1f);
+    CHECK(!free_at(150, vmapfmt::MASK_PLAYERSOLID));
+    st.s.post("under", "Kill", "", 0);
+    st.tick(0.1f);
+    CHECK(free_at(150, vmapfmt::MASK_PLAYERSOLID));
+    // Turned by 45 degrees: its corner is on the x axis, and beside that there is room within the bounds round it.
+    st.s.spawn("env_physics_blocker", kv({"targetname", "turned", "BlockType", "0", "initialstate", "1", "boxmins", "-10 -10 0", "boxmaxs", "10 10 50", "origin", "-500 0 0",
+                                          "angles", "0 45 0"}).c_str());
+    st.tick(0.1f);
+    auto met = [&](float y) {
+        const float a[3] = {-600, y, 10}, b[3] = {-400, y, 10};
+        st.world.trace(a, b, zero, zero, vmapfmt::MASK_PLAYERSOLID, &t);
+        return t.fraction < 1.f ? t.end[0] : 0.f;
+    };
+    CHECK_NEAR(met(0), -500 - 14.14f, 0.1f);
+    CHECK_NEAR(met(7.07f), -500 - 7.07f, 0.1f);
+    CHECK(met(14.5f) == 0.f);
+    const float a[3] = {-600, 13, 10}, b[3] = {-400, 13, 10}, mn[3] = {-2, -2, 0}, mx[3] = {2, 2, 4};
+    st.world.trace(a, b, mn, mx, vmapfmt::MASK_PLAYERSOLID, &t);
+    CHECK(t.fraction < 1.f && t.end[0] > -500 - 8.f);
+}
+
 TEST(ducking_walking_and_what_stops_the_infected) {
     Stage st;
     const float lo[3] = {-100, -100, 0}, hi[3] = {100, 100, 100}, lo2[3] = {200, -100, 0}, hi2[3] = {400, 100, 100}, lo3[3] = {500, -50, 0}, hi3[3] = {600, 50, 20};
@@ -721,10 +790,10 @@ TEST(ducking_walking_and_what_stops_the_infected) {
     st.at(0, 0, 0);
     st.tick(0.2f);
     CHECK_EQ(int(st.fx.hold), int(ent::Effects::kWalk));
-    CHECK(st.fx.others.size() == 1 && st.fx.others[0].hold == ent::Effects::kDuck);
+    CHECK(st.fx.others.size() == 1 && st.fx.others[0].hold == ent::Effects::kAutoDuck);
     st.at(300, 0, 0);
     st.tick();
-    CHECK_EQ(int(st.fx.hold), int(ent::Effects::kDuck));
+    CHECK_EQ(int(st.fx.hold), int(ent::Effects::kAutoDuck));
     // The special infected alone.
     const float a[3] = {-600, 0, 10}, b[3] = {-400, 0, 10}, zero[3] = {0, 0, 0};
     coll::Trace t;
@@ -924,6 +993,241 @@ TEST(c11m5_box_brings_the_plane) {
     CHECK(comes);
 }
 
+// v0.66.4 [Bin] CLight: a lamp with a name has a style of its own; a letter each tenth of a second.
+TEST(a_named_lamp_is_switched) {
+    Stage st;
+    st.map.entity(kv({"classname", "light", "targetname", "plain", "style", "32"}));
+    st.map.entity(kv({"classname", "light_spot", "targetname", "dark", "style", "33", "spawnflags", "1"}));
+    st.map.entity(kv({"classname", "light", "targetname", "flicker", "style", "34", "pattern", "az"}));
+    st.map.entity(kv({"classname", "light", "targetname", "standard", "style", "35", "defaultstyle", "4"}));
+    st.map.entity(kv({"classname", "light", "style", "5"}));  // no name: what the game flickers by itself
+    CHECK(st.start());
+    const float* v = st.s.light_styles();
+    CHECK_NEAR(v[0], 1.f, 1e-6f);
+    st.tick();
+    CHECK_NEAR(v[32], 1.f, 1e-6f);
+    CHECK_NEAR(v[33], 0.f, 1e-6f);
+    CHECK_NEAR(v[5], 9.f / 12.f, 1e-6f);  // 'j'
+    CHECK_NEAR(v[40], 1.f, 1e-6f);        // nobody's
+    // 'a' for a tenth, 'z' for the next, and again.
+    for (int i = 0; i < 4; ++i) {
+        CHECK_NEAR(v[34], std::fmod(st.s.now() * 10.f, 2.f) < 1.f ? 0.f : 25.f / 12.f, 1e-6f);
+        CHECK_NEAR(v[35], std::fmod(st.s.now() * 10.f, 2.f) < 1.f ? 1.f : 0.f, 1e-6f);
+        st.tick(0.1f);
+    }
+    st.s.post("dark", "TurnOn", "", 0);
+    st.s.post("plain", "Toggle", "", 0);
+    st.s.post("flicker", "TurnOff", "", 0);
+    st.tick(0.05f);
+    CHECK_NEAR(v[33], 1.f, 1e-6f);
+    CHECK_NEAR(v[32], 0.f, 1e-6f);
+    CHECK_NEAR(v[34], 0.f, 1e-6f);
+    st.tick(0.1f);
+    CHECK_NEAR(v[34], 0.f, 1e-6f);  // off: its pattern waits
+    st.s.post("plain", "Toggle", "", 0);
+    st.s.post("dark", "SetPattern", "g", 0);
+    st.tick(0.05f);
+    CHECK_NEAR(v[32], 1.f, 1e-6f);
+    CHECK_NEAR(v[33], 0.5f, 1e-6f);
+    st.s.post("dark", "TurnOff", "", 0);
+    st.s.post("dark", "TurnOn", "", 0.1f);
+    st.tick(0.2f);
+    CHECK_NEAR(v[33], 0.5f, 1e-6f);  // the pattern it was given
+}
+
+// [Bin] CLight::FadeToPattern: from its pattern's first letter to the new one's, a letter each tenth.
+TEST(a_lamp_fades_to_another_pattern) {
+    Stage st;
+    st.map.entity(kv({"classname", "light", "targetname", "l", "style", "32", "pattern", "m"}));
+    CHECK(st.start());
+    st.tick(0.3f);
+    st.s.post("l", "FadeToPattern", "g", 0);
+    std::vector<float> seen;
+    for (int i = 0; i < 60; ++i) {
+        st.tick();
+        const float v = st.s.light_styles()[32];
+        if (seen.empty() || seen.back() != v) seen.push_back(v);
+    }
+    CHECK_EQ(seen.size(), size_t{7});  // m l k j i h g
+    for (size_t i = 0; i < seen.size(); ++i) CHECK_NEAR(seen[i], static_cast<float>(12 - i) / 12.f, 1e-6f);
+}
+
+// A lamp in a point_template: its style is what its light says from when it comes into the world.
+TEST(a_lamp_out_of_a_template) {
+    Stage st;
+    st.map.entity(kv({"classname", "point_template", "targetname", "t", "Template01", "l"}));
+    st.map.entity(kv({"classname", "light", "targetname", "l", "style", "32", "spawnflags", "1"}));
+    CHECK(st.start());
+    st.tick();
+    CHECK_NEAR(st.s.light_styles()[32], 1.f, 1e-6f);  // [SDK] nobody has set the style yet: as compiled
+    st.s.post("t", "ForceSpawn", "", 0);
+    st.tick();
+    CHECK_NEAR(st.s.light_styles()[32], 0.f, 1e-6f);
+}
+
+// [Bin] CSprite::Spawn, CBeamSpotlight::Spawn, CPointSpotlight::Spawn and their inputs.
+TEST(glows_and_spotlights) {
+    Stage st;
+    st.map.entity(kv({"classname", "env_sprite", "model", "sprites/glow.vmt", "rendermode", "9", "renderfx", "14", "rendercolor", "255 13 19", "renderamt", "150", "scale", ".5",
+                      "GlowProxySize", "100", "HDRColorScale", "0.7", "origin", "10 20 30"}));
+    st.map.entity(kv({"classname", "env_sprite", "targetname", "hidden", "model", "sprites/glow.vmt", "rendermode", "9", "scale", "99", "spawnflags", "0"}));
+    st.map.entity(kv({"classname", "env_sprite", "targetname", "shown", "model", "sprites/glow.vmt", "rendermode", "9", "spawnflags", "1"}));
+    st.map.entity(kv({"classname", "beam_spotlight", "targetname", "turns", "spotlightlength", "256", "spotlightwidth", "320", "spawnflags", "6", "maxspeed", "90", "rendercolor", "1 2 3"}));
+    st.map.entity(kv({"classname", "beam_spotlight", "spotlightlength", "0", "spotlightwidth", "0", "spawnflags", "105"}));
+    st.map.entity(kv({"classname", "point_spotlight", "targetname", "stands", "spawnflags", "3", "HaloScale", "16", "spotlightlength", "64", "spotlightwidth", "8"}));
+    CHECK(st.start());
+    st.tick();
+    const std::vector<ent::Glow>& g = st.s.glows();
+    CHECK_EQ(g.size(), size_t{6});
+    if (g.size() != 6) return;
+    CHECK(g[0].on && !g[0].beam && g[0].mode == 9 && g[0].fx == 14 && g[0].alpha == 150 && g[0].brightness == 150);
+    CHECK(g[0].rgb[0] == 255 && g[0].rgb[1] == 13 && g[0].rgb[2] == 19);
+    CHECK_NEAR(g[0].scale, 0.5f, 1e-6f);
+    CHECK_NEAR(g[0].proxy, 64.f, 1e-6f);
+    CHECK_NEAR(g[0].hdr, 0.7f, 1e-6f);
+    CHECK(!g[1].on && g[2].on);
+    CHECK_NEAR(g[1].scale, 64.f, 1e-6f);
+    CHECK(g[3].beam && !g[3].on && g[3].turning && !g[3].backwards && g[3].axis == 1 && g[3].fog);
+    CHECK_NEAR(g[3].width, 102.3f, 1e-4f);
+    CHECK_NEAR(g[3].top_spin, 90.f, 1e-6f);
+    CHECK_NEAR(g[3].halo, 60.f, 1e-6f);
+    CHECK(g[4].on && !g[4].turning && g[4].backwards && g[4].axis == 0 && !g[4].fog);  // 1 + 8 + 32 + 64
+    CHECK_NEAR(g[4].length, 500.f, 1e-6f);
+    CHECK_NEAR(g[4].width, 10.f, 1e-6f);
+    CHECK(g[5].on && !g[5].turning);
+    CHECK_NEAR(g[5].halo, 16.f, 1e-6f);
+    CHECK_NEAR(g[5].top_spin, 0.f, 1e-6f);
+    // A light that is on from the start has been switched on once: that is when a beam takes its colour.
+    CHECK(g[4].lit == 1u && g[5].lit == 1u && g[3].lit == 0u);
+    st.s.post("hidden", "ShowSprite", "", 0);
+    st.s.post("hidden", "Color", "10 20 30", 0);
+    st.s.post("hidden", "Alpha", "77", 0);
+    st.s.post("shown", "ToggleSprite", "", 0);
+    st.s.post("turns", "LightOn", "", 0);
+    st.s.post("turns", "Reverse", "", 0);
+    st.s.post("stands", "LightOff", "", 0);
+    st.tick();
+    CHECK(g[1].on && g[1].rgb[0] == 10 && g[1].rgb[1] == 20 && g[1].rgb[2] == 30 && g[1].alpha == 77 && g[1].brightness == 255);
+    CHECK(!g[2].on && g[3].on && g[3].backwards && !g[5].on);
+    CHECK_EQ(g[3].lit, 1u);
+    st.s.post("turns", "Stop", "", 0);
+    st.s.post("turns", "LightOn", "", 0);
+    st.s.post("shown", "Kill", "", 0);
+    st.tick();
+    CHECK(!g[3].turning);
+    CHECK_EQ(g[3].lit, 1u);  // it was on
+    CHECK(!st.s.alive(g[2].entity));
+    CHECK_NEAR(st.s.tone_rule().hi, 8.f, 1e-6f);
+}
+
+TEST(the_map_limits_the_exposure) {
+    Stage st;
+    st.map.entity(kv({"classname", "env_tonemap_controller", "targetname", "tone"}));
+    CHECK(st.start());
+    st.s.post("tone", "SetAutoExposureMin", ".5", 0);
+    st.s.post("tone", "SetAutoExposureMax", "11", 0);
+    st.tick();
+    CHECK_NEAR(st.s.tone_rule().lo, 0.5f, 1e-6f);
+    CHECK_NEAR(st.s.tone_rule().hi, 11.f, 1e-6f);
+    CHECK_NEAR(st.s.tone_rule().bright, 1.f, 1e-6f);  // [Bin] until the map says otherwise
+    CHECK_NEAR(st.s.tone_rule().target, 45.f, 1e-6f);
+    CHECK_NEAR(st.s.tone_rule().rate, 1.f, 1e-6f);
+    st.s.post("tone", "SetTonemapPercentBrightPixels", "5", 0);
+    st.s.post("tone", "SetTonemapRate", ".25", 0);
+    st.tick();
+    CHECK_NEAR(st.s.tone_rule().bright, 5.f, 1e-6f);
+    CHECK_NEAR(st.s.tone_rule().rate, 0.25f, 1e-6f);
+}
+
+// v0.66.4 [Data] c9m2's cars: a logic_case draws the paint of each when the map starts.
+TEST(cars_are_painted_by_lot) {
+    Stage st;
+    if (!st.open("c9m2_lots")) return;
+    const int car = st.s.find("car_sedan7-car_physics");
+    CHECK(car >= 0);
+    CHECK_EQ(st.s.paint(car), 0u);  // white where it is placed
+    st.tick(0.5f);
+    const uint32_t now = st.s.paint(car);
+    static const uint32_t kLot[8][3] = {{52, 46, 46}, {253, 241, 203}, {162, 189, 196}, {114, 80, 52}, {197, 176, 129}, {156, 81, 62}, {226, 188, 87}, {99, 135, 157}};
+    int hit = 0;
+    for (const uint32_t* c : kLot) hit += now == (ent::PropState::kPainted | c[0] | c[1] << 8 | c[2] << 16);
+    CHECK_EQ(hit, 1);
+    const ent::PropState* ps = st.s.prop_states();
+    auto all = [&](uint32_t want) {
+        int n = 0;
+        for (uint32_t i = 0; i < st.v.header->prop_instances.count; ++i)
+            if (st.v.prop_instances[i].entity == static_cast<uint32_t>(car)) {
+                ++n;
+                CHECK_EQ(ps[i].paint, want);
+            }
+        return n;
+    };
+    CHECK(all(now) > 0);
+    st.s.post("car_sedan7-car_physics", "Color", "0 0 0", 0);  // black is a colour too
+    st.tick(0.1f);
+    CHECK(all(ent::PropState::kPainted) > 0);
+}
+
+// v0.66.4 [Data] c3m3's drawbridge stands raised when the map starts ("spawnpos" 1), and the lever lets it down.
+// The lever itself hangs on the bridge and turns with it.
+// v0.66.4 c11m2's police car comes to rest a little higher and turned. Its glass and its light bar, which the map puts
+// at the same place and angles, go with it.
+TEST(what_is_attached_rests_with_its_parent) {
+    Stage st;
+    if (!st.open("c11m2_offices")) return;
+    const int car = st.s.find("car_police1");
+    CHECK(car >= 0);
+    // The model's place in the world: where the instance is, moved by its state.
+    const auto place = [&st](size_t i, float out[12]) {
+        const float *a = st.s.prop_states()[i].xf.m, *b = st.v.prop_instances[i].xform;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c) out[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + (c == 3 ? a[r * 4 + 3] : 0.f);
+    };
+    float want[12] = {}, got[12];
+    int seen = 0, bodies = 0;
+    for (size_t i = 0; i < st.v.header->prop_instances.count; ++i)
+        if (static_cast<int>(st.v.prop_instances[i].entity) == car) place(i, want), ++bodies;
+    CHECK_EQ(bodies, 1);
+    for (size_t i = 0; i < st.v.header->prop_instances.count; ++i) {
+        const int e = static_cast<int>(st.v.prop_instances[i].entity);
+        if (e != car + 1) continue;  // (its glass)
+        place(i, got);
+        for (int k = 0; k < 12; ++k) CHECK_NEAR(got[k], want[k], k % 4 == 3 ? .05f : 1e-3f);
+        // Not where the map has it.
+        const float dx = got[3] - 7887.55f, dy = got[7] - 5215.36f, dz = got[11] - 9.845f;
+        CHECK(dx * dx + dy * dy + dz * dz > 1.f);
+        ++seen;
+    }
+    CHECK_EQ(seen, 1);
+}
+
+TEST(c3m3_bridge_comes_down) {
+    Stage st;
+    if (!st.open("c3m3_shantytown")) return;
+    st.pv.present = false;
+    const int bridge = st.s.find("bridge_minifinale"), lever = st.s.find("handle_minifinale_button");
+    CHECK(bridge >= 0 && lever >= 0);
+    uint32_t m = 0;
+    while (m < st.v.header->brush_models.count && st.v.brush_models[m].entity != static_cast<uint32_t>(bridge)) ++m;
+    CHECK(m < st.v.header->brush_models.count);
+    // how far it is turned about y: the first column's angle in x and z
+    const auto turned = [&] {
+        const float* t = st.s.model_states()[m].xf.m;
+        return std::atan2(t[8], t[0]) * 57.29578f;
+    };
+    st.tick(0.5f);
+    CHECK_NEAR(std::fabs(turned()), 75.f, 0.1f);
+    float up[3], down[3];
+    st.s.position(lever, up);
+    st.s.post("bridge_minifinale", "Close", "", 0);
+    st.tick(5.f);
+    CHECK(std::fabs(turned()) > 45.f && std::fabs(turned()) < 55.f);  // 5 degrees a second
+    st.tick(12.f);
+    CHECK_NEAR(turned(), 0.f, 0.1f);
+    st.s.position(lever, down);
+    CHECK(std::fabs(up[0] - down[0]) + std::fabs(up[2] - down[2]) > 0.5f);
+}
+
 // c10m5's boat: what lies, stands and pushes on it goes along with it.
 TEST(c10m5_boat_carries_its_things) {
     Stage st;
@@ -960,6 +1264,165 @@ TEST(c10m5_boat_carries_its_things) {
         CHECK_NEAR(after[i][1] - before[i][1], 200.f, 0.1f);
         CHECK_NEAR(after[i][2] - before[i][2], 0.f, 0.1f);
     }
+}
+
+// v0.67.0 [Bin] 0x101969d0: the collision of a prop that hangs on a bone goes where the bone is, and along with the prop;
+// without such a bone it has none.
+TEST(collision_that_hangs_on_a_bone) {
+    Stage st;
+    const float lo[3] = {440, -60, 980}, hi[3] = {560, 60, 1000};
+    st.map.entity(kv({"classname", "func_elevator", "targetname", "lift", "origin", "500 0 1000", "speed", "100", "acceleration", "1000", "top", "500 0 1000", "bottom",
+                      "500 0 600"}),
+                  lo, hi);
+    const float glo[3] = {440, 60, 1010}, ghi[3] = {560, 64, 1100};  // a gate at the edge of its floor
+    const int gate = st.map.entity(kv({"classname", "prop_dynamic", "targetname", "gate", "origin", "500 60 1000", "parentname", "lift", "solid", "6"}), glo, ghi);
+    CHECK(st.start());
+    st.tick();
+    const int m = st.s.model_of(gate);
+    CHECK(m >= 0);
+    auto hit = [&](float x, float y, float z, int across = 1) {  // from 40 before it to 40 behind
+        float p[3] = {x, y, z}, q[3] = {x, y, z};
+        const float zero[3] = {0, 0, 0};
+        p[across] -= 40.f, q[across] += 40.f;
+        coll::Trace t;
+        st.world.trace(p, q, zero, zero, vmapfmt::MASK_PLAYERSOLID, &t);
+        return t.fraction < 1.f && t.model == m;
+    };
+    CHECK(hit(500, 60, 1050));
+    const float up[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 91};
+    st.s.set_follower(gate, up);  // it rises
+    st.tick();
+    CHECK(!hit(500, 60, 1050) && hit(500, 60, 1150));
+    st.s.post("lift", "MoveToFloor", "bottom", 0);
+    st.tick(8.f);
+    CHECK(hit(500, 60, 750) && !hit(500, 60, 650) && !hit(500, 60, 1150));
+    const float turned[12] = {0, -1, 0, 440.f + 60.f, 1, 0, 0, 60.f - 440.f, 0, 0, 1, 0};  // round its hinge at (440 60)
+    st.s.set_follower(gate, turned);
+    st.tick();
+    CHECK(!hit(500, 60, 650) && hit(438, 90, 650, 0) && hit(438, 170, 650, 0) && !hit(438, 190, 650, 0));
+    st.s.set_follower(gate, nullptr);
+    st.tick();
+    CHECK(!hit(500, 60, 650) && !hit(438, 120, 650, 0));
+}
+
+// v0.67.0 [Bin] 0x100e5310, 0x100e5f70, 0x100e5750: "top" and "bottom" are the lift's own keys, any other name is a floor of
+// its own; its origin goes there, 0.75 s after it is told, and 0.75 s after it stands it says so.
+TEST(a_lift_goes_to_its_floors) {
+    Stage st;
+    const float lo[3] = {-60, -60, -20}, hi[3] = {60, 60, 180};  // a car with walls: its floor lies below its origin, its roof far above
+    const int e = st.map.entity(kv({"classname", "func_elevator", "targetname", "lift", "origin", "500 0 1000", "speed", "100", "acceleration", "50", "top", "500 0 1000",
+                                    "bottom", "500 0 200"}) +
+                                    say("OnReachedTop", "top") + say("OnReachedBottom", "bottom") + say("OnReachedFloor", "wrong"),
+                                lo, hi);
+    st.map.entity(kv({"classname", "info_elevator_floor", "targetname", "middle", "origin", "500 0 600"}) + say("OnReachedFloor", "middle"));
+    CHECK(st.start());
+    auto z = [&] {
+        float p[3];
+        st.s.own_origin(e, p);
+        return p[2];
+    };
+    st.s.post("lift", "MoveToFloor", "bottom", 0);
+    st.tick(0.7f);
+    CHECK_NEAR(z(), 1000.f, 0.01f);
+    // Two seconds to its full speed: 100 units; then 100 a second; it brakes for the last 100, and is there as soon as it
+    // would have been without braking.
+    st.tick(0.05f + 2.f);
+    CHECK_NEAR(z(), 900.f, 3.f);
+    st.tick(3.f);
+    CHECK_NEAR(z(), 600.f, 3.f);
+    st.tick(3.5f);
+    CHECK_NEAR(z(), 256.f, 3.f);
+    CHECK(is(st.take(), ""));
+    st.tick(0.6f);
+    CHECK_NEAR(z(), 200.f, 0.001f);
+    CHECK(is(st.take(), ""));  // there, and not a word yet
+    st.tick(0.8f);
+    CHECK(is(st.take(), "bottom"));
+    st.s.post("lift", "MoveToFloor", "middle", 0);
+    st.tick(8.f);
+    CHECK_NEAR(z(), 600.f, 0.001f);
+    CHECK(is(st.take(), "middle"));
+    st.s.post("lift", "MoveToFloor", "nowhere", 0);
+    st.tick(2.f);
+    CHECK_NEAR(z(), 600.f, 0.001f);
+    st.s.post("lift", "MoveToFloor", "top", 0);
+    st.tick(8.f);
+    CHECK_NEAR(z(), 1000.f, 0.001f);
+    CHECK(is(st.take(), "top"));
+}
+
+// v0.67.0 [Bin] 0x10112150: none twice before all have been picked, nor the last of a round first in the next.
+TEST(a_shuffle_picks_each_once) {
+    Stage st;
+    std::string c = kv({"classname", "logic_case", "targetname", "c"});
+    for (const char* w : {"OnCase01", "OnCase02", "OnCase05", "OnCase09"}) c += say(w, w + 6);
+    st.map.entity(c);
+    CHECK(st.start());
+    std::string last;
+    for (int round = 0; round < 40; ++round) {
+        std::vector<std::string> got;
+        for (int i = 0; i < 4; ++i) {
+            st.s.post("c", "PickRandomShuffle", "", 0);
+            st.tick(0.05f);
+            got.push_back(st.take());
+        }
+        CHECK(got[0] != last);
+        last = got[3];
+        std::sort(got.begin(), got.end());
+        CHECK(got == (std::vector<std::string>{"01", "02", "05", "09"}));
+    }
+}
+
+// v0.67.0 [Bin] 0x102e8c20: a volume that marks the nav mesh does so as it comes into the world; what a point_template keeps is
+// not there yet, whoever asks for its class.
+TEST(marks_that_a_template_keeps) {
+    Stage st;
+    const float lo[3] = {-60, -60, -20}, hi[3] = {60, 60, 180};
+    st.map.entity(kv({"classname", "func_nav_attribute_region", "targetname", "always", "origin", "500 0 0", "spawnflags", "2048"}), lo, hi);
+    const int kept = st.map.entity(kv({"classname", "func_nav_attribute_region", "targetname", "survival_marks", "origin", "900 0 0", "spawnflags", "32"}), lo, hi);
+    st.map.entity(kv({"classname", "point_template", "targetname", "survival", "Template01", "survival_marks", "Template02", "spot"}));
+    const int spot = st.map.entity(kv({"classname", "info_survivor_rescue", "targetname", "spot", "origin", "0 0 0"}));
+    CHECK(st.start());
+    std::vector<ent::System::NavRegion> r;
+    st.s.take_nav_regions(&r);
+    CHECK_EQ(r.size(), size_t{1});
+    CHECK(!st.s.alive(kept) && !st.s.alive(spot));
+    CHECK_EQ(st.s.find_class("info_survivor_rescue"), -1);
+    st.s.post("survival", "ForceSpawn", "", 0);
+    st.tick(0.1f);
+    r.clear();
+    st.s.take_nav_regions(&r);
+    CHECK_EQ(r.size(), size_t{1});
+    CHECK(st.s.alive(kept) && st.s.find_class("info_survivor_rescue") == spot);
+}
+
+// v0.67.0 the counter of the gas cans: the map turns it on and sets how many it takes, every can poured counts, and a
+// guest is told.
+TEST(the_gas_cans_are_counted) {
+    Stage st;
+    st.map.entity(kv({"classname", "game_scavenge_progress_display", "targetname", "progress_display", "max", "1"}));
+    const int director = st.map.entity(kv({"classname", "info_director", "targetname", "director"}));
+    CHECK(st.start());
+    st.s.set_record(true);
+    CHECK(!st.s.scavenge().on);
+    st.s.post("progress_display", "TurnOn", "", 0);
+    st.tick();
+    CHECK(st.s.scavenge().on && st.s.scavenge().goal == 1);
+    st.s.post("progress_display", "SetTotalItems", "13", 0);
+    st.tick();
+    st.s.fire_output(director, "OnTeamScored");
+    st.s.fire_output(director, "OnTeamScored");
+    CHECK(st.s.scavenge().score == 2 && st.s.scavenge().goal == 13 && st.s.scavenge().to_win() == 11);
+    std::string last;
+    int e = -1;
+    for (const auto& r : st.s.recorded())
+        if (r.input == "_scavenge") last = r.param, e = r.entity;
+    CHECK(last == "1 2 13" && e == director);
+    CHECK(st.s.apply_net(director, "_scavenge", "1 7 13") && st.s.scavenge().score == 7);
+    CHECK(!st.s.apply_net(director, "_scavenge", "1 -4 13") && !st.s.apply_net(director, "_scavenge", "x") && st.s.scavenge().score == 7);
+    st.s.post("progress_display", "TurnOff", "", 0);
+    st.tick();
+    CHECK(!st.s.scavenge().on);
 }
 
 TEST_MAIN()

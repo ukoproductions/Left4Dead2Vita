@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "navmesh.h"
 
 #include <math.h>
@@ -37,17 +40,22 @@ void NavMesh::clear() {
     from_start_.clear();
     route_.clear();
     route_length_ = 0;
-    start_ = goal_ = -1;
+    start_ = goal_ = asked_ = exit_ = -1;
     max_flow_ = max_flow_outside_ = 0;
     view_ = vnavfmt::VnavView();
     grid_start_.clear();
     grid_items_.clear();
     for (Scratch& sc : scratch_) sc = Scratch();
+    for (Reach& r : reaches_->r) r = Reach();
+    up_.clear();
+    up_at_.clear();
     gw_ = gh_ = 0;
 }
 
 void NavMesh::init(const vnavfmt::VnavView& v) {
     blocked_.clear();
+    flow_shut_.clear();
+    ++epoch_;
     links_.clear();
     clear();
     view_ = v;
@@ -82,6 +90,18 @@ void NavMesh::init(const vnavfmt::VnavView& v) {
             for (int x = x0; x <= x1; ++x) grid_items_[fill[static_cast<size_t>(y) * gw_ + x]++] = i;
     }
     reset_attributes();
+    up_.resize(v.header->connections.count);
+    up_at_.resize(up_.size());
+    for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t k = 0; k < v.areas[i].conn_count; ++k) {
+            const uint32_t l = v.areas[i].conn_first + k;
+            const int from = static_cast<int>(i), to = static_cast<int>(v.connections[l].area);
+            up_[l] = step_up(from, to);
+            float p0[3], p1[3];
+            portal(from, to, v.connections[l].dir, p0, p1);
+            const float mx = 0.5f * (p0[0] + p1[0]), my = 0.5f * (p0[1] + p1[1]);
+            up_at_[l] = height(to, mx, my) - height(from, mx, my);
+        }
     // v0.66.0 [SDK] CNavArea::m_incomingConnect: the links with no way back, by where they lead.
     in_first_.assign(n + 1, 0);
     for (int pass = 0; pass < 2; ++pass) {
@@ -131,6 +151,7 @@ int NavMesh::apply_region(const float mins[3], const float maxs[3], uint32_t spa
         mesh_[i] = remove ? mesh_[i] & ~mesh : mesh_[i] | mesh;
         ++n;
     }
+    if (n) ++epoch_;  // v0.67.0
     return n;
 }
 
@@ -201,12 +222,63 @@ void NavMesh::search_around(int start, const float pos[3], float range, bool inc
     }
 }
 
+int NavMesh::rescue_area() const {
+    int best = -1, deepest = -1;
+    std::vector<int> open, step(area_count(), -1);
+    for (uint32_t r = 0; r < area_count(); ++r) {
+        if (!(spawn_attr(static_cast<int>(r)) & kNavRescueVehicle)) continue;
+        open.assign(1, static_cast<int>(r));
+        step[r] = 0;
+        int depth = 0;
+        for (size_t q = 0; q < open.size(); ++q) {
+            const int a = open[q];
+            if (!(spawn_attr(a) & kNavRescueVehicle)) {
+                depth = step[static_cast<size_t>(a)];
+                break;
+            }
+            auto add = [&](int b) {
+                if (b < 0 || step[static_cast<size_t>(b)] >= 0) return;
+                step[static_cast<size_t>(b)] = step[static_cast<size_t>(a)] + 1;
+                open.push_back(b);
+            };
+            for (uint32_t k = 0; k < view_.areas[a].conn_count; ++k) add(neighbour(a, k));
+            for (uint32_t k = in_first_[static_cast<size_t>(a)]; k < in_first_[static_cast<size_t>(a) + 1]; ++k) add(static_cast<int>(in_[k]));
+        }
+        for (int a : open) step[static_cast<size_t>(a)] = -1;
+        if (depth > deepest) deepest = depth, best = static_cast<int>(r);
+    }
+    return best;
+}
+
+int NavMesh::rescue_wait(int rescue) const {
+    if (rescue < 0) return -1;
+    float at[3];
+    middle(rescue, at);
+    int found = -1;
+    search_around(rescue, at, 2000.f, true, [&](int a) {
+        if (found < 0 && !(spawn_attr(a) & kNavRescueVehicle)) found = a;
+        return found < 0;
+    });
+    return found;
+}
+
 float NavMesh::height(int i, float x, float y) const {
     const vnavfmt::VnavArea& a = view_.areas[i];
     const float u = a.x1 > a.x0 ? clampf((x - a.x0) / (a.x1 - a.x0), 0, 1) : 0;
     const float v = a.y1 > a.y0 ? clampf((y - a.y0) / (a.y1 - a.y0), 0, 1) : 0;
     const float north = a.z_nw + (a.z_ne - a.z_nw) * u, south = a.z_sw + (a.z_se - a.z_sw) * u;
     return north + (south - north) * v;
+}
+
+template <class F>
+void NavMesh::around(const float p[3], float r, F&& f) const {
+    const int x0 = static_cast<int>(floorf((p[0] - r - gx0_) / cell_)), x1 = static_cast<int>(floorf((p[0] + r - gx0_) / cell_));
+    const int y0 = static_cast<int>(floorf((p[1] - r - gy0_) / cell_)), y1 = static_cast<int>(floorf((p[1] + r - gy0_) / cell_));
+    for (int y = y0 < 0 ? 0 : y0; y <= y1 && y < gh_; ++y)
+        for (int x = x0 < 0 ? 0 : x0; x <= x1 && x < gw_; ++x) {
+            const size_t c = static_cast<size_t>(y) * gw_ + x;
+            for (uint32_t k = grid_start_[c]; k < grid_start_[c + 1]; ++k) f(static_cast<int>(grid_items_[k]));
+        }
 }
 
 int NavMesh::find_area(const float p[3], float max_dist) const {
@@ -229,42 +301,54 @@ int NavMesh::find_area(const float p[3], float max_dist) const {
         }
     }
     if (best >= 0) return best;
-    // Nearest area (small meshes: a linear scan is cheap and rare).
+    // Nearest area. v0.66.5 only those within reach are looked at, by the grid; of two as near the first one
+    // counts, as it did when all of them were gone through.
     float best_d = max_dist;
-    for (uint32_t i = 0; i < view_.area_count(); ++i) {
+    auto look = [&](int i) {
         const vnavfmt::VnavArea& a = view_.areas[i];
         const float qx = clampf(p[0], a.x0, a.x1), qy = clampf(p[1], a.y0, a.y1);
-        const float dz = fabsf(p[2] - height(static_cast<int>(i), qx, qy));
+        const float dz = fabsf(p[2] - height(i, qx, qy));
         const float d = sqrtf((p[0] - qx) * (p[0] - qx) + (p[1] - qy) * (p[1] - qy)) + dz;
-        if (d < best_d) {
+        if (d < best_d || (d == best_d && best >= 0 && i < best)) {
             best_d = d;
-            best = static_cast<int>(i);
+            best = i;
         }
-    }
+    };
+    if (max_dist <= 512.f) around(p, max_dist, look);
+    else
+        for (uint32_t i = 0; i < view_.area_count(); ++i) look(static_cast<int>(i));
     return best;
 }
 
 int NavMesh::nearest_area(const float p[3], float max_dist) const {
     if (!ok()) return -1;
-    int best = -1;
+    int best = -1, near = -1;
     float best_z = -1e30f, best_d = max_dist * max_dist;
-    int near = -1;
-    for (uint32_t i = 0; i < view_.area_count(); ++i) {
+    auto look = [&](int i) {
         const vnavfmt::VnavArea& a = view_.areas[i];
         const float dx = p[0] - clampf(p[0], a.x0, a.x1), dy = p[1] - clampf(p[1], a.y0, a.y1);
         const float d2 = dx * dx + dy * dy;
-        if (d2 >= best_d && d2 > 0) continue;
-        const float z = height(static_cast<int>(i), p[0], p[1]);
-        if (d2 == 0 && p[2] >= z - 5.f && p[2] <= z + 120.f && z > best_z) {
+        if (d2 > best_d && d2 > 0) return;
+        const float z = height(i, p[0], p[1]);
+        if (d2 == 0 && p[2] >= z - 5.f && p[2] <= z + 120.f && (z > best_z || (z == best_z && i < best))) {
             best_z = z;
-            best = static_cast<int>(i);
+            best = i;
         }
-        if (d2 + (p[2] - z) * (p[2] - z) < best_d) {
-            best_d = d2 + (p[2] - z) * (p[2] - z);
-            near = static_cast<int>(i);
+        const float d = d2 + (p[2] - z) * (p[2] - z);
+        if (d < best_d || (d == best_d && near >= 0 && i < near)) {
+            best_d = d;
+            near = i;
         }
-    }
-    return best >= 0 ? best : near;
+    };
+    // v0.66.5 by the grid: what lies under it, then what is close by; all of them only when nothing is.
+    constexpr float kClose = 256.f;
+    around(p, 1.f, look);
+    if (best >= 0) return best;
+    if (max_dist <= 0) return -1;
+    around(p, max_dist < kClose ? max_dist : kClose, look);
+    if (max_dist <= kClose || (near >= 0 && best_d <= kClose * kClose)) return near;
+    for (uint32_t i = 0; i < view_.area_count(); ++i) look(static_cast<int>(i));
+    return near;
 }
 
 bool NavMesh::portal(int ai, int bi, uint32_t dir, float p0[3], float p1[3]) const {
@@ -314,6 +398,316 @@ int NavMesh::random_reachable(int from, float radius, uint32_t* rng, int team) c
     return cur;
 }
 
+bool NavMesh::edge(int a, uint32_t dir) const {
+    const vnavfmt::VnavArea& r = view_.areas[a];
+    for (uint32_t k = 0; k < r.conn_count; ++k) {
+        const vnavfmt::VnavConnection& c = view_.connections[r.conn_first + k];
+        if (c.dir != dir) continue;
+        const vnavfmt::VnavArea& o = view_.areas[c.area];
+        for (uint32_t j = 0; j < o.conn_count; ++j) {
+            const vnavfmt::VnavConnection& back = view_.connections[o.conn_first + j];
+            if (static_cast<int>(back.area) == a && back.dir == ((dir + 2) & 3)) return false;
+        }
+    }
+    return true;
+}
+
+bool NavMesh::lane(int a) const {
+    const vnavfmt::VnavArea& r = view_.areas[a];
+    bool to[4] = {false, false, false, false};
+    for (uint32_t k = 0; k < r.conn_count; ++k) {
+        const uint32_t d = view_.connections[r.conn_first + k].dir;
+        if (d < 4) to[d] = true;
+    }
+    using namespace vnavfmt;
+    if (!to[NAV_NORTH] && !to[NAV_SOUTH]) return to[NAV_EAST] && to[NAV_WEST] && r.y1 - r.y0 < 52.5f;
+    return to[NAV_NORTH] && to[NAV_SOUTH] && !to[NAV_EAST] && !to[NAV_WEST] && r.x1 - r.x0 < 52.5f;
+}
+
+// v0.67.0 May link `k` of area `from` be taken? (the marks and the step; `r.walk`: find_path's rule)
+bool NavMesh::takes(const Reach& r, int from, uint32_t k) const {
+    const uint32_t l = view_.areas[from].conn_first + k;
+    const int to = static_cast<int>(view_.connections[l].area);
+    if (blocked(to, r.team)) return false;
+    if (r.walk) return !(up_at_[l] > r.can.up);
+    if (mesh_[static_cast<size_t>(to)] & (r.can.shut | r.can.shut_walk)) return false;
+    return !(up_[l] > r.can.up || -up_[l] > r.can.down);
+}
+
+// Tarjan's strongly connected components, without recursion.
+void NavMesh::join(Reach* r) const {
+    const int n = static_cast<int>(area_count());
+    r->part.assign(static_cast<size_t>(n), -1);
+    std::vector<uint32_t> out, first(static_cast<size_t>(n) + 1, 0);  // the links that can be taken
+    out.reserve(view_.header->connections.count);
+    for (int a = 0; a < n; ++a) {
+        first[static_cast<size_t>(a)] = static_cast<uint32_t>(out.size());
+        for (uint32_t k = 0; k < view_.areas[a].conn_count; ++k)
+            if (takes(*r, a, k)) out.push_back(view_.connections[view_.areas[a].conn_first + k].area);
+        if (r->walk || joint_.empty() || !joint_[static_cast<size_t>(a)]) continue;
+        for (const LadderLink& l : links_) {
+            if (l.ladder < 0) continue;
+            const int to = l.bottom == a ? l.top : l.top == a ? l.bottom : -1;
+            if (to >= 0 && !blocked(to, r->team) && !(mesh_[static_cast<size_t>(to)] & r->can.shut)) out.push_back(static_cast<uint32_t>(to));
+        }
+    }
+    first[static_cast<size_t>(n)] = static_cast<uint32_t>(out.size());
+    std::vector<int32_t> num(static_cast<size_t>(n), 0), low(static_cast<size_t>(n), 0), stack, call;
+    std::vector<uint32_t> at(static_cast<size_t>(n), 0);
+    int count = 0, parts = 0;
+    for (int root = 0; root < n; ++root) {
+        if (num[static_cast<size_t>(root)]) continue;
+        call.push_back(root);
+        while (!call.empty()) {
+            const size_t a = static_cast<size_t>(call.back());
+            if (!num[a]) {
+                num[a] = low[a] = ++count;
+                at[a] = first[a];
+                stack.push_back(static_cast<int32_t>(a));
+            }
+            bool deeper = false;
+            while (at[a] < first[a + 1]) {
+                const size_t b = out[at[a]];
+                if (!num[b]) {
+                    call.push_back(static_cast<int32_t>(b));
+                    deeper = true;
+                    break;
+                }
+                if (r->part[b] < 0) low[a] = std::min(low[a], low[b]);
+                ++at[a];
+            }
+            if (deeper) continue;
+            if (low[a] == num[a]) {
+                int32_t b;
+                do {
+                    b = stack.back();
+                    stack.pop_back();
+                    r->part[static_cast<size_t>(b)] = parts;
+                } while (static_cast<size_t>(b) != a);
+                ++parts;
+            }
+            call.pop_back();
+        }
+    }
+    // The parts' own links, each once.
+    std::vector<std::pair<uint32_t, uint32_t>> on;
+    for (int a = 0; a < n; ++a)
+        for (uint32_t k = first[static_cast<size_t>(a)]; k < first[static_cast<size_t>(a) + 1]; ++k) {
+            const int32_t p = r->part[static_cast<size_t>(a)], q = r->part[out[k]];
+            if (p != q) on.push_back({static_cast<uint32_t>(p), static_cast<uint32_t>(q)});
+        }
+    std::sort(on.begin(), on.end());
+    on.erase(std::unique(on.begin(), on.end()), on.end());
+    r->first.assign(static_cast<size_t>(parts) + 1, 0);
+    r->next.resize(on.size());
+    for (size_t i = 0; i < on.size(); ++i) ++r->first[on[i].first + 1], r->next[i] = on[i].second;
+    for (size_t p = 1; p < r->first.size(); ++p) r->first[p] += r->first[p - 1];
+    for (Reach::From& f : r->from) f = Reach::From();
+}
+
+const NavMesh::Reach::From& NavMesh::reach(const Can& can, int team, bool walk, int start, const Reach** of) const {
+    Reaches& R = *reaches_;
+    Reach* r = nullptr;
+    Reach* oldest = &R.r[0];
+    for (Reach& k : R.r) {
+        if (k.epoch == epoch_ && k.team == team && k.walk == walk && k.can == can) r = &k;
+        if (k.epoch != epoch_) k.used = 0;
+        if (k.used < oldest->used) oldest = &k;
+    }
+    if (!r) {
+        r = oldest;
+        r->can = can;
+        r->team = team;
+        r->walk = walk;
+        r->epoch = epoch_;
+        join(r);
+        ++scratch_[par::slot()].work.joins;
+    }
+    r->used = ++R.used;
+    *of = r;
+    const int part = r->part[static_cast<size_t>(start)];
+    Reach::From* f = &r->from[0];
+    for (Reach::From& k : r->from) {
+        if (k.part == part) {
+            k.used = R.used;
+            return k;
+        }
+        if (k.used < f->used) f = &k;
+    }
+    f->part = part;
+    f->used = R.used;
+    f->to.assign((r->first.size() + 30) / 32, 0u);
+    std::vector<uint32_t> open(1, static_cast<uint32_t>(part));
+    f->to[static_cast<uint32_t>(part) >> 5] |= 1u << (part & 31);
+    while (!open.empty()) {
+        const uint32_t p = open.back();
+        open.pop_back();
+        for (uint32_t k = r->first[p]; k < r->first[p + 1]; ++k) {
+            const uint32_t q = r->next[k];
+            if (f->to[q >> 5] >> (q & 31) & 1u) continue;
+            f->to[q >> 5] |= 1u << (q & 31);
+            open.push_back(q);
+        }
+    }
+    return *f;
+}
+
+int NavMesh::nearest_reached(const Can& can, int team, int start, int goal, const float at[3]) const {
+    if (blocked(start, team)) return start;  // (search goes nowhere from there)
+    std::lock_guard<std::mutex> hold(reaches_->lock);
+    const Reach* r = nullptr;
+    const Reach::From& f = reach(can, team, false, start, &r);
+    auto in = [&](size_t a) {
+        const uint32_t p = static_cast<uint32_t>(r->part[a]);
+        return (f.to[p >> 5] >> (p & 31) & 1u) != 0;
+    };
+    if (goal >= 0 && in(static_cast<size_t>(goal))) return goal;
+    auto left = [&](int a) {
+        float m[3];
+        middle(a, m);
+        return (m[0] - at[0]) * (m[0] - at[0]) + (m[1] - at[1]) * (m[1] - at[1]) + (m[2] - at[2]) * (m[2] - at[2]);
+    };
+    int best = start;
+    float nearest = left(start);
+    for (size_t a = 0; a < r->part.size(); ++a) {
+        if (!in(a)) continue;
+        const float d = left(static_cast<int>(a));
+        if (d < nearest) nearest = d, best = static_cast<int>(a);
+    }
+    return best;
+}
+
+// The area that `search` would end in, -1: none.
+static bool holds(const vnavfmt::VnavArea& a, const float p[3]) { return p[0] >= a.x0 && p[0] <= a.x1 && p[1] >= a.y0 && p[1] <= a.y1; }
+
+bool NavMesh::reachable(int start, int goal, const float goal_at[3], const Toll& toll, int team) const {
+    if (!ok() || start < 0) return false;
+    if (goal >= 0 && blocked(goal, team)) goal = -1;
+    if (goal < 0) {
+        goal = find_area(goal_at);
+        if (goal < 0 || !holds(view_.areas[goal], goal_at) || blocked(goal, team)) return false;
+    }
+    if (blocked(start, team)) return false;
+    Can can;
+    if (!toll.can(&can)) {
+        std::vector<Step> way;
+        return search(start, goal, goal_at, toll, team, &way);
+    }
+    std::lock_guard<std::mutex> hold(reaches_->lock);
+    const Reach* r = nullptr;
+    const Reach::From& f = reach(can, team, false, start, &r);
+    const uint32_t p = static_cast<uint32_t>(r->part[static_cast<size_t>(goal)]);
+    return f.to[p >> 5] >> (p & 31) & 1u;
+}
+
+bool NavMesh::search(int start, int goal, const float goal_at[3], const Toll& toll, int team, std::vector<Step>* out) const {
+    out->clear();
+    if (!ok() || start < 0) return false;
+    Scratch& S = scratch_[par::slot()];
+    S.last_expanded = 0;
+    if (goal >= 0 && blocked(goal, team)) goal = -1;
+    // v0.67.0 where there is no way, straight to the area it would have ended in.
+    bool there = true;
+    Can can;
+    if (toll.can(&can)) {
+        if (goal < 0) {
+            goal = find_area(goal_at);
+            if (goal >= 0 && (!holds(view_.areas[goal], goal_at) || blocked(goal, team))) goal = -1;
+        }
+        const int to = nearest_reached(can, team, start, goal, goal_at);
+        there = to == goal;
+        goal = to;
+    }
+    if (++S.search == 0) {
+        std::fill(S.stamp.begin(), S.stamp.end(), 0u);
+        S.search = 1;
+    }
+    S.how.resize(view_.area_count());
+    S.via.resize(view_.area_count());
+    auto left = [&](int a) {
+        float m[3];
+        middle(a, m);
+        return sqrtf((m[0] - goal_at[0]) * (m[0] - goal_at[0]) + (m[1] - goal_at[1]) * (m[1] - goal_at[1]) + (m[2] - goal_at[2]) * (m[2] - goal_at[2]));
+    };
+    auto worse = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) { return a.first > b.first; };
+    auto& open = S.open;
+    open.clear();
+    auto reach = [&](int a, float g, int from, uint8_t how, int via, float h) {
+        S.stamp[static_cast<size_t>(a)] = S.search;
+        S.g[static_cast<size_t>(a)] = g;
+        S.f[static_cast<size_t>(a)] = g + h;
+        S.parent[static_cast<size_t>(a)] = from;
+        S.how[static_cast<size_t>(a)] = how;
+        S.via[static_cast<size_t>(a)] = static_cast<int16_t>(via);
+        open.emplace_back(g + h, a);
+        std::push_heap(open.begin(), open.end(), worse);
+    };
+    float nearest = left(start);
+    int end = start;
+    reach(start, 0.f, -1, kNoWay, -1, nearest);
+    bool found = false;
+    while (!open.empty()) {
+        std::pop_heap(open.begin(), open.end(), worse);
+        const std::pair<float, int32_t> top = open.back();
+        open.pop_back();
+        const int cur = top.second;
+        if (top.first > S.f[static_cast<size_t>(cur)]) continue;  // a cheaper way there was found since
+        if (blocked(cur, team)) continue;
+        ++S.last_expanded;
+        const vnavfmt::VnavArea& a = view_.areas[cur];
+        if (goal >= 0 ? cur == goal : goal_at[0] >= a.x0 && goal_at[0] <= a.x1 && goal_at[1] >= a.y0 && goal_at[1] <= a.y1 && find_area(goal_at) == cur) {
+            end = cur;
+            found = true;
+            break;
+        }
+        const float so_far = S.g[static_cast<size_t>(cur)];
+        auto go = [&](int nb, uint8_t how, int via, float up) {
+            if (nb == S.parent[static_cast<size_t>(cur)] || nb == cur || blocked(nb, team)) return;
+            const float c = toll.cost(cur, nb, via >= 0 ? &links_[static_cast<size_t>(via)] : nullptr, up);
+            if (c < 0) return;
+            const float g = std::max(so_far + c, so_far * 1.00001f + 0.00001f);  // [SDK] every step costs something
+            if (S.stamp[static_cast<size_t>(nb)] == S.search && S.g[static_cast<size_t>(nb)] <= g) return;
+            const float h = left(nb);
+            if (h < nearest) {
+                nearest = h;
+                end = nb;
+            }
+            reach(nb, g, cur, how, via, h);
+        };
+        for (uint32_t k = 0; k < a.conn_count; ++k) {
+            const vnavfmt::VnavConnection& c = view_.connections[a.conn_first + k];
+            go(static_cast<int>(c.area), static_cast<uint8_t>(c.dir), -1, up_[a.conn_first + k]);
+        }
+        if (!joint_.empty() && joint_[static_cast<size_t>(cur)])
+            for (size_t l = 0; l < links_.size(); ++l) {
+                if (links_[l].ladder < 0) continue;
+                if (links_[l].bottom == cur) go(links_[l].top, kLadderUp, static_cast<int>(l), 0.f);
+                if (links_[l].top == cur) go(links_[l].bottom, kLadderDown, static_cast<int>(l), 0.f);
+            }
+    }
+    for (int a = end; a >= 0; a = S.parent[static_cast<size_t>(a)]) {
+        Step st;
+        st.area = a;
+        st.how = S.how[static_cast<size_t>(a)];
+        st.link = S.via[static_cast<size_t>(a)];
+        out->push_back(st);
+        if (a == start) break;
+    }
+    std::reverse(out->begin(), out->end());
+    S.done(found && there);
+    return found && there;
+}
+
+NavMesh::Work NavMesh::take_work() const {
+    Work w;
+    for (Scratch& s : scratch_) {
+        w.searches += s.work.searches, w.vain += s.work.vain, w.areas += s.work.areas, w.joins += s.work.joins;
+        w.most = std::max(w.most, s.work.most);
+        s.work = Work();
+    }
+    return w;
+}
+
 bool NavMesh::find_path(const float from[3], const float to[3], float max_step, float hull_radius, Path* out,
                         float max_climb, bool ladders, int team) const {
     out->count = 0;
@@ -329,6 +723,15 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
         memcpy(out->pts[0], to, 12);
         out->count = 1;
         return true;
+    }
+    if (!ladders && !blocked(goal, team)) {  // v0.67.0 no way: known at once
+        Can can;
+        can.up = std::max(max_step, max_climb);
+        std::lock_guard<std::mutex> hold(reaches_->lock);
+        const Reach* r = nullptr;
+        const Reach::From& f = reach(can, team, true, start, &r);
+        const uint32_t p = static_cast<uint32_t>(r->part[static_cast<size_t>(goal)]);
+        if (!(f.to[p >> 5] >> (p & 31) & 1u)) return false;
     }
     ++S.search;
     if (S.search == 0) {  // wrapped: reset stamps
@@ -373,11 +776,11 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
             const vnavfmt::VnavConnection& c = view_.connections[a.conn_first + k];
             const int nb = static_cast<int>(c.area);
             if (blocked(nb, team) && nb != goal) continue;  // v0.62.8
+            const float up = up_at_[a.conn_first + k];
+            if (up > max_step && up > max_climb) continue;  // too high to climb
             float p0[3], p1[3];
             portal(cur, nb, c.dir, p0, p1);
             const float mx = 0.5f * (p0[0] + p1[0]), my = 0.5f * (p0[1] + p1[1]);
-            const float up = height(nb, mx, my) - height(cur, mx, my);
-            if (up > max_step && up > max_climb) continue;  // too high to climb
             float cb[2];
             center(view_.areas[nb], cb);
             const float step = sqrtf((ca[0] - mx) * (ca[0] - mx) + (ca[1] - my) * (ca[1] - my)) +
@@ -418,6 +821,7 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
                 std::push_heap(S.heap.begin(), S.heap.end(), cmp);
             }
     }
+    S.done(found);
     if (!found) return false;
     // Area chain, start .. goal. v0.47: the whole chain (it was cut at 256 areas from the goal
     // end, so a long path began part way along).
@@ -480,16 +884,20 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
     return true;
 }
 
-void NavMesh::set_blockers(const std::vector<float>& boxes) {
+bool NavMesh::set_blockers(const std::vector<float>& boxes) {
     blocked_.clear();
-    if (boxes.empty() || !ok()) return;
+    std::vector<uint8_t> was;
+    was.swap(flow_shut_);
+    ++epoch_;
+    if (boxes.empty() || !ok()) return !was.empty();
     blocked_.assign(area_count(), 0);
+    std::vector<uint8_t> flow;  // areas with a shut one that "affectsFlow" in them, whoever it is for
     for (uint32_t i = 0; i < area_count(); ++i) {
         const vnavfmt::VnavArea& a = view_.areas[i];
-        for (size_t b = 0; b + 7 <= boxes.size(); b += 7) {
+        for (size_t b = 0; b + 8 <= boxes.size(); b += 8) {
             const float* m = &boxes[b];
             const uint8_t bits = team_bits(static_cast<int>(m[6]));
-            if ((blocked_[i] & bits) == bits) continue;
+            if ((blocked_[i] & bits) == bits && (m[7] == 0 || (!flow.empty() && flow[i]))) continue;
             if (a.x1 < m[0] || a.x0 > m[3] || a.y1 < m[1] || a.y0 > m[4]) continue;
             float lo = 1e30f, hi = -1e30f;
             for (int k = 0; k < 4; ++k) {
@@ -497,9 +905,22 @@ void NavMesh::set_blockers(const std::vector<float>& boxes) {
                 lo = std::min(lo, z);
                 hi = std::max(hi, z);
             }
-            if (hi >= m[2] && lo <= m[5]) blocked_[i] |= bits;
+            if (hi < m[2] || lo > m[5]) continue;
+            blocked_[i] |= bits;
+            if (m[7] == 0) continue;
+            if (flow.empty()) flow.assign(area_count(), 0);
+            flow[i] = 1;
         }
     }
+    for (size_t i = 0; i < flow.size(); ++i) flow[i] = flow[i] && (blocked_[i] & team_bits(kSurvivors));
+    if (std::find(flow.begin(), flow.end(), uint8_t{1}) != flow.end()) flow_shut_.swap(flow);
+    return was != flow_shut_;
+}
+
+void NavMesh::remeasure(const uint8_t* light) {
+    if (start_ < 0) return;
+    compute_flow(start_, asked_);
+    compute_route(light);
 }
 
 std::vector<NavMesh::Saferoom> NavMesh::saferooms(const GoalHints* h) const {
@@ -552,13 +973,7 @@ std::vector<NavMesh::Saferoom> NavMesh::saferooms(const GoalHints* h) const {
     return out;
 }
 
-int NavMesh::goal_area(const GoalHints& h) const {
-    if (!ok()) return -1;
-    constexpr float kNear = 200.f;
-    if (h.target) {
-        const int a = nearest_area(h.target, kNear);
-        if (a >= 0) return a;
-    }
+int NavMesh::exit_area(const GoalHints& h) const {
     for (const Saferoom& r : saferooms(&h)) {
         if (!r.exit) continue;
         int best = -1;
@@ -567,6 +982,23 @@ int NavMesh::goal_area(const GoalHints& h) const {
             if (floor_area(a) > size) size = floor_area(a), best = a;
         if (best >= 0) return best;
     }
+    return -1;
+}
+
+void NavMesh::find_exit(const GoalHints& h) {
+    exit_ = exit_area(h);
+    if (exit_ >= 0 && (spawn_attr(exit_) & kNavPlayerStart)) exit_ = -1;
+}
+
+int NavMesh::goal_area(const GoalHints& h) const {
+    if (!ok()) return -1;
+    constexpr float kNear = 200.f;
+    if (h.target) {
+        const int a = nearest_area(h.target, kNear);
+        if (a >= 0) return a;
+    }
+    const int out = exit_area(h);
+    if (out >= 0) return out;
     auto arena = [&](const std::vector<float>& at, bool every) {
         for (size_t k = 0; k + 3 <= at.size(); k += 3) {
             const int a = nearest_area(&at[k], kNear);
@@ -668,6 +1100,7 @@ void NavMesh::spread(int from, Spread how, std::vector<float>* dist) const {
         const bool game = how != Spread::Onward;
         // [Bin] areas for Tanks or mobs alone, and those survivors are kept out of, are not passed.
         if (game && (mesh_[static_cast<size_t>(a)] & (kMeshTankOnly | kMeshMobOnly | kMeshPlayerClip))) continue;
+        if (game && !flow_shut_.empty() && flow_shut_[static_cast<size_t>(a)]) continue;  // v0.67.0 [Bin] 0x102ee1f6
         float ca[3];
         middle(a, ca);
         auto reach = [&](int b) {
@@ -705,6 +1138,7 @@ void NavMesh::compute_flow(int start, int goal) {
     mark_start_room(start);
     if (!ok() || start < 0 || static_cast<uint32_t>(start) >= area_count()) return;
     start_ = start;
+    asked_ = goal;
     spread(start, Spread::EitherWay, &from_start_);
     std::vector<float> d;
     if (goal >= 0 && static_cast<uint32_t>(goal) < area_count()) {
@@ -796,6 +1230,7 @@ int NavMesh::onward(int a) const {
 }
 
 void NavMesh::mark_joints() {
+    ++epoch_;  // v0.67.0 the ladders have changed
     joint_.assign(area_count(), 0);
     for (const LadderLink& L : links_) joint_[static_cast<size_t>(L.bottom)] = joint_[static_cast<size_t>(L.top)] = 1;
     for (const auto& l : lift_links_) joint_[static_cast<size_t>(l.first)] = 1;

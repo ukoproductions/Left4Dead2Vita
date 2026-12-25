@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Where the player starts in a converted map.
 //
 // [Obs] L4D2's .nav areas carry the game's spawn attributes (the 4 extra L4D2 bytes per area,

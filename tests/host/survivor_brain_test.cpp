@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0: the survivor bots' judgement (source/game/survivor_brain.*) and where they back off to
 // (source/game/retreat.*). The numbers are the game's ([Bin], docs/SPEC_survivor_bots.md).
 #include <math.h>

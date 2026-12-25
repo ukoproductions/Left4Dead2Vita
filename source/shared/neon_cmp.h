@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.64.1 NEON float tests done on the bits.
 //
 // Without -ffast-math, GCC 15 turns the NEON float compare intrinsics (vcltq_f32 and the rest)

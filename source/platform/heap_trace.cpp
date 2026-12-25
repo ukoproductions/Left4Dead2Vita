@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "heap_trace.h"
 
 #include <malloc.h>
@@ -64,16 +67,40 @@ inline void push(uint32_t pc, uint32_t size, uint32_t grew) {
 
 inline uint32_t caller(void* ra) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ra)) & ~1u; }
 
+// v0.66.6 the one who can give memory back, and what came of it (told by heap_trace_report).
+size_t (*g_give)(void*, size_t) = nullptr;
+void* g_giver = nullptr;
+uint32_t g_short = 0, g_lost = 0, g_given = 0;  // requests that found no room; those that never got any; bytes (atomic)
+
+// The request again after memory came back; null when none does.
+template <class Try>
+void* again(size_t n, Try&& ask) {
+    if (!n || !g_give) return nullptr;
+    __atomic_fetch_add(&g_short, 1u, __ATOMIC_RELAXED);
+    for (;;) {
+        const size_t got = g_give(g_giver, n);
+        if (!got) break;
+        __atomic_fetch_add(&g_given, static_cast<uint32_t>(got), __ATOMIC_RELAXED);
+        if (void* p = ask()) return p;
+    }
+    __atomic_fetch_add(&g_lost, 1u, __ATOMIC_RELAXED);
+    return nullptr;
+}
+
 }  // namespace
 
 extern "C" {
 
 void* __wrap_malloc(size_t n) {
     const uint32_t pc = caller(__builtin_return_address(0));
-    if (g_in_new) return __real_malloc(n);  // operator new's own call: recorded by its wrapper
+    if (g_in_new) {  // operator new's own call: recorded by its wrapper
+        void* p = __real_malloc(n);
+        return p ? p : again(n, [&] { return __real_malloc(n); });
+    }
     g_pc = pc;
     g_size = n;
     void* p = __real_malloc(n);
+    if (!p) p = again(n, [&] { return __real_malloc(n); });
     if (n >= kBig) push(pc, n, 0);
     return p;
 }
@@ -83,6 +110,7 @@ void* __wrap_calloc(size_t n, size_t size) {
     g_pc = pc;
     g_size = n * size;
     void* p = __real_calloc(n, size);
+    if (!p) p = again(n * size, [&] { return __real_calloc(n, size); });
     if (n * size >= kBig) push(pc, n * size, 0);
     return p;
 }
@@ -92,6 +120,7 @@ void* __wrap_realloc(void* old, size_t n) {
     g_pc = pc;
     g_size = n;
     void* p = __real_realloc(old, n);
+    if (!p) p = again(n, [&] { return __real_realloc(old, n); });
     if (n >= kBig) push(pc, n, 0);
     return p;
 }
@@ -101,6 +130,7 @@ void* __wrap_memalign(size_t align, size_t n) {
     g_pc = pc;
     g_size = n;
     void* p = __real_memalign(align, n);
+    if (!p) p = again(n, [&] { return __real_memalign(align, n); });
     if (n >= kBig) push(pc, n, 0);
     return p;
 }
@@ -142,6 +172,11 @@ void* __wrap__sbrk_r(struct _reent* r, ptrdiff_t incr) {
 namespace plat {
 
 void heap_trace_tag(const char* tag) { g_tag = tag; }
+
+void heap_reclaim(size_t (*give)(void* who, size_t need), void* who) {
+    g_giver = who;
+    g_give = give;
+}
 
 void heap_trace_init() {
     LOGI("heap trace: heap_trace_init at 0x%08X (caller addresses are relative to this; nm gives its link address)",
@@ -215,6 +250,12 @@ void heap_trace_report() {
          steps, __atomic_load_n(&g_grew_total, __ATOMIC_RELAXED) / 1024, static_cast<unsigned>(mi.ordblks), bigs,
          dropped ? " (some records dropped)" : "");
     last_arena = arena;
+    static uint32_t last_short = 0;  // v0.66.6
+    if (const uint32_t n = __atomic_load_n(&g_short, __ATOMIC_RELAXED); n != last_short) {
+        LOGI("heap: FULL for %u requests so far; %u KB of sounds given back for them, %u got no memory", n,
+             __atomic_load_n(&g_given, __ATOMIC_RELAXED) / 1024, __atomic_load_n(&g_lost, __ATOMIC_RELAXED));
+        last_short = n;
+    }
     for (int j = 0; j < ng; ++j)
         LOGI("heap grew %u KB for 0x%08X%s%s (%u times, largest request %u KB)", grew[j].grew / 1024, grew[j].pc,
              grew[j].tag[0] ? " reading " : "", grew[j].tag, grew[j].times, grew[j].largest / 1024);

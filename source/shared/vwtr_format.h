@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // .vwtr (v0.65.0): a map's water surfaces, maps/<name>.vwtr beside its .vmap.
 //
 // [Data] the materials with shader "Water" (their VMT settings), one Body per material and

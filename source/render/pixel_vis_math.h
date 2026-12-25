@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // 0.55.11: pixel visibility, the engine's occlusion test for glows (the particle renderers'
 // pixel input). The pure parts: the proxy's shape and its share on screen, the sphere-to-pixels
 // measure, and how a query's result becomes a visibility that fades. render/pixel_vis does the
@@ -118,7 +121,26 @@ struct QueryState {
     int frame_issued = -1;
     float brightness = 0.f, clip = 1.f;
     uint8_t flags = 0;
+    uint8_t blank = 0;  // v0.66.4 how often in a row the counting pass gave nothing though it was on the screen
 };
+
+// v0.66.4 [Ours] The counting pass draws the square in front of everything, at least kMinProxyPixels across. With a good
+// part of it on the screen (`clip`, the last issue's share) it can't have covered no pixel at all: a total of 0 is then
+// a buffer read before the GPU had written its counts (Vita3K reports the scene done first). True: as if not ready,
+// for at most kMaxBlank reads in a row.
+constexpr float kSurelyDrawn = 0.25f;
+constexpr int kMaxBlank = 8;
+// Whether this machine counts at all. After this many squares with nothing in eight reads each and never a count, it
+// does not (Vita3K's OpenGL renderer): then the engine's own answer without occlusion queries, the sight trace.
+constexpr int kBlankSquares = 4;
+inline bool unwritten(QueryState& q, int possible) {
+    if (possible != 0 || !(q.clip >= kSurelyDrawn) || q.blank >= kMaxBlank) {
+        q.blank = 0;
+        return false;
+    }
+    ++q.blank;
+    return true;
+}
 
 // [Bin] client.dll 0x100882a0 with r_pixelvisibility_partial 1 (its default): the visibility,
 // read once a frame. `pixels` and `possible` are the visible and counting passes' sample counts,

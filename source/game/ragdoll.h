@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 19b: ragdolls for dead infected. The bodies, masses, damping, joint limits and collision
 // hulls are the model's own ([Data] its .phy, converted into VchrRagdollBody by chrconv); the
 // game simulates them with its physics engine (client-side ragdolls, [Bin] client.dll
@@ -34,7 +37,7 @@ constexpr int kMaxBodies = 32;
 struct Params {
     float gravity = 386.f;      // [Bin] client.dll cl_ragdoll_gravity default
     float friction = 0.8f;      // [Data] surfaceproperties: "flesh" (from "default") and most world materials 0.8
-    int substeps = 8;           // [Ours]
+    int substeps = 8;           // [Ours] in a 30th of a second, and at most in one step
     float sleep_speed = 3.f;    // [Ours] units/s: every body slower than this ...
     float sleep_spin = 0.2f;    // [Ours] rad/s
     float sleep_time = 0.6f;    // [Ours] ... for this long, and the ragdoll sleeps

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // VPK / GameFS / VMT / VTF tests on synthetic files generated at test time
 // (no Valve data in the repository).
 #include <algorithm>

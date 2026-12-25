@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.65.0: a map's water (maps/<name>.vwtr, source/shared/vwtr_format.h) from its Water materials
 // and the finished .vmap.
 #pragma once
@@ -13,10 +16,12 @@
 namespace water {
 
 // The sky's sides as mapconv reads them: rt, lf, bk, ft, up, dn (the sides may show only the
-// upper half), and their HDR scale (0: LDR).
+// upper half). `hdr`: rgb x alpha is linear light; else rgb are display values. `light`: what it is times (v0.66.4:
+// the sky's own scale and colour, and the map's exposure).
 struct SkySide {
     const vtf::Texture* vtf = nullptr;
-    float hdr_scale = 0;
+    bool hdr = false;
+    float light[3] = {1, 1, 1};
 };
 
 // A lightmap page of the .vmap: its texture's name and its RGBA pixels (half brightness).

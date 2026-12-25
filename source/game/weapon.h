@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The survivor's gun and shove (task 18): rules from the game's own weapon script
 // (scripts/weapon_<name>.txt, [Data]) and the server's shove settings ([Bin] z_gun_*). Timing
 // and ammunition only; tracing, damage and drawing are done by the caller. Platform-independent

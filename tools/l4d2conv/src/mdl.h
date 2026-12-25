@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Reader for Source studio models as shipped with L4D2: .mdl (v48/v49 header, textures,
 // skins, body parts), .vvd (v4 vertices with LOD fixups) and .dx90.vtx (v7 index data).
 // Only what a static viewer needs: the bind-pose LOD0 triangles of each body part's default
@@ -75,6 +78,7 @@ struct Model {
     std::string name;  // as stored in the .mdl
     int version = 0;
     uint32_t flags = 0;
+    Vec3 illum;                       // [SDK] studiohdr_t::illumposition: the point it is lit from (model space)
     Vec3 hull_min, hull_max;          // collision hull bounds
     Vec3 view_min, view_max;          // view bounds (may be zero)
     std::vector<std::string> textures;    // material names (without directory)

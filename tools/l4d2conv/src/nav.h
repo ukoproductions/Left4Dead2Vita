@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Valve navigation meshes (left4dead2/maps/<map>.nav, version 16 sub-version 14) and their
 // conversion to .vnav (task 14e). Layout: public Source SDK 2013 area records plus the L4D2
 // additions measured on the install (see docs/SPEC_infected_behaviour.md section 1).

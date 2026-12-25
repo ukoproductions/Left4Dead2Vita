@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // v0.66.0 how far along the map a place is, as the game measures it (game/navmesh.h: the goal, the flow
 // measured back from it, the main route), and the volumes that change nav areas.
 #include <math.h>
@@ -169,15 +172,36 @@ TEST(blockers_for_one_team) {
     navm::Path way;
     auto open = [&](int team) { return k.mesh.find_path(from, to, 18.f, 16.f, &way, 0.f, false, team); };
     CHECK(open(NavMesh::kSurvivors) && open(NavMesh::kInfected) && open(NavMesh::kAnyTeam));
-    k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 3});
+    k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 3, 0});
     CHECK(k.mesh.blocked(2, NavMesh::kInfected) && !k.mesh.blocked(2, NavMesh::kSurvivors) && k.mesh.blocked(2));
     CHECK(open(NavMesh::kSurvivors) && !open(NavMesh::kInfected) && !open(NavMesh::kAnyTeam));
-    k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 3, 230, 0, 0, 240, 100, 60, 2});
+    k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 3, 0, 230, 0, 0, 240, 100, 60, 2, 0});
     CHECK(!open(NavMesh::kSurvivors) && !open(NavMesh::kInfected));
-    k.mesh.set_blockers({210, 0, -10, 290, 100, 60, -1});
+    k.mesh.set_blockers({210, 0, -10, 290, 100, 60, -1, 0});
     CHECK(!open(NavMesh::kSurvivors) && !open(NavMesh::kInfected) && !k.mesh.blocked(1));
     k.mesh.set_blockers({});
     CHECK(open(NavMesh::kAnyTeam));
+}
+
+// v0.67.0 [Bin] "affectsFlow": the way to the map's end does not lead through it either, once it is measured anew.
+TEST(blockers_and_the_way) {
+    NavMaker k;
+    row(&k, 5);
+    CHECK(k.build());
+    k.mesh.compute_flow(0, 4);
+    CHECK_EQ(k.mesh.goal(), 4);
+    CHECK(!k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 2, 0}));  // one that does not
+    k.mesh.remeasure(nullptr);
+    CHECK_EQ(k.mesh.goal(), 4);
+    CHECK(k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 2, 1}));
+    CHECK(!k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 2, 1}));  // the same as before
+    CHECK_EQ(k.mesh.goal(), 4);                                       // not yet
+    k.mesh.remeasure(nullptr);
+    CHECK_EQ(k.mesh.goal(), -1);
+    CHECK(k.mesh.set_blockers({}));
+    k.mesh.remeasure(nullptr);
+    CHECK_EQ(k.mesh.goal(), 4);
+    CHECK(!k.mesh.set_blockers({210, 0, -10, 290, 100, 60, 3, 1}));  // [Bin] 0x102ee1f6 asks for the survivors
 }
 
 TEST_MAIN()

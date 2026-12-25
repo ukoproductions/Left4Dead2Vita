@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Task 25: see particles.h. Each operator's parameter slots are the ones pcf_convert.cpp packs
 // (op_defs there); the meaning of each operator is the Source SDK particle library's [SDK].
 #include "particles.h"
@@ -43,11 +46,20 @@ inline float hrand(uint32_t x) {
     return static_cast<float>(x >> 8) * (1.f / 16777216.f);
 }
 inline float prand(const Particle& p, uint32_t op, uint32_t k) { return hrand(p.id * 0x9e3779b1u + op * 0x85ebca6bu + k * 0xc2b2ae35u); }
-inline const ControlPoint& cpn(const Instance& in, float q) {
-    int i = static_cast<int>(q);
-    if (i < 0) i = 0;
-    if (i >= in.cp_count) i = in.cp_count - 1;  // [Ours] an unsupplied point: the highest one given
-    return in.cp[i];
+inline int cp_index(const Instance& in, float q) {
+    const int i = static_cast<int>(q);
+    return i < 0 ? 0 : i >= in.cp_count ? in.cp_count - 1 : i;  // [Bin] an unsupplied point: the highest one given
+}
+inline const ControlPoint& cpn(const Instance& in, float q) { return in.cp[static_cast<size_t>(cp_index(in, q))]; }
+// v0.66.2 [Bin] 0x1036ae10: a control point where it was at `time`, within this update.
+inline ControlPoint cp_then(const Instance& in, float q, float time) {
+    const size_t i = static_cast<size_t>(cp_index(in, q));
+    ControlPoint c = in.cp[i];
+    if (in.span > 0.f && time < in.from + in.span) {
+        const float f = clampf((time - in.from) / in.span, 0.f, 1.f);
+        for (int k = 0; k < 3; ++k) c.pos[k] = lerpf(f, in.cp_prev[i].pos[k], c.pos[k]);
+    }
+    return c;
 }
 inline float life_frac(const Particle& p) { return p.life > 0.f ? p.age / p.life : 1.f; }
 // [SDK] the particle fields operators read and write by number.
@@ -74,6 +86,16 @@ inline void set_field(Particle& p, int f, float v) {
         case 10: p.trail = v; break;
         case 16: p.alpha2 = v; break;
         default: break;
+    }
+}
+// v0.66.2 what the field had when the particle was made (the fields we keep that of).
+inline float first_field(const Particle& p, int f) {
+    switch (f) {
+        case 1: return p.life0;
+        case 3: return p.radius0;
+        case 7: return p.alpha0;
+        case 16: return 1.f;
+        default: return get_field(p, f);
     }
 }
 inline void local_to_world(const ControlPoint& cp, const float l[3], float w[3]) {
@@ -123,6 +145,33 @@ float noise3(const float p[3]) {
     return v;
 }
 
+// v0.66.2 [Bin] client.dll, slots 3 and 24 of each C_INIT_ class: the attributes an initializer
+// writes, a bit a field, and whether it changes what others gave (the second round).
+struct Writes {
+    uint32_t fields;
+    bool second;
+};
+Writes writes(const vpcf::Op& o, bool v6) {
+    const float* q = o.p;
+    auto bit = [](float f) { return 1u << (static_cast<uint32_t>(f) & 31u); };
+    switch (o.type) {
+        case vpcf::INIT_SPHERE:
+        case vpcf::INIT_BOX:
+        case vpcf::INIT_PATH: return {0x5, false};
+        case vpcf::INIT_PARENT: return {0x7, false};
+        case vpcf::INIT_LIFETIME: return {0x2, false};
+        case vpcf::INIT_COLOR: return {v6 ? bit(q[8]) : 0x40u, false};
+        case vpcf::INIT_ALPHA: return {0x80, false};
+        case vpcf::INIT_RADIUS: return {0x8, false};
+        case vpcf::INIT_ROTATION: return {0x10, false};
+        case vpcf::INIT_SEQUENCE: return {0x200, false};
+        case vpcf::INIT_SEQUENCE2: return {0x2000, false};
+        case vpcf::INIT_TRAIL_LENGTH: return {0x400, false};
+        case vpcf::INIT_NOISE_SCALAR: return {bit(q[2]), false};
+        default: return {~0u, true};
+    }
+}
+
 bool emitters_done(const vpcf::View& v, const Instance& in) {
     if (in.stopped) return true;
     const vpcf::System& s = v.systems[in.def];
@@ -152,7 +201,7 @@ float System::rnd() {
     return static_cast<float>(rng_ >> 8) * (1.f / 16777216.f);
 }
 
-void System::add(int sys, int effect, float delay, const ControlPoint* cps, int count, bool view_model) {
+void System::add(int sys, int effect, float delay, const ControlPoint* cps, int count, bool view_model, uint32_t parent) {
     const vpcf::System& s = v_.systems[sys];
     Instance in;
     in.def = sys;
@@ -160,19 +209,22 @@ void System::add(int sys, int effect, float delay, const ControlPoint* cps, int 
     in.delay = delay;
     in.view_model = view_model;
     in.cp_count = count;
-    for (int i = 0; i < count; ++i) in.cp[i] = in.cp_prev[i] = cps[i];
+    in.cp.assign(cps, cps + count);
+    in.cp_prev = in.cp;
+    in.parent = parent;
     rng_ ^= rng_ << 13;
     rng_ ^= rng_ >> 17;
     rng_ ^= rng_ << 5;
     in.seed = rng_;
     in.uid = next_uid_++;
     if (next_uid_ == 0) next_uid_ = 1;
-    in.p.reserve(s.max_particles);
+    in.p.reserve(s.max_particles < 64u ? s.max_particles : 64u);  // v0.66.2 grows: an acid pool may hold 2000, a flash holds 3
+    const uint32_t uid = in.uid;
     inst_.push_back(static_cast<Instance&&>(in));
     // [SDK] children start with the parent, after their own delay.
     for (uint32_t c = 0; c < s.child_count; ++c) {
         const vpcf::Child& ch = v_.children[s.child_first + c];
-        add(static_cast<int>(ch.system), effect, delay + ch.delay, cps, count, view_model);
+        add(static_cast<int>(ch.system), effect, delay + ch.delay, cps, count, view_model, uid);
     }
 }
 
@@ -182,7 +234,7 @@ int System::start(const char* name, const ControlPoint* cps, int count) {
     if (count > vpcf::kMaxControlPoints) count = vpcf::kMaxControlPoints;
     const int id = next_effect_++;
     if (next_effect_ <= 0) next_effect_ = 1;
-    add(sys, id, 0.f, cps, count, (v_.systems[sys].flags & vpcf::SYS_VIEW_MODEL) != 0);
+    add(sys, id, 0.f, cps, count, (v_.systems[sys].flags & vpcf::SYS_VIEW_MODEL) != 0, 0);
     return id;
 }
 
@@ -190,13 +242,21 @@ void System::move(int effect, int index, const ControlPoint& cp) {
     if (index < 0 || index >= vpcf::kMaxControlPoints) return;
     for (Instance& in : inst_)
         if (in.effect == effect) {
-            in.cp[index] = cp;
             if (index >= in.cp_count) {
-                for (int i = in.cp_count; i < index; ++i) in.cp[i] = in.cp_prev[i] = in.cp[0];
-                in.cp_prev[index] = cp;
+                const ControlPoint first = in.cp[0];
                 in.cp_count = index + 1;
+                in.cp.resize(static_cast<size_t>(in.cp_count), first);
+                in.cp_prev.resize(static_cast<size_t>(in.cp_count), first);
+                in.cp_prev[static_cast<size_t>(index)] = cp;
             }
+            in.cp[static_cast<size_t>(index)] = cp;
         }
+}
+
+const Instance* System::parent_of(const Instance& in) const {
+    for (const Instance& p : inst_)
+        if (p.uid == in.parent) return &p;
+    return nullptr;
 }
 
 void System::stop(int effect) {
@@ -215,15 +275,19 @@ void System::set_view(const float eye[3], const float planes[6][4]) {
     memcpy(planes_, planes, sizeof planes_);
 }
 
-void System::kill(int effect) {
-    for (size_t i = 0; i < inst_.size();) {
-        if (inst_[i].effect == effect) {
-            inst_[i] = static_cast<Instance&&>(inst_.back());
-            inst_.pop_back();
-        } else {
-            ++i;
-        }
+// v0.66.2 The rest keeps its order: a child comes after its parent, whose particles it may need.
+void System::sweep(bool (*gone)(const System&, const Instance&, int), int arg) {
+    size_t n = 0;
+    for (size_t i = 0; i < inst_.size(); ++i) {
+        if (gone(*this, inst_[i], arg)) continue;
+        if (n != i) inst_[n] = static_cast<Instance&&>(inst_[i]);
+        ++n;
     }
+    inst_.resize(n);
+}
+
+void System::kill(int effect) {
+    sweep([](const System&, const Instance& in, int e) { return in.effect == e; }, effect);
 }
 
 // [Bin] client.dll's operator strength: the system's time, shifted and scaled by the random
@@ -269,10 +333,9 @@ void System::drawn() {
 
 void System::init_particle(Instance& in, Particle& p) {
     const vpcf::System& s = v_.systems[in.def];
-    const ControlPoint& cp = in.cp[0];
     p.id = in.next_id++;
     // [SDK] the defaults before any initializer: the system's radius and colour, lifetime 1.
-    memcpy(p.pos, cp.pos, sizeof p.pos);
+    memcpy(p.pos, cp_then(in, 0.f, p.created).pos, sizeof p.pos);
     p.vel[0] = p.vel[1] = p.vel[2] = 0.f;
     p.radius = s.radius;
     p.rot = 0.f;
@@ -289,11 +352,51 @@ void System::init_particle(Instance& in, Particle& p) {
     p.osc_op = -1;
     p.fade_in = 0.f;
     p.seq = 0;
-    const vpcf::Material* mat = s.material != vpcf::kNone ? &v_.materials[s.material] : nullptr;
+    p.glow[0] = p.glow[1] = p.glow[2] = p.glow[3] = 1.f;
+    p.flip = false;
+    // v0.66.2 [Bin] 0x1036d340, the two rounds (particles.h). No initializer asks for its strength.
+    const bool v6 = v_.v6();
+    uint32_t open = ~0u;
+    for (int round = 0; round < 2; ++round)
+        for (uint32_t i = 0; i < s.op_count; ++i) {
+            const vpcf::Op& o = v_.ops[s.op_first + i];
+            if (o.kind != vpcf::KIND_INIT) continue;
+            const Writes w = writes(o, v6);
+            if (w.second != (round == 1) || (!w.second && !(open & w.fields))) continue;
+            initialize(in, p, o);
+            if (!w.second) open &= ~w.fields;
+        }
+    // Per-particle values the operators need.
     for (uint32_t i = 0; i < s.op_count; ++i) {
         const vpcf::Op& o = v_.ops[s.op_first + i];
+        if (o.kind != vpcf::KIND_OP) continue;
         const float* q = o.p;
-        if (o.kind != vpcf::KIND_INIT || strength(o, in) <= 0.f) continue;
+        if (o.type == vpcf::OP_ALPHA_FADE_OUT) {
+            p.fade = q[0] + (q[1] - q[0]) * powf(rnd(), q[2]);
+            if (q[3] != 0.f) p.fade *= p.life;
+        } else if (o.type == vpcf::OP_FADE_IN) {
+            p.fade_in = q[0] + (q[1] - q[0]) * powf(rnd(), q[2]);
+            if (q[3] != 0.f) p.fade_in *= p.life;
+        } else if (o.type == vpcf::OP_OSCILLATE) {
+            p.osc_rate = rnd(q[1], q[2]);
+            p.osc_freq = rnd(q[3], q[4]);
+            p.osc_st = lerpf(prand(p, i, 0), q[6], q[7]);
+            p.osc_en = lerpf(prand(p, i, 1), q[8], q[9]);
+            p.osc_op = static_cast<int32_t>(i);
+        }
+    }
+    p.radius0 = p.radius;
+    p.alpha0 = p.alpha;
+    p.life0 = p.life;
+    memcpy(p.color0, p.color, sizeof p.color);
+}
+
+void System::initialize(Instance& in, Particle& p, const vpcf::Op& o) {
+    const vpcf::System& s = v_.systems[in.def];
+    const ControlPoint& cp = in.cp[0];
+    const vpcf::Material* mat = s.material != vpcf::kNone ? &v_.materials[s.material] : nullptr;
+    const float* q = o.p;
+    {
         switch (o.type) {
             case vpcf::INIT_SPHERE: {
                 // [Bin] "randomly distribute to highest supplied Control Point": a random point
@@ -305,7 +408,7 @@ void System::init_particle(Instance& in, Particle& p) {
                     const int hi = static_cast<int>(floorf(static_cast<float>(in.cp_count - 1) * g));
                     ci += static_cast<int>(static_cast<float>(hi - ci + 1) * rnd());
                 }
-                const ControlPoint& cp = cpn(in, static_cast<float>(ci));
+                const ControlPoint cp = cp_then(in, static_cast<float>(ci), p.created);
                 // [SDK] a random point in the unit sphere, its length kept; abs/bias per axis,
                 // renormalised; distance = lerp(length, min, max). The direction also carries the
                 // random speed; the local speed is added in the control point's frame.
@@ -342,7 +445,8 @@ void System::init_particle(Instance& in, Particle& p) {
             case vpcf::INIT_LIFETIME: p.life = q[0] + (q[1] - q[0]) * powf(rnd(), q[2]); break;
             case vpcf::INIT_COLOR: {
                 const float t = rnd();
-                for (int k = 0; k < 3; ++k) p.color[k] = lerpf(t, q[k], q[4 + k]) * (1.f / 255.f);
+                float* c = v_.v6() && static_cast<int>(q[8]) == 22 ? p.glow : p.color;  // v0.66.2 22: the outline's
+                for (int k = 0; k < 3; ++k) c[k] = lerpf(t, q[k], q[4 + k]) * (1.f / 255.f);
                 break;
             }
             case vpcf::INIT_ALPHA: p.alpha = (q[0] + (q[1] - q[0]) * powf(rnd(), q[2])) * (1.f / 255.f); break;
@@ -381,11 +485,14 @@ void System::init_particle(Instance& in, Particle& p) {
             case vpcf::INIT_WARP: {
                 // [SDK] scales the offset from the control point per axis (in its frame); with a
                 // transition time, min..max follow the system's age instead of a random value.
-                const ControlPoint& cp = cpn(in, q[7]);
+                // v0.66.2 [Bin] 0x10397970: by the time it was made, from the transition's start, the
+                // sizes the other way round when reversed; the velocity it has is scaled as well.
+                const ControlPoint cp = cp_then(in, q[7], p.created);
+                const float *a = q[9] != 0.f ? q + 3 : q, *b = q[9] != 0.f ? q : q + 3;
                 float w[3];
                 if (q[6] > 0.f) {
-                    const float t = clampf(in.time / q[6], 0.f, 1.f);
-                    for (int k = 0; k < 3; ++k) w[k] = lerpf(t, q[k], q[3 + k]);
+                    const float t = clampf((p.created - q[8]) / q[6], 0.f, 1.f);
+                    for (int k = 0; k < 3; ++k) w[k] = lerpf(t, a[k], b[k]);
                 } else {
                     for (int k = 0; k < 3; ++k) w[k] = rnd(q[k], q[3 + k]);
                 }
@@ -394,6 +501,9 @@ void System::init_particle(Instance& in, Particle& p) {
                 for (int k = 0; k < 3; ++k) l[k] *= w[k];
                 local_to_world(cp, l, d);
                 for (int k = 0; k < 3; ++k) p.pos[k] = cp.pos[k] + d[k];
+                world_to_local(cp, p.vel, l);
+                for (int k = 0; k < 3; ++k) l[k] *= w[k];
+                local_to_world(cp, l, p.vel);
                 break;
             }
             case vpcf::INIT_NOISE_SCALAR:
@@ -418,7 +528,7 @@ void System::init_particle(Instance& in, Particle& p) {
             case vpcf::INIT_PATH: path_point(in, q, p.id, p.pos); break;
             case vpcf::INIT_REMAP_DISTANCE: {
                 // [SDK] the distance to the control point, remapped (clamped) into the field.
-                const ControlPoint& c = cpn(in, q[5]);
+                const ControlPoint c = cp_then(in, q[5], p.created);
                 const float d[3] = {p.pos[0] - c.pos[0], p.pos[1] - c.pos[1], p.pos[2] - c.pos[2]};
                 const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
                 if (q[7] != 0.f && (dist < q[0] || dist > q[1])) break;
@@ -445,7 +555,7 @@ void System::init_particle(Instance& in, Particle& p) {
             }
             case vpcf::INIT_BOX: {
                 // [SDK] a random point in the box around the control point (world axes).
-                const ControlPoint& c = cpn(in, q[6]);
+                const ControlPoint c = cp_then(in, q[6], p.created);
                 for (int k = 0; k < 3; ++k) p.pos[k] = c.pos[k] + rnd(q[k], q[3 + k]);
                 break;
             }
@@ -455,12 +565,17 @@ void System::init_particle(Instance& in, Particle& p) {
                 float l[3], w[3];
                 for (int k = 0; k < 3; ++k) l[k] = lerpf(t, q[4 + k], q[7 + k]);
                 if (static_cast<int>(q[1]) == 0) {
-                    // Position: an offset from the control point, in its frame when local.
-                    if (q[12] != 0.f) local_to_world(cpn(in, q[13]), l, w);
+                    // Position: an offset from the control point, in its frame when local. v0.66.2 [Bin]
+                    // 0x103984b0: it is put there, at rest, wherever it was.
+                    const ControlPoint c = cp_then(in, q[13], p.created);
+                    if (q[12] != 0.f) local_to_world(c, l, w);
                     else memcpy(w, l, sizeof w);
-                    for (int k = 0; k < 3; ++k) p.pos[k] += w[k];
+                    for (int k = 0; k < 3; ++k) {
+                        p.pos[k] = c.pos[k] + w[k];
+                        p.vel[k] = 0.f;
+                    }
                 } else if (static_cast<int>(q[1]) == 6) {
-                    memcpy(p.color, l, sizeof l);
+                    for (int k = 0; k < 3; ++k) p.color[k] = q[14] != 0.f ? p.color[k] * l[k] : l[k];  // v0.66.2 of what it had
                 }
                 break;
             }
@@ -475,35 +590,46 @@ void System::init_particle(Instance& in, Particle& p) {
                 if (mat && mat->seq_count > 0 && q[0] > 0.f) {
                     uint32_t sq = static_cast<uint32_t>(p.seq < 0 ? 0 : p.seq);
                     if (sq >= mat->seq_count) sq = mat->seq_count - 1;
-                    p.life = static_cast<float>(v_.sequences[mat->seq_first + sq].frame_count) / q[0];
+                    // v0.66.2 [Bin] 0x10397fa2: its frames' durations together, not their number.
+                    const vpcf::Sequence& sn = v_.sequences[mat->seq_first + sq];
+                    p.life = (sn.total > 0.f ? sn.total : static_cast<float>(sn.frame_count)) / q[0];
                 }
                 break;
-            case vpcf::INIT_YAW_FLIP: break;  // yaw only matters to non-camera-facing sprites
+            case vpcf::INIT_YAW_FLIP: p.flip = rnd() < q[0]; break;  // half a turn about the upright axis
+            case vpcf::INIT_PARENT: {
+                // v0.66.2 [Bin] 0x10399a10: where one of the parent's particles was when this one was
+                // made: one at random, or each in turn; without any, it has no life.
+                const Instance* from = in.parent ? parent_of(in) : nullptr;
+                if (!in.parent) {
+                    p.pos[0] = p.pos[1] = p.pos[2] = 0.f;
+                    break;
+                }
+                if (!from || from->p.empty()) {
+                    p.life = 0.f;
+                    break;
+                }
+                const uint32_t n = static_cast<uint32_t>(from->p.size());
+                if (q[1] != 0.f) in.parent_next = static_cast<uint32_t>(rnd() * static_cast<float>(n));
+                if (in.parent_next >= n) in.parent_next = 0;
+                const Particle& a = from->p[in.parent_next++];
+                const float f = in.h > 0.f ? clampf((p.created - (in.time - in.h)) / in.h, 0.f, 1.f) : 1.f;
+                for (int k = 0; k < 3; ++k) {
+                    p.pos[k] = a.pos[k] - a.vel[k] * in.h * (1.f - f);
+                    p.vel[k] = a.vel[k] * f * q[0];
+                }
+                break;
+            }
+            case vpcf::INIT_GROUND: {
+                // v0.66.2 [Bin] 0x103971a0: onto what is below it.
+                const float down[3] = {p.pos[0], p.pos[1], p.pos[2] - q[1]};
+                const float f = trace_ ? trace_(trace_ctx_, p.pos, down, q[3] != 0.f) : 1.f;
+                if (f >= 1.f && q[2] != 0.f) p.life = -1.f;
+                p.pos[2] -= q[1] * f - q[0];
+                break;
+            }
             default: break;
         }
     }
-    // Per-particle values the operators need.
-    for (uint32_t i = 0; i < s.op_count; ++i) {
-        const vpcf::Op& o = v_.ops[s.op_first + i];
-        if (o.kind != vpcf::KIND_OP) continue;
-        const float* q = o.p;
-        if (o.type == vpcf::OP_ALPHA_FADE_OUT) {
-            p.fade = q[0] + (q[1] - q[0]) * powf(rnd(), q[2]);
-            if (q[3] != 0.f) p.fade *= p.life;
-        } else if (o.type == vpcf::OP_FADE_IN) {
-            p.fade_in = q[0] + (q[1] - q[0]) * powf(rnd(), q[2]);
-            if (q[3] != 0.f) p.fade_in *= p.life;
-        } else if (o.type == vpcf::OP_OSCILLATE) {
-            p.osc_rate = rnd(q[1], q[2]);
-            p.osc_freq = rnd(q[3], q[4]);
-            p.osc_st = lerpf(prand(p, i, 0), q[6], q[7]);
-            p.osc_en = lerpf(prand(p, i, 1), q[8], q[9]);
-            p.osc_op = static_cast<int32_t>(i);
-        }
-    }
-    p.radius0 = p.radius;
-    p.alpha0 = p.alpha;
-    memcpy(p.color0, p.color, sizeof p.color);
 }
 
 void System::spawn(Instance& in, int n, float t0, float t1) {
@@ -519,32 +645,51 @@ void System::spawn(Instance& in, int n, float t0, float t1) {
     }
 }
 
-void System::step(Instance& in, float h, bool lock) {
+// Movement Lock to Control Point: what the control point moved since the last update moves the
+// particles too (with "lock rotation", turns them with it). v0.66.2 [Bin] 0x103b5570: one made in
+// between goes along for its share of that time (its place was the point's at that moment), and the
+// hold loosens between two shares of its life, each drawn for the particle between two numbers.
+void System::hold(Instance& in, bool fresh) {
     const vpcf::System& s = v_.systems[in.def];
-    // Movement Lock to Control Point: the control point's motion since the last update moves the
-    // particles that already existed (with "lock rotation", rotates them with it too).
-    if (lock) {
-        for (uint32_t i = 0; i < s.op_count; ++i) {
-            const vpcf::Op& o = v_.ops[s.op_first + i];
-            if (o.kind != vpcf::KIND_OP || o.type != vpcf::OP_LOCK_CP || strength(o, in) <= 0.f) continue;
-            int ci = static_cast<int>(o.p[0]);
-            if (ci < 0 || ci >= in.cp_count) ci = 0;
-            const ControlPoint &now = in.cp[ci], &was = in.cp_prev[ci];
-            for (Particle& p : in.p) {
-                if (o.p[1] != 0.f) {
-                    float d[3] = {p.pos[0] - was.pos[0], p.pos[1] - was.pos[1], p.pos[2] - was.pos[2]}, l[3];
-                    world_to_local(was, d, l);
-                    local_to_world(now, l, d);
-                    for (int k = 0; k < 3; ++k) p.pos[k] = now.pos[k] + d[k];
-                    world_to_local(was, p.vel, l);
-                    local_to_world(now, l, p.vel);
-                } else {
-                    for (int k = 0; k < 3; ++k) p.pos[k] += now.pos[k] - was.pos[k];
+    const float now_t = in.from + in.span;
+    for (uint32_t i = 0; i < s.op_count; ++i) {
+        const vpcf::Op& o = v_.ops[s.op_first + i];
+        if (o.kind != vpcf::KIND_OP || o.type != vpcf::OP_LOCK_CP || strength(o, in) <= 0.f) continue;
+        const size_t ci = static_cast<size_t>(cp_index(in, o.p[0]));
+        const ControlPoint &now = in.cp[ci], &was = in.cp_prev[ci];
+        const float* q = o.p;
+        const bool loosens = v_.v6() && q[2] < 1.f;
+        for (Particle& p : in.p) {
+            if ((p.id >= in.fresh) != fresh) continue;
+            float w = fresh && in.span > 0.f ? clampf((now_t - p.created) / in.span, 0.f, 1.f) : 1.f;
+            if (loosens) {
+                const float st = lerpf(powf(prand(p, i, 0), q[4]), q[2], q[3]), en = lerpf(powf(prand(p, i, 1), q[7]), q[5], q[6]);
+                const float f = clampf(life_frac(p), 0.f, 1.f);
+                w *= 1.f - (en != st ? clampf((f - st) / (en - st), 0.f, 1.f) : f > st ? 1.f : 0.f);
+            }
+            if (w <= 0.f) continue;
+            if (q[1] != 0.f) {
+                float d[3] = {p.pos[0] - was.pos[0], p.pos[1] - was.pos[1], p.pos[2] - was.pos[2]}, l[3], v[3];
+                world_to_local(was, d, l);
+                local_to_world(now, l, d);
+                world_to_local(was, p.vel, l);
+                local_to_world(now, l, v);
+                for (int k = 0; k < 3; ++k) {
+                    p.pos[k] += (now.pos[k] + d[k] - p.pos[k]) * w;
+                    p.vel[k] += (v[k] - p.vel[k]) * w;
                 }
+            } else {
+                for (int k = 0; k < 3; ++k) p.pos[k] += (now.pos[k] - was.pos[k]) * w;
             }
         }
     }
+}
+
+void System::step(Instance& in, float h, bool first, bool last) {
+    const vpcf::System& s = v_.systems[in.def];
+    if (first) hold(in, false);  // those that were there, before new ones come
     const float t0 = in.time;
+    in.h = h;
     in.time += h;
     const float t1 = in.time;
     for (Particle& p : in.p) p.age = t1 - p.created;
@@ -567,7 +712,13 @@ void System::step(Instance& in, float h, bool lock) {
                 // [Bin] the rate x the strength, and x ("scale emission to used control
                 // points" x the highest control point) when that is not 0.
                 float rate = o.p[0] * str;
-                const float cps = o.p[3] * static_cast<float>(in.cp_count - 1);
+                float cps = o.p[3] * static_cast<float>(in.cp_count - 1);
+                if (v_.v6()) {  // v0.66.2 [Bin] 0x1037f5e0: x the parent's particles; x a part of a control point's place
+                    const Instance* up = o.p[4] != 0.f && in.parent ? parent_of(in) : nullptr;
+                    if (o.p[4] != 0.f) cps = in.parent ? o.p[3] * (up ? static_cast<float>(up->p.size()) : 0.f) : o.p[3];
+                    if (o.p[4] != 0.f && cps == 0.f) rate = 0.f;
+                    if (o.p[5] >= 0.f) rate *= fmaxf(0.f, cpn(in, o.p[5]).pos[static_cast<int>(clampf(o.p[6], 0.f, 2.f))]);
+                }
                 if (cps != 0.f) rate *= cps;
                 in.emit_acc += (b - a) * rate;
                 const int n = static_cast<int>(in.emit_acc);
@@ -584,14 +735,53 @@ void System::step(Instance& in, float h, bool lock) {
         if (str <= 0.f) continue;
         const float* q = o.p;
         switch (o.type) {
-            case vpcf::OP_MOVE: {
-                // [SDK] drag: the velocity keeps (1 - drag) per 1/30 s; then gravity.
-                const float keep = powf(clampf(1.f - q[3], 0.f, 1.f), h * 30.f);
-                for (Particle& p : in.p)
+            case vpcf::OP_MOVE: move(in, o, h); break;
+            case vpcf::OP_MAX_VELOCITY:  // v0.66.2 [Bin] 0x103af130
+                for (Particle& p : in.p) {
+                    const float v = sqrtf(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
+                    if (v <= q[0] || v <= 0.f) continue;
                     for (int k = 0; k < 3; ++k) {
-                        p.vel[k] = p.vel[k] * keep + q[k] * h;
-                        p.pos[k] += p.vel[k] * h;
+                        const float cut = p.vel[k] * (q[0] / v);
+                        p.pos[k] += (cut - p.vel[k]) * h;
+                        p.vel[k] = cut;
                     }
+                }
+                break;
+            case vpcf::OP_REMAP_SPEED: {
+                // v0.66.2 [Bin] 0x103b40c0: its speed, remapped, into a field.
+                const int out = static_cast<int>(q[0]);
+                for (Particle& p : in.p) {
+                    const float v = sqrtf(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
+                    float val = remap_clamped(v, q[1], q[2], q[3], q[4]);
+                    if (q[5] != 0.f) val *= first_field(p, out);
+                    if (p.life >= 0.f) set_field(p, out, lerpf(str, get_field(p, out), val));
+                }
+                break;
+            }
+            case vpcf::OP_MATCH_VELOCITY: {
+                // v0.66.2 [Bin] 0x103b7e70: each a little toward the direction and speed they all had
+                // the step before.
+                const float* f = in.flock;
+                const bool has = f[0] != 0.f || f[1] != 0.f || f[2] != 0.f;
+                float sum[3] = {0, 0, 0}, speeds = 0;
+                for (Particle& p : in.p) {
+                    const float v = sqrtf(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
+                    for (int k = 0; k < 3; ++k) sum[k] += p.vel[k];
+                    speeds += v;
+                    if (!has || v <= 0.f) continue;
+                    float d[3];
+                    for (int k = 0; k < 3; ++k) d[k] = lerpf(q[0], p.vel[k] / v, f[k]);
+                    const float n = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    if (n < 1e-6f) continue;
+                    const float to = lerpf(q[1], v, f[3]) / n;
+                    for (int k = 0; k < 3; ++k) {
+                        p.pos[k] += (d[k] * to - p.vel[k]) * h;
+                        p.vel[k] = d[k] * to;
+                    }
+                }
+                const float n = sqrtf(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
+                for (int k = 0; k < 3; ++k) in.flock[k] = n > 0.f ? sum[k] / n : 0.f;
+                in.flock[3] = in.p.empty() ? 0.f : speeds / static_cast<float>(in.p.size());
                 break;
             }
             case vpcf::OP_DECAY:
@@ -633,7 +823,11 @@ void System::step(Instance& in, float h, bool lock) {
             case vpcf::OP_COLOR_FADE:
                 for (Particle& p : in.p) {
                     const float f = p.life > 0.f ? p.age / p.life : 1.f;
-                    const float t = q[5] > q[4] ? clampf((f - q[4]) / (q[5] - q[4]), 0.f, 1.f) : (f >= q[5] ? 1.f : 0.f);
+                    float t = q[5] > q[4] ? clampf((f - q[4]) / (q[5] - q[4]), 0.f, 1.f) : (f >= q[5] ? 1.f : 0.f);
+                    if (v_.v6()) {
+                        if (q[6] != 0.f) t = spline(t);  // v0.66.2 "ease_in_and_out", on unless the file says no
+                        if (static_cast<int>(q[7]) != 6) break;
+                    }
                     for (int k = 0; k < 3; ++k) p.color[k] = lerpf(t, p.color0[k], q[k] * (1.f / 255.f));
                 }
                 break;
@@ -732,6 +926,7 @@ void System::step(Instance& in, float h, bool lock) {
             default: break;
         }
     }
+    if (last && in.next_id != in.fresh) hold(in, true);
     // Remove the ended particles; the bounds of the rest.
     for (size_t i = 0; i < in.p.size();) {
         if (in.p[i].life < 0.f) {
@@ -758,6 +953,79 @@ void System::step(Instance& in, float h, bool lock) {
     }
 }
 
+// v0.66.2 Movement Basic ([Bin] 0x103bca20): the drag, gravity and every force of the system, then what
+// holds the particles back, over and over until nothing moves (at most "max constraint passes").
+void System::move(Instance& in, const vpcf::Op& o, float h) {
+    const vpcf::System& s = v_.systems[in.def];
+    const float* q = o.p;
+    // [SDK] drag: the velocity keeps (1 - drag) per 1/30 s; then gravity.
+    const float keep = powf(clampf(1.f - q[3], 0.f, 1.f), h * 30.f);
+    bool forces = false, holds = false;
+    for (uint32_t i = 0; i < s.op_count; ++i) {
+        const vpcf::Op& f = v_.ops[s.op_first + i];
+        holds = holds || f.kind == vpcf::KIND_CONSTRAINT;
+        if (f.kind != vpcf::KIND_FORCE) continue;
+        const float str = strength(f, in);
+        if (str <= 0.f) continue;
+        if (!forces) accel_.assign(in.p.size() * 3, 0.f);
+        forces = true;
+        float* a = accel_.data();
+        if (f.type == vpcf::FORCE_RANDOM) {  // [Bin] 0x1037a9c0: anew each step
+            for (size_t n = 0; n < in.p.size(); ++n, a += 3)
+                for (int k = 0; k < 3; ++k) a[k] += rnd(f.p[k], f.p[3 + k]) * str;
+        } else if (f.type == vpcf::FORCE_PULL) {  // [Bin] 0x1037c150: amount / distance^falloff
+            const ControlPoint& c = cpn(in, f.p[2]);
+            for (size_t n = 0; n < in.p.size(); ++n, a += 3) {
+                const float* p = in.p[n].pos;
+                const float d[3] = {c.pos[0] - p[0], c.pos[1] - p[1], c.pos[2] - p[2]};
+                const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (len <= 0.f) continue;
+                const float g = f.p[0] * str * powf(len, -f.p[1]) / len;
+                for (int k = 0; k < 3; ++k) a[k] += d[k] * g;
+            }
+        }
+    }
+    const float* a = forces ? accel_.data() : nullptr;
+    for (Particle& p : in.p) {
+        for (int k = 0; k < 3; ++k) {
+            p.vel[k] = p.vel[k] * keep + (a ? q[k] + a[k] : q[k]) * h;
+            p.pos[k] += p.vel[k] * h;
+        }
+        if (a) a += 3;
+    }
+    if (!holds) return;
+    bool moved = true;
+    for (int pass = 0; moved && pass < static_cast<int>(q[4]); ++pass) {
+        moved = false;
+        for (uint32_t i = 0; i < s.op_count; ++i) {
+            const vpcf::Op& c = v_.ops[s.op_first + i];
+            if (c.kind != vpcf::KIND_CONSTRAINT || c.type != vpcf::CONSTRAINT_PLANE || strength(c, in) <= 0.f) continue;
+            // [Bin] 0x103764c0: a particle stays its radius before the plane.
+            const ControlPoint& at = cpn(in, c.p[6]);
+            float n[3], pt[3];
+            memcpy(n, c.p + 3, sizeof n);
+            if (c.p[8] == 0.f) local_to_world(at, c.p + 3, n);
+            memcpy(pt, c.p, sizeof pt);
+            if (c.p[7] == 0.f) {
+                local_to_world(at, c.p, pt);
+                for (int k = 0; k < 3; ++k) pt[k] += at.pos[k];
+            }
+            const float len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len <= 0.f) continue;
+            for (float& x : n) x /= len;
+            for (Particle& p : in.p) {
+                const float d = (p.pos[0] - pt[0]) * n[0] + (p.pos[1] - pt[1]) * n[1] + (p.pos[2] - pt[2]) * n[2] - p.radius;
+                if (d >= -1e-4f) continue;
+                moved = true;
+                for (int k = 0; k < 3; ++k) {
+                    p.pos[k] -= n[k] * d;
+                    if (h > 0.f) p.vel[k] -= n[k] * d / h;  // it came from where it was to here
+                }
+            }
+        }
+    }
+}
+
 void System::update(float dt) {
     if (dt <= 0.f) return;
     for (size_t ii = 0; ii < inst_.size(); ++ii) {
@@ -772,6 +1040,8 @@ void System::update(float dt) {
             if (in.p.empty()) {
                 memcpy(mn, in.cp[0].pos, sizeof mn);
                 memcpy(mx, in.cp[0].pos, sizeof mx);
+                for (const ControlPoint& c : in.cp)  // v0.66.2 a spreading fire's all over it
+                    for (int k = 0; k < 3; ++k) mn[k] = fminf(mn[k], c.pos[k]), mx[k] = fmaxf(mx[k], c.pos[k]);
             } else {
                 memcpy(mn, in.bmin, sizeof mn);
                 memcpy(mx, in.bmax, sizeof mx);
@@ -792,13 +1062,16 @@ void System::update(float dt) {
             }
             in.visible = vis;
             in.unseen = vis ? 0.f : in.unseen + dt;
-            if (!vis && in.unseen > s.sleep_time && in.delay <= 0.f) continue;
+            if (!vis && in.unseen > s.sleep_time && in.delay <= 0.f) {
+                in.cp_prev = in.cp;  // v0.66.2 it wakes where its points are then
+                continue;
+            }
         }
         float t = dt;
         if (in.delay > 0.f) {
             in.delay -= t;
             if (in.delay > 0.f) {
-                for (int c = 0; c < in.cp_count; ++c) in.cp_prev[c] = in.cp[c];
+                in.cp_prev = in.cp;
                 continue;
             }
             t = -in.delay;
@@ -822,23 +1095,25 @@ void System::update(float dt) {
             if (n > kMaxSteps) n = kMaxSteps;
         }
         const float h = t / static_cast<float>(n);
-        for (int k = 0; k < n; ++k) step(in, h, k == 0);
-        for (int c = 0; c < in.cp_count; ++c) in.cp_prev[c] = in.cp[c];
+        in.from = in.time;
+        in.span = t;
+        if (!in.begun) {  // v0.66.2 [Bin] 0x1036d61c: "initial_particles", before anything else
+            in.begun = true;
+            in.h = 0.f;
+            spawn(in, static_cast<int>(vpcf::initial_particles(s)), in.time, in.time);
+        }
+        in.fresh = in.next_id;
+        for (int k = 0; k < n; ++k) step(in, h, k == 0, k == n - 1);
+        in.cp_prev = in.cp;
     }
     // Remove finished systems.
-    for (size_t i = 0; i < inst_.size();) {
-        Instance& in = inst_[i];
-        if (!in.dormant && in.delay <= 0.f && in.p.empty() && emitters_done(v_, in)) {
-            inst_[i] = static_cast<Instance&&>(inst_.back());
-            inst_.pop_back();
-        } else {
-            ++i;
-        }
-    }
+    sweep([](const System& sy, const Instance& in, int) {
+        return !in.dormant && in.delay <= 0.f && in.p.empty() && emitters_done(sy.view(), in);
+    }, 0);
 }
 
-const vpcf::Op* draw_op(const vpcf::View& v, const vpcf::System& s) {
-    for (uint32_t i = 0; i < s.op_count; ++i) {
+const vpcf::Op* draw_op(const vpcf::View& v, const vpcf::System& s, const vpcf::Op* after) {
+    for (uint32_t i = after ? static_cast<uint32_t>(after - (v.ops + s.op_first)) + 1 : 0; i < s.op_count; ++i) {
         const vpcf::Op& o = v.ops[s.op_first + i];
         if (o.kind == vpcf::KIND_RENDER && (o.type == vpcf::RENDER_SPRITES || o.type == vpcf::RENDER_TRAIL || o.type == vpcf::RENDER_ROPE)) return &o;
     }
@@ -881,9 +1156,9 @@ VisScales vis_scales(const vpcf::Op& r, const Instance& in, const float eye[3], 
     // [Bin] the dot input: the direction from the camera to the control point (its own, at the
     // system's time) against the control point's forward axis.
     if (v[VIS_DOT_MIN] != v[VIS_DOT_MAX]) {
-        int cp = static_cast<int>(v[VIS_CP]);
-        if (cp >= kMaxControlPoints) cp = kMaxControlPoints - 1;
-        const ControlPoint& c = in.cp[cp];
+        static const ControlPoint none;
+        const size_t cp = static_cast<size_t>(v[VIS_CP]);
+        const ControlPoint& c = cp < in.cp.size() ? in.cp[cp] : none;
         float d[3] = {c.pos[0] - eye[0], c.pos[1] - eye[1], c.pos[2] - eye[2]};
         // [SDK] VectorNormalize: divided by the length plus FLT_EPSILON.
         const float inv = 1.f / (sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) + 1.192092896e-07f);
@@ -920,12 +1195,11 @@ float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, 
     const vpcf::Frame* fr = v.frames + s.frame_first;
     float cycle = 0.f;  // passes through the sequence
     if (r) {
-        const float rate = r->p[0];
-        // [SDK] as FPS: frames per second; otherwise passes through the sequence per lifetime.
-        if (r->type == vpcf::RENDER_SPRITES && r->p[3] != 0.f)
-            cycle = p.life > 0.f ? p.age / p.life : 0.f;  // [SDK] animation_fit_lifetime: one pass per lifetime
-        else if (r->p[1] != 0.f) cycle = p.age * rate / static_cast<float>(s.frame_count);
-        else cycle = p.life > 0.f ? p.age / p.life * rate : 0.f;
+        // v0.66.2 [Bin] 0x103c9100, 0x103bf8b0: "animation rate" is passes through the sequence a
+        // second (0.66.1 and before: a lifetime); "as FPS", units of its frames' durations a second.
+        // "animation_fit_lifetime" is only looked at for materials that are not SpriteCards.
+        cycle = p.age * r->p[0];
+        if (r->type == vpcf::RENDER_SPRITES && r->p[1] != 0.f) cycle /= s.total > 0.f ? s.total : static_cast<float>(s.frame_count);
     }
     if (s.clamp) cycle = clampf(cycle, 0.f, 0.99999f);
     else cycle -= floorf(cycle);

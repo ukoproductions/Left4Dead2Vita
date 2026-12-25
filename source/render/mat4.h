@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Minimal float math for the renderer: 4x4 matrices in OpenGL column-major order
 // (m[col * 4 + row]), perspective projection, and frustum/AABB culling.
 // Pure header with no platform dependencies, so it is unit-tested on the host.

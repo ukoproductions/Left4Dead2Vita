@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "game_music.h"
 
 #include <ctype.h>
@@ -110,7 +113,7 @@ music::Fate GameMusic::fate_of(const InfectedCrowd& crowd, int who, const player
         using F = music::Fate;
         using P = infected::Pin;
         f.held = pin.pin == P::Tongue ? F::Dragged : pin.pin == P::Choke ? F::Choked : pin.pin == P::Pounce ? F::Pounced : pin.pin == P::Ride ? F::Ridden
-               : pin.pin == P::Carry ? F::Carried : pin.pin == P::Pound ? F::Pummeled : F::Free;
+               : pin.pin == P::Carry || (pin.pin == P::Slam && pin.carried) ? F::Carried : pin.pin == P::Pound ? F::Pummeled : F::Free;
     }
     f.biled = crowd.bile_left(who) > 0;
     f.burned = crowd.in_acid(who);

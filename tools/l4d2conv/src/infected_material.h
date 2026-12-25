@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // L4D2 "Infected" shader colour bake (task 14). Common infected materials use the Infected
 // shader, whose base texture is not a colour texture:
 //   alpha = greyscale luminance, blue = skin mask (255 skin, 0 clothes), red/green = a packed

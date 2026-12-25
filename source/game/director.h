@@ -1,3 +1,6 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The AI Director's pacing: how worn down the survivors are, when to build up the threat, hold it
 // at its peak, back off and let them relax, when a mob comes, and how the map's events and finales
 // run. v0.66.0 follows the game's own rules (docs/SPEC_director.md), written from facts read in
