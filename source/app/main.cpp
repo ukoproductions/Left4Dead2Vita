@@ -440,7 +440,7 @@ struct ModeRules {
     }
 };
 
-constexpr const char* kVersion = "1.0.0 (online lobbies, working elevators, much less stutter)";
+constexpr const char* kVersion = "1.0.1 (online lobbies, working elevators, much less stutter)";
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
 struct MapList {
@@ -4993,6 +4993,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         game_music.cue(m, static_cast<double>(plat::now_us()) / 1e6);
         if (m.cue == net::Cue::MegaMob) play_at("MegaMobIncoming", -1, nullptr);  // [Bin] 0x1025cef0
     };
+    // v1.0.0 [Bin] 0x102690e5: a lost round goes black over 7 s; it is everybody's.
+    auto round_lost_fade = [&] { fade::start(screen_fade, kBlack, 1.f, kLostTime, 0.f, fade::kStayOut); };
     auto music_cue = [&](net::Cue what, uint32_t piece = 0) {
         net::MusicMsg m;
         m.cue = what;
@@ -5326,7 +5328,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         if (cls >= 0 && cls < special::kClassCount && *special::killed_token(c))
             game_feed.notice(special::killed_token(c), demo::survivor_shown_name(by), nullptr, true);
     };
-    net_hooks.music = [&](const net::MusicMsg& m) { music_heard(m); };  // v0.66.0 a client: what the host tells
+    net_hooks.music = [&](const net::MusicMsg& m) {
+        music_heard(m);
+        if (m.cue == net::Cue::Lost) round_lost_fade();  // v1.0.1 the host's round is lost for all
+    };  // v0.66.0 a client: what the host tells
     net_hooks.gunfire = [&](const char* who, const items::Kind* k, const float at[3]) {
         ents.note_gunfire(at);  // v0.62.8 (a client's does nothing)
         if (s_net.host()) {  // v0.66.6 the infected hear another player's gun as they do the host's
@@ -6159,10 +6164,11 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 s_net.host_map(maps.names[map_idx], false, s_round_seed, static_cast<double>(plat::now_us()) / 1e6);
             respawn();
         };
-        if (kTestDisplay && keys.on() && keys.take_loss() && map.ok) {
+        if (const int who = kTestDisplay && keys.on() && map.ok ? keys.take_loss() : 0) {
             pl.life = player::Life::Dead;
-            for (int b = 0; b < bots.count(); ++b) bots.body(b).life = player::Life::Dead;
-            LOGI("keys: the team is dead");
+            for (int b = 0; b < bots.count(); ++b)
+                if (who == 2 || (who == 3 && bots.control(b) != SurvivorBots::Control::Brain)) bots.body(b).life = player::Life::Dead;
+            LOGI("keys: %s dead", who == 2 ? "the team is" : who == 3 ? "every person is" : "this player is");
         }
         if (lost_round_over) {
             lost_round_over = false;
@@ -6172,9 +6178,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             }
         } else if ((in.pressed & SCE_CTRL_CIRCLE) && test_key) {
             round_again();
-        } else if ((in.pressed & btn::kUse) && !(in.held & SCE_CTRL_SELECT)) {
-            if (walk && pl.life != player::Life::Dead) use_pressed = true;
-            else round_again();
+        } else if ((in.pressed & btn::kUse) && !(in.held & SCE_CTRL_SELECT) && walk && pl.life != player::Life::Dead) {
+            use_pressed = true;  // v1.0.1 the dead don't start the round again: it does so itself when it is lost
         }
         if (walk && map.ok && (in.pressed & SCE_CTRL_SQUARE) && test_key) {
             const int made = chars.spawn_group(collision, player.pos, cam.yaw_deg, 4);
@@ -8760,26 +8765,23 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             // v0.51.3: the mission is lost when no survivor is left standing (all incapacitated or
             // dead): the Tanks' victory ([Bin] the game's mission_lost). v1.0.0 [Bin] 0x102690e5: the
             // picture goes black over 7 s, and 7 s after the loss the round starts again by itself.
-            if (walk && map.ok && s_net.client()) {  // the host's round; its fade is everybody's
-                bool up = pl.life == player::Life::Alive;
-                for (int b = 0; b < bots.count() && !up; ++b) up = bots.body(b).life == player::Life::Alive;
-                static bool was_up = true;
-                if (was_up && !up && !crawl.active()) fade::start(screen_fade, kBlack, 1.f, kLostTime, 0.f, fade::kStayOut);
-                if (!was_up && up) clear_lost_fade();
-                was_up = up;
-            }
             if (walk && map.ok && !s_net.client()) {  // v0.62.3 the host's
                 static bool lost = false;
                 static float lost_for = 0;
                 bool standing = pl.life == player::Life::Alive;
-                for (int b = 0; b < bots.count() && !standing; ++b) standing = bots.body(b).life == player::Life::Alive;
+                int alive = pl.life != player::Life::Dead, people = alive;
+                for (int b = 0; b < bots.count(); ++b) {
+                    const player::Life l = bots.body(b).life;
+                    standing |= l == player::Life::Alive;
+                    if (l == player::Life::Dead) continue;
+                    ++alive;
+                    if (bots.control(b) != SurvivorBots::Control::Brain) ++people;
+                }
+                // v1.0.1 [Bin] 0x1026d7ee: when no person is alive any more (down is alive), the bots don't count
+                // ("allow_all_bot_survivor_team" is 0). A campaign that is won can't be lost.
+                if (people < 1) standing = false;
+                if (campaign_end_t > 0) standing = true;
                 if (sacrifice.on) {  // v0.66.0
-                    int alive = pl.life != player::Life::Dead, people = alive;
-                    for (int b = 0; b < bots.count(); ++b) {
-                        if (bots.body(b).life == player::Life::Dead) continue;
-                        ++alive;
-                        if (bots.control(b) != SurvivorBots::Control::Brain) ++people;
-                    }
                     if (!sacrifice.won && (people < 1 || alive < 2)) sacrifice.lost = true;
                     if (sacrifice.won) standing = true;
                     else if (sacrifice.lost && (sacrifice.since += dt) >= 2.f) standing = false;
@@ -8791,7 +8793,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     const int n = chars.mission_lost();
                     LOGI("mission lost: %d Tank(s) celebrate", n);
                     lost_for = 0;
-                    fade::start(screen_fade, kBlack, 1.f, kLostTime, 0.f, fade::kStayOut);
+                    round_lost_fade();
                 } else if (lost && !standing) {
                     lost_for += dt;
                     if (lost_for >= kLostTime) {

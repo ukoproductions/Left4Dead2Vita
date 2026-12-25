@@ -8,7 +8,7 @@ It is built with VitaSDK and vitaGL, in its own code, and reads the data of your
 - the common infected and all eight special infected, weapons, items, hints, speech, sound and music;
 - the other modes start as well; in Versus and Scavenge the infected stay computer-controlled.
 
-`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 0.66.5 has run on a Vita; 1.0.0 has only run on a PC, in the Vita3K emulator.
+`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 0.66.5 has run on a Vita; 1.0.1 has only run on a PC, in the Vita3K emulator.
 In Vita3K, choose the Vulkan renderer: with OpenGL it crashes and draws stray triangles.
 
 Nothing of the game's is included, and nothing of it must ever be committed: no maps, models, sounds or pictures. The converter reads them from
@@ -18,8 +18,8 @@ This is a fan project. It is not made, supported or endorsed by Valve. Left 4 De
 
 ## Installing
 
-1. Download `Left4Dead2Vita-1.0.0.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
-2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.0.vpk`.
+1. Download `Left4Dead2Vita-1.0.1.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
+2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.1.vpk`.
 3. Copy the folder to `ux0:data/` on the Vita. Copy the `.vpk` over too and install it with VitaShell (press Cross on it).
 4. The Vita needs `libshacccg.suprx` in `ur0:data/`, Sony's shader compiler (see below). Many homebrew games need it, so it may be there already.
 

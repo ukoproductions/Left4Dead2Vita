@@ -4450,6 +4450,18 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.0.1 — a dead player no longer waits for nothing
+
+Not run on a Vita yet.
+
+- **A round is lost when no person is alive any more,** even with bots still standing, as in the game ([Bin] server.dll 0x1026d7ee: its setting `allow_all_bot_survivor_team` is 0). In 1.0.0 somebody who died while playing alone lay there
+  until the bots were down too, or pressed Square, which nothing on the screen said. The picture goes black over 7 s, and the round starts again. Down is not dead: the bots still help you up.
+- **A dead host can no longer start the round again for everybody** by pressing Square. Only a lost round starts again.
+- Players who have joined see the lost round's fade when the host's game says that it is lost. They worked it out for themselves.
+- A campaign that is won can't be lost any more while the rescue flies off.
+
+**To use it:** install `l4d2vita-1.0.1.vpk` on every Vita that plays together. The `l4d2vita` folder of 1.0.0 stays as it is.
+
 ## 1.0.0 — the first public release: online lobbies, working elevators, much less stutter, 30 fps lock
 
 Not run on a Vita yet. It was worked on as 0.67.0, so that number stands in the code's comments.

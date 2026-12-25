@@ -59,15 +59,18 @@ public:
             if (!strcmp(k.what, "lookdown")) in.ry = 0.5f;
             if (!strcmp(k.what, "shot") && first) *shot = true;
             if (!strcmp(k.what, "chapter") && first) chapter_ = true;
-            if (!strcmp(k.what, "lose") && first) lose_ = true;
+            if (!strcmp(k.what, "lose") && first) lose_ = 2;
+            if (!strcmp(k.what, "die") && first) lose_ = 1;
+            if (!strcmp(k.what, "people") && first) lose_ = 3;
         }
         return in;
     }
     // "chapter": the chapter is to be over now; once. Only the test program asks (L4D2VITA_ONLINE_TEST).
-    // v1.0.0 "lose": the whole team is to be dead now; once, and only in a test build.
-    bool take_loss() {
-        const bool l = lose_;
-        lose_ = false;
+    // v1.0.0 "lose" (2): the whole team is to be dead now; v1.0.1 "die" (1): this player, "people" (3):
+    // everybody but the bots, on the host. Once, and only in a test build.
+    int take_loss() {
+        const int l = lose_;
+        lose_ = 0;
         return l;
     }
     bool take_chapter() {
@@ -80,7 +83,7 @@ private:
     const bench::Script& s_;
     float t_ = 0;
     bool chapter_ = false;
-    bool lose_ = false;
+    int lose_ = 0;
 };
 
 class PlayScript {
