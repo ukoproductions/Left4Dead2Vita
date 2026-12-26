@@ -140,6 +140,7 @@ add_executable(l4d2vita
   net/dht.cpp
   net/online.cpp
   net/meet.cpp
+  net/quick.cpp
   net/mqtt.cpp
   net/seal.cpp
   net/game_msgs.cpp

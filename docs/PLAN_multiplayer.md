@@ -46,7 +46,7 @@ show is left for the menu step.
 - Fuzz tests run on the PC: random and mutated packets into every decoder, with
   AddressSanitizer and UBSan.
 
-## How players find each other over the internet (1.0.1)
+## How players find each other over the internet (1.0.1, 1.0.2)
 
 Why it changed: the first real log of 1.0.0 showed that the public table (next section) works, but slowly and badly for this. Joining it took about
 15 s, and it listed 36 addresses of which most were long gone. Halo CE Vita (github.com/ChupathingyCE/halo-ce-vita) found a way that works between
@@ -57,9 +57,12 @@ Code: `source/net/meet.*` (hosts and seekers), `mqtt.*` (a small MQTT 5 client, 
 
 **The meeting places.** Some MQTT servers are open to everybody for trying things out: broker.hivemq.com, broker.emqx.io, test.mosquitto.org and
 mqtt.eclipseprojects.io, all on port 1883. They pass short messages on by topic. All of them are used at the same time, so one that is down does not matter.
+**[Obs, 2026-12-26]** HiveMQ and Mosquitto do all that is needed. EMQX's says that it keeps messages but only passes them on. Eclipse's did not answer.
 
 - **A host** keeps a listing under `l4d2vita/1/g/<name>` on every server: the game as the list shows it, and a public key. It is said again every 30 s, and
   the server drops it when the host goes, at the latest 90 s after it was last heard of. `<name>` comes from the key, not from the player.
+- **A server that keeps nothing** (1.0.2): the host asks for its own listing once more, which a server that keeps it must send again **[MQTT 3.8.4]**. If nothing comes within 2 s, the host listens to
+  `l4d2vita/1/q/+` there. Everybody who comes asks under it who is open, twice, and the host says its listing again, once a second at most.
 - **Who looks for a game** reads all listings at once, and writes to each host under `l4d2vita/1/h/<name>`: "I am at these addresses". The host answers
   under `l4d2vita/1/s/<name>` with its own.
 - **Then both knock:** small packets to each other's addresses, for a few seconds. That opens the routers of both homes. From then on they talk straight to
@@ -71,7 +74,10 @@ mqtt.eclipseprojects.io, all on port 1883. They pass short messages on by topic.
 - **Without any message server** for 7 s the public table is used, as in 1.0.0. It stays the second way because those servers promise nothing: Halo CE Vita's notes say that three of them were down for hours on one day in
   October 2026.
 
-**Quick Match** waits 4 to 9 s once a message server has answered (by lot, so that of two who start together one hosts), and takes the best game that fits.
+**Quick Match** (`source/net/quick.*`) waits 4 to 9 s once a message server has answered (by lot, so that of two who start together one hosts), and takes the best game that fits.
+For two who press it at nearly the same moment the lot is not enough: a new lobby takes up to a second or so to get onto the other one's list. So (1.0.2) the lobby it opens can be joined at once, but its owner still sees
+"Searching for Game..." until it has been on the lists for 3 s. If there is another game that fits by then, one of the two closes their lobby and goes over: the one with the higher lobby number at once, the other one only if nobody has come after 2.5 s
+(a lobby opened by hand, or by 1.0.1, never comes). Each lobby is gone to once, and four at most.
 
 **Limits, against misuse:** 64 games and 64 people at most, 10 key calculations and 10 answers a second, 40 knocks a second. Packets over 2048 bytes are not taken, and a server that breaks a rule is hung up on.
 
@@ -79,7 +85,19 @@ mqtt.eclipseprojects.io, all on port 1883. They pass short messages on by topic.
 public table has to step in.
 
 **Tests.** `online_test` has message servers, mirrors and routers of its own: the list is there after 1.0 s on average (the table: 4.4 s), also with one server dead or lying. In Vita3K two copies met through stand-in servers on
-the same PC. **The real servers have not been tried yet:** that shows the tester's home address to them, so it is the tester's to decide.
+the same PC.
+
+**On the real internet** (2026-12-26, one PC, under `l4d2vita/t/` instead of `l4d2vita/1/` so that no player saw it, and without the table):
+
+| What | Result |
+|---|---|
+| The program's network code on the PC, all servers | on the list after 0.6 s, in the lobby at once |
+| EMQX's server alone | 26.8 s with 1.0.1, 0.8 s with the change above |
+| Two copies of the Vita program in Vita3K | met, and played c1m1_hotel together for 40 s; ping 44 ms |
+| One lobby for 4 minutes, a new guest every 45 s | 6 of 6 in, each after 0.5 to 0.7 s; when the host's program died, its lobby left the list after 0.1 s |
+| Two copies press Quick Match together | 1.0.1: both hosted, and never met. With the change below: both opened a lobby 0.04 s apart, one went over, and was in the other's 1.5 s after both had given up looking; then both played c1m1_hotel |
+
+Both were behind the same router, so they met by their home addresses. Its router does not lead back in what is sent to its outer address, so **the way between two different homes is still only tested in the simulated internet.**
 
 ## The second way: the public table (1.0.0)
 
@@ -105,7 +123,7 @@ about an hour. We use nothing else of BitTorrent: no files, no torrents.
 with its ping. Joining, the lobby and the game then go straight from Vita to Vita over the same socket. Once a game is joined or started, the
 table is left alone.
 
-**Quick Match** looks for 14 to 24 s in this table (3 to 7 s without the internet), takes the fullest and then nearest open game of the mode, and
+**Quick Match** looks for 14 to 24 s in this table (3 to 7 s without the internet; there too it goes on looking for 3 s, by the home's broadcast), takes the fullest and then nearest open game of the mode, and
 otherwise opens a public lobby of its own. The time is drawn by lot, so that of two players who start together one gives up first and hosts.
 
 **Routers.** Most home routers let the two meet without any setting. Two *strict* ones (each shows a different port to everybody it talks to) cannot meet;
@@ -147,13 +165,13 @@ there after 4.3 s on average (10 % of packets lost, 30 % of the computers dead).
 - Remote humans take the bots' survivor slots. A survivor body is driven by network input
   instead of the bot brain, and a bot takes it back when its player leaves.
 
-## Where it stands (1.0.1)
+## Where it stands (1.0.2)
 
 - Steps 1 to 3: 0.59.0 to 0.59.2. Step 4: 0.61.0 to 0.62.8. Played on two Vitas over the home network with
   0.61 and 0.62. The ad hoc link has not been seen working, and nothing since 0.65.0 has been played on two Vitas.
-- Online lobbies: written, and tried with two copies of Vita3K on one PC, which met through stand-ins for the message servers and for the public table. The table itself has been
-  used from a Vita (the log of 1.0.0), the message servers not yet.
-- The protocol is version 14, so every Vita needs the same build. What is still different from the game is in
+- Online lobbies: written, and tried with two copies of Vita3K on one PC, which met through the real message servers and through a stand-in for the public table. The table itself has been
+  used from a Vita (the log of 1.0.0); of the message servers there is no log from a Vita yet.
+- The protocol is version 14, so every Vita needs the same build (`kPlaysWith` in `source/app/main.cpp`: 1.0.1 and 1.0.2 count as one). What is still different from the game is in
   `KNOWN_ISSUES.md`.
 
 ## Steps

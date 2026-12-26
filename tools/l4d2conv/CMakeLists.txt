@@ -480,7 +480,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME seal_test COMMAND seal_test)
 
   # 0.67.0: online games: the DHT's client, and hosts and seekers behind home routers. 1.0.1: and the message servers.
-  add_executable(online_test ${TEST_DIR}/online_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/dht.cpp ${L4D2VITA_ROOT}/source/net/online.cpp ${L4D2VITA_ROOT}/source/net/meet.cpp ${L4D2VITA_ROOT}/source/net/mqtt.cpp ${L4D2VITA_ROOT}/source/net/seal.cpp)
+  add_executable(online_test ${TEST_DIR}/online_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/dht.cpp ${L4D2VITA_ROOT}/source/net/online.cpp ${L4D2VITA_ROOT}/source/net/meet.cpp ${L4D2VITA_ROOT}/source/net/quick.cpp ${L4D2VITA_ROOT}/source/net/mqtt.cpp ${L4D2VITA_ROOT}/source/net/seal.cpp)
   target_include_directories(online_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
   target_compile_options(online_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
   target_link_options(online_test PRIVATE -fsanitize=address,undefined)

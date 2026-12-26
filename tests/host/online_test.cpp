@@ -4,7 +4,7 @@
 // v0.67.0 online games: the DHT's client (net/dht.h), and hosts and seekers meeting through it (net/online.h), in a
 // small internet of our own: computers that hold the table (some gone, slow or lying), home routers of every kind,
 // packets that take their time, get lost or overtake each other. v1.0.1 and the open message servers (net/meet.h), which
-// are written here straight from MQTT 5's specification. Nothing leaves this process.
+// are written here straight from MQTT 5's specification. v1.0.2 and Quick Match (net/quick.h). Nothing leaves this process.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -20,6 +20,7 @@
 #include "../../source/net/bencode.h"
 #include "../../source/net/dht.h"
 #include "../../source/net/online.h"
+#include "../../source/net/quick.h"
 #include "../../source/net/session.h"
 #include "test.h"
 
@@ -451,7 +452,8 @@ struct Wire {
 struct MessageServer {
     Internet* net = nullptr;
     net::Address me;
-    enum Kind { Good, Dead, Refuses, Deaf, Forgets } kind = Good;  // Deaf: takes the connection and never answers. Forgets: keeps nothing
+    // Deaf: takes the connection and never answers. Forgets: keeps nothing and says so. PassesOn: keeps nothing, but says that it does
+    enum Kind { Good, Dead, Refuses, Deaf, Forgets, PassesOn } kind = Good;
     double wait = 0;
     struct Session {
         std::shared_ptr<Wire> w;
@@ -607,7 +609,7 @@ struct MessageServer {
                 if (u8() != 0 || !ok || at != b.size() || t.empty()) return false;
                 c.topics.push_back(t);
                 say(c, whole(0x90, std::string(1, static_cast<char>(id >> 8)) + static_cast<char>(id) + std::string(2, 0)));
-                if (kind != Forgets)
+                if (kind != Forgets && kind != PassesOn)
                     for (const auto& k : kept)
                         if (fits(t, k.first) && k.second.until > net->now) send_message(c, k.first, k.second.data, true, k.second.until > 1e17 ? 0 : k.second.until);
                 return true;
@@ -852,6 +854,150 @@ struct Party {
         return n;
     }
 };
+
+// Several Vitas in one home. They reach each other, and a broadcast reaches them all. Their router does not lead back in
+// what they send to its outer address.
+struct House {
+    struct Socket : HomeSocket {
+        House& h;
+        uint32_t ip;
+        uint16_t mine;  // (`port` only tells the router's ways apart)
+        Socket(House& house, uint32_t i, uint16_t p) : HomeSocket(&house.router, ++house.ways), h(house), ip(i), mine(p) { h.all.push_back(this); }
+        ~Socket() override { h.all.erase(std::find(h.all.begin(), h.all.end(), this)); }
+        bool send(const net::Address& to, const uint8_t* d, size_t n) override {
+            bool here = to.ip == h.router.ip;
+            for (Socket* o : h.all) {
+                here |= o->ip == to.ip;
+                if (o->ip == to.ip && o->mine == to.port) o->inbox.push_back({local(), bytes(d, n)});
+            }
+            return here || HomeSocket::send(to, d, n);
+        }
+        bool broadcast(uint16_t p, const uint8_t* d, size_t n) override {
+            for (Socket* o : h.all)
+                if (o->mine == p) o->inbox.push_back({local(), bytes(d, n)});
+            return true;
+        }
+        net::Address local() const override { return at(ip, mine); }
+    };
+    Router router;
+    std::vector<Socket*> all;
+    uint16_t ways = 100;
+};
+
+// v1.0.2 somebody who presses Quick Match, as app/multiplayer.cpp plays it: another socket for each role.
+struct Presser {
+    Party& p;
+    Party::Player& me;
+    House* house = nullptr;
+    uint32_t ip = 0;
+    bool online = true, old = false;  // old: as 1.0.1 did it, the first lobby is the last
+    std::unique_ptr<HomeSocket> socket, near_socket;
+    uint16_t next = 30000;
+    net::Browser near;
+    net::Quick q;
+    Rng rng;
+    int lobbies = 0;
+    double pressed = 0, settled = -1;
+
+    Presser(Party& party, uint32_t outer, uint64_t seed, bool varies = false, Router::Filter f = Router::ByPort)
+        : p(party), me(party.player(outer, varies, f, 1)), rng{seed} {}
+    Presser(Party& party, House& h, uint32_t at_home, uint64_t seed) : p(party), me(party.player(0, false, Router::ByPort, ++h.ways, &h.router)), house(&h), ip(at_home), rng{seed} {}
+    HomeSocket* open(uint16_t port) {
+        if (house) return new House::Socket(*house, ip, port);
+        return new HomeSocket(me.r, port);
+    }
+    void change(uint16_t port) {
+        near_socket.reset();
+        me.onl.carry(nullptr);
+        socket.reset();
+        socket.reset(open(port));
+        me.onl.carry(socket.get());
+        me.hosting = me.looking = me.joining = false;
+    }
+    void look() {
+        if (me.hosting) me.host.stop(p.s.net.now);
+        change(++next);
+        if (online) me.open_list(rng.next());
+        else me.list.start(&me.onl, net::kDefaultPort, p.s.net.now, 1), me.looking = true;
+    }
+    void press() {
+        look();
+        pressed = p.s.net.now;
+        q.start(online, rng.next(), pressed);
+    }
+    static bool fits(const net::Info& i) { return i.build == kBuild && i.state == net::LobbyState::Lobby && i.players < i.max_players && !strcmp(i.mode, "coop"); }
+    void step() {
+        using Do = net::Quick::Do;
+        if (!q.on()) return;
+        const double now = p.s.net.now;
+        if (me.joining) {
+            const auto st = me.client.state();
+            if (st == net::Client::State::Connected) q.stop(), settled = now;
+            if (st != net::Client::State::Rejected && st != net::Client::State::Failed) return;
+            q.refused(now);
+            look();
+        } else if (me.hosting) {
+            near.update(now);
+            std::vector<net::Info> others = me.onl.meet().listed();
+            for (const auto& g : near.games()) others.push_back(g.info);
+            const Do d = old ? Do::Stay : q.host(now, me.host.info().lobby, me.host.lobby().count(), !me.onl.on() || me.onl.meet().shown() > 0, others, fits);
+            if (d == Do::Stay) {
+                q.stop();
+                settled = now;
+                near.stop();
+                near_socket.reset();
+            }
+            if (d == Do::Again) look();
+        }
+        if (!me.looking) return;
+        net::Browser::Game g;
+        const Do d = q.look(now, me.list, me.onl.meet(), fits, &g);
+        if (d == Do::Join) {
+            net::ClientConfig c;
+            c.build = kBuild;
+            strcpy(c.name, "Louis");
+            c.nonce = rng.next();
+            me.list.stop();
+            me.onl.end();
+            me.looking = false;
+            me.joining = true;
+            me.client.connect(&me.onl, g.addr, c, now);
+        } else if (d == Do::Host) {
+            me.list.stop();
+            change(27015);
+            ++lobbies;
+            const uint32_t id = rng.next() | 1u;
+            if (online) {
+                me.open_lobby("Zoey", id, rng.next());
+            } else {
+                me.host.start(&me.onl, host_config("Zoey", id), now);
+                strcpy(me.host.lobby().map, "c8m1_apartment");
+                strcpy(me.host.lobby().mode, "coop");
+                me.hosting = true;
+            }
+            near_socket.reset(open(++next));
+            near.start(near_socket.get(), net::kDefaultPort, now, 1);
+        }
+    }
+    int company() const { return me.hosting ? me.host.lobby().count() - 1 : me.joining && me.client.state() == net::Client::State::Connected ? me.client.lobby().count() - 1 : 0; }
+};
+
+// They press one after another, each that many seconds after the start; then until all have settled.
+void press_all(Party& p, std::vector<std::unique_ptr<Presser>>& who, const std::vector<double>& when, double most = 90) {
+    const double t0 = p.s.net.now;
+    std::vector<bool> done(who.size(), false);
+    while (p.s.net.now - t0 < most) {
+        bool all = true;
+        for (size_t i = 0; i < who.size(); ++i) {
+            if (!done[i] && p.s.net.now - t0 >= when[i]) done[i] = true, who[i]->press();
+            all &= done[i] && !who[i]->q.on();
+        }
+        if (all) break;
+        p.step();
+        for (auto& w : who) w->step();
+    }
+    for (int i = 0; i < 60; ++i) p.step();  // the last ones' names get round
+}
 
 }  // namespace
 
@@ -1179,37 +1325,20 @@ TEST(players_meet_within_seconds_through_every_kind_of_router_that_allows_it) {
 }
 
 TEST(two_players_of_one_home_meet) {
-    // Their router does not lead back in what they send to its outer address. (The local broadcast is not simulated.)
-    struct Home : Router {
-        void out_of(uint16_t port, const net::Address& to, const std::string& d) { out(port, to, d); }
-    } home;
-    struct HouseSocket : HomeSocket {
-        uint32_t ip;
-        std::map<uint32_t, HouseSocket*>* house;
-        HouseSocket(Router* r, uint16_t p, uint32_t i, std::map<uint32_t, HouseSocket*>* h) : HomeSocket(r, p), ip(i), house(h) { (*h)[i] = this; }
-        bool send(const net::Address& to, const uint8_t* d, size_t n) override {
-            auto o = house->find(to.ip);
-            if (o != house->end()) {
-                if (o->second->port == to.port) o->second->inbox.push_back({local(), bytes(d, n)});
-                return true;
-            }
-            return to.ip == 0x50010203u ? true : HomeSocket::send(to, d, n);
-        }
-        net::Address local() const override { return at(ip, port); }
-    };
+    // (Without the broadcast: a list that asks on another port.)
+    House home;  // (first: the players' sockets are in it)
     Party p(3, 2);
-    p.s.router(&home, 0x50010203u, false, Router::ByPort);
-    std::map<uint32_t, HouseSocket*> house;
-    HouseSocket a(&home, 27015, 0xC0A80005u, &house), b(&home, 50002, 0xC0A80009u, &house);
-    auto& h = p.player(0, false, Router::ByPort, 1, &home);
-    auto& g = p.player(0, false, Router::ByPort, 2, &home);
+    p.s.router(&home.router, 0x50010203u, false, Router::ByPort);
+    House::Socket a(home, 0xC0A80005u, 27016), b(home, 0xC0A80009u, 50002);
+    auto& h = p.player(0, false, Router::ByPort, 1, &home.router);
+    auto& g = p.player(0, false, Router::ByPort, 2, &home.router);
     h.onl.carry(&a);
     g.onl.carry(&b);
     h.open_lobby("Zoey", 777, 1);
     g.open_list(2);
     const double t = p.until(10, [&] { return !g.list.games().empty(); });
     std::printf("  after %.1f s\n", t);
-    CHECK(t >= 0 && g.list.games()[0].addr == at(0xC0A80005u, 27015));
+    CHECK(t >= 0 && g.list.games()[0].addr == at(0xC0A80005u, 27016));
     CHECK(g.join());
 }
 
@@ -1226,6 +1355,7 @@ TEST(a_new_lobby_and_one_that_closes_show_at_once) {
     CHECK(t >= 0 && t < 3);
     p.run(100);  // said again now and then, and the way stays open
     CHECK(g.list.games().size() == 1 && g.onl.meet().games() == 1);
+    CHECK(h.onl.meet().keeping() == 4);
     // The game's settings change.
     strcpy(h.host.lobby().map, "c1m1_hotel");
     h.host.lobby_changed();
@@ -1305,6 +1435,163 @@ TEST(some_servers_may_fail_and_the_table_is_there_if_all_do) {
     CHECK(h3.onl.state(r.s.net.now) == net::Online::State::Nobody);
 }
 
+// v1.0.2 [Obs, 2026-12-26] EMQX's public server says that it keeps messages, and hands none to anybody who comes later.
+TEST(a_server_that_only_passes_messages_on_will_do) {
+    using K = MessageServer;
+    double worst = 0;
+    // The seeker comes before the host, with it, while the host finds out about the server, and long after.
+    for (int i = 0; i < 24; ++i) {
+        Party p(1, 2, 0, 100 + static_cast<uint64_t>(i));
+        p.servers[0]->kind = K::PassesOn;
+        auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+        auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+        const double after = i < 20 ? i * 0.25 - 1.0 : (i - 19) * 11.0;
+        if (after < 0) g.open_list(2), p.run(-after);
+        h.open_lobby("Zoey", 777, 1);
+        if (after >= 0) p.run(after), g.open_list(2);
+        const double t = p.until(15, [&] { return !g.list.games().empty(); });
+        CHECK(t >= 0 && t < 4.5);
+        worst = std::max(worst, t);
+        p.run(5);
+        CHECK(h.onl.meet().shown() == 1 && h.onl.meet().keeping() == 0 && p.errors() == 0);
+        if (i == 23) CHECK(g.join());
+    }
+    // However many ask, and however often: the lobby is said once a second at most.
+    Party p(3, 2);
+    p.servers[1]->kind = K::PassesOn;
+    auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+    h.open_lobby("Zoey", 777, 1);
+    p.run(6);
+    CHECK(h.onl.meet().shown() == 3 && h.onl.meet().keeping() == 2);
+    const auto said = [&](int k) {
+        int n = 0;
+        for (const auto& m : p.servers[static_cast<size_t>(k)]->all) n += m.first.compare(0, 13, "l4d2vita/1/g/") == 0;
+        return n;
+    };
+    const int good = said(0), other = said(1);
+    for (int i = 0; i < 20 * 30; ++i) {
+        for (int k = 0; k < 3; ++k) p.servers[static_cast<size_t>(k)]->publish("l4d2vita/1/q/" + std::string(32, "0123456789abcdef"[i & 15]), std::string(1, 1), false, 0);
+        p.step();
+    }
+    std::printf("  found after %.1f s at most; asked 600 times in 20 s: said %d times, at a server that keeps it %d\n", worst, said(1) - other, said(0) - good);
+    CHECK(said(1) - other <= 21 && said(1) - other >= 15 && said(0) - good <= 1);
+    CHECK(p.errors() == 0);
+}
+
+// v1.0.2 [Obs, 2026-12-26] the first try on the real internet: both gave up looking within the same second, and each waited alone.
+TEST(two_who_press_quick_match_together_meet) {
+    for (int old = 1; old >= 0; --old)
+        for (int kind = 0; kind < 4; ++kind) {
+            const char* const name[4] = {"over the internet", "through a server that keeps nothing", "in one home, online", "in one home, on its Wi-Fi only"};
+            const int n = old ? 40 : 60;
+            int alone = 0;
+            double longest = 0, sum = 0;
+            for (int i = 0; i < n; ++i) {
+                House home;
+                Party p(kind == 1 ? 1 : 3, 2, 0, 1000 + static_cast<uint64_t>(i));
+                if (kind == 1) p.servers[0]->kind = MessageServer::PassesOn;
+                p.s.router(&home.router, 0x50010203u, false, Router::ByPort);
+                std::vector<std::unique_ptr<Presser>> who;
+                for (int k = 0; k < 2; ++k) {
+                    const uint64_t seed = static_cast<uint64_t>(i * 100 + k * 7 + kind);
+                    if (kind < 2) who.push_back(std::make_unique<Presser>(p, 0x5B0A0B0Cu + static_cast<uint32_t>(k) * 0x101u, seed));
+                    else who.push_back(std::make_unique<Presser>(p, home, 0xC0A80005u + static_cast<uint32_t>(k), seed));
+                    who.back()->old = old != 0;
+                    who.back()->online = kind != 3;
+                }
+                press_all(p, who, {0, (i % 20) * 0.15});
+                const bool met = who[0]->company() == 1 && who[1]->company() == 1;
+                alone += !met;
+                CHECK(p.errors() == 0);
+                if (old) continue;
+                CHECK(met);
+                for (auto& w : who) {
+                    CHECK(!w->q.on() && w->lobbies <= 2);
+                    longest = std::max(longest, w->settled - w->pressed);
+                    sum += w->settled - w->pressed;
+                }
+            }
+            if (old) std::printf("  %s: 1.0.1 left %d of %d pairs apart", name[kind], alone, n);
+            else std::printf("  %s: %d of %d apart now; settled after %.1f s, %.1f s at most", name[kind], alone, n, sum / n / 2, longest);
+            std::printf("\n");
+            if (!old) CHECK(longest < 25);
+        }
+}
+
+TEST(a_crowd_that_presses_quick_match_fills_lobbies) {
+    int worst = 0;
+    double longest = 0;
+    for (int n = 3; n <= 9; ++n)
+        for (int i = 0; i < 4; ++i) {
+            Party p(3, 2, 0, 2000 + static_cast<uint64_t>(n * 10 + i));
+            std::vector<std::unique_ptr<Presser>> who;
+            std::vector<double> when;
+            for (int k = 0; k < n; ++k) {
+                who.push_back(std::make_unique<Presser>(p, 0x5B0A0B0Cu + static_cast<uint32_t>(k) * 0x101u, static_cast<uint64_t>(n * 1000 + i * 100 + k)));
+                when.push_back(p.s.net.rng.unit() * 4.0);
+            }
+            press_all(p, who, when);
+            int alone = 0, hosts = 0, players = 0;
+            for (auto& w : who) {
+                CHECK(!w->q.on() && w->lobbies <= 5);
+                alone += w->company() == 0;
+                hosts += w->me.hosting;
+                if (w->me.hosting) players += w->me.host.lobby().count();
+                longest = std::max(longest, w->settled - w->pressed);
+            }
+            CHECK(players == n);              // everybody is in exactly one
+            CHECK(alone <= (n % 4 == 1));     // (the fifth of five has nobody left)
+            worst = std::max(worst, hosts - (n + 3) / 4);
+            CHECK(p.errors() == 0);
+        }
+    std::printf("  %d lobbies more than it takes, at most; settled after %.1f s at most\n", worst, longest);
+    CHECK(worst <= 1 && longest < 45);
+}
+
+TEST(quick_match_goes_to_a_lobby_that_was_opened_by_hand) {
+    // Its owner stays where they are. It opens before, while and shortly after somebody gives up looking.
+    int went = 0;
+    const int n = 40;
+    for (int i = 0; i < n; ++i) {
+        Party p(3, 2, 0, 3000 + static_cast<uint64_t>(i));
+        auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+        std::vector<std::unique_ptr<Presser>> who;
+        who.push_back(std::make_unique<Presser>(p, 0x5B0A0B0Cu, static_cast<uint64_t>(i) + 50));
+        who[0]->press();
+        double opened = -1;
+        while (who[0]->q.on() && p.s.net.now < 60) {
+            // (a second before it gives up looking, to two seconds after that)
+            if (opened < 0 && (who[0]->lobbies ? p.s.net.now - who[0]->settled : who[0]->q.left(p.s.net.now) < 1.0 - (i % 10) * 0.1)) {
+                opened = p.s.net.now;
+                h.open_lobby("Bill", i & 1 ? 1u : 0xFFFFFFFFu, 5);
+            }
+            p.step();
+            who[0]->step();
+        }
+        p.run(2);
+        went += h.host.lobby().count() == 2 && who[0]->company() == 1;
+    }
+    std::printf("  %d of %d times\n", went, n);
+    CHECK(went == n);
+}
+
+TEST(quick_match_gives_up_on_one_it_cannot_reach) {
+    // Two whose routers don't let them come together: each ends up in a lobby of their own, for others to join.
+    for (int i = 0; i < 6; ++i) {
+        Party p(3, 2, 0, 4000 + static_cast<uint64_t>(i));
+        std::vector<std::unique_ptr<Presser>> who;
+        who.push_back(std::make_unique<Presser>(p, 0x5B0A0B0Cu, static_cast<uint64_t>(i) + 1, true));
+        who.push_back(std::make_unique<Presser>(p, 0x5C0A0B0Cu, static_cast<uint64_t>(i) + 9, true));
+        press_all(p, who, {0, i * 0.4}, 120);
+        for (auto& w : who) {
+            CHECK(!w->q.on() && w->me.hosting && w->lobbies <= 3);
+            CHECK(w->settled - w->pressed < 60);
+        }
+        p.run(3);
+        CHECK(who[0]->me.onl.meet().shown() == 3 && who[1]->me.onl.meet().shown() == 3 && p.errors() == 0);
+    }
+}
+
 TEST(nobody_else_can_read_the_addresses) {
     Party p(2, 2);
     auto& h = p.player(0x50010203u, true, Router::ByAddress, 27015);
@@ -1327,7 +1614,8 @@ TEST(nobody_else_can_read_the_addresses) {
     // Letters never repeat a number under the same key.
     std::set<std::string> heads;
     for (const auto& a : p.servers[0]->all)
-        if (a.first[11] != 'g') CHECK(heads.insert(a.second.substr(0, 38)).second);
+        if (a.first[11] == 'h' || a.first[11] == 's') CHECK(heads.insert(a.second.substr(0, 38)).second);
+    CHECK(!heads.empty());
 }
 
 TEST(a_crowd_and_a_vandal_stay_within_their_limits) {

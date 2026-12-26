@@ -24,6 +24,8 @@ constexpr size_t kHead = 1 + 1 + 32 + 4;  // of a letter: version, kind, the wri
 constexpr uint32_t kKept = 90;       // a listing lives this long without being said again...
 constexpr double kAgain = 30.0;      // ... which happens this often,
 constexpr double kUnseen = 5.0;      // and sooner where it was not seen to have arrived
+constexpr double kCheck = 2.0;       // v1.0.2 what a server keeps comes back within this time ([Obs] 0.1 s)
+constexpr double kAskAgain = 2.5;    // v1.0.2 who is open is asked twice: such a server is many computers, and each hears of us in its time
 constexpr double kSelf = 2.0;        // so long the mirrors have before we go on without knowing our own address
 constexpr double kHopeless = 10.0;   // both have been knocking for so long
 constexpr double kRefresh = 20.0;    // [Est] a router forgets an opening for UDP after 30 s at the earliest
@@ -131,6 +133,16 @@ int Meet::shown() const {
     int n = 0;
     for (int k = 0; k < servers_n_; ++k) n += servers_[k].m.up() && servers_[k].seen >= 0;
     return n;
+}
+int Meet::keeping() const {
+    int n = 0;
+    for (int k = 0; k < servers_n_; ++k) n += servers_[k].m.up() && servers_[k].keeps == 1;
+    return n;
+}
+std::vector<Info> Meet::listed() const {
+    std::vector<Info> v;
+    for (const Game& g : games_) v.push_back(g.info);
+    return v;
 }
 int Meet::answered() const {
     int n = 0;
@@ -327,9 +339,10 @@ void Meet::letter(int k, const uint8_t* p, size_t n, double now) {
     servers_[k].m.publish(topic('s', q->name), reinterpret_cast<const uint8_t*>(s.data()), s.size(), false, 10);
 }
 
-void Meet::listing(int k, const std::string& name, const uint8_t* p, size_t n, double now) {
+void Meet::listing(int k, const std::string& name, const uint8_t* p, size_t n, bool kept, double now) {
     if (name == name_) {  // our own comes back: it stands there
         servers_[k].seen = n ? now : -1;
+        if (n && kept) servers_[k].keeps = 1;
         return;
     }
     size_t i = 0;
@@ -364,7 +377,8 @@ void Meet::message(int k, const Mqtt::Message& m, double now) {
     if (m.topic.size() != kRootN + 2 + kNameN || m.topic.compare(0, kRootN, kRoot) != 0 || m.topic[kRootN + 1] != '/') return;
     const std::string name = m.topic.substr(kRootN + 2);
     const char what = m.topic[kRootN];
-    if (what == 'g') listing(k, name, m.data, m.n, now);
+    if (what == 'g') listing(k, name, m.data, m.n, m.kept, now);
+    else if (what == 'q' && role_ == Role::Host) servers_[k].wanted = true;
     else if (what == (role_ == Role::Host ? 'h' : 's') && name == name_) letter(k, m.data, m.n, now);
 }
 
@@ -374,10 +388,10 @@ void Meet::serve(int k, double now) {
         s.why = why;
         ++s.failures;
         s.next = now + (s.failures < 4 ? 3.0 * (1 << (s.failures - 1)) : 30.0);
-        s.greeted = false;
-        s.shown = -1;
+        s.greeted = s.wanted = false;
+        s.shown = s.keeps = -1;
         s.told = -100;
-        s.seen = -1;
+        s.seen = s.checked = s.question = -1;
         for (size_t i = 0; i < games_.size();)
             if (!(games_[i].servers &= ~(1u << k))) games_.erase(games_.begin() + static_cast<long>(i));
             else ++i;
@@ -395,6 +409,10 @@ void Meet::serve(int k, double now) {
         failed(s.m.why());
         return;
     }
+    if (s.greeted && s.question >= 0 && now >= s.question) {
+        s.question = -1;
+        s.m.publish(topic('q', name_), &kVersion, 1, false, 10);
+    }
     if (!s.m.up() || s.greeted) return;
     s.greeted = true;
     if (!s.m.keeps()) {  // no use for a list
@@ -406,6 +424,8 @@ void Meet::serve(int k, double now) {
     s.failures = 0;
     s.m.subscribe(topic(role_ == Role::Host ? 'h' : 's', name_));
     s.m.subscribe(topic('g', "+"));
+    s.m.publish(topic('q', name_), &kVersion, 1, false, 10);  // (a host too: Quick Match's may go to another one, net/quick.h)
+    s.question = now + kAskAgain;
 }
 
 void Meet::offer(const Info& game) {
@@ -424,11 +444,23 @@ void Meet::tell_all(double now) {
     if (offer_.empty() || (mine_.empty() && now - since_ < kSelf)) return;
     for (int k = 0; k < servers_n_; ++k) {
         Server& s = servers_[k];
-        if (!s.m.up() || now - s.told < 1.0) continue;
-        if (s.shown == offer_version_ && now - s.told < kAgain && (s.seen >= s.told || now - s.told < kUnseen)) continue;
+        if (!s.m.up()) continue;
+        if (s.keeps < 0 && s.seen >= 0) {  // [MQTT 3.8.4] asked for once more, it sends what it keeps
+            if (s.checked < 0) {
+                s.m.subscribe(topic('g', name_));
+                s.checked = now;
+            } else if (now - s.checked > kCheck) {  // it only passes on: who comes from now on asks...
+                s.keeps = 0;
+                s.m.subscribe(topic('q', "+"));
+                s.wanted = true;  // ... and who is there already hears it now
+            }
+        }
+        if (now - s.told < 1.0) continue;  // (however many ask)
+        if (!s.wanted && s.shown == offer_version_ && now - s.told < kAgain && (s.seen >= s.told || now - s.told < kUnseen)) continue;
         s.m.publish(topic('g', name_), reinterpret_cast<const uint8_t*>(offer_.data()), offer_.size(), true, kKept);
         s.shown = offer_version_;
         s.told = now;
+        s.wanted = false;
     }
 }
 

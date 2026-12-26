@@ -4450,6 +4450,21 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.0.2 — Quick Match finds whoever looks at the same moment
+
+Tried on a Vita before the release; the details below were seen on a PC, in the Vita3K emulator and in the simulated internet of the tests.
+
+**To use it:** run the new converter with the same output folder. From 1.0.1 it only makes the new app, `l4d2vita-1.0.2.vpk`: install that, the `l4d2vita` folder on the Vita can stay as it is. 1.0.2 and 1.0.1 play together.
+
+The online mode was tried on the real internet for the first time (2026-12-26; from one PC, in a room of its own on the servers, and without BitTorrent's table).
+
+- **It works there.** Two copies of the Vita program in Vita3K found each other through HiveMQ, EMQX and Mosquitto and played Dead Center 1 together. The game was on the list after 0.6 s. Eclipse's server did not answer that day.
+- **EMQX's server says that it keeps messages, and doesn't** ([Obs]). A game that stood only there came onto the list of others up to 30 s late (26.8 s measured), too late for Quick Match. Now the host notices, players who look for a game ask who is open, and it takes 0.8 s.
+- **Two who pressed Quick Match together could miss each other** (seen in that test): both gave up looking within the same second, and each waited alone in a lobby of their own. In the simulated internet that was one pair in four of those
+  who press it within three seconds. Now a new lobby is open to others at once, but its owner goes on looking for about three seconds more. If there is another one by then, one of the two goes over. No pair of 12,000 was left apart. It works on the home
+  Wi-Fi without the internet too.
+- **This version plays together with 1.0.1.** Until now only the very same version did. The number that both ends must share is now raised only when the game itself changes (`kPlaysWith` in `source/app/main.cpp`).
+
 ## 1.0.1 — the crash after a while, online play that finds people, and what was reported on the first day
 
 Not run on a Vita yet: seen on a PC, in the Vita3K emulator.

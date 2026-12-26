@@ -441,7 +441,11 @@ struct ModeRules {
     }
 };
 
-constexpr const char* kVersion = "1.0.1 (online lobbies, working elevators, much less stutter)";
+constexpr const char* kVersion = "1.0.2 (online lobbies, working elevators, much less stutter)";
+// The build both ends of a multiplayer game must share: "a.b.c" as a*10000 + b*100 + c. v1.0.2 The first version that this one
+// plays together with. To be raised with every change of the game's rules or of what its Vitas tell each other; a new way
+// to find each other is none (that has numbers of its own: net::kProtocolVersion, net/meet.h).
+constexpr uint32_t kPlaysWith = 10001;
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
 struct MapList {
@@ -5965,10 +5969,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         static bool s_mp_named = false;
         if (!s_mp_named) {
             s_mp_named = true;
-            // The build both ends must share: kVersion's "a.b.c" as a*10000 + b*100 + c.
-            int va = 0, vb = 0, vc = 0;
-            sscanf(kVersion, "%d.%d.%d", &va, &vb, &vc);
-            s_mp.set_identity(static_cast<uint32_t>(va * 10000 + vb * 100 + vc), plat::user_name());
+            s_mp.set_identity(kPlaysWith, plat::user_name());
             s_mp.set_data_dir(kDataDir);  // v0.67.0
             for (int i = 0; i < maps.count; ++i) s_mp.add_map(maps.names[i]);  // v1.0.0
         }

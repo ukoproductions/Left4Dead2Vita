@@ -19,7 +19,7 @@
   its own renderer (see the 3D skybox entry under Converter).
 
 ## Vita viewer
-- **What has run on a Vita:** 1.0.0, by the logs of several players (No Mercy, The Parish and others, one player). 1.0.1 has not yet: what this list says about it comes from the code, the PC tests and Vita3K.
+- **What has run on a Vita:** 1.0.0, by the logs of several players (No Mercy, The Parish and others, one player). 1.0.2 was tried on a Vita before its release, and works (by word, without a log). What this list says about 1.0.1 and 1.0.2 comes from the code, the PC tests and Vita3K.
 - **1.0.1: what isn't there yet of the things it repaired:**
   - The Smoker's tongue is not wrapped round the body of the one he holds (the game has a model of its own for that), and its bends round corners are simpler.
   - The female Boomer doesn't exist here: her model isn't converted, so every Boomer is the male one.
@@ -83,7 +83,7 @@
   - Not counted yet: witch disturbances (0), bots' throws (bots don't throw). Damage taken is what take_damage applied. Special Infected killed leaves out the Tank and the Witch [Est]. A lost round counts as a restart [Est].
   - One player: CROSS returns to the menu after 8 s ("Return to Lobby", the 360's single-player text); with more players everyone has to vote. The button is drawn as our key cap with "X" [Ours], as the instructor hints do; the game's button font isn't converted.
   - RollCredits (the Credits map's Valve names) rolls the stats crawl [Ours].
-- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62; nothing since 0.65.0. Every Vita needs the same build (protocol 14 since 1.0.1). What is not exact yet:
+- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62; nothing since 0.65.0. Every Vita needs the same build (protocol 14 since 1.0.1; 1.0.1 and 1.0.2 play together). What is not exact yet:
   - The others' teammate panels on the HUD show their weapon in hand only, not their whole inventory.
   - A thrown item's trail (molotov flame, pipe bomb fuse) shows only on the Vita that threw it when it is the host. On a client, an item thrown by anyone flies without its trail (its beeps and burst still show).
   - A thrown item flies on each Vita with that Vita's frame times. It can land a little apart; the host's place counts.
@@ -98,15 +98,14 @@
   - Ad hoc and Wi-Fi may not work at the same time on the Vita: switching the found games list between LAN and Public changes the socket, not the Vita's network mode.
   - Joining a game already in progress is refused ("Game in progress" [Ours]: the game has no string for it).
   - Some words are ours, not the game's: "Join by address...", the keyboard's title, "Ready", "Friends join with:", "Game in progress", "Joining..." (Public) and the start-game notice.
-- **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. **1.0.1's way through the message servers has been tested on one PC only:** in a simulated internet, and with two copies of Vita3K that met
-  through small stand-ins for those servers. Neither two Vitas nor the real servers have been tried. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
+- **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. **The way through the message servers has been looked at closely from one home only:** in a simulated internet, and with two copies of Vita3K that met
+  through the real servers and played together (2026-12-26). That two different homes meet has not been confirmed yet. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
   - **The message servers belong to others** (HiveMQ, EMQX, Mosquitto, Eclipse). They are free test servers without any promise: they can be slow, full or gone. The game uses all of them at once, and BitTorrent's table when none answers.
   - **Your internet address can be seen** by those servers and by the players you meet. When the public table is used, anyone can see it there for up to about an hour. The game asks before the first use after each start.
   - **Strict routers:** two players whose routers both show a different port to everybody (some mobile, company and hostel networks) can't meet. There is no relay. The lobby says when your own router is strict.
   - **A private game over the internet** needs a port forwarded on the leader's router (UDP 27015): the opening that public games get comes from the search, and a private game isn't in it. On the same Wi-Fi it needs nothing.
   - The lobby shows the leader's address on their own Wi-Fi. Friends elsewhere need the internet address of that home instead.
   - Friends-Only Game and Invite Friends are missing: both need a friends service.
-  - Two players who press Quick Match at nearly the same moment can both end up hosting. One of them leaves and tries again.
   - No friends list and no invites. A friend finds your lobby by its name in Public Game, or joins by address (for that the host's router must forward UDP port 27015).
   - The host can send players away in the lobby, not during a game. That goes by address, so others in the same home are kept out of that lobby too.
   - Nobody checks what a host's Vita says: whoever hosts decides about the game. No files, scripts or code go from one Vita to another.

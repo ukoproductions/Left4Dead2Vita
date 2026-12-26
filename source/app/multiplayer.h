@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../net/online.h"
+#include "../net/quick.h"
 #include "../net/session.h"
 #include "menu.h"
 
@@ -80,6 +81,9 @@ private:
     void begin_places();  // v1.0.1 no message server answers: where the table (net/dht.h) is begun at
     std::string online_line() const;  // how it goes, in words
     void quick_update(double now, menu::Menu* m);
+    void look_again(double now);
+    void near_start(double now);
+    void near_stop();
     void log_traffic(double now);
     void close_socket();
     void start_client(const net::Address& to, const std::string& host_name, double now);
@@ -116,13 +120,12 @@ private:
     double looking_since_ = 0, clock_ = 0;
     std::string share_;        // a Public host's own address, and when to look at it again
     double share_at_ = 0;
-    // Quick Match: until when to look, and the hosts that turned it down.
-    bool quick_ = false;
-    double quick_until_ = 0, quick_seen_ = 0, quick_more_ = 0;
+    net::Quick quick_;  // Quick Match, while it isn't settled
+    // v1.0.2 ... and the lobbies on this Wi-Fi, while its own is open already.
+    net::Socket* near_socket_ = nullptr;
+    net::Browser near_;
     bool places_known_ = false;  // v1.0.1 begin_places was called
     double named_at_ = 0, online_since_ = 0;  // the servers' names were looked up last; go_online
-    std::vector<net::Address> quick_no_;
-    net::Address joining_;
     bool have_start_ = false;  // v0.61.0 a client: the host's start, kept for take_start
     net::Start start_;
 };

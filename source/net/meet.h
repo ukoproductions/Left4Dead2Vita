@@ -8,6 +8,9 @@
 // Some MQTT servers are open to everybody (net/mqtt.h). On every one of them that can be reached, all at once:
 //   - a host keeps a message under l4d2vita/1/g/<name>: its game as the list shows it, and a key to write to it with.
 //     The server drops it when the host is gone, at the latest 90 s after it was last heard of.
+//     v1.0.2 One of the public servers says that it keeps such messages and doesn't ([Obs] EMQX's, 2026-12-26: it only
+//     passes them on). A host finds that out by asking for its own once more, and then listens to l4d2vita/1/q/+: whoever
+//     comes asks there who is open, and the hosts say it again.
 //   - who looks for a game reads all of l4d2vita/1/g/+, and writes to each host under l4d2vita/1/h/<name>: "I am at
 //     these addresses". The host answers under l4d2vita/1/s/<name> with its own.
 //   - at that moment both send small packets to each other's addresses. That opens the routers of both homes, and
@@ -63,7 +66,9 @@ public:
     // How it goes.
     int up() const;                                               // servers reached
     int shown() const;                                            // a host: on how many of them its game was seen
+    int keeping() const;                                          // v1.0.2 ... and is kept for those who come later
     int games() const { return static_cast<int>(games_.size()); }  // open somewhere (a host: apart from its own)
+    std::vector<Info> listed() const;                             // v1.0.2 ... and which
     int people() const { return static_cast<int>(people_.size()); }  // a host: who wrote to it lately
     int answered() const;                                         // a seeker: how many hosts have answered
     int knocks() const { return knocks_; }
@@ -81,6 +86,11 @@ private:
         bool greeted = false;
         double next = 0, told = -100, seen = -1;
         int failures = 0, shown = -1, why = 0;
+        // v1.0.2 a host: it keeps our listing (1), only passes it on (0), not known yet (-1); asked for it since; somebody
+        // asked who is open. `question`: when we ask that ourselves (again).
+        int keeps = -1;
+        double checked = -1, question = -1;
+        bool wanted = false;
     };
     struct Mirror {
         Address at, seen;
@@ -111,7 +121,7 @@ private:
     };
     void serve(int k, double now);
     void message(int k, const Mqtt::Message& m, double now);
-    void listing(int k, const std::string& name, const uint8_t* p, size_t n, double now);
+    void listing(int k, const std::string& name, const uint8_t* p, size_t n, bool kept, double now);
     void letter(int k, const uint8_t* p, size_t n, double now);
     void tell_all(double now);
     void knock(double now);

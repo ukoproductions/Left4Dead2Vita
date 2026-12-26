@@ -21,14 +21,9 @@ namespace {
 // net::kDefaultPort); UDP takes any free port.
 constexpr uint16_t kAdhocClientPort = net::kDefaultPort + 1;
 
-// v0.67.0 [Ours] seconds: a list that is empty for this long says so; Quick Match looks for a game for a time in
-// this range (by lot: of two who look at once, the first to give up hosts and the other finds it).
-// v1.0.1 kQuickServed: through the message servers (net/meet.h), once one of them is reached: all lobbies there are known
-// at once, and a new one within a second.
+// v0.67.0 [Ours] seconds: a list that is empty for this long says so (v1.0.1 kNoneServed: once a message server is reached).
 constexpr double kNoneFound = 25.0, kNoneServed = 6.0;
-constexpr double kQuickOnline[2] = {14.0, 24.0}, kQuickHere[2] = {3.0, 7.0}, kQuickServed[2] = {4.0, 9.0};
-constexpr double kQuickPick = 1.5;  // after the first game that fits: a better one may answer
-constexpr double kReach = 12.0;     // v1.0.1 so long a chosen game's way is waited for
+constexpr double kReach = 12.0;  // v1.0.1 so long a chosen game's way is waited for
 
 #ifdef L4D2VITA_ONLINE_TEST
 // A test program (never a release): its table is the one on this computer that online_test.txt names, a line
@@ -121,6 +116,7 @@ bool Multiplayer::open_socket(int access, bool hosting) {
 }
 
 void Multiplayer::close_socket() {
+    near_stop();
     leave_online();
     online_.carry(nullptr);
     if (socket_) net::close_socket(socket_);
@@ -219,7 +215,7 @@ void Multiplayer::leave_online() {
 // [Ours] the words: the game has none for this.
 std::string Multiplayer::online_line() const {
     if (access_ != menu::kAccessPublic) return "";
-    const bool host = role_ == Role::Hosting;
+    const bool host = role_ == Role::Hosting && !quick_.on();  // (Quick Match's isn't settled yet)
     if (!online_.on()) return host ? "" : "Games on this Wi-Fi only";
     switch (online_.state(clock_)) {
         case net::Online::State::Looking: return online_.table() ? "The game servers don't answer: looking another way..." : "Going online...";
@@ -240,8 +236,7 @@ std::string Multiplayer::online_line() const {
     return s;
 }
 
-// Quick Match: the best of the games that fit, or a lobby of one's own ([Data] "#L4D360UI_QuickMatch_Tip": "Join a
-// game online that best matches your experience level"; [Ours] there are no levels here: the fullest, then the nearest).
+// Quick Match: the best of the games that fit, or a lobby of one's own (net/quick.h decides).
 bool Multiplayer::quick_match(const menu::Menu& m, double now) {
     host_mode_ = m.game_mode();
     host_map_ = m.start_map();
@@ -250,66 +245,77 @@ bool Multiplayer::quick_match(const menu::Menu& m, double now) {
     character_ = m.character();
     browse(menu::kAccessPublic, m.online(), now);
     if (!socket_) return false;
-    const double* const t = m.online() ? kQuickOnline : kQuickHere;
-    quick_ = true;
-    const double lot = (random32() % 1024) / 1023.0;
-    quick_until_ = now + t[0] + (t[1] - t[0]) * lot;
-    quick_more_ = m.online() ? kQuickServed[0] + (kQuickServed[1] - kQuickServed[0]) * lot : 0;
-    quick_seen_ = 0;
-    quick_no_.clear();
-    LOGI("mp: quick match (%s), looking for %.0f s", host_mode_.c_str(), quick_until_ - now);
+    quick_.start(m.online(), random32(), now);
+    LOGI("mp: quick match (%s), looking for %.0f s", host_mode_.c_str(), quick_.left(now));
     return true;
 }
 
+void Multiplayer::look_again(double now) {
+    const net::Quick q = quick_;
+    browse(menu::kAccessPublic, allowed_, now);
+    quick_ = q;
+}
+
+// v1.0.2 the lobbies on this Wi-Fi, while one's own is open: over a socket of its own, the lobby's has the players.
+void Multiplayer::near_start(double now) {
+    near_stop();
+    near_socket_ = net::open_udp(0);
+    if (near_socket_) near_.start(near_socket_, net::kDefaultPort, now, 1);
+}
+
+void Multiplayer::near_stop() {
+    near_.stop();
+    if (near_socket_) net::close_socket(near_socket_);
+    near_socket_ = nullptr;
+}
+
 void Multiplayer::quick_update(double now, menu::Menu* m) {
+    using Do = net::Quick::Do;
     menu::LobbyView& v = m->lobby;
+    const net::Quick::Fits fits = [this](const net::Info& i) {
+        return i.protocol == net::kProtocolVersion && i.build == build_ && i.state == net::LobbyState::Lobby && i.players < i.max_players && host_mode_ == i.mode &&
+               has_map(i.map);
+    };
     if (role_ == Role::Joining) {
         const net::Client::State st = client_.state();
-        if (st == net::Client::State::Connected) quick_ = false;  // in
+        if (st == net::Client::State::Connected) quick_.stop();  // in
         if (st != net::Client::State::Rejected && st != net::Client::State::Failed) return;
-        // Full by now, or out of reach: on with the search.
-        quick_no_.push_back(joining_);
-        const double until = quick_until_;
-        browse(menu::kAccessPublic, allowed_, now);
-        quick_ = true;
-        quick_until_ = until > now + 5.0 ? until : now + 5.0;
-        quick_seen_ = 0;
+        quick_.refused(now);
+        look_again(now);
+    } else if (role_ == Role::Hosting) {  // v1.0.2 the lobby is open; is there another one to go to?
+        near_.update(now);
+        std::vector<net::Info> others = online_.meet().listed();
+        if (near_socket_)
+            for (const net::Browser::Game& g : near_.games()) others.push_back(g.info);
+        const Do d = quick_.host(now, host_.info().lobby, players(), !online_.on() || online_.meet().shown() > 0, others, fits);
+        if (d == Do::Stay) {
+            quick_.stop();
+            near_stop();
+            return;
+        }
+        if (d == Do::Again) {
+            LOGI("mp: quick match: somebody else has one open too: going there");
+            look_again(now);
+        }
     }
-    if (role_ != Role::Browsing) return;
     v = menu::LobbyView();
     v.state = menu::LobbyView::State::Searching;
     v.access = access_;
-    if (quick_more_ > 0 && online_.meet().up()) {  // v1.0.1 a message server is there: it won't be long now
-        if (quick_until_ > now + quick_more_) quick_until_ = now + quick_more_;
-        quick_more_ = 0;
-    }
-    const net::Browser::Game* best = nullptr;
-    for (const net::Browser::Game& g : browser_.games()) {
-        if (g.info.protocol != net::kProtocolVersion || g.info.build != build_ || g.info.state != net::LobbyState::Lobby) continue;
-        if (g.info.players >= g.info.max_players || host_mode_ != g.info.mode || !has_map(g.info.map)) continue;
-        bool no = false;
-        for (const net::Address& a : quick_no_) no |= a == g.addr;
-        if (no) continue;
-        if (!best || g.info.players > best->info.players || (g.info.players == best->info.players && g.ping < best->ping)) best = &g;
-    }
-    if (best) {
-        if (quick_seen_ <= 0) quick_seen_ = now;
-        if (now - quick_seen_ < kQuickPick) return;
-        const net::Address to = best->addr;
-        const std::string name = best->info.host_name;
-        LOGI("mp: quick match found %s's game", name.c_str());
-        start_client(to, name, now);
-        return;
-    }
-    if (now < quick_until_) return;
-    for (const net::Meet::Far& g : online_.meet().far(now, browser_))  // v1.0.1 the way to one that fits is just being opened
-        if (!g.hopeless && g.info.build == build_ && g.info.players < g.info.max_players && host_mode_ == g.info.mode && has_map(g.info.map)) return;
-    // Nobody has one: this Vita hosts.
-    quick_ = false;
-    LOGI("mp: quick match found no game: hosting");
-    browser_.stop();
-    role_ = Role::Hosting;
-    if (!start_host(now)) {
+    if (role_ != Role::Browsing) return;
+    net::Browser::Game g;
+    const Do d = quick_.look(now, browser_, online_.meet(), fits, &g);
+    if (d == Do::Join) {
+        LOGI("mp: quick match found %s's game", g.info.host_name);
+        start_client(g.addr, g.info.host_name, now);
+    } else if (d == Do::Host) {
+        LOGI("mp: quick match found no game: hosting");
+        browser_.stop();
+        role_ = Role::Hosting;
+        if (start_host(now)) {
+            near_start(now);
+            return;
+        }
+        quick_.stop();
         v.state = menu::LobbyView::State::Failed;
         v.failure = "#L4D360UI_WaitScreen_SystemLinkFailed";
         close_socket();
@@ -329,7 +335,7 @@ void Multiplayer::browse(int access, bool online, double now) {
     if (role_ == Role::Joining) client_.disconnect(now);
     role_ = Role::Browsing;
     allowed_ = online;
-    quick_ = false;
+    quick_.stop();
     looking_since_ = now;
     found_.clear();
     found_lobby_.clear();
@@ -363,7 +369,7 @@ bool Multiplayer::host(const menu::Menu& m, double now) {
     host_access_ = m.access();
     character_ = m.character();
     allowed_ = m.online();
-    quick_ = false;
+    quick_.stop();
     if (host_access_ == menu::kAccessLan && net::adhoc_poll() != 1) {
         // v0.59.2: join the ad hoc link first; update() opens the lobby once it is joined.
         close_socket();
@@ -452,7 +458,6 @@ void Multiplayer::start_client(const net::Address& to, const std::string& host_n
     browser_.stop();
     leave_online();  // v0.67.0 found: the table is left alone, the opening in the routers stays
     role_ = Role::Joining;
-    joining_ = to;
     joining_host_ = host_name;
     ready_ = false;
     net::ClientConfig c;
@@ -592,7 +597,7 @@ int Multiplayer::players() {
 
 void Multiplayer::leave(double now) {
     have_start_ = false;
-    quick_ = false;
+    quick_.stop();
     if (role_ == Role::Hosting) host_.stop(now);
     if (role_ == Role::Joining) client_.disconnect(now);
     browser_.stop();
@@ -665,7 +670,7 @@ void Multiplayer::update(double now, menu::Menu* m) {
         case Role::None: return;
         case Role::Browsing: {
             browser_.update(now);
-            if (quick_) {
+            if (quick_.on()) {
                 quick_update(now, m);
                 return;
             }
@@ -723,6 +728,10 @@ void Multiplayer::update(double now, menu::Menu* m) {
                 if (e.type == net::Host::Event::Joined) LOGI("mp: %s joined", who);
                 else if (e.type == net::Host::Event::Left) LOGI("mp: a player left (slot %d, reason %d)", e.slot, static_cast<int>(e.reason));
             }
+            if (quick_.on()) {  // v1.0.2 it is new, and Quick Match may still go to somebody else's
+                quick_update(now, m);
+                if (quick_.on() || role_ != Role::Hosting) return;
+            }
             menu::LobbyView& v = m->lobby;
             v.state = menu::LobbyView::State::In;
             v.host = true;
@@ -750,7 +759,7 @@ void Multiplayer::update(double now, menu::Menu* m) {
         }
         case Role::Joining: {
             client_.update(now);
-            if (quick_) {  // v0.67.0
+            if (quick_.on()) {  // v0.67.0
                 quick_update(now, m);
                 if (role_ != Role::Joining) return;
             }
