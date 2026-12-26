@@ -105,7 +105,7 @@ int parse(const char* text, size_t len, Script* out) {
                     Play::Run r;
                     if (sscanf(tok + 4, "%f,%f,%f", &r.at, &r.seconds, &r.yaw) == 3) p.runs[p.run_count++] = r;
                 }
-                else if (strncmp(tok, "put=", 4) == 0 && tok[4] && (tok[5] == ',' || tok[5] == ':') && strchr(tok, ',') && p.put_count < 6) {
+                else if (strncmp(tok, "put=", 4) == 0 && tok[4] && (tok[5] == ',' || tok[5] == ':') && strchr(tok, ',') && p.put_count < 12) {
                     Play::Put& put = p.puts[p.put_count++];
                     const char* comma = strchr(tok, ',');
                     put.what = tok[4];
@@ -116,7 +116,9 @@ int parse(const char* text, size_t len, Script* out) {
                     if (sscanf(tok + 4, "%f,%f,%f,%f,%f,%f,%39[^, ]", &e.at, &e.pos[0], &e.pos[1], &e.pos[2], &e.yaw, &e.pitch, e.entity) >= 6) p.eyes[p.eye_count++] = e;
                 } else if (strcmp(tok, "hud=1") == 0) {
                     p.hud = true;
-                } else if (strncmp(tok, "do=", 3) == 0 && p.do_count < 4) {
+                } else if (strcmp(tok, "alone=1") == 0) {
+                    p.alone = true;
+                } else if (strncmp(tok, "do=", 3) == 0 && p.do_count < 12) {
                     Play::Do d;
                     if (sscanf(tok + 3, "%f,%39[^,],%23s", &d.at, d.entity, d.input) == 3) p.dos[p.do_count++] = d;
                 } else if (strncmp(tok, "drop=", 5) == 0 && p.drop_count < 4) {

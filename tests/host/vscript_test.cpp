@@ -42,6 +42,18 @@ static bool read_file(const char* rel, std::string* out) {
         *out = "Local <- 10;\nDirectorOptions <- { MinimumStageTime = 15 }\n";
         return true;
     }
+    // As the game's: the usual picks in a list, the map's options with those as their parent.
+    if (!strcmp(rel, "base.nut")) {
+        *out = "DirectorOptions <- { Picks = [\"\", \"start\", \"tank\"], OnChangeFinaleMusic = \"\"\n"
+               "function OnChangeFinaleStage(from, to) { if (to > 0 && to < Picks.len()) OnChangeFinaleMusic = Picks[to]; } }\n"
+               "function GetDirectorOptions() { local r = DirectorScript.DirectorOptions; if (DirectorScript.MapScript.rawin(\"DirectorOptions\")) {\n"
+               "DirectorScript.MapScript.DirectorOptions.setdelegate(r); r = DirectorScript.MapScript.DirectorOptions; }\nreturn r; }\n";
+        return true;
+    }
+    if (!strcmp(rel, "music.nut")) {
+        *out = "DirectorOptions <- { A_CustomFinale1 = 1, A_CustomFinaleMusic2 = \"own\", A_CustomFinaleMusic3 = \"\" }\n";
+        return true;
+    }
     if (!strcmp(rel, "lib.nut")) {
         *out = "function Twice(x) { return x * 2; }\nLibLoaded <- true;\n";
         return true;
@@ -114,6 +126,15 @@ int main() {
     h.clear_table("LocalScript");
     check(h.run_code("printl(\"after \" + LocalScript.rawin(\"Local\") + \" \" + (DirectorScript.MapScript.LocalScript == LocalScript) + \" \" + MapScript.Count);"), "after the reset");
     check(said("after false true 1"), "LocalScript emptied, MapScript kept");
+    // v1.0.1 the finale's music.
+    h.reset_director_scopes();
+    check(h.finale_music(1, 0, 2).empty(), "no options, no music");
+    check(h.run_file_into("base", "DirectorScript") && h.finale_music(0, 0, 1) == "start", "a finale without a script of its own");
+    check(h.run_file_into("music", "MapScript"), "the map's finale script");
+    check(h.finale_music(1, 0, 2) == "tank", "a stage without its own music: the usual pick, from the parent");
+    check(h.finale_music(2, 2, 2) == "own", "a stage's own music");
+    check(h.finale_music(3, 2, 2).empty(), "a stage that wants none");
+    check(h.finale_music(4, 2, 1) == "start", "and the usual again");
     h.reset_director_scopes();
     h.director_call = dcall;
     check(h.run_code("Director.ResetMobTimer(); printl(\"dir \" + Director.IsTankInPlay() + \" \" + Director.GetCommonInfectedCount() + \" \" + Director.IsSinglePlayerGame());"),

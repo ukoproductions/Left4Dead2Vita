@@ -347,7 +347,18 @@ if(L4D2CONV_TESTS)
   add_test(NAME chr_test COMMAND chr_test)
   set_tests_properties(chr_test PROPERTIES TIMEOUT 300)
 
-  add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp
+  # v1.0.1 the infected's animations read before they are needed.
+  add_executable(read_ahead_test ${TEST_DIR}/read_ahead_test.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp
+    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
+    ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp
+    ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
+  target_include_directories(read_ahead_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
+  target_link_libraries(read_ahead_test PRIVATE l4d2conv_core Threads::Threads)
+  target_compile_options(read_ahead_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(read_ahead_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}" L4D2VITA_SOURCE_DIR="${L4D2VITA_ROOT}/source")
+  add_test(NAME read_ahead_test COMMAND read_ahead_test)
+
+  add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp
     ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp
     ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
@@ -427,6 +438,13 @@ if(L4D2CONV_TESTS)
   target_compile_options(sound_test PRIVATE -Wall -Wextra)
   target_compile_definitions(sound_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME sound_test COMMAND sound_test)
+  # v1.0.1 the same by three threads at once, and no lock in source/ that is empty on the Vita.
+  add_executable(sound_threads_test ${TEST_DIR}/sound_threads_test.cpp ${L4D2VITA_ROOT}/source/game/sound.cpp ${L4D2VITA_ROOT}/source/game/soundmix.cpp)
+  target_include_directories(sound_threads_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(sound_threads_test PRIVATE Threads::Threads)
+  target_compile_options(sound_threads_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(sound_threads_test PRIVATE L4D2VITA_SOURCE_DIR="${L4D2VITA_ROOT}/source")
+  add_test(NAME sound_threads_test COMMAND sound_threads_test)
 
   # v0.66.0 the music's logic (source/game/music.h), with the install's own sound scripts.
   add_executable(music_test ${TEST_DIR}/music_test.cpp ${L4D2VITA_ROOT}/source/game/music.cpp)
@@ -454,8 +472,15 @@ if(L4D2CONV_TESTS)
   target_link_options(net_test PRIVATE -fsanitize=address,undefined)
   add_test(NAME net_test COMMAND net_test)
 
-  # 0.67.0: online games: the DHT's client, and hosts and seekers behind home routers.
-  add_executable(online_test ${TEST_DIR}/online_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/dht.cpp ${L4D2VITA_ROOT}/source/net/online.cpp)
+  # 1.0.1: what goes through the public message servers is sealed.
+  add_executable(seal_test ${TEST_DIR}/seal_test.cpp ${L4D2VITA_ROOT}/source/net/seal.cpp)
+  target_include_directories(seal_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
+  target_compile_options(seal_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(seal_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME seal_test COMMAND seal_test)
+
+  # 0.67.0: online games: the DHT's client, and hosts and seekers behind home routers. 1.0.1: and the message servers.
+  add_executable(online_test ${TEST_DIR}/online_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/dht.cpp ${L4D2VITA_ROOT}/source/net/online.cpp ${L4D2VITA_ROOT}/source/net/meet.cpp ${L4D2VITA_ROOT}/source/net/mqtt.cpp ${L4D2VITA_ROOT}/source/net/seal.cpp)
   target_include_directories(online_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
   target_compile_options(online_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
   target_link_options(online_test PRIVATE -fsanitize=address,undefined)

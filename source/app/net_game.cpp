@@ -719,6 +719,8 @@ void NetGame::host_send(double now) {
             o.sees = a.sees;
             o.fallen = a.fallen;
             o.head_shot = a.head_shot;
+            o.tongue = a.tongue;  // v1.0.1
+            for (int k = 0; k < 3; ++k) o.tip[k] = fmaxf(-net::kMaxCoord, fminf(net::kMaxCoord, a.tip[k]));
         }
         send_all(host_, net::GameMsg::Infected, im, false);
         host_spits();
@@ -958,6 +960,8 @@ bool NetGame::client_handle(net::GameMessage& g) {
                 o.sees = a.sees;
                 o.fallen = a.fallen;
                 o.head_shot = a.head_shot;
+                o.tongue = a.tongue;
+                memcpy(o.tip, a.tip, sizeof o.tip);
             }
             // v0.62.5 kept, and shown when its time comes (update_puppets).
             const double t = host_clock_.unwrap(m.time_ms);

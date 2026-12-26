@@ -728,6 +728,9 @@ void System::step(Instance& in, float h, bool first, bool last) {
         }
     }
     // Operators, in the file's order.
+    bool follows = false;  // v1.0.1 the speed is what each has really moved, as in the game ([Bin] 0x103bca20: it keeps
+                           // no speed, only where a particle was); so far where one of the tongue's operators asks for it
+    for (Particle& p : in.p) memcpy(p.was, p.pos, sizeof p.was);
     for (uint32_t i = 0; i < s.op_count; ++i) {
         const vpcf::Op& o = v_.ops[s.op_first + i];
         if (o.kind != vpcf::KIND_OP) continue;
@@ -877,8 +880,40 @@ void System::step(Instance& in, float h, bool first, bool last) {
                 break;
             }
             case vpcf::OP_PATH:
-                for (Particle& p : in.p) path_point(in, q, p.id, p.pos);
+                // v1.0.1 [Bin] 0x103af950: no farther from its place on the path than "maximum
+                // distance", and a little nearer each step ("cohesion strength"); where it was before
+                // is held the same way. At 0, or at a cohesion of 1, it is on the path.
+                for (Particle& p : in.p) {
+                    float at[3];
+                    path_point(in, q, p.id, at);
+                    if (!(q[3] > 0.f) || q[4] >= 1.f) {
+                        memcpy(p.pos, at, sizeof at);
+                        continue;
+                    }
+                    for (float* x : {p.pos, p.was}) {
+                        const float d[3] = {x[0] - at[0], x[1] - at[1], x[2] - at[2]};
+                        const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                        const float f = (1.f - q[4]) * (len > q[3] ? q[3] / len : 1.f);
+                        for (int k = 0; k < 3; ++k) x[k] = at[k] + d[k] * f;
+                    }
+                }
+                follows = follows || (q[3] > 0.f && q[4] < 1.f);
                 break;
+            case vpcf::OP_DAMPEN: {
+                // v1.0.1 [Bin] 0x103aab60: within the range of the control point only a share of the
+                // step is made: (distance / range) ^ "dampen scale".
+                const ControlPoint& c = cpn(in, q[0]);
+                for (Particle& p : in.p) {
+                    if (!(q[1] > 0.f)) break;
+                    const float d[3] = {p.pos[0] - c.pos[0], p.pos[1] - c.pos[1], p.pos[2] - c.pos[2]};
+                    const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    if (dist > q[1]) continue;
+                    const float f = powf(dist / q[1], q[2]);
+                    for (int k = 0; k < 3; ++k) p.pos[k] += (p.was[k] + (p.pos[k] - p.was[k]) * f - p.pos[k]) * str;
+                }
+                follows = follows || q[1] > 0.f;
+                break;
+            }
             case vpcf::OP_NOISE_SCALAR:
                 // [SDK] the noise at the particle's place (x the coordinate scale), into the range.
                 for (Particle& p : in.p) {
@@ -926,6 +961,9 @@ void System::step(Instance& in, float h, bool first, bool last) {
             default: break;
         }
     }
+    if (follows && h > 0.f)
+        for (Particle& p : in.p)
+            for (int k = 0; k < 3; ++k) p.vel[k] = (p.pos[k] - p.was[k]) / h;
     if (last && in.next_id != in.fresh) hold(in, true);
     // Remove the ended particles; the bounds of the rest.
     for (size_t i = 0; i < in.p.size();) {
@@ -999,6 +1037,26 @@ void System::move(Instance& in, const vpcf::Op& o, float h) {
         moved = false;
         for (uint32_t i = 0; i < s.op_count; ++i) {
             const vpcf::Op& c = v_.ops[s.op_first + i];
+            if (c.kind == vpcf::KIND_CONSTRAINT && c.type == vpcf::CONSTRAINT_TRACE && trace_ && strength(c, in) > 0.f) {
+                // v1.0.1 [Bin] 0x1037a010: the way of each this step, its radius ahead; it stays where that
+                // meets something (no bounce or slide: no effect converted has one).
+                for (Particle& p : in.p) {
+                    const float d[3] = {p.vel[0] * h, p.vel[1] * h, p.vel[2] * h};
+                    const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    if (len < 1e-4f) continue;
+                    const float ahead = p.radius * c.p[0], all = len + ahead;
+                    const float from[3] = {p.pos[0] - d[0], p.pos[1] - d[1], p.pos[2] - d[2]};
+                    const float to[3] = {p.pos[0] + d[0] / len * ahead, p.pos[1] + d[1] / len * ahead, p.pos[2] + d[2] / len * ahead};
+                    const float f = trace_(trace_ctx_, from, to, false);
+                    if (f >= 1.f) continue;
+                    const float go = fmaxf(0.f, f * all - ahead) / len;
+                    for (int k = 0; k < 3; ++k) {
+                        p.pos[k] = from[k] + d[k] * go;
+                        p.vel[k] = 0.f;
+                    }
+                }
+                continue;
+            }
             if (c.kind != vpcf::KIND_CONSTRAINT || c.type != vpcf::CONSTRAINT_PLANE || strength(c, in) <= 0.f) continue;
             // [Bin] 0x103764c0: a particle stays its radius before the plane.
             const ControlPoint& at = cpn(in, c.p[6]);
@@ -1130,7 +1188,11 @@ float vis_remap(float x, float a, float b) {
 }
 }  // namespace
 
-bool vis_enabled(const vpcf::View& v, const vpcf::Op& r) { return v.has_visibility() && r.p[vpcf::kVisFirst + vpcf::VIS_CP] >= 0.f; }
+// v1.0.1 only sprites and trails have these inputs: read from a rope's op they are zeros, which hid every
+// rope (laser sights, the Spitter's trail, the Smoker's tongue).
+bool vis_enabled(const vpcf::View& v, const vpcf::Op& r) {
+    return r.type != vpcf::RENDER_ROPE && v.has_visibility() && r.p[vpcf::kVisFirst + vpcf::VIS_CP] >= 0.f;
+}
 
 bool vis_uses_pixels(const vpcf::Op& r) {
     const float* v = r.p + vpcf::kVisFirst;

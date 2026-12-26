@@ -8,7 +8,7 @@ It is built with VitaSDK and vitaGL, in its own code, and reads the data of your
 - the common infected and all eight special infected, weapons, items, hints, speech, sound and music;
 - the other modes start as well; in Versus and Scavenge the infected stay computer-controlled.
 
-`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 0.66.5 has run on a Vita; 1.0.1 has only run on a PC, in the Vita3K emulator.
+`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 1.0.0 has run on several Vitas; 1.0.1 has only run on a PC, in the Vita3K emulator.
 In Vita3K, choose the Vulkan renderer: with OpenGL it crashes and draws stray triangles.
 
 Nothing of the game's is included, and nothing of it must ever be committed: no maps, models, sounds or pictures. The converter reads them from
@@ -52,8 +52,9 @@ Every player needs the same version, and the campaign that is played, converted 
 - **In the lobby** the leader starts the game. **Edit Game Settings** changes the campaign, chapter and difficulty. **Permissions** makes the lobby private (on nobody's list; friends use Join by address) or public again. To send a
   player away, the leader presses right, chooses them and presses Cross twice.
 
-There is no server behind this. The Vitas find each other through a public network that anyone can read (BitTorrent's address table), then talk to each other directly. **So your internet address can be seen
-there for up to about an hour after you play online, and the players you meet can see it too.** The game asks before the first use; "No, only this Wi-Fi" keeps it at home.
+There is no server of ours behind this. The Vitas find each other through free public message servers (HiveMQ, EMQX, Mosquitto, Eclipse), then talk to each other directly. **Those servers and the players you meet
+can see your internet address.** When none of the servers answers, BitTorrent's public address table is used instead: there anyone can see the address, for up to about an hour. The game asks before the first use; "No,
+only this Wi-Fi" keeps it at home.
 No files or scripts go from one Vita to another. How it works: `docs/PLAN_multiplayer.md`.
 
 ## Layout

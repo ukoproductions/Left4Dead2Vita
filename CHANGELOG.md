@@ -4450,9 +4450,81 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
-## 1.0.1 — a dead player no longer waits for nothing
+## 1.0.1 — the crash after a while, online play that finds people, and what was reported on the first day
 
-Not run on a Vita yet.
+Not run on a Vita yet: seen on a PC, in the Vita3K emulator.
+
+**To use it:** run the converter once more with the same output folder. It only does what changed (the effects, the Boomer's pieces, a small sound file) and makes the new app, `l4d2vita-1.0.1.vpk`. Copy the `l4d2vita` folder to the Vita
+again and install the app on every Vita that plays together: 1.0.1 only connects to 1.0.1.
+
+### The crash (the log and the crash file of a Vita)
+
+Reported: "No mercy crashes", "The Parish Mission 2 also crashed too apparently on another users vita".
+
+- **Nothing in the program kept its threads apart.** The sound is read by one thread, mixed by a second and asked for by a third. The locks between them (`std::mutex`) are empty in a Vita program unless one certain function happens to
+  be linked, and it wasn't. Sooner or later two threads changed the same list at once. The crash file from No Mercy 1, after 39 minutes, shows just that. The game now has locks of its own (`source/platform/mutex.h`), for the bots' ways
+  and the animations too, and its log says that they work. The Parish 2 is probably the same crash; we have no crash file from there.
+
+### Playing together over the internet ([Ours]; docs/PLAN_multiplayer.md)
+
+Reported: "The online mode doesn't seem to work at all".
+
+- **Players now find each other through free public message servers** (MQTT, the way Halo CE for the Vita does it), all of them at once: HiveMQ, EMQX, Mosquitto and Eclipse. A game is on everybody's list within seconds. The game itself
+  still goes straight from Vita to Vita. There is no server of ours and nothing to run on a PC. What the players tell each other there to connect is encrypted for the one it is meant for.
+- **BitTorrent's table, the only way 1.0.0 had, is now the second one:** it is used when no message server answers for 7 seconds. A search in it that came back too thin was not repeated, so some games stayed invisible for good.
+- The question before going online says who sees your internet address.
+- Routers that show a different port to everybody still can't meet each other. The lobby says so.
+- **A joined player saw the wrong special infected:** the first Smoker stood there as a Boomer, and so on. That was one place off in a list.
+- The protocol is version 14.
+
+### Weapons
+
+Reported: "If you use a molitov or healthpack you cant swap back to your pistol", "I can't equip melee weapons when I have a medkit and a weapon", "Large weapons can be used while downed".
+
+- **Triangle takes the pistol, or the melee weapon you carry in its place,** after a first aid kit, a throwable or pills (issue 4 too) ([Bin] `lastinv` only knows the first two places). When something is used up, the main weapon comes back if it has ammunition,
+  else the pistol.
+- **Down on the ground only the pistol works,** or the Magnum (issue 3; [Bin] server.dll 0x10348d10). A melee weapon or the chainsaw is put away, a full pistol is lent, and the weapon comes back when somebody helps you up. As in the game you
+  also shoot slower there (every 0.3 s), reload 1.25 times as long and hit 4 degrees wider, the Magnum excepted. The bots had this rule already, but a smaller spread than the game's.
+- **The M60 and the golf club have their sounds.** Both were silent: their sounds stand in a file of the game that the converter did not read ([Data] `game_sounds_weapons_dlc1.txt`). So did the thud of a falling body.
+- **The others' hands stayed empty** from the 17th kind of weapon or item on that was seen in one session.
+- **The laser sight's beam is back**, and the trail of the Spitter's spit. All effects drawn as ropes were invisible since 0.55.7.
+
+### Special infected ([Bin], [Data])
+
+Reported: "The tank music doesnt initialize and theres a frame where the tank is horizontal", "The boomer doesnt pop and have just his legs there", "The smoker doesnt have his tounge texture either".
+
+- **The Tank's music plays in finales.** There the theme comes from the campaign's own script, not from the Tank, and nobody passed it on. (The Dark Carnival's finale has none on purpose.)
+- **The Tank no longer lies flat for a moment** when he strikes or lands. Those two movements are made to be laid over others; played alone they show him the way he was modelled, lying.
+- **The Boomer bursts:** the cloud, his head, an arm and three pieces fly, and what is left are his legs.
+- **The Smoker's tongue is the game's own**, with its texture; when it is let go it falls.
+
+### Music and the end of a campaign ([Bin], [Data])
+
+Reported: "music from the main menu doesnt stop when loading a map", "the end showing the survivors have escaped doesnt play during the credit roll and I can hear the zombies and sounds from the level in the background still".
+
+- **The menu's music stops when a map loads,** before the loading screen. It is also quieter now, as in the game (0.15).
+- **The win's music plays through the credits** and silences the level, as the game's mixer says ("unaliveLayer"). Only the survivors' voices are still heard, softly.
+- **"The Survivors have escaped!" scrolls with the credits.** It used to vanish when they began to move. The last line counts the infected of the whole campaign.
+
+### Speed (from the logs of 1.0.0 that players sent)
+
+- **A mounted gun left thousands of particles behind.** Its flash and its shells never end by themselves, and we started a new pair with every shot. 28 shots left about 3,700 particles for the rest of the map, and single frames
+  took up to 298 ms. The game has one pair as long as the gun fires; now we do, too.
+- **Taking another weapon in hand** cost 70 to 312 ms each time, because its files were read at that moment. The weapons near the start, the ones in your bag and the bots' guns are now ready before the map begins. In the emulator a
+  change takes 0.2 to 3.5 ms.
+- **The first horde stuttered** while its movements were read from the card. They are read ahead by a thread of their own while the map starts: 1,666 of them, 14 MB.
+- The survivors' pictures and the survivors' faces are read with the map as well. They used to cost 195 to 250 ms when the intro ended.
+- The memory for that comes from models that kept a second copy of their shape (15 MB).
+- The regular stutter every 1.5 seconds was our own measuring. It is only in test builds now.
+- Not measured on a Vita yet.
+
+### Found while testing
+
+- **The HUD could turn into green areas over half the picture** for seconds after a survivor was hit, in 1.0.0 too. The blood on the walls was to blame: an odd number of its triangles moved everything drawn after it two bytes out of line
+  (vitaGL puts one thing right behind the other). The number is always even now. Seen in Vita3K: 13 to 37 broken pictures of 69 before, none of 138 since. Whether a real Vita shows the fault is not known.
+- **Bodies could gain speed by themselves** until they flew apart or vanished, the Boomer's legs above all. The second pass over a body's joints now goes the other way round, which keeps it steady ([Ours] `source/game/ragdoll.cpp`).
+
+### A round that is lost
 
 - **A round is lost when no person is alive any more,** even with bots still standing, as in the game ([Bin] server.dll 0x1026d7ee: its setting `allow_all_bot_survivor_team` is 0). In 1.0.0 somebody who died while playing alone lay there
   until the bots were down too, or pressed Square, which nothing on the screen said. The picture goes black over 7 s, and the round starts again. Down is not dead: the bots still help you up.
@@ -4460,7 +4532,10 @@ Not run on a Vita yet.
 - Players who have joined see the lost round's fade when the host's game says that it is lost. They worked it out for themselves.
 - A campaign that is won can't be lost any more while the rescue flies off.
 
-**To use it:** install `l4d2vita-1.0.1.vpk` on every Vita that plays together. The `l4d2vita` folder of 1.0.0 stays as it is.
+### The converter
+
+- **It no longer runs out of memory** at "Sounds, music and voices" (issue 1). It built the whole 2.3 GB sound file in memory and needed up to 4.3 GB. Now it writes as it goes and needs 0.2 GB. The files are the same to the byte.
+- A sound file appears under its name only when it is whole. When the drive is full, it says how much is free.
 
 ## 1.0.0 — the first public release: online lobbies, working elevators, much less stutter, 30 fps lock
 

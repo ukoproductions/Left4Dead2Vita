@@ -34,6 +34,7 @@ bool parse_script(const char* text, size_t size, Script* out) {
                                                  "AMMO_TYPE_SHOTGUN", "AMMO_TYPE_AUTOSHOTGUN", "AMMO_TYPE_HUNTINGRIFLE", "AMMO_TYPE_SNIPERRIFLE"};
             out->wound_ammo = false;
             for (const char* w : kWound) out->wound_ammo = out->wound_ammo || !strcasecmp(k.value.c_str(), w);
+            out->magnum = !strcasecmp(k.value.c_str(), kWound[0]);
             out->sniper_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_HUNTINGRIFLE") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_SNIPERRIFLE");
             out->buckshot_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_SHOTGUN") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_AUTOSHOTGUN");
         }
@@ -113,7 +114,8 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
     s->now += dt;
     // Spread rests at the minimum for the stance, plus movement up to MaxMovementSpread at full
     // speed [Ours: linear in speed], and decays towards it.
-    float rest = in.in_air ? w.min_in_air : in.ducking ? w.min_ducking : w.min_standing;
+    float rest = in.in_air ? w.min_in_air : in.ducking && !in.down ? w.min_ducking : w.min_standing;
+    if (in.down && !w.magnum) rest += kDownSpread;
     const float sp = w.max_player_speed > 0 ? in.speed / w.max_player_speed : 0.f;
     rest += w.max_movement * (sp > 1 ? 1 : sp);
     if (s->spread > rest) {
@@ -191,7 +193,7 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
             --s->burst_left;
         }
         --s->clip;
-        s->next_attack = s->now + w.cycle_time;
+        s->next_attack = s->now + (in.down ? kDownCycle : w.cycle_time);
         ev->shots = w.bullets;
         ev->spread = s->laser ? s->spread * 0.4f : s->spread;  // v0.62.8 [Bin] upgrade_laser_sight_spread_factor 0.4
         ev->punch = w.vertical_punch;
@@ -212,7 +214,7 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
             s->reload_done = s->now + s->reload_start_time;
             ev->anim = Anim::Reload;
         } else {
-            s->reload_done = s->now + (empty ? s->reload_empty_time : s->reload_time);
+            s->reload_done = s->now + (empty ? s->reload_empty_time : s->reload_time) * (in.down ? kDownReload : 1.f);
             ev->anim = empty ? Anim::ReloadEmpty : Anim::Reload;
         }
     }

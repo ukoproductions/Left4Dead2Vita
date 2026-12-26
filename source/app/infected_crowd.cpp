@@ -202,6 +202,24 @@ void bench_pose(const anim::Rig& rig, const vchrfmt::VchrView& body, plat::Jobs&
 
 }  // namespace
 
+namespace {
+
+// 3x4 row-major rigid inverse and product.
+void inv34(const float* m, float* o) {
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) o[r * 4 + c] = m[c * 4 + r];
+    for (int r = 0; r < 3; ++r) o[r * 4 + 3] = -(o[r * 4] * m[3] + o[r * 4 + 1] * m[7] + o[r * 4 + 2] * m[11]);
+}
+
+void mul34(const float* a, const float* b, float* o) {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c)
+            o[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + (c == 3 ? a[r * 4 + 3] : 0.f);
+    }
+}
+
+}  // namespace
+
 int InfectedCrowd::load_model(const char* name, int slot) {
     if (slot < 0 && model_count_ == kMaxCommonModels) return -1;
     const int mi = slot >= 0 ? slot : model_count_;
@@ -209,9 +227,13 @@ int InfectedCrowd::load_model(const char* name, int slot) {
     for (Part* p : parts_) p->rebind[mi].clear();  // v0.50.2: another model in this slot
     if (!m.load(data_dir_, name, filter_)) return -1;
     female_[mi] = strstr(name, "female") != nullptr;
-    forward_[mi] = -1;
-    for (uint32_t k = 0; k < m.view.header->attachments.count; ++k)
-        if (strcasecmp(m.view.str(m.view.attachments[k].name), "forward") == 0 && m.view.attachments[k].bone >= 0) forward_[mi] = static_cast<int16_t>(k);
+    forward_[mi] = mouth_[mi] = -1;
+    for (uint32_t k = 0; k < m.view.header->attachments.count; ++k) {
+        if (m.view.attachments[k].bone < 0) continue;
+        const char* an = m.view.str(m.view.attachments[k].name);
+        if (strcasecmp(an, "forward") == 0) forward_[mi] = static_cast<int16_t>(k);
+        if (strcasecmp(an, "smoker_mouth") == 0) mouth_[mi] = static_cast<int16_t>(k);
+    }
     // v0.50.2: the common's wound list ([Ours] L4D1 models are the ones built on the L4D1
     // expression animations).
     {
@@ -295,7 +317,7 @@ bool InfectedCrowd::init(const char* data_dir, render::TexFilter filter, bool co
             LOGI("specials: no %s (convert with chrconv); none of them", path);
             continue;
         }
-        special_model_[k] = load_model(nm, kMaxCommonModels + k - 1);
+        special_model_[k] = load_model(nm, special_slot(k));
         if (special_model_[k] >= 0) snprintf(special_name_[k], sizeof special_name_[k], "%s", nm);
     }
     if (have_population_) return true;
@@ -396,10 +418,14 @@ void InfectedCrowd::set_map(const navm::NavMesh& nav) {
                 for (const std::string& g : c.gibs) loaded += part(g.c_str()) >= 0;
             }
         }
+        if (special_model_[static_cast<int>(special::Class::Boomer)] >= 0)  // v1.0.1 what he leaves when he bursts
+            for (const char* p : {"exploded_boomer", "exploded_boomer_head", "exploded_boomer_rarm", "exploded_boomer_steak1", "exploded_boomer_steak2", "exploded_boomer_steak3"})
+                loaded += part(p) >= 0;
         LOGI("wounds: %d wound and gib models ready (%u loaded in all)", loaded, static_cast<unsigned>(parts_.size()));
     }
     LOGI("infected: map region \"%s\", %u population set(s), %d model(s) loaded, %d missing (convert with chrconv)", nav.region(),
          static_cast<unsigned>(sets.size()), model_count_, missing);
+    for (int i = 0; i < model_count_; ++i) read_ahead(i);  // v1.0.1
     // v0.49 (phase 10): a validated CPU3 worker is used only if the posing benchmark measures it
     // faster (bench_pose sets the active count). Run once, at the first map with models.
     if (jobs_.has_system_core() && !benched_ && model_count_ > 0) {
@@ -463,16 +489,24 @@ void InfectedCrowd::set_special_variants(const char* list) {
             LOGI("specials: no %s for %s (convert it with chrconv); %s kept", path, kKey[k], special_name_[k]);
             continue;
         }
-        int mi = load_model(want, kMaxCommonModels + k - 1);
+        int mi = load_model(want, special_slot(k));
         if (mi < 0) {  // back to its own
             snprintf(want, sizeof want, "%s", special::model_name(c));
-            mi = load_model(want, kMaxCommonModels + k - 1);
+            mi = load_model(want, special_slot(k));
         }
         special_model_[k] = mi;
         snprintf(special_name_[k], sizeof special_name_[k], "%s", mi >= 0 ? want : "");
         LOGI("specials: %s uses %s", kKey[k], mi >= 0 ? special_name_[k] : "nothing");
     }
     release_unused_libs();  // v0.51.2: a replaced variant's libraries
+}
+
+void InfectedCrowd::read_ahead(int model) {
+    int n = 0;
+    const char* const* acts = infected::activities(&n);
+    for (int k = 0; k < rigs_[model].lib_count; ++k)
+        for (int i = 0; i < lib_count_; ++i)
+            if (rigs_[model].lib[k] == &libs_[i].view) libs_[i].want(acts, n);
 }
 
 int InfectedCrowd::lib_index(const char* name) {
@@ -578,6 +612,7 @@ infected::Agent* InfectedCrowd::new_agent(int model, const float spot[3], float 
     infected::Agent& a = agents_[i];
     a = infected::Agent();
     rag_on_[i] = false;
+    legs_[i] = -1;
     if (!infected::spawn(&a, &rigs_[model], spot, yaw_deg, seed, tuning_)) return nullptr;
     a.model = model;
     a.mind.traits = uncommon::traits_of(models_[model].name);
@@ -661,6 +696,7 @@ bool InfectedCrowd::place_special(special::Class c, const float at[3], float yaw
     if (!a) return false;
     a->variant = 0;
     infected::make_special(a, c, tuning_);
+    read_ahead(mi);  // v1.0.1 now that there is one (out of sight): not all nine kinds with the map
     if (c == special::Class::Witch) {
         a->wander = witch_wander_;
         a->wander_in = random01();  // [Bin] her first area 0-1 s in
@@ -994,6 +1030,7 @@ void InfectedCrowd::remove(int i) {
         memcpy(trail_[i], trail_[agent_count_], sizeof trail_[i]);  // v0.63.5
         memcpy(trail_t_[i], trail_t_[agent_count_], sizeof trail_t_[i]);
         trail_n_[i] = trail_n_[agent_count_], trail_head_[i] = trail_head_[agent_count_], trail_uid_[i] = trail_uid_[agent_count_];
+        legs_[i] = legs_[agent_count_];
         if (rag_on_[i]) rag_[i] = rag_[agent_count_];
     }
 }
@@ -1002,6 +1039,7 @@ void InfectedCrowd::clear() {
     agent_count_ = 0;
     snaps_.clear();  // v0.62.5
     gib_count_ = gib_next_ = 0;  // v0.50.2
+    for (Piece& p : pieces_) p.part = -1;  // v1.0.1
     // v0.50: nothing holds anyone; no bile, spit or acid left.
     for (int k = 0; k < kSurvivors; ++k) surv_slot_pinned_[k] = 0, surv_bile_[k] = surv_damage_[k] = surv_acid_t_[k] = surv_acid_[k] = stagger_t_[k] = 0, knock_[k] = Knock();
     led_ = 0;  // v0.66.1
@@ -1015,7 +1053,7 @@ void InfectedCrowd::pose_job(void* self, int index, int worker) {
     InfectedCrowd* c = static_cast<InfectedCrowd*>(self);
     const int i = c->posing_[index];
     const infected::Agent& a = c->agents_[i];
-    const vchrfmt::VchrView& body = c->models_[a.model].view;
+    const vchrfmt::VchrView& body = c->body_model(i).view;
     if (c->rag_on_[i]) {
         // The ragdoll's bones, then the skinning matrices.
         float* world = c->scratch_[worker].world;
@@ -1035,7 +1073,7 @@ void InfectedCrowd::think_job(void* self, int i, int) {
     const Plan& pl = c->plan_[i];
     const uint64_t tr = plat::now_us();
     if (pl.mode == Plan::RagStep)
-        ragdoll::step(&c->rag_[i], c->models_[a.model].view, c->think_dt_, *c->think_world_, c->rag_params_);
+        ragdoll::step(&c->rag_[i], c->body_model(i).view, c->think_dt_, *c->think_world_, c->rag_params_);
     else if (pl.mode == Plan::Think && !pl.led) {
         a.burning = c->burn_left_[i] > 0;  // v0.51.3: on fire, for its behaviour
         infected::update(&a, c->think_dt_, pl.ctx, c->tuning_);
@@ -1116,7 +1154,91 @@ void InfectedCrowd::start_ragdoll(int i) {
         anim::skin_matrices(body, pose_[0], mp, tmp, &scratch_[0]);
         memcpy(prev, scratch_[0].world, nb * 12 * sizeof(float));
     }
+    if (a.cls == special::Class::Boomer && burst(i, body, prev, now, back)) return;
     rag_on_[i] = ragdoll::start(&rag_[i], body, prev, now, back, rag_ref_[a.model]);
+}
+
+// The bones (3x4 each) of a model that takes a body's place: those of the same names where the body's are, the
+// others at their parents as in the bind pose.
+static void take_bones(const vchrfmt::VchrView& to, const vchrfmt::VchrView& body, const float* from, float* out) {
+    const uint32_t n = to.header->bones.count;
+    static uint8_t known[anim::kMaxBones];
+    float inv[12], rel[12];
+    for (uint32_t b = 0; b < n; ++b) {
+        known[b] = 0;
+        for (uint32_t k = 0; k < body.header->bones.count && !known[b]; ++k)
+            if (strcasecmp(to.str(to.bones[b].name), body.str(body.bones[k].name)) == 0) memcpy(out + b * 12, from + k * 12, 12 * sizeof(float)), known[b] = 1;
+    }
+    auto beside = [&](uint32_t b, uint32_t by) {  // b's place as the bind pose has it from by's
+        inv34(to.bones[b].pose_to_bone, inv);
+        anim::mul34(to.bones[by].pose_to_bone, inv, rel);
+        anim::mul34(out + by * 12, rel, out + b * 12);
+        known[b] = 1;
+    };
+    for (uint32_t b = n; b-- > 0;)  // (a root of its own above one that is known)
+        if (known[b] && to.bones[b].parent >= 0 && !known[to.bones[b].parent]) beside(static_cast<uint32_t>(to.bones[b].parent), b);
+    for (uint32_t b = 0; b < n; ++b) {
+        if (known[b]) continue;
+        if (to.bones[b].parent >= 0) beside(b, static_cast<uint32_t>(to.bones[b].parent));
+        else memcpy(out + b * 12, from, 12 * sizeof(float));
+    }
+}
+
+// v1.0.1 [Bin] server.dll 0x1032acce: a Boomer that dies falls as "exploded_boomer", what is left below his belly.
+// client.dll 0x10224451: the head goes straight up, an arm and three chunks any way up; 0x10222800: each from where its
+// bones are, as fast as they were, the first bone 5000 and the second 500 units a second faster (500 and 50 units
+// within the 0.1 s a ragdoll's start motion is taken from; only the second has a body).
+bool InfectedCrowd::burst(int i, const vchrfmt::VchrView& body, const float* prev, const float* now, float back) {
+    static float at[anim::kMaxBones * 12], was[anim::kMaxBones * 12];
+    const int legs = part("exploded_boomer");
+    if (legs < 0 || !parts_[static_cast<size_t>(legs)]->rag_ok) return false;  // (an older conversion)
+    const Part& l = *parts_[static_cast<size_t>(legs)];
+    take_bones(l.m.view, body, now, at);
+    take_bones(l.m.view, body, prev, was);
+    if (!ragdoll::start(&rag_[i], l.m.view, was, at, back, l.ref)) return false;
+    rag_on_[i] = true;
+    legs_[i] = static_cast<int16_t>(legs);
+    auto rnd = [&](float lo, float hi) { return lo + (hi - lo) * static_cast<float>(anim::next_random(&cut_rng_) >> 8) / 16777216.f; };
+    static const char* const kPieces[] = {"exploded_boomer_head", "exploded_boomer_rarm", "exploded_boomer_steak1", "exploded_boomer_steak2",
+                                          "exploded_boomer_steak3"};
+    int thrown = 0;
+    for (int k = 0; k < 5; ++k) {
+        const int pi = part(kPieces[k]);
+        if (pi < 0 || !parts_[static_cast<size_t>(pi)]->rag_ok) continue;
+        const Part& p = *parts_[static_cast<size_t>(pi)];
+        float dir[3] = {0, 0, 100.f};
+        if (k > 0) dir[0] = rnd(-100.f, 100.f), dir[1] = rnd(-100.f, 100.f), dir[2] = rnd(25.f, 75.f);
+        const float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        take_bones(p.m.view, body, now, at);
+        take_bones(p.m.view, body, prev, was);
+        for (uint32_t b = 0; b < 2 && b < p.m.view.header->bones.count; ++b)
+            for (int c = 0; c < 3; ++c) was[b * 12 + c * 4 + 3] -= dir[c] / len * (b == 0 ? 500.f : 50.f) * (back / 0.1f);
+        Piece& q = pieces_[piece_next_];
+        piece_next_ = (piece_next_ + 1) % kMaxPieces;
+        q.part = ragdoll::start(&q.rag, p.m.view, was, at, back, p.ref) ? pi : -1;
+        q.id = next_piece_++;
+        thrown += q.part >= 0;
+    }
+    LOGI("burst: a Boomer at (%.0f %.0f %.0f): his legs and %d pieces", agents_[i].pos[0], agents_[i].pos[1], agents_[i].pos[2], thrown);
+    return true;
+}
+
+// [Bin] client.dll 0x10224561, 0x102246ba: smoke from every piece but the head, and from the legs.
+int InfectedCrowd::trailing(Trailing* out, int max) const {
+    int n = 0;
+    for (const Piece& p : pieces_) {
+        if (p.part < 0 || n >= max || strcmp(parts_[static_cast<size_t>(p.part)]->name.c_str(), "exploded_boomer_head") == 0) continue;
+        out[n].id = p.id;
+        out[n].name = "boomer_chunk_smoke";
+        ragdoll::root_origin(p.rag, out[n++].pos);
+    }
+    for (int i = 0; i < agent_count_ && n < max; ++i) {
+        if (!rag_on_[i] || legs_[i] < 0) continue;
+        out[n].id = uid_[i] | 0x80000000u;
+        out[n].name = "boomer_leg_smoke";
+        ragdoll::root_origin(rag_[i], out[n++].pos);
+    }
+    return n;
 }
 
 // The survivors as a Charger meets them: slot 0 the player.
@@ -1700,7 +1822,7 @@ void InfectedCrowd::pose_visible(const rmath::Mat4* vp, CrowdStats& s) {
 
 // ---- v0.61.0 multiplayer ------------------------------------------------------------------
 
-int InfectedCrowd::export_net(NetAgent* out, int max) const {
+int InfectedCrowd::export_net(NetAgent* out, int max) {
     int n = 0;
     for (int i = 0; i < agent_count_ && n < max; ++i) {
         const infected::Agent& a = agents_[i];
@@ -1722,6 +1844,9 @@ int InfectedCrowd::export_net(NetAgent* out, int max) const {
         o.sees = sees_[i];
         o.fallen = rag_on_[i];
         o.head_shot = o.dead && a.head_shot;
+        Tongue t;  // v1.0.1
+        o.tongue = tongue_of(i, &t) ? t.who == -2 ? 1 : 2 : 0;
+        if (o.tongue) memcpy(o.tip, t.to, sizeof o.tip);
     }
     return n;
 }
@@ -1739,7 +1864,9 @@ bool InfectedCrowd::puppet_spawn(uint32_t uid, const char* model, uint8_t cls, u
     // The model by its name among those this Vita has loaded (the same map's), else loaded now
     // from this Vita's own files: a common into a free slot, a special into its class's.
     int mi = -1;
-    const int slot = cls == 0 ? -1 : kMaxCommonModels + cls;
+    // v1.0.1 (its slot was one too far: the first Smoker the host told of was loaded over the Boomer, the Boomer over
+    // the Hunter ..., a hitch each, and they stayed so in this player's next own game.)
+    const int slot = cls == 0 ? -1 : special_slot(cls);
     if (slot >= 0) {
         if (models_[slot].name[0] && strcmp(models_[slot].name, model) == 0) mi = slot;
     } else {
@@ -1748,6 +1875,7 @@ bool InfectedCrowd::puppet_spawn(uint32_t uid, const char* model, uint8_t cls, u
     }
     if (mi < 0) mi = load_model(model, slot);
     if (mi < 0) return false;
+    if (cls) read_ahead(mi);
     for (PuppetSpawn& p : puppet_looks_)
         if (p.uid == uid) {
             p = {uid, mi, cls, variant, body};
@@ -1787,6 +1915,7 @@ void InfectedCrowd::puppet_apply(const NetAgent* in, int n) {
             a.variant = look->variant;
             a.body = look->body;
             rag_on_[i] = false;
+            legs_[i] = -1;
             visible_[i] = false;
             stay_[i] = Stay();
             burn_left_[i] = biled_left_[i] = 0;
@@ -1901,7 +2030,7 @@ void InfectedCrowd::update_puppets(float dt, const coll::World& world, const rma
     for (int i = 0; i < agent_count_; ++i) {
         infected::Agent& a = agents_[i];
         if (rag_on_[i]) {
-            ragdoll::step(&rag_[i], models_[a.model].view, dt, world, rag_params_);
+            ragdoll::step(&rag_[i], body_model(i).view, dt, world, rag_params_);
             ++rag_count_;
             continue;
         }
@@ -1936,7 +2065,7 @@ void InfectedCrowd::burst_at(uint32_t uid, const float from[3]) {
 }
 
 void InfectedCrowd::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats) {
-    if (agent_count_ == 0 && gib_count_ == 0 && spit_count_ == 0 && rock_count_ == 0) return;
+    if (agent_count_ == 0 && gib_count_ == 0 && spit_count_ == 0 && rock_count_ == 0 && pieces_[0].part < 0) return;
     renderer_.begin(vp, fog, fog_color);
     // v0.67.0 the bodies that fade out last, over the others.
     int order[kMaxAgents], shown = 0;
@@ -1976,10 +2105,11 @@ void InfectedCrowd::draw(const rmath::Mat4& vp, const float fog[3], const float 
                 }
                 continue;
             }
-            renderer_.draw(models_[ag.model], skin_[i], ag.variant, stats, ag.body);
+            if (legs_[i] >= 0) renderer_.draw(body_model(i), skin_[i], 0, stats);
+            else renderer_.draw(models_[ag.model], skin_[i], ag.variant, stats, ag.body);
     }
     renderer_.set_opacity(1.f);
-    draw_wounds_and_gibs(stats);
+    draw_wounds_and_gibs(vp, stats);
     renderer_.end();
 }
 
@@ -2613,27 +2743,76 @@ void InfectedCrowd::let_go_of(int who) {
     surv_slot_pinned_[who + 1] = 0;
 }
 
-int InfectedCrowd::tongues(float (*from)[3], float (*to)[3], int max) const {
-    int n = 0;
-    for (int i = 0; i < agent_count_ && n < max; ++i) {
-        const infected::Agent& a = agents_[i];
-        if (a.cls != special::Class::Smoker || a.state != infected::State::Ability || a.victim == -2) continue;
-        if (a.phase != infected::Phase::Fly && a.phase != infected::Phase::Pin) continue;
-        float f[3];
-        survivor_feet(a.victim + 1, f);
+void InfectedCrowd::mouth_of(int i, float out[3]) {
+    const infected::Agent& a = agents_[i];
+    const vchrfmt::VchrView& body = models_[a.model].view;
+    if (mouth_[a.model] < 0) {  // [Ours] a model without the point
         const float yr = a.yaw_deg * 3.14159265f / 180.f;
-        from[n][0] = a.pos[0] + cosf(yr) * 8.f;
-        from[n][1] = a.pos[1] + sinf(yr) * 8.f;
-        from[n][2] = a.pos[2] + 62.f;
-        float tip[3] = {f[0], f[1], f[2] + 40.f};
-        if (a.phase == infected::Phase::Fly) {  // the tongue on its way out
-            const float d[3] = {tip[0] - from[n][0], tip[1] - from[n][1], tip[2] - from[n][2]};
-            const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-            const float k = len > 1.f ? fminf(1.f, a.phase_t * tuning_.sp.tongue_speed / len) : 1.f;
-            for (int c = 0; c < 3; ++c) tip[c] = from[n][c] + d[c] * k;
+        out[0] = a.pos[0] + cosf(yr) * 8.f;
+        out[1] = a.pos[1] + sinf(yr) * 8.f;
+        out[2] = a.pos[2] + 62.f;
+        return;
+    }
+    const vchrfmt::VchrAttachment& at = body.attachments[mouth_[a.model]];
+    static float skin[render::kMaxSkinBones * 12];
+    float m[12], w[12];
+    a.model_matrix(m);
+    a.anim.pose(&pose_[0], &scratch_[0]);
+    anim::skin_matrices(body, pose_[0], m, skin, &scratch_[0]);
+    anim::mul34(scratch_[0].world + at.bone * 12, at.local, w);
+    out[0] = w[3], out[1] = w[7], out[2] = w[11];
+}
+
+bool InfectedCrowd::tongue_of(int i, Tongue* out) {
+    const infected::Agent& a = agents_[i];
+    if (a.cls != special::Class::Smoker || a.state != infected::State::Ability || a.victim == -2 || !infected::alive(&a)) return false;
+    if (a.phase != infected::Phase::Fly && a.phase != infected::Phase::Pin) return false;
+    out->id = uid_[i];
+    out->who = a.phase == infected::Phase::Pin ? a.victim : -2;
+    mouth_of(i, out->from);
+    survivor_feet(a.victim + 1, out->to);
+    out->to[2] += 44.f;
+    if (out->who != -2) return true;
+    // On its way out, at tongue_fly_speed.
+    const float d[3] = {out->to[0] - out->from[0], out->to[1] - out->from[1], out->to[2] - out->from[2]};
+    const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    const float k = len > 1.f ? fminf(1.f, a.phase_t * tuning_.sp.tongue_speed / len) : 1.f;
+    for (int c = 0; c < 3; ++c) out->to[c] = out->from[c] + d[c] * k;
+    return true;
+}
+
+int InfectedCrowd::tongues(Tongue* out, int max) {
+    int n = 0;
+    if (!puppet_) {
+        for (int i = 0; i < agent_count_ && n < max; ++i)
+            if (tongue_of(i, &out[n])) ++n;
+        return n;
+    }
+    // A client: as the host's snapshots have them. Whom it holds is the survivor its tip is at.
+    int a, z;
+    float f;
+    snaps_.around(puppet_show_, &a, &z, &f);
+    if (a < 0) return 0;
+    for (int i = 0; i < agent_count_ && n < max; ++i) {
+        if (agents_[i].cls != special::Class::Smoker || rag_on_[i] || !infected::alive(&agents_[i])) continue;
+        const NetAgent *pa = nullptr, *pb = nullptr;
+        for (int k = 0; k < snaps_.at(a).n && !pa; ++k)
+            if (snaps_.at(a).a[k].uid == uid_[i]) pa = &snaps_.at(a).a[k];
+        for (int k = 0; k < snaps_.at(z).n && !pb; ++k)
+            if (snaps_.at(z).a[k].uid == uid_[i]) pb = &snaps_.at(z).a[k];
+        if (!pa || !pa->tongue) continue;
+        Tongue& t = out[n++];
+        t.id = uid_[i];
+        t.who = -2;
+        mouth_of(i, t.from);
+        for (int c = 0; c < 3; ++c) t.to[c] = pa->tip[c] + (pb && pb->tongue ? (pb->tip[c] - pa->tip[c]) * f : 0.f);
+        float best = 100.f * 100.f;
+        for (int sl = 0; pa->tongue == 2 && sl <= other_count_; ++sl) {
+            float at[3];
+            survivor_feet(sl, at);
+            const float d[3] = {at[0] - t.to[0], at[1] - t.to[1], at[2] + 44.f - t.to[2]}, dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (dd < best) best = dd, t.who = sl - 1;
         }
-        memcpy(to[n], tip, 12);
-        ++n;
     }
     return n;
 }
@@ -2939,24 +3118,6 @@ void InfectedCrowd::step_spit(float dt, const coll::World& world) {
 
 // ---- v0.50.2 wounds and gibs ------------------------------------------------------------
 
-namespace {
-
-// 3x4 row-major rigid inverse and product.
-void inv34(const float* m, float* o) {
-    for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 3; ++c) o[r * 4 + c] = m[c * 4 + r];
-    for (int r = 0; r < 3; ++r) o[r * 4 + 3] = -(o[r * 4] * m[3] + o[r * 4 + 1] * m[7] + o[r * 4 + 2] * m[11]);
-}
-
-void mul34(const float* a, const float* b, float* o) {
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 4; ++c)
-            o[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + (c == 3 ? a[r * 4 + 3] : 0.f);
-    }
-}
-
-}  // namespace
-
 int InfectedCrowd::part(const char* name) {
     for (size_t k = 0; k < parts_.size(); ++k)
         if (strcasecmp(parts_[k]->name.c_str(), name) == 0) return parts_[k]->m.ok ? static_cast<int>(k) : -1;
@@ -2968,6 +3129,7 @@ int InfectedCrowd::part(const char* name) {
     lower[n] = 0;
     p->tried = true;
     if (!p->m.load(data_dir_, lower, filter_)) LOGI("wounds: no characters/%s.vchr (reconvert the infected)", lower);
+    p->rag_ok = p->m.ok && ragdoll::bind_reference(p->m.view, p->ref);  // v1.0.1
     parts_.push_back(p);
     return p->m.ok ? static_cast<int>(parts_.size() - 1) : -1;
 }
@@ -3099,14 +3261,33 @@ void InfectedCrowd::step_gibs(float dt, const coll::World& world) {
         g.angle += g.spin * dt;
         if (t.fraction < 1.f || t.start_solid) g.resting = true;
     }
+    for (Piece& p : pieces_) {  // v1.0.1
+        if (p.part < 0 || p.rag.asleep) continue;
+        ragdoll::Params q = rag_params_;
+        q.mask = vmapfmt::MASK_SOLID;
+        ragdoll::step(&p.rag, parts_[static_cast<size_t>(p.part)]->m.view, dt, world, q);
+        if (p.rag.age > 0.5f && p.rag.b[0].x[2] < -40000.f) p.part = -1;  // out of the world
+    }
 }
 
-void InfectedCrowd::draw_wounds_and_gibs(render::CharacterDrawStats* stats) {
+void InfectedCrowd::draw_wounds_and_gibs(const rmath::Mat4& vp, render::CharacterDrawStats* stats) {
     static float tmp[render::kMaxSkinBones * 12];
+    static float bones[render::kMaxSkinBones * 12];
+    for (const Piece& p : pieces_) {  // v1.0.1
+        if (p.part < 0) continue;
+        float at[3];
+        ragdoll::root_origin(p.rag, at);
+        if (!in_view(vp, at, 24.f)) continue;
+        const render::CharacterModel& m = parts_[static_cast<size_t>(p.part)]->m;
+        ragdoll::bones(p.rag, m.view, bones);
+        for (uint32_t b = 0; b < m.view.header->bones.count; ++b) anim::mul34(bones + b * 12, m.view.bones[b].pose_to_bone, tmp + b * 12);
+        renderer_.light_at(at);
+        renderer_.draw(m, tmp, 0, stats);
+    }
     // Gibs: their spawn skin turned about the pivot and moved with it.
     for (int k = 0; k < gib_count_; ++k) {
         const Gib& g = gibs_[k];
-        if (g.part < 0) continue;
+        if (g.part < 0 || !in_view(vp, g.pos, 40.f)) continue;
         const render::CharacterModel& m = parts_[static_cast<size_t>(g.part)]->m;
         const float c = cosf(g.angle), s = sinf(g.angle), t = 1.f - c;
         const float* u = g.axis;

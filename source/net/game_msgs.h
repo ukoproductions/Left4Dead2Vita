@@ -57,6 +57,7 @@ constexpr size_t kInputMax = 47, kParamMax = 95;
 constexpr size_t kModelMax = 63;
 constexpr uint8_t kMaxMood = 7;      // v0.66.0 infected::Mood's last, all that three bits hold
 constexpr int kNetMaxInfected = 32;   // InfectedCrowd's agent slots
+constexpr int kNetMaxTongues = 4;     // v1.0.1
 constexpr int kNetStatCount = 31;     // cstats::kStats
 constexpr float kMaxCoord = 65536.f;  // the map's extent and then some
 constexpr float kMaxDamage = 10000.f;
@@ -146,6 +147,9 @@ struct NetInfected {
     // v0.66.0 for its voice and the music on every Vita (infected::Mood), and how it died.
     uint8_t mood = 0;
     bool sees = false, fallen = false, head_shot = false;
+    // v1.0.1 a Smoker's tongue: 0 in, 1 on its way, 2 it holds somebody; and its tip.
+    uint8_t tongue = 0;
+    float tip[3] = {};
 };
 struct InfectedMsg {
     uint32_t tick = 0;

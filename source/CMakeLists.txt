@@ -36,6 +36,7 @@ set(CMAKE_C_STANDARD 17)
 add_executable(l4d2vita
   app/main.cpp
   platform/log.cpp
+  platform/mutex.cpp
   platform/jobs.cpp
   platform/heap_trace.cpp
   platform/input.cpp
@@ -60,6 +61,7 @@ add_executable(l4d2vita
   render/model_light.cpp
   anim/pose.cpp
   anim/animator.cpp
+  anim/read_ahead.cpp
   game/director.cpp
   game/director_scripts.cpp
   game/campaign_stats.cpp
@@ -137,6 +139,9 @@ add_executable(l4d2vita
   net/session.cpp
   net/dht.cpp
   net/online.cpp
+  net/meet.cpp
+  net/mqtt.cpp
+  net/seal.cpp
   net/game_msgs.cpp
   net/socket_vita.cpp
 )

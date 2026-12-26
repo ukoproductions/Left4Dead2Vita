@@ -388,16 +388,19 @@ void Crawl::draw(Art& a, int sw, int sh, const std::string& skip_text) const {
         }
     }
     const float cx = W * 0.5f, gap = 8.f * scale_;
-    // The title block, centred, before the crawl moves ([Est] shown until scrolldelay).
-    if (t_ < p_.scroll_delay || p_.scroll_delay <= 0) {
+    // The title block ("The Survivors have escaped!", or in memory of whom): in the middle of the screen,
+    // the names from one and a half lines below the first; and up it goes with the rest. [Bin] client.dll
+    // 0x102c2bc0, 0x102c1b40. (Until v1.0.1 it was gone as soon as the crawl moved.)
+    {
         int n = 0;
         for (const cstats::Line& l : lines_) n += l.title ? 1 : 0;
-        const float lh = a.instructor.h.cell * 1.5f;
-        float y = (H - static_cast<float>(n + 1) * lh) * 0.5f;
+        const float lh = a.instructor.h.cell;
+        float y = (H - static_cast<float>(n) * lh) * 0.5f - scroll_, step = lh * 1.5f;
         for (const cstats::Line& l : lines_) {
             if (!l.title) continue;
-            text_centre(a.instructor, cx, y, with_alpha(p_.text_rgba, k), l.a.c_str());
-            y += lh;
+            if (y >= -lh && y <= H) text_centre(a.instructor, cx, y, with_alpha(p_.text_rgba, k), l.a.c_str());
+            y += step;
+            step = lh;
         }
     }
     // The crawl: from the bottom of the screen, up by the scroll.

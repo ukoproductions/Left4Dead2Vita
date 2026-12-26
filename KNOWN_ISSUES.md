@@ -19,7 +19,14 @@
   its own renderer (see the 3D skybox entry under Converter).
 
 ## Vita viewer
-- **What has run on a Vita:** 0.66.0 is the newest version we have a log of (c8m1, c3m1 and c4m1, one player). 0.66.5 was played on a Vita, without a log. For the versions since 0.66.1, what this list says comes from the code, the PC tests and Vita3K.
+- **What has run on a Vita:** 1.0.0, by the logs of several players (No Mercy, The Parish and others, one player). 1.0.1 has not yet: what this list says about it comes from the code, the PC tests and Vita3K.
+- **1.0.1: what isn't there yet of the things it repaired:**
+  - The Smoker's tongue is not wrapped round the body of the one he holds (the game has a model of its own for that), and its bends round corners are simpler.
+  - The female Boomer doesn't exist here: her model isn't converted, so every Boomer is the male one.
+  - The fairground's two songs (`Gallery.Music`, `WAM.Music`) are silent: they are MP3 files, which the converter doesn't read.
+  - In the game the Tank keeps walking while he strikes; whether ours does was not looked at.
+  - **The weapon in your hands doesn't move with you** (issue 5): in the game it swings while you walk and lags a little when you turn ([Bin] client.dll `cl_bob`, `cl_viewbob_*`, `cl_wpn_sway_*`, and the models' own `move_x`). Here it stands still but for its own idle movement.
+  - The number of spare rounds stands left of the weapon's box [Ours]; where the game puts it was not looked up. The M60's picture is as wide as the box, so its count stands on top of it.
 - **0.66.6: the common infected's own rules** (docs/SPEC_infected_behaviour.md, sections 2 to 4; seen in Vita3K, not on a Vita). What isn't exact yet:
   - They don't flee (the fallen survivor), are not blinded by fire, and don't follow a clown's squeaks. Voices and blows are not sounds they hear, only shots and running.
   - The special infected and the Tank still find their way by older rules of our own (section 5). The Witch has the commons' legs, but not yet the game's speeds while she walks.
@@ -72,11 +79,11 @@
   - The blur. The game's fade_blur pixel shader (dev/fade_blur on _rt_SmallFB0) is not decoded, so ours cross-fades the frozen frame into its quarter-size copy at the game's pow(f, 0.7) over 2.0 s [Est]. The frozen frame's orientation (framebuffer textures drawn with v flipped) needs a look on the Vita.
   - The tip panel (TipPanel, CTipPanel) at the bottom of the stats panel is not drawn; its content isn't read yet.
   - The escape: FinaleEscapeForceSurvivorPositions holds the survivors, but where server.dll puts them is not read. The bots are hidden until the menu [Ours]. The camera's interp_time is not used (the cut is hidden by the map's own fade).
-  - The stats crawl's order rule is read from the type names (MOST_ highest first, LEAST_ lowest), not from the sort's code. The title block (the escape line or "In Memory of") shows until the scroll starts [Est]. The tagline is placed last [Est].
+  - The stats crawl's order rule is read from the type names (MOST_ highest first, LEAST_ lowest), not from the sort's code. The title block (the escape line or "In Memory of") scrolls with the rest ([Bin], 1.0.1). The tagline is placed last [Est].
   - Not counted yet: witch disturbances (0), bots' throws (bots don't throw). Damage taken is what take_damage applied. Special Infected killed leaves out the Tank and the Witch [Est]. A lost round counts as a restart [Est].
   - One player: CROSS returns to the menu after 8 s ("Return to Lobby", the 360's single-player text); with more players everyone has to vote. The button is drawn as our key cap with "X" [Ours], as the instructor hints do; the game's button font isn't converted.
   - RollCredits (the Credits map's Valve names) rolls the stats crawl [Ours].
-- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62; nothing since 0.65.0. Every Vita needs the same build (protocol 13 since 1.0.0). What is not exact yet:
+- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62; nothing since 0.65.0. Every Vita needs the same build (protocol 14 since 1.0.1). What is not exact yet:
   - The others' teammate panels on the HUD show their weapon in hand only, not their whole inventory.
   - A thrown item's trail (molotov flame, pipe bomb fuse) shows only on the Vita that threw it when it is the host. On a client, an item thrown by anyone flies without its trail (its beeps and burst still show).
   - A thrown item flies on each Vita with that Vita's frame times. It can land a little apart; the host's place counts.
@@ -91,11 +98,12 @@
   - Ad hoc and Wi-Fi may not work at the same time on the Vita: switching the found games list between LAN and Public changes the socket, not the Vita's network mode.
   - Joining a game already in progress is refused ("Game in progress" [Ours]: the game has no string for it).
   - Some words are ours, not the game's: "Join by address...", the keyboard's title, "Ready", "Friends join with:", "Game in progress", "Joining..." (Public) and the start-game notice.
-- **Online lobbies (1.0.0):** how they work is in docs/PLAN_multiplayer.md. **Tested on one PC only:** in a simulated internet, and with two copies of Vita3K that met through a small stand-in for the public table. Neither two
-  Vitas nor the real table have been tried.
-  - **Your internet address can be seen** in the public table for up to about an hour after playing online, and by the players you meet. The game asks before the first use after each start.
+- **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. **1.0.1's way through the message servers has been tested on one PC only:** in a simulated internet, and with two copies of Vita3K that met
+  through small stand-ins for those servers. Neither two Vitas nor the real servers have been tried. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
+  - **The message servers belong to others** (HiveMQ, EMQX, Mosquitto, Eclipse). They are free test servers without any promise: they can be slow, full or gone. The game uses all of them at once, and BitTorrent's table when none answers.
+  - **Your internet address can be seen** by those servers and by the players you meet. When the public table is used, anyone can see it there for up to about an hour. The game asks before the first use after each start.
   - **Strict routers:** two players whose routers both show a different port to everybody (some mobile, company and hostel networks) can't meet. There is no relay. The lobby says when your own router is strict.
-  - **A private game over the internet** needs a port forwarded on the leader's router (UDP 27015): the opening that public games get comes from the public table, and a private game isn't in it. On the same Wi-Fi it needs nothing.
+  - **A private game over the internet** needs a port forwarded on the leader's router (UDP 27015): the opening that public games get comes from the search, and a private game isn't in it. On the same Wi-Fi it needs nothing.
   - The lobby shows the leader's address on their own Wi-Fi. Friends elsewhere need the internet address of that home instead.
   - Friends-Only Game and Invite Friends are missing: both need a friends service.
   - Two players who press Quick Match at nearly the same moment can both end up hosting. One of them leaves and tries again.

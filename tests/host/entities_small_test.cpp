@@ -1120,6 +1120,60 @@ TEST(glows_and_spotlights) {
     CHECK_NEAR(st.s.tone_rule().hi, 8.f, 1e-6f);
 }
 
+// v1.0.1 A lamp keeps its place as the map has it: what it gives for each frame is what the entity system works out from the
+// map's text, standing, riding a lift and turned with something.
+TEST(a_glow_knows_its_place_without_asking_the_map) {
+    Stage st;
+    const float lo[3] = {440, -60, 980}, hi[3] = {560, 60, 1000};
+    st.map.entity(kv({"classname", "func_elevator", "targetname", "lift", "origin", "500 0 1000", "speed", "100", "acceleration", "1000", "top", "500 0 1000", "bottom",
+                      "500 0 600"}),
+                  lo, hi);
+    st.map.entity(kv({"classname", "env_sprite", "model", "sprites/glow.vmt", "angles", "12 -34 56", "origin", "-10 20 1030", "spawnflags", "1"}));
+    st.map.entity(kv({"classname", "env_sprite", "model", "sprites/glow.vmt", "angles", "10 20 30", "origin", "510 20 1030", "parentname", "lift", "spawnflags", "1"}));
+    st.map.entity(kv({"classname", "beam_spotlight", "angles", "-15 140 7", "origin", "490 -20 1030", "parentname", "lift", "spawnflags", "3", "maxspeed", "90"}));
+    CHECK(st.start());
+    st.tick();
+    const std::vector<ent::Glow>& g = st.s.glows();
+    CHECK_EQ(g.size(), size_t{3});
+    if (g.size() != 3) return;
+    float first[3] = {0, 0, 0};
+    const auto same = [&](const char* when) {
+        for (const ent::Glow& l : g) {
+            float at[3], axis[3][3], at2[3], axis2[3][3], dir[3];
+            st.s.placement(l.entity, at, axis);
+            st.s.glow_at(l, at2);
+            st.s.glow_axes(l, axis2);
+            st.s.glow_points(l, 0, dir);
+            float off = 0;
+            for (int a = 0; a < 3; ++a) {
+                off = std::max(off, std::fabs(at[a] - at2[a]));
+                off = std::max(off, std::fabs(axis[0][a] - dir[a]));
+                for (int b = 0; b < 3; ++b) off = std::max(off, std::fabs(axis[a][b] - axis2[a][b]));
+            }
+            if (off > 1e-4f) std::printf("  %s: glow %d is %g off\n", when, l.entity, off);
+            CHECK(off <= 1e-4f);
+        }
+    };
+    same("standing");
+    st.s.glow_at(g[1], first);
+    // Turned by 30 degrees about its second angle: as the map would have it with "-15 170 7".
+    float dir[3];
+    st.s.glow_points(g[2], 30.f, dir);
+    const float d2r = 3.14159265f / 180.f, want[3] = {cosf(-15 * d2r) * cosf(170 * d2r), cosf(-15 * d2r) * sinf(170 * d2r), -sinf(-15 * d2r)};
+    CHECK_EQ(g[2].axis, 1);
+    for (int a = 0; a < 3; ++a) CHECK_NEAR(dir[a], want[a], 1e-4f);
+    st.s.post("lift", "MoveToFloor", "bottom", 0);
+    st.tick(8.f);
+    same("after the ride");
+    float at[3];
+    st.s.glow_at(g[1], at);
+    CHECK_NEAR(at[2] - first[2], -400.f, 1.f);
+    const float turned[12] = {0, -1, 0, 440.f + 60.f, 1, 0, 0, 60.f - 440.f, 0, 0, 1, 0};
+    for (const ent::Glow& l : g) st.s.set_follower(l.entity, turned);
+    st.tick();
+    same("turned");
+}
+
 TEST(the_map_limits_the_exposure) {
     Stage st;
     st.map.entity(kv({"classname", "env_tonemap_controller", "targetname", "tone"}));

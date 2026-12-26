@@ -277,6 +277,76 @@ TEST(vchr_round_trip_keeps_mesh_skeleton_and_weights) {
 // [SDK] eyes: the eight survivors' eyeball meshes get the iris texture by projection. Each eye's
 // vertex nearest the texture centre is near it (the eye's front), and every coordinate stays
 // within the texture.
+// v1.0.1 what stays in the Vita's memory of a model once the GPU has its vertices and indices.
+TEST(a_model_without_its_mesh_keeps_all_the_rest) {
+    if (!have_game()) return;
+    int n = 0;
+    uint64_t whole = 0, left = 0;
+    for (const char* model : {"models/infected/boomer.mdl", "models/infected/common_male_tshirt_cargos.mdl", "models/v_models/v_rifle.mdl"}) {
+        mdl::Model m;
+        std::string err;
+        if (!mdl::load(gfs(), model, &m, &err)) continue;
+        chrw::CharacterInput in;
+        in.name = model;
+        in.model = &m;
+        in.anim_libs = {"anim_common", "another"};
+        in.materials = {{"a", "ta", 1, ""}, {"b", "tb", 1, ""}};
+        for (size_t i = 0; i < m.meshes.size(); ++i) in.mesh_material.push_back(int(i % 2));
+        studio::Library meta;
+        if (studio::load(gfs(), model, &meta, &err, false)) {
+            in.attachments = meta.attachments;
+            in.hitboxes = meta.hitboxes;
+        }
+        std::vector<uint8_t> file, kept;
+        if (!chrw::build_vchr(in, file, &err)) {
+            std::printf("  %s: %s\n", model, err.c_str());
+            continue;
+        }
+        vchrfmt::VchrView v, w;
+        const char* why = nullptr;
+        CHECK(vchrfmt::parse_vchr(file.data(), file.size(), &v, &why));
+        w = v;
+        uint32_t at = 0;
+        const uint32_t len = vchrfmt::vchr_mesh_hole(v, &at);
+        CHECK(len % 16 == 0 && len >= v.header->vertices.count * sizeof(vchrfmt::VchrVertex));
+        if (!len) continue;
+        kept.assign(file.size() - len, 0xEE);
+        vchrfmt::vchr_without_mesh(&w, at, len, kept.data());
+        file.assign(file.size(), 0xDD);  // nothing may point there any more
+        const std::vector<uint8_t> again = [&] {
+            std::vector<uint8_t> f;
+            chrw::build_vchr(in, f, &err);
+            return f;
+        }();
+        CHECK(vchrfmt::parse_vchr(again.data(), again.size(), &v, &why));
+        CHECK(!w.vertices && !w.indices);
+        const vchrfmt::VchrHeader &a = *v.header, &b = *w.header;
+        CHECK_EQ(b.file_size, static_cast<uint32_t>(kept.size()));
+        CHECK(a.vertices.count == b.vertices.count && a.indices.count == b.indices.count && a.variant_count == b.variant_count);
+        CHECK(memcmp(a.bounds_min, b.bounds_min, sizeof a.bounds_min) == 0 && a.name == b.name && a.flags == b.flags);
+        const auto same = [&](const auto* p, const auto* q, const vchrfmt::Section& s, const vchrfmt::Section& t) {
+            CHECK_EQ(s.count, t.count);
+            if (!s.count) return;
+            CHECK(memcmp(p, q, s.count * sizeof *p) == 0);
+            CHECK(reinterpret_cast<const uint8_t*>(q) == kept.data() + t.offset);
+        };
+        same(v.strings, w.strings, a.strings, b.strings);
+        same(v.bones, w.bones, a.bones, b.bones);
+        same(v.meshes, w.meshes, a.meshes, b.meshes);
+        same(v.materials, w.materials, a.materials, b.materials);
+        same(v.attachments, w.attachments, a.attachments, b.attachments);
+        same(v.anim_libs, w.anim_libs, a.anim_libs, b.anim_libs);
+        same(v.hitboxes, w.hitboxes, a.hitboxes, b.hitboxes);
+        same(v.ragdoll, w.ragdoll, a.ragdoll, b.ragdoll);
+        CHECK_EQ(vchrfmt::vchr_mesh_hole(w, &at), 0u);  // not twice
+        whole += again.size();
+        left += kept.size();
+        ++n;
+    }
+    std::printf("  %d models: %llu KB of %llu KB stay\n", n, static_cast<unsigned long long>(left >> 10), static_cast<unsigned long long>(whole >> 10));
+    CHECK(n == 3);
+}
+
 TEST(survivor_eyes_get_projected_iris_coordinates) {
     if (!have_game()) return;
     for (const char* who : {"coach", "gambler", "mechanic", "producer", "namvet", "teenangst", "biker", "manager"}) {

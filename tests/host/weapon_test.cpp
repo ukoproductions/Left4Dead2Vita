@@ -112,6 +112,47 @@ TEST(shove_waits_its_interval_and_spread_grows_and_decays) {
 
 // v0.47: a shotgun loads shell by shell: the start, one ReloadDuration per shell, the end; fire
 // pressed while loading stops after the shell going in.
+TEST(a_downed_survivor_shoots_and_reloads_slower_and_wider) {
+    const weapon::Script w = pistol_script();
+    const weapon::ShoveTuning st;
+    const float dt = 1.f / 60.f;
+    float per_shot[2] = {0, 0}, reload[2] = {0, 0}, rest[2] = {0, 0};
+    for (int down = 0; down < 2; ++down) {
+        weapon::State s;
+        weapon::Events ev;
+        weapon::deploy(&s, w, &ev);
+        weapon::Input in;
+        in.down = down != 0;
+        in.ducking = down != 0;  // counts for nothing on the ground
+        for (int i = 0; i < 60; ++i) weapon::update(&s, w, st, in, dt, &ev);
+        rest[down] = s.spread;
+        float first = -1, last = -1;
+        int shots = 0;
+        for (int i = 0; i < 1200 && shots < 11; ++i) {  // the trigger as fast as it goes
+            in.fire = !in.fire;
+            weapon::update(&s, w, st, in, dt, &ev);
+            if (!ev.shots) continue;
+            ++shots;
+            if (first < 0) first = s.now;
+            last = s.now;
+        }
+        per_shot[down] = (last - first) / 10.f;
+        in.fire = false;
+        for (int i = 0; i < 60; ++i) weapon::update(&s, w, st, in, dt, &ev);
+        in.reload = true;
+        weapon::update(&s, w, st, in, dt, &ev);
+        in.reload = false;
+        const float from = s.now;
+        while (weapon::reloading(s)) weapon::update(&s, w, st, in, dt, &ev);
+        reload[down] = s.now - from;
+    }
+    std::printf("    a shot every %.3f s, down %.3f; reload %.2f s, down %.2f; spread %.1f, down %.1f\n", per_shot[0], per_shot[1], reload[0], reload[1], rest[0], rest[1]);
+    CHECK(per_shot[0] < 0.21f);
+    CHECK(per_shot[1] >= 0.3f - 1e-3f && per_shot[1] < 0.34f);
+    CHECK(std::fabs(reload[1] / reload[0] - 1.25f) < 0.03f);
+    CHECK(std::fabs(rest[1] - rest[0] - 4.f) < 1e-3f);
+}
+
 TEST(shotgun_reloads_shell_by_shell_and_fire_cuts_it_short) {
     weapon::Script w;
     w.clip_size = 8;

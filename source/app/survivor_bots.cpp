@@ -201,9 +201,39 @@ int SurvivorBots::spawn(int n, const char* const* models, const char* const* nam
     return count_;
 }
 
+void SurvivorBots::read_ahead(Bot& b, const items::Kind* k, bool dual) {
+    if (!k || !b.ok) return;
+    for (int i = 0; i < b.ahead_n; ++i)
+        if (b.ahead[i] == k) return;
+    constexpr int kKeep = static_cast<int>(sizeof b.ahead / sizeof b.ahead[0]);
+    if (b.ahead_n == kKeep) b.ahead_n = 0;
+    b.ahead[b.ahead_n++] = k;
+    std::vector<std::string> names;
+    char s[64];
+    for (int st = 0; st < items::Kind::kStances; ++st) {
+        k->stance(static_cast<items::Kind::Stance>(st), dual, s, sizeof s);
+        names.push_back(s);
+    }
+    names.push_back(k->fire_act(dual, false));
+    names.push_back(k->fire_act(dual, true));
+    names.push_back(k->reload_act(dual));
+    for (const char* more : {"_LOOP", "_END"}) names.push_back(std::string(k->reload_act(dual)) + more);
+    names.push_back("ACT_TERROR_JUMP_LANDING");
+    names.push_back("ACT_MELEE_Shove_Rifle_IDLE");
+    std::vector<const char*> acts;
+    for (const std::string& n : names) acts.push_back(n.c_str());
+    for (int i = 0; i < b.lib_count; ++i) b.libs[i].want(acts.data(), static_cast<int>(acts.size()));
+}
+
+void SurvivorBots::read_ahead() {
+    for (Bot& b : bots_)
+        if (b.ok && b.shown) read_ahead(b, gun(b).kind, gun(b).state.dual);
+}
+
 bool SurvivorBots::load_body(Bot& b, const char* model) {
     b.merge_gun = -1;  // v0.54.3: a new body, a new bone-merge map
-    if (!b.model.load(data_dir_, model, filter_)) {
+    b.ahead_n = 0;
+    if (!b.model.load(data_dir_, model, filter_, "characters", true)) {  // the face is cut from the mesh first
         LOGI("bots: no characters/%s.vchr (convert the survivors): left out", model);
         return false;
     }
@@ -222,6 +252,7 @@ bool SurvivorBots::load_body(Bot& b, const char* model) {
         return false;
     }
     load_face(b, model);
+    b.model.drop_mesh();
     return true;
 }
 
@@ -495,6 +526,14 @@ bool SurvivorBots::laser_from(int i, float pos[3], float fwd[3]) const {
         pos[k] = b.laser_m[k * 4 + 3];
         fwd[k] = b.laser_m[k * 4];
     }
+    return true;
+}
+
+bool SurvivorBots::back_of(int i, const float feet[3], float pos[3]) const {
+    if (i < -1 || i >= count_) return false;
+    const Bot& b = bots_[i < 0 ? kSelf : i];
+    if (!b.ok || !b.back_ok || (i < 0 ? !self_shown_ : !b.shown)) return false;
+    for (int k = 0; k < 3; ++k) pos[k] = feet[k] + b.back[k];
     return true;
 }
 
@@ -1132,7 +1171,7 @@ void SurvivorBots::ran_into(Bot& b, const Context& c) {
 
 // The gun in hand: [Data] its script's cycle time, clip, bullets, spread and range; reloads draw on
 // the reserve ([Bin] ammo maximums; the pistol's never runs out). Incapacitated: the pistol, [Bin]
-// survivor_incapacitated_cycle_time 0.3 at the least, accuracy penalty 0.4, reload multiplier 1.25.
+// survivor_incapacitated_cycle_time 0.3, 4 degrees of spread more, reload multiplier 1.25 (weapon.h).
 void SurvivorBots::work_gun(int i, float dt, const Context& c, std::vector<Event>* ev) {
     Bot& b = bots_[i];
     const player::Player& p = b.p;
@@ -1142,7 +1181,7 @@ void SurvivorBots::work_gun(int i, float dt, const Context& c, std::vector<Event
     const weapon::Script& gs = g.kind->gun;
     const int cap = weapon::clip_cap(g.state, gs);
     if (g.state.clip < 0) g.state.clip = cap;
-    if (b.reload_left >= 0 && (b.reload_left -= dt * (down ? 1.f / 1.25f : 1.f)) < 0) {
+    if (b.reload_left >= 0 && (b.reload_left -= dt * (down ? 1.f / weapon::kDownReload : 1.f)) < 0) {
         char act[48];
         if (b.shells == 0) {  // a magazine
             int need = cap - g.state.clip;
@@ -1184,7 +1223,7 @@ void SurvivorBots::work_gun(int i, float dt, const Context& c, std::vector<Event
             --b.burst_left;
         }
         b.press_spent = true;
-        b.next_shot = clock_ + (down && gs.cycle_time < 0.3f ? 0.3f : gs.cycle_time);
+        b.next_shot = clock_ + (down ? weapon::kDownCycle : gs.cycle_time);
         fire(i, c, g, ev);
     }
     if (b.reload_left >= 0 || clock_ < b.next_shot || b.order.busy) return;
@@ -1230,7 +1269,7 @@ void SurvivorBots::fire(int i, const Context& c, items::Held& g, std::vector<Eve
     team_[i + 1].combat.fired_at = clock_;  // v0.65.0
     const float rgt[3] = {sinf(yr), -cosf(yr), 0};
     const float upv[3] = {sinf(pr) * cosf(yr), sinf(pr) * sinf(yr), cosf(pr)};
-    const float sp = (b.spread + (down ? 0.4f * b.spread : 0.f)) * (g.state.laser ? 0.4f : 1.f) * kDeg;  // v0.65.0 [Bin] upgrade_laser_sight_spread_factor 0.4
+    const float sp = (b.spread + (down && !gs.magnum ? weapon::kDownSpread : 0.f)) * (g.state.laser ? 0.4f : 1.f) * kDeg;  // v0.65.0 [Bin] upgrade_laser_sight_spread_factor 0.4
     const int pellets = gs.bullets > 0 ? gs.bullets : 1;
     // Each pellet: its own direction in the spread cone, then whichever living infected
     // it meets first ([SDK] a uniform cone of the current spread).
@@ -1378,6 +1417,7 @@ void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events, boo
     if (b.in_hand != g.kind) {
         b.in_hand = g.kind;
         b.drawn_at = clock_;
+        read_ahead(b, g.kind, g.state.dual);  // v1.0.1
         if (b.control == Control::Brain && i != kSelf) reload_len(g.kind, g.state.dual);  // read now, not in a fight
     }
     const net::BodyAction doing = action(i);  // v0.62.8 (the other players' too)
@@ -1522,6 +1562,19 @@ void SurvivorBots::pose_bot(int i, int worker) {
     const float* m = b.world_m;
     b.anim.pose(&pose, &scratch);
     anim::skin_matrices(b.model.view, pose, m, b.skin, &scratch);
+    if (b.back_body != b.model.view.header) {  // v1.0.1
+        b.back_body = b.model.view.header;
+        b.back_att = -1;
+        for (uint32_t a = 0; a < b.model.view.header->attachments.count && b.back_att < 0; ++a)
+            if (strcasecmp(b.model.view.str(b.model.view.attachments[a].name), "medkit") == 0 && b.model.view.attachments[a].bone >= 0) b.back_att = static_cast<int>(a);
+    }
+    b.back_ok = b.back_att >= 0;
+    if (b.back_ok) {
+        const vchrfmt::VchrAttachment& at = b.model.view.attachments[b.back_att];
+        float w[12];
+        anim::mul34(scratch.world + at.bone * 12, at.local, w);
+        for (int k = 0; k < 3; ++k) b.back[k] = w[k * 4 + 3] - m[k * 4 + 3];
+    }
     b.model.face.moved = b.model.face.ok() && b.face.ok() && b.face.moved();
     if (b.model.face.moved) {  // v0.63.0
         b.model.reset_face();

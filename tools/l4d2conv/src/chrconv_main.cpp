@@ -557,7 +557,7 @@ int main(int argc, char** argv) {
                 pin.solid_points.resize(static_cast<size_t>(pc.solid_count));
                 for (const phy::Hull& hl : pc.hulls)
                     for (const phy::Vec3& q : hl.points) pin.solid_points[static_cast<size_t>(hl.solid)].push_back({q.x, q.y, q.z});
-                if (pc.solid_count < 2) break;  // a single solid is not a ragdoll
+                if (pc.solid_count < 2 && pp.find("/limbs/") == std::string::npos) break;  // a single solid is not a ragdoll (but a thrown head is a body)
                 if (!chrw::build_ragdoll(pin, m, in.ragdoll, &perr)) {
                     std::fprintf(stderr, "  ragdoll from %s: %s\n", pp.c_str(), perr.c_str());
                     ++failures;

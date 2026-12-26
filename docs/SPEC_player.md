@@ -39,6 +39,8 @@ Tags as in `docs/PLAN_faithful_port.md`. [Bin] values are the defaults in the in
 | Hit by a special, or hurt by anything else | full speed again (0x10331ae0) |
 | Fall damage | ((speed − 560) ÷ 160)² × 100 |
 | Eye height | hanging 85, on a tongue 40, incapacitated 24, under a Hunter 12 |
+| Weapon in hand while incapacitated | the pistol, else the Magnum, asked every frame (0x10348d10). Without either, what is in the sidearm's place is hidden and a new pistol lent (0x1032f049); being lifted removes it and gives the hidden weapon back (0x1031f81c) |
+| Shooting while incapacitated | a shot every `survivor_incapacitated_cycle_time` 0.3 s with every gun; reloading `survivor_incapacitated_reload_multiplier` 1.25 times as long; `survivor_incapacitated_accuracy_penalty` 0.4 × 10 degrees of spread more except for the Magnum, and crouching counts for nothing (0x103e73f0, 0x103ef8d0, 0x103e8f30) |
 | Hit from behind by a common | `z_hit_from_behind_factor` 0.5, behind meaning a cosine below `z_hit_from_behind_cosine` 0 |
 | Hit by a common while a chainsaw cuts in hand | `z_hit_chainsawer_factor` 0.5, on top of that |
 | Hit by a common while incapacitated | `z_hit_incap_factor_<difficulty>`: easy 0.1, others 1.0 (alone) |

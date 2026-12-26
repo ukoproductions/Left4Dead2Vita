@@ -8,6 +8,9 @@
 
 #include <string.h>
 
+#include <initializer_list>
+#include <type_traits>
+
 #include "vchr_format.h"
 #include "vmap_reader.h"  // vmapfmt::detail::section / str_ok
 
@@ -201,6 +204,61 @@ inline bool parse_vchr(const void* data, size_t size, VchrView* v, const char** 
             return (*err = "vchr: bad ragdoll body", false);
     }
     return true;
+}
+
+// v1.0.1 A model without its vertices and indices: once the GPU has its copy nobody reads them, and they are nearly the whole
+// file. How many bytes of it can go, from *at on; 0: it is not laid out as chrconv writes it and stays whole.
+inline uint32_t vchr_mesh_hole(const VchrView& v, uint32_t* at) {
+    const VchrHeader& h = *v.header;
+    if (!v.vertices || !v.indices || h.vertices.offset < sizeof(VchrHeader)) return 0;
+    const uint32_t from = h.vertices.offset;
+    uint32_t to = h.file_size;
+    bool apart = true;
+    auto other = [&](const Section& s, size_t elem) {
+        if (s.count == 0) return;
+        if (s.offset >= from) to = s.offset < to ? s.offset : to;
+        else if (uint64_t(s.offset) + uint64_t(s.count) * elem > from) apart = false;
+    };
+    other(h.strings, 1);
+    other(h.bones, sizeof(VchrBone));
+    other(h.meshes, sizeof(VchrMesh));
+    other(h.materials, sizeof(VchrMaterial));
+    other(h.attachments, sizeof(VchrAttachment));
+    other(h.anim_libs, sizeof(uint32_t));
+    other(h.hitboxes, sizeof(VchrHitbox));
+    other(h.ragdoll, sizeof(VchrRagdollBody));
+    if (!apart || h.indices.offset < from || uint64_t(from) + uint64_t(h.vertices.count) * sizeof(VchrVertex) > to ||
+        uint64_t(h.indices.offset) + uint64_t(h.indices.count) * sizeof(uint16_t) > to)
+        return 0;
+    *at = from;
+    return (to - from) & ~15u;  // what comes after keeps its alignment
+}
+// The file without those bytes into `to` (file_size - len, 16-byte aligned), and *v the view of that: it has no vertices and
+// indices, its header still says how many there were.
+inline void vchr_without_mesh(VchrView* v, uint32_t at, uint32_t len, uint8_t* to) {
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(v->header);
+    memcpy(to, base, at);
+    memcpy(to + at, base + at + len, v->header->file_size - at - len);
+    auto move = [&](auto*& p) {
+        if (!p) return;
+        const size_t off = static_cast<size_t>(reinterpret_cast<const uint8_t*>(p) - base);
+        p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(to + (off >= at + len ? off - len : off));
+    };
+    move(v->strings);
+    move(v->bones);
+    move(v->meshes);
+    move(v->materials);
+    move(v->attachments);
+    move(v->anim_libs);
+    move(v->hitboxes);
+    move(v->ragdoll);
+    v->vertices = nullptr;
+    v->indices = nullptr;
+    VchrHeader* h = reinterpret_cast<VchrHeader*>(to);
+    h->file_size -= len;
+    for (Section* s : {&h->strings, &h->bones, &h->meshes, &h->materials, &h->attachments, &h->anim_libs, &h->hitboxes, &h->ragdoll})
+        if (s->count && s->offset >= at + len) s->offset -= len;
+    v->header = h;
 }
 
 // v0.55: where a library's animation data lies. `head` is the file from its start up to (at

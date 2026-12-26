@@ -1,0 +1,150 @@
+// Copyright (C) 2026 UKO_Productions
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// v1.0.1 how two players who don't know each other's address meet over the internet, without a server of ours. [Ours]
+// The way is the one that Halo CE Vita found to work between Vitas (its README and notes: public MQTT servers to find
+// each other, then straight from Vita to Vita); the messages, their layout and all of this code are our own.
+//
+// Some MQTT servers are open to everybody (net/mqtt.h). On every one of them that can be reached, all at once:
+//   - a host keeps a message under l4d2vita/1/g/<name>: its game as the list shows it, and a key to write to it with.
+//     The server drops it when the host is gone, at the latest 90 s after it was last heard of.
+//   - who looks for a game reads all of l4d2vita/1/g/+, and writes to each host under l4d2vita/1/h/<name>: "I am at
+//     these addresses". The host answers under l4d2vita/1/s/<name> with its own.
+//   - at that moment both send small packets to each other's addresses. That opens the routers of both homes, and
+//     from then on they talk straight to each other, through the socket that the game goes over too.
+// The addresses are sealed (net/seal.h): neither the servers nor others who listen there can read them. A server does see
+// the address that somebody connects from, as every server does.
+//
+// What the router makes of this Vita's own address is asked of two public computers that tell it ("STUN", [RFC 8489]). If
+// each of them sees another port, the router is strict: it shows everybody a different one, and nobody can be told where
+// to knock. Two strict routers, or one and a careful one, don't come together; the list says so.
+//
+// Everything that comes in is a stranger's: strict decoders, fixed upper limits for all lists, and limits for how often
+// a stranger can make us calculate, answer or send.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <string>
+#include <vector>
+
+#include "mqtt.h"
+#include "protocol.h"
+#include "session.h"
+#include "socket.h"
+
+namespace net {
+
+class Meet {
+public:
+    enum class Role : uint8_t { None, Host, Seeker };
+    static constexpr int kServers = 6, kMirrors = 4;
+    static constexpr size_t kGames = 64, kPeople = 64;  // [Ours] so many are kept in mind
+
+    // `out`: the game's socket. `secret`: 32 random bytes, new for every lobby and every search. `anywhere`: addresses of a
+    // home network and of this machine count too (for tests).
+    void start(Role r, Socket* out, Dialer* dialer, const uint8_t secret[32], bool anywhere, double now);
+    void stop();  // a host's game leaves the list
+    bool on() const { return role_ != Role::None; }
+    void server(const Address& a);  // an open MQTT server
+    void mirror(const Address& a);  // a computer that says what address it sees us at
+    void offer(const Info& game);   // a host: what the list shows; every frame if need be
+    void update(double now, Browser* list);
+    bool packet(const Address& from, const uint8_t* p, size_t n, double now);  // true: a mirror's answer, dealt with
+
+    // Games whose host has answered, but which `list` has not reached itself.
+    struct Far {
+        Info info;
+        bool hopeless;  // both have knocked for a while: the routers don't let them come together
+    };
+    std::vector<Far> far(double now, const Browser& list) const;
+
+    // How it goes.
+    int up() const;                                               // servers reached
+    int shown() const;                                            // a host: on how many of them its game was seen
+    int games() const { return static_cast<int>(games_.size()); }  // open somewhere (a host: apart from its own)
+    int people() const { return static_cast<int>(people_.size()); }  // a host: who wrote to it lately
+    int answered() const;                                         // a seeker: how many hosts have answered
+    int knocks() const { return knocks_; }
+    bool found_self() const { return !mine_.empty(); }
+    bool strict() const { return strict_; }
+    int why(int server) const { return server < servers_n_ ? servers_[server].why : 0; }  // Mqtt::why of the last failure
+
+private:
+    struct Keys {
+        uint8_t ask[32], answer[32];
+    };
+    struct Server {
+        Address at;
+        Mqtt m;
+        bool greeted = false;
+        double next = 0, told = -100, seen = -1;
+        int failures = 0, shown = -1, why = 0;
+    };
+    struct Mirror {
+        Address at, seen;
+        double next = 0, heard = -1;
+        int tries = 0;
+        uint8_t id[12];
+    };
+    struct Game {
+        std::string name;
+        uint8_t key[32];
+        Info info;
+        uint32_t servers = 0;  // a bit for each where it stands
+        double seen = 0;
+        bool keyed = false;
+        Keys keys;
+        double next = 0, answered = -1;
+        int tries = 0, version = -1;
+        uint32_t last = 0;
+    };
+    struct Person {
+        uint8_t key[32];
+        std::string name;
+        Keys keys;
+        std::vector<Address> at;
+        double since = 0, first = 0, next = 0;
+        int knocked = 0;
+        uint32_t last = 0;
+    };
+    void serve(int k, double now);
+    void message(int k, const Mqtt::Message& m, double now);
+    void listing(int k, const std::string& name, const uint8_t* p, size_t n, double now);
+    void letter(int k, const uint8_t* p, size_t n, double now);
+    void tell_all(double now);
+    void knock(double now);
+    void ask(double now, Browser* list);
+    void ask_mirrors(double now);
+    void look_at_self(double now);
+    std::string write_letter(uint8_t kind, const uint8_t key[32]);
+    bool read_letter(const uint8_t key[32], const uint8_t* p, size_t n, std::vector<Address>* at) const;
+    uint32_t random();
+
+    Role role_ = Role::None;
+    Socket* out_ = nullptr;
+    Dialer* dial_ = nullptr;
+    bool anywhere_ = false;
+    uint8_t secret_[32], me_[32];
+    std::string name_;
+    double since_ = 0, now_ = 0, last_ = 0;
+    uint64_t rng_ = 0;
+    uint32_t number_ = 0;
+    Server servers_[kServers];
+    int servers_n_ = 0;
+    Mirror mirrors_[kMirrors];
+    int mirrors_n_ = 0;
+    std::vector<Address> mine_;  // this end as others see it
+    int version_ = 0;            // of `mine_`
+    bool strict_ = false;
+    std::string offer_;
+    int offer_version_ = 0;
+    Browser* list_ = nullptr;  // while update() runs
+    std::vector<Game> games_;
+    std::vector<Person> people_;
+    float reckon_ = 0, reply_ = 0, send_ = 0;  // what may be done now
+    int knocks_ = 0;
+};
+
+}  // namespace net

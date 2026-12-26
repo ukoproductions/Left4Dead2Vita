@@ -689,7 +689,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                 const int g = browse_game();
                 if (g >= 0) {
                     const FoundGame& fg = games[static_cast<size_t>(g)];
-                    if (fg.compatible && !fg.in_game && fg.players < fg.max_players) {
+                    if (fg.open()) {
                         open(Screen::Lobby);
                         return Action::Join;
                     }

@@ -34,6 +34,7 @@
 #include "test.h"
 #include "phy.h"
 #include "ragdoll.h"
+#include "read_ahead.h"
 #include "vchr_reader.h"
 #include "vmap_reader.h"
 #include "vmap_writer.h"
@@ -62,11 +63,15 @@ struct Character {
     vchrfmt::VanmView lib;
     anim::Rig rig;
     bool ok = false;
+    std::vector<uint8_t> used;  // v1.0.1 the animations that were ever shown
 };
+std::map<std::string, Character>& characters() {
+    static std::map<std::string, Character> all;
+    return all;
+}
 
 Character& load_character(const char* model, const char* library) {
-    static std::map<std::string, Character> cache;
-    Character& c = cache[model];
+    Character& c = characters()[model];
     if (c.ok || !c.vb.empty()) return c;
     mdl::Model m;
     studio::Library L;
@@ -96,15 +101,28 @@ Character& load_character(const char* model, const char* library) {
     const char* perr = nullptr;
     if (!vchrfmt::parse_vchr(c.vb.data(), c.vb.size(), &c.body, &perr) || !vchrfmt::parse_vanm(c.ab.data(), c.ab.size(), &c.lib, &perr))
         return c;
+    c.used.assign(c.lib.header->anims.count, 0);
+    c.lib.used = c.used.data();
     const vchrfmt::VanmView* libs[1] = {&c.lib};
     c.ok = c.rig.init(c.body, libs, 1);
     return c;
+}
+
+// v1.0.1 notes what it plays now (what_they_showed_was_asked_for_beforehand).
+void shown(const infected::Agent& a) {
+    for (const anim::SeqRef s : {a.anim.current(), a.anim.gesture()}) {
+        if (!a.rig || !s.valid() || !a.rig->lib[s.lib]->used) continue;
+        const vchrfmt::VanmView& v = *a.rig->lib[s.lib];
+        const vchrfmt::VanmSequence& q = v.sequences[s.seq];
+        for (uint32_t k = 0; k < q.group[0] * q.group[1]; ++k) v.used[v.grid(q)[k]] = 1;
+    }
 }
 
 // v0.66.6 a common goes by the survivors (Context::team): the tests' player is the only one of them.
 void tick(infected::Agent* a, float dt, const infected::Context& c, const infected::Tuning& t) {
     static const infected::Agent* whose = nullptr;
     static float ran = 0;
+    shown(*a);
     if (a->cls != special::Class::None || !c.player || c.team_n) return infected::update(a, dt, c, t);
     infected::Context with = c;
     infected::Context::Body b;
@@ -1633,6 +1651,58 @@ TEST(tanks_celebrate_a_lost_mission) {
     CHECK(std::fabs(a.pos[0] - before[0]) < 1.f && a.hits_on_player == 0);
 }
 
+// v1.0.1 his punch and his landing only add to a pose ([Data] anim_hulk): played on their own, he lay flat for their first
+// and last frame. Through a fight and a jump down, his back is never level: how far up it points, 1 straight up.
+TEST(the_tank_never_lies_flat) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/hulk.mdl", "models/infected/anim_hulk.mdl");
+    if (!c.ok) return;
+    const auto bone = [&](const char* name) {
+        for (uint32_t b = 0; b < c.body.header->bones.count; ++b)
+            if (!strcasecmp(c.body.str(c.body.bones[b].name), name)) return static_cast<int>(b);
+        return -1;
+    };
+    const int pelvis = bone("ValveBiped.Bip01_Pelvis"), chest = bone("ValveBiped.Bip01_Spine2");
+    CHECK(pelvis >= 0 && chest >= 0);
+    infected::Tuning t;
+    std::vector<float> m;
+    for (const bool jumps : {false, true}) {
+        infected::Agent a;
+        const float start[3] = {jumps ? 300.f : 0.f, jumps ? -300.f : 0.f, jumps ? 240.f : 0.f}, player[3] = {-200, jumps ? -300.f : 0.f, 0};
+        CHECK(infected::spawn(&a, &c.rig, start, 180.f, 11, t));
+        infected::make_special(&a, special::Class::Tank, t);
+        infected::Context ctx;
+        ctx.world = &w.world;
+        ctx.player = player;
+        float least = 1.f, when = 0, step = 0, was = 1.f;
+        int punches = 0, landed = 0, falling = 0;
+        for (int i = 0; i < 12 * 30; ++i) {
+            const infected::Phase phase = a.phase;
+            const bool ground = a.on_ground;
+            tick(&a, 1.f / 30.f, ctx, t);
+            punches += a.phase == infected::Phase::Punch && phase != a.phase;
+            falling += !a.on_ground;
+            landed += a.on_ground && !ground;
+            anim::Pose p;
+            a.anim.pose(&p);
+            const float at[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+            float skin[128 * 12];
+            anim::skin_matrices(c.body, p, at, skin);
+            const float* b = anim::default_scratch().world;
+            const float d[3] = {b[chest * 12 + 3] - b[pelvis * 12 + 3], b[chest * 12 + 7] - b[pelvis * 12 + 7], b[chest * 12 + 11] - b[pelvis * 12 + 11]};
+            const float up = d[2] / std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (up < least) least = up, when = static_cast<float>(i) / 30.f;
+            if (i) step = std::fmax(step, std::fabs(up - was));
+            was = up;
+        }
+        std::printf("    tank %s: %d punches, fell %d frames, landed %d times; his back is lowest at %.2f s: %.2f up, changes by at most %.2f a frame\n",
+                    jumps ? "jumping down" : "fighting", punches, falling, landed, when, least, step);
+        CHECK(punches > 1 && (!jumps || landed > 0));
+        CHECK(least > 0.25f && step < 0.35f);
+    }
+}
+
 // v0.51.2 [Bin] the Tank's voice: Yell on first sight, then Yell every 4-6 s while alert.
 TEST(tank_yells_on_sight_then_every_few_seconds) {
     if (!have_game()) return;
@@ -2454,6 +2524,66 @@ TEST(ragdoll_falls_rests_and_sleeps_on_the_floor) {
 }
 
 
+// v1.0.1: what a Boomer leaves behind is a pelvis of 4 kg that carries four parts of his belly and two legs, 10 to
+// 19 kg each. Thrown through empty space it may only get slower: with both passes over the joints the same way round
+// it was ten thousand times as fast after a second, and then nowhere at all.
+TEST(ragdoll_with_a_light_middle_never_gains_speed) {
+    struct Part { int parent; float mass, at[3], half[3]; };
+    static const Part kParts[] = {
+        {-1, 4.3f, {0, 0, 36}, {2.8f, 3.3f, 3.5f}},   {0, 15.7f, {9, 6, 40}, {7.8f, 8.2f, 7.3f}},   {1, 1.f, {15, 10, 44}, {4.5f, 4.f, 2.8f}},
+        {0, 19.f, {9, -6, 40}, {8, 8.8f, 8.6f}},      {3, 1.f, {15, -10, 44}, {3.2f, 3, 2}},        {3, 1.f, {14, -12, 36}, {3.2f, 4, 1.8f}},
+        {0, 15.9f, {-6, -7, 41}, {7.6f, 7.6f, 8.5f}}, {6, 1.f, {-10, -12, 45}, {2, 2.6f, 2.7f}},    {6, 1.f, {-12, -8, 38}, {1.2f, 3.2f, 3.4f}},
+        {0, 15.6f, {-6, 7, 41}, {7.5f, 8.3f, 7.1f}},  {9, 1.f, {-10, 12, 45}, {2.4f, 5.4f, 4.6f}},  {9, 1.f, {-12, 8, 38}, {2, 3.3f, 3.4f}},
+        {0, 10.2f, {0, -4, 34}, {7.4f, 11, 8.3f}},    {12, 4.1f, {1, -5, 18}, {7.3f, 7.7f, 6.2f}},  {1, 1.f, {14, 12, 36}, {2.9f, 3.6f, 1.8f}},
+        {0, 10.2f, {0, 4, 34}, {7.4f, 11, 8.3f}},     {15, 4.1f, {1, 5, 18}, {7.3f, 7.7f, 6.2f}},   {16, 1.f, {2, 5, 3}, {6.7f, 3.4f, 2.8f}},
+        {13, 1.f, {2, -5, 3}, {6.7f, 3.4f, 2.8f}}};
+    constexpr int kN = static_cast<int>(sizeof kParts / sizeof kParts[0]);
+    static vchrfmt::VchrHeader h = {};
+    static vchrfmt::VchrBone bones[kN] = {};
+    static vchrfmt::VchrRagdollBody rb[kN] = {};
+    h.bones.count = h.ragdoll.count = kN;
+    static float now[kN * 12], then[kN * 12];
+    for (int i = 0; i < kN; ++i) {
+        const Part& q = kParts[i];
+        bones[i].parent = q.parent;
+        for (int a = 0; a < 3; ++a) {
+            bones[i].pose_to_bone[a * 5] = now[i * 12 + a * 5] = 1.f;
+            bones[i].pose_to_bone[a * 4 + 3] = -q.at[a];
+            now[i * 12 + a * 4 + 3] = q.at[a];
+            rb[i].limit_min[a] = -20, rb[i].limit_max[a] = 20;
+        }
+        std::memcpy(then + i * 12, now + i * 12, 48);
+        then[i * 12 + 3] -= 17.5f;  // 175 units a second over the 0.1 s before
+        rb[i].bone = i, rb[i].parent = q.parent, rb[i].mass = q.mass, rb[i].damping = 0.05f, rb[i].rotdamping = i ? 0.1f : 3.f, rb[i].inertia = 10.f;
+        rb[i].point_count = 8;
+        for (int k = 0; k < 8; ++k)
+            for (int a = 0; a < 3; ++a) rb[i].points[k][a] = ((k >> a) & 1 ? 1.f : -1.f) * q.half[a] + (a == 2 ? -q.half[2] * 0.6f : q.half[a] * 0.3f);
+    }
+    vchrfmt::VchrView v;
+    v.header = &h, v.bones = bones, v.ragdoll = rb;
+    float ref[ragdoll::kMaxBodies][4];
+    CHECK(ragdoll::bind_reference(v, ref));
+    static ragdoll::Ragdoll r;
+    CHECK(ragdoll::start(&r, v, then, now, 0.1f, ref));
+    static coll::World nothing;
+    ragdoll::Params p;
+    p.mask = 0, p.gravity = 0;
+    float fastest = 0;
+    bool number = true;
+    for (int f = 0; f < 540; ++f) {
+        ragdoll::step(&r, v, 1.f / 60, nothing, p);
+        for (int i = 0; i < r.count; ++i) {
+            const float s2 = r.b[i].v[0] * r.b[i].v[0] + r.b[i].v[1] * r.b[i].v[1] + r.b[i].v[2] * r.b[i].v[2];
+            number &= s2 == s2;
+            fastest = std::max(fastest, s2);
+        }
+    }
+    std::printf("    %d bodies, thrown at 175 units a second: at most %.0f in nine seconds\n", r.count, std::sqrt(fastest));
+    CHECK(number);
+    CHECK(fastest < 180.f * 180.f);
+    CHECK(!r.asleep && r.b[0].x[0] > 900.f);  // (175 a second less the damping of 0.05)
+}
+
 // v0.43: animated prop_dynamic models through the runtime animation path (PropAnims): c1m1's
 // rescue helicopter flies its intro sequence once (non-looping, so OnAnimationDone fires),
 // and c1m2's gun shop door opens.
@@ -2486,4 +2616,26 @@ TEST(prop_sequences_play_and_finish) {
     }
 }
 
+// v1.0.1 The last test: whatever the infected showed in all of the tests before it, reading ahead
+// (anim/read_ahead.h) had asked for.
+TEST(what_they_showed_was_asked_for_beforehand) {
+    int n = 0, seen = 0;
+    const char* const* acts = infected::activities(&n);
+    for (auto& [name, c] : characters()) {
+        if (!c.ok || name.find("/infected/") == std::string::npos) continue;  // (a door, a helicopter, a survivor)
+        std::vector<uint8_t> want;
+        anim::reach(c.lib, acts, n, &want);
+        int used = 0, missing = 0;
+        for (uint32_t k = 0; k < want.size(); ++k) {
+            used += c.used[k];
+            if (!c.used[k] || want[k] || strcmp(c.lib.str(c.lib.anims[k].name), "@ragdoll") == 0) continue;  // (a test of the bind pose shows that)
+            ++missing;
+            std::printf("  %s: %s was not asked for\n", name.c_str(), c.lib.str(c.lib.anims[k].name));
+        }
+        std::printf("  %s: %d animations shown, %d asked for\n", name.c_str(), used, static_cast<int>(std::count(want.begin(), want.end(), 1)));
+        CHECK(missing == 0);
+        seen += used;
+    }
+    CHECK(seen > 100);
+}
 TEST_MAIN()

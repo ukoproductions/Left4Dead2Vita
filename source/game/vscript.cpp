@@ -864,6 +864,19 @@ std::string Host::read_root_string(const char* name) {
     return r;
 }
 
+// v1.0.1 the options of a map's own script have director_base.nut's as their parent (GetDirectorOptions), and "in" does not
+// look there: until now a finale's Tank had no music, and no finale its first.
+std::string Host::finale_music(int number, int from, int to) {
+    char code[640];
+    snprintf(code, sizeof code,
+             "::__finale_music <- \"\"; { local o = \"GetDirectorOptions\" in DirectorScript ? DirectorScript.GetDirectorOptions() : null, m = null;"
+             " if (%d > 0) { try { m = o[\"A_CustomFinaleMusic%d\"]; } catch (e) {}; };"
+             " if (m == null) { try { o.OnChangeFinaleStage(%d, %d); m = o.OnChangeFinaleMusic; } catch (e) {}; };"
+             " if (m != null) ::__finale_music <- m.tostring(); }",
+             number, number, from, to);
+    return run_code(code) ? read_root_string("__finale_music") : std::string();
+}
+
 bool Host::run_file_into(const char* name, const char* table) {
     if (!vm_ || !read_file) return false;
     // v0.56.1 [Bin] LocalScript is emptied first (a script beginning); the other scopes keep

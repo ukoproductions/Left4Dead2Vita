@@ -226,7 +226,7 @@ const wchar_t* tool_version(const std::wstring& tool) {
     if (tool == L"mapconv") return L"mapconv 0.66.4";
     if (tool == L"sndconv") return L"sndconv 0.63.0";
     if (tool == L"chrconv") return L"chrconv 0.63.0";
-    if (tool == L"pcfconv") return L"pcfconv 0.66.2";
+    if (tool == L"pcfconv") return L"pcfconv 1.0.1";
     if (tool == L"hudconv") return L"hudconv 1.0.0";
     if (tool == L"appconv") return L"appconv 1.0.0";
     return L"gamefile 0.53.1";
@@ -307,7 +307,7 @@ void convert(Job job) {
                             .quick((L"Map " + m).c_str(), L"mapconv fog 1.0.0"));
     steps.push_back({L"Sounds, music and voices", L"sndconv", snd});
     steps.push_back(Step{L"Footsteps", L"sndconv", {L"--footsteps-only", L"--game-dir", G, L"-o", O}}
-                        .quick(L"Sounds, music and voices", L"sndconv footsteps and falls 0.65.0"));
+                        .quick(L"Sounds, music and voices", L"sndconv footsteps, falls and the M60 1.0.1"));
     // v0.66.0 what the survivors and the maps' own scenes say, the voices the banks made before it lack
     // (the pilot, the boatman, the soldiers), and how the pieces of music follow each other.
     std::vector<std::wstring> dlg = {L"--dialogue-only", L"--game-dir", G, L"-o", O};
@@ -332,8 +332,11 @@ void convert(Job job) {
                                               L"models/infected/witch_bride.mdl", L"models/infected/hunter_l4d1.mdl",
                                               L"models/infected/smoker_l4d1.mdl", L"models/infected/boomer_l4d1.mdl"}});
     // v0.66.2 the lump the Spitter spits. Its own short step, so the infected are not made again with it.
-    steps.push_back({L"The Spitter's spit", L"chrconv", {L"--game", G, L"--out", O, L"--variants", L"1", L"models/infected/limbs/exploded_boomer_steak1.mdl"}});
-    steps.back().ver = L"chrconv the Spitter's spit 0.66.2";
+    // v1.0.1 and what a Boomer leaves when he bursts, of which it is one.
+    steps.push_back({L"The Spitter's spit and what a Boomer leaves", L"chrconv", {L"--game", G, L"--out", O, L"--variants", L"1",
+                     L"models/infected/limbs/exploded_boomer.mdl", L"models/infected/limbs/exploded_boomer_head.mdl", L"models/infected/limbs/exploded_boomer_rarm.mdl",
+                     L"models/infected/limbs/exploded_boomer_steak1.mdl", L"models/infected/limbs/exploded_boomer_steak2.mdl", L"models/infected/limbs/exploded_boomer_steak3.mdl"}});
+    steps.back().ver = L"chrconv the Boomer's pieces 1.0.1";
     // v0.45: the survivors' models and animations, for the bots.
     // v0.65.0 with all their animations (hanging from ledges, ...): its own version, so that the
     // infected and the weapons are not made again with it.

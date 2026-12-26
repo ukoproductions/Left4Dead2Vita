@@ -142,19 +142,32 @@ public:
     bool can_take(const Kind* k) const;
     // Makes slot `s` active if it holds something; carrying a prop drops it first (*dropped).
     bool select(int s, Held* dropped);
-    // v1.0.0 "lastinv" ([Data] 360controller.cfg, the Y button: "swap pistol/rifle"): what was in hand before; when that is
-    // gone, the other of the two weapons. The active slot when there is nothing else.
+    // "lastinv" ([Data] 360controller.cfg, the Y button: "swap pistol/rifle"). v1.0.1 [Bin] client.dll 0x102d2380 and 0x102d1110: of
+    // the main weapon and the sidearm (slots 0 and 1; a gun without any ammunition left does not count) the one before what is in
+    // hand, around the end. So from one of them it is the other, and from anything else the sidearm.
     int last() const;
     // Ammo pile: the primary's reserve to its maximum. False if nothing to refill.
     bool refill();
-    // The active slot's item is used up (pills taken, kit applied, prop delivered).
+    // The active slot's item is used up (pills taken, kit applied, prop delivered). v1.0.1 [Bin] server.dll 0x10170cd0 and 0x1023e4f0:
+    // the best weapon comes in hand, that is the main one if it has ammunition, else the sidearm. After a carried prop
+    // (0x103c8b00) it is what was in hand before.
     void consume();
+    // v1.0.1 Down on the ground. [Bin] server.dll 0x10348d10, asked every frame: only a pistol or the Magnum ("WeaponType" pistol) can
+    // be in hand then. Who has neither is lent a full pistol, and the melee weapon or the chainsaw is hidden (0x1032f049). A carried
+    // prop falls (*dropped). Nothing else can be chosen until get_up(). True if what is in hand changed.
+    bool go_down(const Catalog& cat, Held* dropped);
+    // Up again ([Bin] 0x1031f81c): the lent pistol goes, and the hidden weapon is back, in hand. Who had a pistol goes on holding it.
+    // True if what is in hand changed.
+    bool get_up();
+    bool down() const { return down_; }
 
 private:
+    bool loaded(int s) const;  // something to use is in slot `s`: not an empty gun
     Held slots_[kSlots];
     int active_ = kSecondary;
     int last_weapon_ = kSecondary;  // the last one that is not a carried prop
-    int before_ = kPrimary;         // ... and the one before that
+    Held hidden_;                   // v1.0.1 the sidearm that is away while a pistol is lent
+    bool down_ = false;
 };
 
 }  // namespace items

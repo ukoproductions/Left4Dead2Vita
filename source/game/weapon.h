@@ -49,6 +49,7 @@ struct Script {
     // ones carry the flag that lets a bullet wound the commons (not the pistol's or SMG's).
     bool wound_ammo = false;
     bool sniper_ammo = false;      // AMMO_TYPE_HUNTINGRIFLE / AMMO_TYPE_SNIPERRIFLE
+    bool magnum = false;           // v1.0.1 AMMO_TYPE_PISTOL_MAGNUM
     // v0.56.1 [Bin] AMMO_TYPE_SHOTGUN / AMMO_TYPE_AUTOSHOTGUN: their damage type (0xa0000002)
     // carries DMG_BUCKSHOT (0x20000000), which gets tune::shotgun_bonus on the infected.
     bool buckshot_ammo = false;
@@ -63,6 +64,10 @@ bool parse_script(const char* text, size_t size, Script* out);
 // [Bin] shove: z_gun_swing_interval (seconds between shoves), z_gun_swing_duration, z_gun_range
 // (reach from the eye), z_gun_stun_duration.
 constexpr float kBurstInterval = 0.35f;  // [Bin]
+// v1.0.1 [Bin] server.dll, somebody down on the ground: survivor_incapacitated_cycle_time for every gun (0x103e73f0),
+// survivor_incapacitated_reload_multiplier (0x103ef9ad), and survivor_incapacitated_accuracy_penalty 0.4 x 10 degrees of spread more,
+// but not for the Magnum (0x103e90b7).
+constexpr float kDownCycle = 0.3f, kDownReload = 1.25f, kDownSpread = 4.f;
 
 struct ShoveTuning {
     float interval = 0.7f;
@@ -82,6 +87,7 @@ struct Input {
     bool shove = false;         // held
     bool reload = false;        // pressed
     bool ducking = false, in_air = false;
+    bool down = false;          // v1.0.1 incapacitated
     float speed = 0;            // horizontal, units/s
 };
 

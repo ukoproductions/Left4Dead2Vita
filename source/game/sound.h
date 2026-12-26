@@ -20,8 +20,10 @@
 #include <stdio.h>
 
 #include <mutex>
+#include <string>
 #include <vector>
 
+#include "../platform/mutex.h"
 #include "soundmix.h"
 #include "vsnd_format.h"
 
@@ -72,6 +74,8 @@ public:
     bool ready() const { return f_ != nullptr; }
     // Returns a voice id (> 0) or 0 (no such script, or no voice free).
     int play(const char* name, const PlayParams& p);
+    // v1.0.1 the next name asked for that is not here, each once ("" for none).
+    std::string next_unknown();
     void move(int id, const float pos[3]);
     void set_volume(int id, float volume);
     void set_share(int id, float share);  // v0.66.0 times the volume it was played with
@@ -109,6 +113,7 @@ private:
         int16_t* data = nullptr;
         uint32_t samples = 0;
         bool resident = false, ready = false, failed = false;
+        bool wanted = false;           // v1.0.1 in wanted_
         uint32_t users = 0, last_use = 0;
     };
     struct Stream {
@@ -117,6 +122,7 @@ private:
         uint64_t written = 0;          // frames written since the start (stream time)
         uint32_t src = 0;              // next wave frame to read
         uint64_t end = ~0ull;          // stream frame at which the wave ends (no loop)
+        uint32_t serial = 0;           // v1.0.1 which sound has this place, counted up (0: none)
     };
     struct Voice {
         int id = 0;                    // 0: free
@@ -139,11 +145,12 @@ private:
     };
     int oldest(bool resident) const;      // v0.66.6 the clip nobody plays that was used last the longest ago, or -1
     size_t drop(int clip);                // v0.66.6 its bytes
+    void list(int clip);                  // v1.0.1 into loaded_
     void gains(Voice& v) const;
     static void set_level(Voice& v, float soundlevel);
     void release(Voice& v);
     bool read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out);
-    std::mutex fm_;                    // f_: the game thread (precache) and the loader both read
+    plat::Mutex fm_;                   // f_: the game thread (precache) and the loader both read
     int start_voice(int script, int wave, const PlayParams& p, float vol, float lvl, float pitch);
 
     std::vector<uint8_t> table_;
@@ -159,15 +166,22 @@ private:
     };
     std::vector<Extra> extra_;
     std::vector<Clip> clips_;          // per wave
+    // v1.0.1 the clips a voice waits for, in the order they were asked for, and those in memory. The loader went
+    // through all 22,000 waves for them, two hundred times a second.
+    std::vector<int> wanted_, loaded_;
     std::vector<Stream> streams_;
+    uint32_t serial_ = 0;
+    std::vector<int16_t> refill_;      // the loader's own
     Voice voices_[kMaxVoices];
     float lpos_[3] = {0, 0, 0}, lright_[3] = {0, 1, 0};
     int next_id_ = 1;
     uint32_t tick_ = 0, rng_ = 0x2545F491u;
     SoundMixers* mixers_ = nullptr;
     std::vector<float> group_vol_;  // update()'s sums
-    mutable std::mutex m_;
+    mutable plat::Mutex m_;  // v1.0.1 a real one (platform/mutex.h); held for a moment only: the mixer takes it voice by voice
     Stats st_;
+    std::vector<std::string> unknown_;  // at most 64
+    size_t unknown_told_ = 0;
 };
 
 // [SDK, from memory] Source's gain for a sound level at a distance: 1 / (distance x the level's

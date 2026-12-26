@@ -199,9 +199,14 @@ RAG_INLINE void bone_origin(const Body& b, float r[3], float p[3]) {
 
 // One pass over the joints: each child's bone origin onto its parent's anchor, then its turn
 // from the reference kept inside the .phy's limits.
-void solve_joints(Ragdoll* r, const vchrfmt::VchrView& body) {
+// v1.0.1 `back`: from the last joint to the first. A substep's second pass goes that way: the speeds come from the
+// moves, and two passes the same way round gave a light body that carries several heavier ones (what is left of a
+// Boomer: the pelvis 4 kg, six parts of 10 to 19 on it) more speed in every step, without end. There and back again
+// only ever takes speed away (a symmetric sweep's errors shrink; a one-way sweep's can turn and grow).
+void solve_joints(Ragdoll* r, const vchrfmt::VchrView& body, bool back = false) {
     const int n = r->count;
-    for (int i = 1; i < n; ++i) {
+    for (int j = 1; j < n; ++j) {
+        const int i = back ? n - j : j;
         const vchrfmt::VchrRagdollBody& rb = body.ragdoll[i];
         if (rb.parent < 0) continue;
         Body& C = r->b[i];
@@ -534,7 +539,7 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
             turn(B.q, B.w, h);
         }
         // Joints: positions, then angle limits (two passes).
-        for (int pass = 0; pass < 2; ++pass) solve_joints(r, body);
+        for (int pass = 0; pass < 2; ++pass) solve_joints(r, body, pass & 1);
         // The world.
         uint32_t hit[kMaxBodies];
         for (int i = 0; i < n; ++i) {

@@ -400,8 +400,70 @@ TEST(a_pool_shown_only) {
     CHECK_NEAR(t, 7.f, 0.051f);
 }
 
-// v1.0.0 the 360's Y button ("lastinv"): what was in hand before, else the other weapon.
-TEST(the_last_weapon_comes_back) {
+// v1.0.1 the 360's Y button ("lastinv") swaps the main weapon and the sidearm, whatever else was in hand in between.
+TEST(down_on_the_ground_only_a_pistol_is_in_hand) {
+    const items::Catalog& cat = catalog();
+    if (cat.size() == 0) return;
+    items::Inventory inv;
+    items::Held dropped;
+    // With a pistol: it comes in hand, nothing else can be chosen, and it stays in hand afterwards.
+    inv.reset(cat);
+    CHECK(!inv.go_down(cat, &dropped));  // it was in hand already
+    CHECK(!inv.go_down(cat, &dropped));  // (asked every frame)
+    CHECK(!inv.get_up());
+    CHECK(inv.take(cat.find("weapon_rifle"), &dropped));
+    CHECK(inv.take(cat.find("weapon_first_aid_kit"), &dropped));
+    CHECK(inv.select(items::kKit, &dropped));
+    CHECK(inv.go_down(cat, &dropped));
+    CHECK(inv.down());
+    CHECK(inv.current().kind == cat.find("weapon_pistol"));
+    for (int s = 0; s < items::kSlots; ++s) CHECK(!inv.select(s, &dropped));
+    CHECK(!inv.can_take(cat.find("weapon_pistol")));  // a second one can't be picked up now
+    CHECK(inv.take(cat.find("weapon_pain_pills"), &dropped));  // handed to them: it goes into its place
+    CHECK_EQ(inv.active(), items::kSecondary);
+    CHECK(!inv.get_up());
+    CHECK(!inv.down());
+    CHECK(inv.current().kind == cat.find("weapon_pistol"));
+    CHECK_EQ(inv.last(), items::kPrimary);
+    // The Magnum counts as a pistol.
+    CHECK(inv.take(cat.find("weapon_pistol_magnum"), &dropped));
+    CHECK(inv.select(items::kPrimary, &dropped));
+    inv.slot(items::kSecondary).state.clip = 3;
+    CHECK(inv.go_down(cat, &dropped));
+    CHECK(inv.current().kind == cat.find("weapon_pistol_magnum"));
+    CHECK_EQ(inv.current().state.clip, 3);
+    CHECK(!inv.get_up());
+    // A melee weapon or the chainsaw is hidden: a full pistol is lent, and gone again afterwards.
+    for (const items::Kind* k : {cat.find("weapon_melee", "fireaxe"), cat.find("weapon_chainsaw")}) {
+        CHECK(k != nullptr);
+        if (!k) continue;
+        CHECK(inv.take(k, &dropped));
+        if (k->cls == "weapon_chainsaw") inv.slot(items::kSecondary).state.clip = 7;
+        for (int from : {items::kPrimary, items::kSecondary}) {
+            if (inv.active() != from) CHECK(inv.select(from, &dropped));
+            CHECK(inv.go_down(cat, &dropped));
+            CHECK(inv.current().kind == cat.find("weapon_pistol"));
+            CHECK_EQ(inv.current().state.clip, 15);
+            CHECK(!inv.current().state.dual);
+            CHECK(inv.get_up());
+            CHECK(inv.current().kind == k);
+            if (k->cls == "weapon_chainsaw") CHECK_EQ(inv.current().state.clip, 7);
+        }
+    }
+    // A carried prop falls.
+    CHECK(inv.take(cat.find("weapon_gascan"), &dropped));
+    CHECK_EQ(inv.active(), items::kCarried);
+    CHECK(inv.go_down(cat, &dropped));
+    CHECK(dropped.kind == cat.find("weapon_gascan"));
+    CHECK(inv.slot(items::kCarried).kind == nullptr);
+    // A new round starts with nothing hidden.
+    inv.reset(cat);
+    CHECK(!inv.down());
+    CHECK(!inv.get_up());
+    CHECK(inv.current().kind == cat.find("weapon_pistol"));
+}
+
+TEST(the_last_weapon_button_swaps_the_two_weapons) {
     const items::Catalog& cat = catalog();
     if (cat.size() == 0) return;
     items::Inventory inv;
@@ -416,22 +478,61 @@ TEST(the_last_weapon_comes_back) {
     }
     CHECK(inv.take(cat.find("weapon_pain_pills"), &dropped));
     CHECK(inv.take(cat.find("weapon_molotov"), &dropped));
+    CHECK(inv.take(cat.find("weapon_first_aid_kit"), &dropped));
     CHECK_EQ(inv.active(), items::kPrimary);
+    // From a throwable, the kit or the pills it goes to the sidearm, then to and fro between the two weapons again. (In 1.0.0 it went
+    // to and fro between the item and one weapon, and the other could not be reached any more.)
+    for (int item : {items::kThrowable, items::kKit, items::kPills}) {
+        for (int from : {items::kPrimary, items::kSecondary}) {
+            if (inv.active() != from) CHECK(inv.select(from, &dropped));
+            CHECK(inv.select(item, &dropped));
+            for (int want : {items::kSecondary, items::kPrimary, items::kSecondary}) {
+                CHECK_EQ(inv.last(), want);
+                CHECK(inv.select(inv.last(), &dropped));
+            }
+        }
+    }
+    // Taken out one after the other, too.
+    CHECK(inv.select(items::kPrimary, &dropped));
+    CHECK(inv.select(items::kKit, &dropped));
     CHECK(inv.select(items::kThrowable, &dropped));
-    CHECK_EQ(inv.last(), items::kPrimary);
-    inv.consume();  // thrown: the rifle again, not the pistol
+    CHECK_EQ(inv.last(), items::kSecondary);
+    // Used up: the main weapon comes in hand, not the kit that was there before the molotov, nor the pistol.
+    inv.consume();
     CHECK_EQ(inv.active(), items::kPrimary);
+    CHECK_EQ(inv.last(), items::kSecondary);
     CHECK(inv.select(items::kSecondary, &dropped));
+    CHECK(inv.select(items::kKit, &dropped));
+    inv.consume();
+    CHECK_EQ(inv.active(), items::kPrimary);
+    CHECK_EQ(inv.last(), items::kSecondary);
+    // A main weapon without any ammunition is passed over: after the pills it is the pistol, and the button finds nothing else.
+    inv.slot(items::kPrimary).state.clip = 0;
+    inv.slot(items::kPrimary).state.reserve = 0;
     CHECK(inv.select(items::kPills, &dropped));
-    inv.consume();  // taken with the pistol in hand before
+    inv.consume();
     CHECK_EQ(inv.active(), items::kSecondary);
+    CHECK_EQ(inv.last(), items::kSecondary);
+    inv.slot(items::kPrimary).state.reserve = 30;  // ammunition found
     CHECK_EQ(inv.last(), items::kPrimary);
-    // A carried prop is put down for what was in hand.
+    // A carried prop is put down for the sidearm; one that is delivered leaves what was in hand before.
     CHECK(inv.take(cat.find("weapon_cola_bottles"), &dropped));
     CHECK_EQ(inv.active(), items::kCarried);
     CHECK_EQ(inv.last(), items::kSecondary);
     CHECK(inv.select(inv.last(), &dropped));
     CHECK(dropped.kind == cat.find("weapon_cola_bottles"));
+    for (int from : {items::kPrimary, items::kSecondary}) {
+        if (inv.active() != from) CHECK(inv.select(from, &dropped));
+        CHECK(inv.take(cat.find("weapon_cola_bottles"), &dropped));
+        inv.consume();
+        CHECK_EQ(inv.active(), from);
+    }
+    // A blade or an axe never runs out.
+    CHECK_EQ(inv.active(), items::kSecondary);
+    CHECK(inv.take(cat.find("weapon_melee", "fireaxe"), &dropped));
+    CHECK_EQ(inv.last(), items::kPrimary);
+    CHECK(inv.select(items::kPrimary, &dropped));
+    CHECK_EQ(inv.last(), items::kSecondary);
 }
 
 TEST_MAIN()

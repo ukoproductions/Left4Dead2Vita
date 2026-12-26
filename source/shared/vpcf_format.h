@@ -88,6 +88,8 @@ enum OpType : uint16_t {
     // v0.66.2
     INIT_PARENT, INIT_GROUND, OP_REMAP_SPEED, OP_MATCH_VELOCITY, OP_MAX_VELOCITY,
     FORCE_RANDOM, FORCE_PULL, CONSTRAINT_PLANE,
+    // v1.0.1 the Smoker's tongue
+    OP_DAMPEN, CONSTRAINT_TRACE,
     OP_TYPE_COUNT
 };
 
@@ -140,7 +142,8 @@ struct Material {
 };
 // v0.66.2 (version 6) what a material needs besides: [Bin] spritecard_ps20b's distance alpha and
 // outline, and the Refract shader with $spitternoisetexture (the goo of the Spitter's acid).
-enum Look : uint32_t { LOOK_CARD, LOOK_CUT, LOOK_REFRACT };
+// v1.0.1 the Cable shader (the Smoker's tongue): [Bin] cable_ps20b.
+enum Look : uint32_t { LOOK_CARD, LOOK_CUT, LOOK_REFRACT, LOOK_CABLE };
 struct MaterialLook {
     uint32_t look;
     uint32_t outline;          // LOOK_CUT: $outline
@@ -149,7 +152,7 @@ struct MaterialLook {
     uint32_t outline_own;      // $perparticleoutline: times the particle's own outline colour
     uint32_t noise;            // LOOK_REFRACT: string, textures/<noise>.vtex
     float    refract;          // $refractamount
-    uint32_t reserved;
+    uint32_t tall;             // v1.0.1 LOOK_CABLE: the whole texture's height, which a rope repeats it by
 };
 struct Sequence {
     uint32_t frame_first, frame_count;
@@ -227,7 +230,7 @@ inline bool parse(const void* data, size_t size, View* v, const char** err) {
         const Section ls{h->looks, h->materials.count};
         if (h->looks % 4 || !detail::sec(b, size, ls, &v->looks)) return (*err = "vpcf: section out of range", false);
         for (uint32_t i = 0; i < h->materials.count; ++i)
-            if (v->looks[i].look > LOOK_REFRACT || v->looks[i].noise >= h->strings.count) return (*err = "vpcf: bad material", false);
+            if (v->looks[i].look > LOOK_CABLE || v->looks[i].noise >= h->strings.count) return (*err = "vpcf: bad material", false);
     }
     v->header = h;
     v->strings = sp;

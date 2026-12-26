@@ -77,6 +77,7 @@ private:
     // v0.67.0 the internet, over the socket that is open (net/online.h).
     void go_online(net::Online::Role role, double now);
     void leave_online();
+    void begin_places();  // v1.0.1 no message server answers: where the table (net/dht.h) is begun at
     std::string online_line() const;  // how it goes, in words
     void quick_update(double now, menu::Menu* m);
     void log_traffic(double now);
@@ -94,6 +95,11 @@ private:
     net::Client client_;
     net::Browser browser_;
     std::vector<net::Address> found_;  // the found games' addresses, by the menu's index
+    // v1.0.1 ... and which lobbies they are. Some have no address yet (their host has answered, the way to it is still being
+    // opened): joining one of those (wanted_) waits for it until wanted_until_.
+    std::vector<uint32_t> found_lobby_;
+    uint32_t wanted_ = 0;
+    double wanted_until_ = 0;
     std::string joining_host_;          // the host's PSN name while joining (from the list)
     int character_ = 4;
     bool ready_ = false;
@@ -106,12 +112,15 @@ private:
     net::Online online_;       // around socket_: the sessions below use it
     bool allowed_ = false;     // the player agreed to go online
     std::string places_;
+    std::string test_list_;    // (test programs) online_test.txt
     double looking_since_ = 0, clock_ = 0;
     std::string share_;        // a Public host's own address, and when to look at it again
     double share_at_ = 0;
     // Quick Match: until when to look, and the hosts that turned it down.
     bool quick_ = false;
-    double quick_until_ = 0, quick_seen_ = 0;
+    double quick_until_ = 0, quick_seen_ = 0, quick_more_ = 0;
+    bool places_known_ = false;  // v1.0.1 begin_places was called
+    double named_at_ = 0, online_since_ = 0;  // the servers' names were looked up last; go_online
     std::vector<net::Address> quick_no_;
     net::Address joining_;
     bool have_start_ = false;  // v0.61.0 a client: the host's start, kept for take_start

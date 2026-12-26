@@ -392,12 +392,12 @@ void spinner(Art& a, float x, float y, float size) {
 void draw_ask(const Menu& m, const Strings& s, Art& a, const Layout& L, float sw) {
     const float top = dialog_top(300);
     dialog(a, L, sw, top, 300, s.get("#L4D360UI_MainMenu_PlayOnline"), "");
+    // v1.0.1 the message servers (net/meet.h).
     const float y = wrapped(a.large, L.x(95), L.y(top + 95), L.x(545), kWhite,
-                            "Online games are found through a public network that anyone can read "
-                            "(BitTorrent's DHT). There is no server in between.");
+                            "Players find each other through free public message servers (HiveMQ, EMQX, Eclipse) and then play "
+                            "directly with each other. Those servers and the players you meet see your internet address.");
     wrapped(a.large, L.x(95), y + L.y(6), L.x(545), kWhite,
-            "While you play online, and for about an hour after, your internet address can be seen there. "
-            "The players you meet can see it too.");
+            "If no server answers, BitTorrent's public table is used instead. There anyone can see the address, for about an hour.");
     row(a.bold, L.x(110), L.y(top + 240), L.x(200), L.y(18), "No, only this Wi-Fi", !m.ask_yes());
     row(a.bold, L.x(110), L.y(top + 260), L.x(200), L.y(18), "Yes, go online", m.ask_yes());
 }
@@ -434,11 +434,11 @@ void draw_browse(const Menu& m, const Strings& s, Art& a, const Layout& L, float
         const FoundGame& g = m.games[static_cast<size_t>(i)];
         const float ry = ly + (i - first) * rh, rw = lw - L.x(8);
         if (m.focus() == i) list_selection(lx, ry, rw, rh);
-        const bool can = g.compatible && !g.in_game && g.players < g.max_players;
-        const uint32_t c = can ? kWhite : kGray;
-        if (g.ping > 0) {  // v0.67.0 [Data] LblPing 5, 3 (24 x 24); [Ours] the number instead of its bars
+        const uint32_t c = g.open() ? kWhite : kGray;
+        if (g.ping > 0 || g.reach) {  // v0.67.0 [Data] LblPing 5, 3 (24 x 24); [Ours] the number instead of its bars
             char ms[16];
             snprintf(ms, sizeof ms, "%d", g.ping > 999 ? 999 : g.ping);
+            if (g.reach) snprintf(ms, sizeof ms, "%s", g.reach == 1 ? "..." : "-");  // v1.0.1
             render::hud_text(a.small, lx + L.x(5), text_y(a.small, ry, rh), kDullWhite, ms, true);
         }
         render::hud_text(a.medium, lx + L.x(40), text_y(a.medium, ry, rh), c, g.host.c_str(), true);
@@ -473,7 +473,11 @@ void draw_browse(const Menu& m, const Strings& s, Art& a, const Layout& L, float
         render::hud_text(a.medium, L.c(107), Y(230), kTextYellow, ch ? s.get(ch->name.c_str()) : g.map.c_str(), true);
         const std::string d = difficulty_line(s, g.difficulty, g.mode);
         render::hud_text(a.medium, L.c(107), Y(250), kTextYellow, d.c_str(), true);
-        const char* status = !g.compatible ? s.get("#L4D360UI_SystemLink_OldClient_Title") : g.in_game ? "Game in progress" : "";  // [Ours]
+        const char* status = !g.compatible ? s.get("#L4D360UI_SystemLink_OldClient_Title")  // [Ours]
+                             : g.in_game   ? "Game in progress"
+                             : g.reach == 1 ? "Connecting..."
+                             : g.reach == 2 ? "Out of reach"  // v1.0.1
+                                            : "";
         render::hud_text(a.medium, L.c(107), Y(270), kTextYellow, status, true);
         render::hud_text(a.medium, L.c(107), Y(290), kTextYellow, s.get_pc(kAccessLabels[m.browse_access()]), true);
         char cnt[16];
@@ -483,6 +487,7 @@ void draw_browse(const Menu& m, const Strings& s, Art& a, const Layout& L, float
         if (m.notice() > 0) {
             const char* why = !g.compatible ? s.get("#L4D360UI_SystemLink_OldClient_Title")
                               : g.in_game   ? "Game in progress"
+                              : g.reach == 2 ? "The two routers don't let you connect"
                                             : s.get("#L4D360UI_WaitScreen_GameFull");
             render::hud_text(a.small, L.c(107), Y(330), kOffWhite, why, true);
         }

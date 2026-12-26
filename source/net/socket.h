@@ -52,4 +52,19 @@ public:
     virtual Address local() const = 0;
 };
 
+// v1.0.1 a connection whose bytes arrive in order (TCP), and who makes them. Nothing here waits.
+class Stream {
+public:
+    virtual ~Stream() {}
+    // How many of the bytes were taken: 0 while it is being made or has no room now, -1 when it is broken.
+    virtual int send(const uint8_t* p, size_t n) = 0;
+    // How many bytes came in: 0 when none wait, -1 when it is closed or broken.
+    virtual int recv(uint8_t* p, size_t cap) = 0;
+};
+class Dialer {
+public:
+    virtual ~Dialer() {}
+    virtual Stream* dial(const Address& to) = 0;  // null: not now. Whoever asked deletes it.
+};
+
 }  // namespace net

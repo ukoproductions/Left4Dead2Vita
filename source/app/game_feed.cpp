@@ -39,6 +39,12 @@ void GameFeed::notice(const char* token, const char* s1, const char* s2, bool ki
     if (lines_.size() > kMaxNotices) lines_.erase(lines_.begin());
 }
 
+std::string GameFeed::pattern(const char* token) const {
+    if (!strings_ || !token) return {};
+    const char* pat = strings_->get(token);
+    return pat && strcmp(pat, token[0] == '#' ? token + 1 : token) != 0 ? pat : "";
+}
+
 std::string GameFeed::text_for(const char* token, const char* s1, const char* s2) const {
     if (!strings_ || !token) return {};
     const char* pat = strings_->get(token);

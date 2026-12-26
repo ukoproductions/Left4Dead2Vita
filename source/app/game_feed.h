@@ -54,6 +54,8 @@ public:
     void draw_hint(const char* text, int screen_w, int screen_h) const;
     // The string for a token with %s1/%s2 filled ("" if it is not in the strings).
     std::string text_for(const char* token, const char* s1 = nullptr, const char* s2 = nullptr) const;
+    // v1.0.1 The same with its %s1 and %s2 still in it.
+    std::string pattern(const char* token) const;
 
     size_t count() const { return lines_.size(); }
     const std::string& text(size_t i) const { return lines_[i].text; }

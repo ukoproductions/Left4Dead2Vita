@@ -338,14 +338,15 @@ void Inventory::reset(const Catalog& cat) {
     for (Held& h : slots_) h = Held();
     if (const Kind* p = cat.find("weapon_pistol")) slots_[kSecondary] = fresh(p);
     active_ = last_weapon_ = kSecondary;
-    before_ = kPrimary;
+    hidden_ = Held();
+    down_ = false;
 }
 
 bool Inventory::take(const Kind* k, Held* dropped) {
     *dropped = Held();
     if (!k) return false;
     Held& h = slots_[k->slot];
-    if (h.kind == k && k->slot == kSecondary && k->cls == "weapon_pistol" && !h.state.dual) {
+    if (h.kind == k && k->slot == kSecondary && k->cls == "weapon_pistol" && !h.state.dual && !down_) {
         h.state.dual = true;  // [Obs] a second pistol: two of them, twice the clip
         h.state.clip = weapon::clip_cap(h.state, k->gun);
         return true;
@@ -359,18 +360,15 @@ bool Inventory::take(const Kind* k, Held* dropped) {
     if (k->slot == kCarried && active_ != kCarried) last_weapon_ = active_;
     h = fresh(k);
     const Kind* in_hand = k->slot == active_ ? nullptr : slots_[active_].kind;  // (dropped: not in hand)
-    if (k->slot == kCarried || !in_hand || k->weight > in_hand->weight) {
+    if (!down_ && (k->slot == kCarried || !in_hand || k->weight > in_hand->weight)) {
         active_ = k->slot;
-        if (k->slot != kCarried && last_weapon_ != k->slot) {
-            before_ = last_weapon_;
-            last_weapon_ = k->slot;
-        }
+        if (k->slot != kCarried) last_weapon_ = k->slot;
     }
     return true;
 }
 
 bool Inventory::can_take(const Kind* k) const {
-    if (!k) return false;
+    if (!k || (down_ && (k->slot == kSecondary || k->slot == kCarried))) return false;
     const Held& h = slots_[k->slot];
     if (h.kind != k) return true;
     if (k->slot == kSecondary) return k->cls == "weapon_pistol" && !h.state.dual;
@@ -382,25 +380,29 @@ bool Inventory::can_take(const Kind* k) const {
 bool Inventory::select(int s, Held* dropped) {
     *dropped = Held();
     if (s < 0 || s >= kSlots || !slots_[s].kind) return false;
-    if (s == active_) return false;
+    if (s == active_ || down_) return false;
     if (active_ == kCarried && slots_[kCarried].kind) {
         *dropped = slots_[kCarried];  // [Obs] switching weapons puts the carried prop down
         slots_[kCarried] = Held();
     }
     active_ = s;
-    if (s != kCarried && last_weapon_ != s) {
-        before_ = last_weapon_;
-        last_weapon_ = s;
-    }
+    if (s != kCarried) last_weapon_ = s;
     return true;
 }
 
+bool Inventory::loaded(int s) const {
+    const Held& h = slots_[s];
+    return h.kind && (!h.kind->gun_like() || h.state.clip > 0 || h.state.reserve != 0);  // (-2: never runs out)
+}
+
 int Inventory::last() const {
-    if (active_ == kCarried && slots_[last_weapon_].kind) return last_weapon_;  // the prop is put down for it
-    if (before_ != active_ && slots_[before_].kind) return before_;
-    const int other = active_ == kPrimary ? kSecondary : kPrimary;
-    if (slots_[other].kind) return other;
-    return slots_[kSecondary].kind ? kSecondary : active_;
+    int list[2], n = 0, at = 0;
+    for (int s : {kPrimary, kSecondary}) {
+        if (!loaded(s)) continue;
+        if (s == active_) at = n;
+        list[n++] = s;
+    }
+    return n ? list[(at + n - 1) % n] : active_;
 }
 
 bool Inventory::refill() {
@@ -413,11 +415,38 @@ bool Inventory::refill() {
 }
 
 void Inventory::consume() {
-    // v1.0.0 back to what was in hand before (it went to the pistol, even with a rifle on the back).
-    const int s = active_ == kCarried && slots_[last_weapon_].kind ? last_weapon_ : last();
+    const bool prop = active_ == kCarried && slots_[last_weapon_].kind;
     slots_[active_] = Held();
-    active_ = last_weapon_ = slots_[s].kind ? s : kSecondary;
-    before_ = active_ == kPrimary ? kSecondary : kPrimary;
+    active_ = last_weapon_ = prop ? last_weapon_ : loaded(kPrimary) ? kPrimary : kSecondary;
+}
+
+bool Inventory::go_down(const Catalog& cat, Held* dropped) {
+    *dropped = Held();
+    if (down_) return false;
+    down_ = true;
+    bool other = active_ != kSecondary;
+    Held& side = slots_[kSecondary];
+    const Kind* pistol = cat.find("weapon_pistol");
+    if (pistol && (!side.kind || side.kind->type != "pistol")) {
+        hidden_ = side;
+        side = fresh(pistol);
+        other = true;
+    }
+    if (active_ == kCarried) {
+        *dropped = slots_[kCarried];
+        slots_[kCarried] = Held();
+    }
+    active_ = last_weapon_ = kSecondary;
+    return other;
+}
+
+bool Inventory::get_up() {
+    down_ = false;
+    if (!hidden_.kind) return false;  // (one lent to somebody without a sidearm stays)
+    slots_[kSecondary] = hidden_;
+    hidden_ = Held();
+    active_ = last_weapon_ = kSecondary;
+    return true;
 }
 
 }  // namespace items

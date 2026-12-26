@@ -21,8 +21,12 @@
 #include <malloc.h>
 #include <mutex>
 #include <psp2/io/fcntl.h>
+#include <psp2/kernel/threadmgr.h>
 
+#include "../anim/read_ahead.h"
+#include "../platform/heap_trace.h"
 #include "../platform/log.h"
+#include "../platform/mutex.h"
 #include "../platform/timer.h"
 
 namespace render {
@@ -265,7 +269,7 @@ FlashCharProgram g_fc;
 
 }  // namespace
 
-bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilter filter, const char* dir) {
+bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilter filter, const char* dir, bool keep_mesh) {
     unload();
     snprintf(name, sizeof name, "%s", model_name);
     char path[192];
@@ -362,11 +366,28 @@ bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilte
          tex_loaded, tex_failed, tex_shared, tex_bytes / 1024, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
          static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_PHYCONT) / 1024),
          (plat::now_us() - t0) / 1000.0);
+    if (!keep_mesh) drop_mesh();
     return true;
+}
+
+void CharacterModel::drop_mesh() {
+    if (!ok || !view.vertices || file.lent) return;
+    uint32_t at = 0;
+    const uint32_t len = vchrfmt::vchr_mesh_hole(view, &at);
+    if (!len) return;
+    const size_t left = file.size - len;
+    uint8_t* to = static_cast<uint8_t*>(memalign(16, left + 1));
+    if (!to) return;
+    vchrfmt::vchr_without_mesh(&view, at, len, to);
+    to[left] = 0;
+    file.release();
+    file.data = to;
+    file.size = left;
 }
 
 bool CharacterModel::make_face(const uint8_t* flexed) {
     if (!ok || face.ok()) return face.ok();
+    if (!view.vertices) return false;
     const vchrfmt::VchrHeader& h = *view.header;
     face.to.assign(h.vertices.count, -1);
     face.first.assign(h.meshes.count, -1);
@@ -394,7 +415,9 @@ bool CharacterModel::make_face(const uint8_t* flexed) {
         face = FaceMesh();
         return false;
     }
-    face.cur.resize(face.from.size());
+    face.bind.resize(face.from.size());
+    for (size_t k = 0; k < face.from.size(); ++k) face.bind[k] = view.vertices[face.from[k]];
+    face.cur = face.bind;
     glGenBuffers(1, &face.vbo);
     glGenBuffers(1, &face.ibo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, face.ibo);
@@ -403,7 +426,7 @@ bool CharacterModel::make_face(const uint8_t* flexed) {
 }
 
 void CharacterModel::reset_face() {
-    for (size_t k = 0; k < face.from.size(); ++k) face.cur[k] = view.vertices[face.from[k]];
+    if (!face.bind.empty()) memcpy(face.cur.data(), face.bind.data(), face.bind.size() * sizeof face.bind[0]);
 }
 
 void CharacterModel::upload_face() {
@@ -450,7 +473,7 @@ int g_loaded_lib_count = 0;
 
 // v0.55: the on-demand reads (any thread; one at a time) and their cost this window.
 constexpr uint32_t kSplitFrom = 128u * 1024u;  // [Ours] smaller libraries load whole
-std::mutex g_fetch_mu;
+plat::Mutex g_fetch_mu;  // v1.0.1 (a std::mutex is empty here)
 struct FetchStats {
     uint32_t reads = 0, bytes = 0, failed = 0;
     double ms = 0, slowest_ms = 0;
@@ -469,7 +492,96 @@ bool pread_all(SceUID fd, void* dst, uint32_t bytes, uint64_t at) {
     }
     return true;
 }
+
+// v1.0.1 the reader: a thread that sleeps until there is something to read ahead.
+anim::ReadAhead g_ahead;
+SceUID g_ahead_wake = -1;
+int ahead_entry(SceSize, void*) {
+    for (;;)
+        if (!g_ahead.step()) sceKernelWaitSema(g_ahead_wake, 1, nullptr);
+    return 0;
+}
+bool ahead_ready() {
+    static bool tried = false;
+    if (tried) return g_ahead_wake >= 0;
+    tried = true;
+    const SceUID wake = sceKernelCreateSema("anim_read", 0, 0, 0x7FFFFFFF, nullptr);
+    if (wake < 0) return false;
+    // Below the sound's and the posing threads: it mostly waits for the card.
+    const SceUID t = sceKernelCreateThread("anim_read", ahead_entry, 0x10000100 + 10, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+    if (t < 0) {
+        sceKernelDeleteSema(wake);
+        LOGI("animations: no thread to read them ahead (0x%08X)", static_cast<unsigned>(t));
+        return false;
+    }
+    g_ahead_wake = wake;
+    sceKernelStartThread(t, 0, nullptr);
+    return true;
+}
 }  // namespace
+
+void AnimLibrary::want(const char* const* activities, int count) {
+    if (!ok || !anim_data || !ahead_ready()) return;
+    std::vector<uint8_t> marked;
+    anim::reach(view, activities, count, &marked);
+    ask(marked);
+}
+
+void AnimLibrary::want_all() {
+    if (!ok || !anim_data || !ahead_ready()) return;
+    std::vector<uint8_t> marked(view.header->anims.count, 1);
+    ask(marked);
+}
+
+// Under g_fetch_mu, after an animation came in: a library that has them all needs its file no more (each one kept open takes
+// one of the few a program may have).
+void AnimLibrary::close_when_whole() {
+    if (left == 0 || --left != 0 || fd < 0) return;
+    sceIoClose(fd);
+    fd = -1;
+}
+
+void AnimLibrary::ask(std::vector<uint8_t>& marked) {
+    // [Ours] not when the heap runs short: what is needed then is read when it is, as before.
+    constexpr size_t kSpare = 16u << 20;
+    size_t bytes = 0;
+    for (uint32_t k = 0; k < marked.size(); ++k)
+        if (marked[k] && !anim_data[k]) bytes += anim::data_bytes(view.anims[k]);
+    if (!bytes) return;
+    if (plat::heap_room() < kSpare + bytes) {
+        LOGI("animation library %s: %u KB not read ahead, the heap has %u KB left", name, static_cast<unsigned>(bytes / 1024),
+             static_cast<unsigned>(plat::heap_room() / 1024));
+        return;
+    }
+    anim::ReadAhead::Source s;
+    s.who = this;
+    s.lib = &view;
+    s.read = [](void* who, void* to, uint32_t n, uint32_t at) {
+        const AnimLibrary* l = static_cast<const AnimLibrary*>(who);
+        return pread_all(l->fd, to, n, uint64_t(l->blob_at) + at);
+    };
+    s.take = [](void* who, uint32_t k, uint8_t* data) { return static_cast<AnimLibrary*>(who)->take(k, data); };
+    if (g_ahead.want(s, marked)) sceKernelSignalSema(g_ahead_wake, 1);
+}
+
+bool AnimLibrary::take(uint32_t k, uint8_t* data) {
+    // The checks a whole file gets at load: the stride from the channel flags.
+    const vchrfmt::VanmAnim& a = view.anims[k];
+    uint32_t cb = 0, stride = 0;
+    vchrfmt::vanm_anim_sizes(data, view.bone_count(), &cb, &stride);
+    if (stride != a.frame_stride || uint64_t(a.constants) + cb > a.frame_data) return false;
+    std::lock_guard<plat::Mutex> lock(g_fetch_mu);
+    if (__atomic_load_n(&anim_data[k], __ATOMIC_ACQUIRE)) return false;  // somebody needed it meanwhile
+    __atomic_store_n(&anim_data[k], data, __ATOMIC_RELEASE);
+    read_bytes += anim::data_bytes(a);
+    close_when_whole();
+    return true;
+}
+
+bool animations_read(int ms) {
+    for (int k = 0; k < ms && !g_ahead.idle(); ++k) plat::nap(1000);
+    return g_ahead.idle();
+}
 
 bool AnimLibrary::load_split(const char* path) {
     const SceUID f = sceIoOpen(path, SCE_O_RDONLY, 0);
@@ -525,6 +637,7 @@ bool AnimLibrary::load_split(const char* path) {
     file.data = buf;
     file.size = kept;
     fd = f;
+    left = view.header->anims.count;
     blob_at = h.blob.offset;
     view.anim_data = anim_data;
     view.fetch = &AnimLibrary::fetch_thunk;
@@ -534,7 +647,7 @@ bool AnimLibrary::load_split(const char* path) {
 
 // Any thread (the posing workers too): reads animation `k`'s data, checks it, publishes it.
 const uint8_t* AnimLibrary::fetch(uint32_t k) {
-    std::lock_guard<std::mutex> lock(g_fetch_mu);
+    std::lock_guard<plat::Mutex> lock(g_fetch_mu);
     if (const uint8_t* p = __atomic_load_n(&anim_data[k], __ATOMIC_ACQUIRE)) return p;  // another thread read it
     if (failed[k]) return nullptr;
     const uint64_t t0 = plat::now_us();
@@ -558,6 +671,7 @@ const uint8_t* AnimLibrary::fetch(uint32_t k) {
     }
     __atomic_store_n(&anim_data[k], p, __ATOMIC_RELEASE);
     read_bytes += n;
+    close_when_whole();
     ++g_fetch.reads;
     g_fetch.bytes += n;
     g_fetch.ms += ms;
@@ -612,6 +726,7 @@ bool AnimLibrary::load_file(const char* data_dir, const char* lib_name, const ch
 }
 
 void AnimLibrary::unload() {
+    if (anim_data) g_ahead.forget(this);  // v1.0.1 first: the reader has its file and its tables in hand
     for (int i = 0; i < g_loaded_lib_count; ++i)
         if (g_loaded_libs[i] == this) {
             g_loaded_libs[i] = g_loaded_libs[--g_loaded_lib_count];
@@ -630,7 +745,7 @@ void AnimLibrary::unload() {
     failed = nullptr;
     if (fd >= 0) sceIoClose(fd);
     fd = -1;
-    blob_at = read_bytes = 0;
+    blob_at = read_bytes = left = 0;
     file.release();
     view = vchrfmt::VanmView();
     ok = false;
@@ -672,13 +787,16 @@ void anim_usage_report(bool per_library) {
          static_cast<unsigned>(kept_b / 1024), static_cast<unsigned>(file_b / 1024));
     FetchStats w;
     {
-        std::lock_guard<std::mutex> lock(g_fetch_mu);
+        std::lock_guard<plat::Mutex> lock(g_fetch_mu);
         w = g_fetch;
         g_fetch = FetchStats();
     }
     if (w.reads || w.failed)
         LOGI("animations read when first used: %u (%u KB) in %.1f ms, slowest %.2f ms (%s), %u failed", w.reads, w.bytes / 1024, w.ms,
              w.slowest_ms, w.slowest, w.failed);
+    const anim::ReadAhead::Stats ra = g_ahead.take_stats();  // v1.0.1
+    if (ra.reads || ra.failed)
+        LOGI("animations read ahead: %u (%u KB) with %u reads, %u failed", ra.animations, ra.bytes / 1024, ra.reads, ra.failed);
 }
 
 int AnimLibrary::find_sequence(const char* label) const {

@@ -88,6 +88,8 @@ void System::set_up_lamp(int e) {
         }
     }
     if (g.on) g.lit = 1;
+    g.home = spawn_place(en);
+    tovec(key(e, "angles"), g.angles);
     en.lamp = static_cast<int>(glows_.size());
     glows_.push_back(std::move(g));
 }
@@ -167,19 +169,26 @@ bool System::lamp_input(int e, const Str& in, const char* param) {
     }
 }
 
-void System::angles(int e, float out[3]) const {
-    out[0] = out[1] = out[2] = 0;
-    tovec(key(e, "angles"), out);
+void System::glow_at(const Glow& g, float pos[3]) const {
+    const float home[3] = {g.home.m[3], g.home.m[7], g.home.m[11]};
+    ents_[static_cast<size_t>(g.entity)].xf.apply(home, pos);
 }
 
-void System::spotlight_place(int e, int axis, float turn, float pos[3], float dir[3]) const {
-    const Entity& en = ents_[static_cast<size_t>(e)];
-    float a[3], f[3];
-    angles(e, a);
-    a[axis] += turn;
-    angle_forward(a, f);
-    en.xf.apply(en.origin, pos);
-    for (int r = 0; r < 3; ++r) dir[r] = en.xf.m[r * 4] * f[0] + en.xf.m[r * 4 + 1] * f[1] + en.xf.m[r * 4 + 2] * f[2];
+void System::glow_axes(const Glow& g, float axis[3][3]) const {
+    const float *now = ents_[static_cast<size_t>(g.entity)].xf.m, *h = g.home.m;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) axis[c][r] = now[r * 4] * h[c] + now[r * 4 + 1] * h[4 + c] + now[r * 4 + 2] * h[8 + c];
+}
+
+void System::glow_points(const Glow& g, float turn, float dir[3]) const {
+    float f[3] = {g.home.m[0], g.home.m[4], g.home.m[8]};  // its forward
+    if (turn != 0) {
+        float a[3] = {g.angles[0], g.angles[1], g.angles[2]};
+        a[g.axis] += turn;
+        angle_forward(a, f);
+    }
+    const float* now = ents_[static_cast<size_t>(g.entity)].xf.m;
+    for (int r = 0; r < 3; ++r) dir[r] = now[r * 4] * f[0] + now[r * 4 + 1] * f[1] + now[r * 4 + 2] * f[2];
 }
 
 void System::step_lamps() {

@@ -234,7 +234,7 @@ public:
     void final_battle(Deck& d);       // the rescue is there
     void won(Deck& d);
     void lost(Deck& d);
-    void credits(Deck& d);            // the win's music ends
+    void credits(Deck& d);            // the credits are over: the win's music, which played through them, ends
     void mob(Deck& d, const World& w, bool behind);    // a mob comes
     void ambient_mob(Deck& d);
     void revealed(Deck& d, double now);  // a large new part of the map came into sight

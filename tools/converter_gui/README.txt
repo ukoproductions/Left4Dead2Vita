@@ -29,9 +29,11 @@ Notes
 - Folder names with non-English letters (é, ü, Cyrillic, ...) may not work yet. If a step
   fails, try an output folder like C:\L4D2Vita.
 - Updating from an earlier version: use the same output folder and maps and press Convert. Steps
-  already done are skipped and only what is new runs. From 1.0.0 that is only the app;
-  from 0.66.4 to 0.66.6 also the HUD's icons and the fog of 17 maps, a few seconds. From before 0.66.4 it is every map once more, about 20 minutes for all
-  of them. Then copy the l4d2vita folder to the Vita again, and install the new app.
+  already done are skipped and only what is new runs. From 1.0.0 that is the app, the particle
+  effects, the Boomer's pieces and one small sound file, a few minutes at most; from 0.66.4 to
+  0.66.6 also the HUD's icons and the fog of 17 maps. From before 0.66.4 it is every map once
+  more, about 20 minutes for all of them. Then copy the l4d2vita folder to the Vita again, and
+  install the new app.
 - "Quiet background music" adds the game's quiet pieces, about 1 GB. Untick it to save the space;
   all the other music is in "Dialogue and music".
 - Every Vita that plays together needs the same version of the app.

@@ -444,6 +444,10 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
 // One behaviour, movement and animation step.
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
 
+// v1.0.1 Every activity the infected's code can ask a body for, for reading their animations before they are
+// needed (anim/read_ahead.h). "X*": all that begin with X.
+const char* const* activities(int* count);
+
 // v0.62.9 [Bin] what a bullet's damage is multiplied by for where it lands (server.dll
 // CTerrorPlayer::TraceAttack and its damage modifier, Infected::TraceAttack):
 // - the player-like specials: head x4 (buckshot x1.25), stomach x1.25, legs x0.75;

@@ -43,6 +43,36 @@ const char* const kShovedFwd[] = {"ACT_TERROR_SHOVED_FORWARD", "ACT_TERROR_SHOVE
 const char* const kShovedLeft[] = {"ACT_TERROR_SHOVED_LEFTWARD", "ACT_TERROR_SHOVED_BACKWARD", nullptr};
 const char* const kShovedRight[] = {"ACT_TERROR_SHOVED_RIGHTWARD", "ACT_TERROR_SHOVED_BACKWARD", nullptr};
 
+// v1.0.1 What this file, common_mind.cpp, held.h (the Charger's blows by whom he holds) and the crowd
+// (app/infected_crowd.cpp) spell; read_ahead_test compares them.
+const char* const kActivities[] = {
+    "ACT_CLIMB_DOWN", "ACT_CLIMB_UP", "ACT_CROUCHIDLE", "ACT_DIESIMPLE", "ACT_HULK_ATTACK_LOW", "ACT_HULK_THROW", "ACT_IDLE", "ACT_JOCKEY_POUNCE",
+    "ACT_JUMP", "ACT_RUN", "ACT_SECONDARYATTACK", "ACT_TANK_OVERHEAD_THROW", "ACT_TERROR_ABOUT_FACE_NEUTRAL", "ACT_TERROR_ALERT_TO_NEUTRAL",
+    "ACT_TERROR_ATTACK", "ACT_TERROR_ATTACK_CONTINUOUSLY", "ACT_TERROR_ATTACK_DOOR_CONTINUOUSLY", "ACT_TERROR_ATTACK_LOW_CONTINUOUSLY",
+    "ACT_TERROR_CHARGER_CHARGE", "ACT_TERROR_CHARGER_POUND*", "ACT_TERROR_CLIMB", "ACT_TERROR_CLIMB_*",
+    "ACT_TERROR_CRAWL_RUN", "ACT_TERROR_CROUCH_RUN_INTENSE", "ACT_TERROR_DIE_FROM_STAND", "ACT_TERROR_DIE_WHILE_RUNNING",
+    "ACT_TERROR_FACE_LEFT_NEUTRAL", "ACT_TERROR_FACE_RIGHT_NEUTRAL", "ACT_TERROR_FALL", "ACT_TERROR_HULK_VICTORY", "ACT_TERROR_HULK_VICTORY_B",
+    "ACT_TERROR_HUNTER_FALL_IDLE", "ACT_TERROR_HUNTER_LUNGE", "ACT_TERROR_HUNTER_POUNCE", "ACT_TERROR_HUNTER_POUNCE_KNOCKOFF_BACKWARD",
+    "ACT_TERROR_HUNTER_POUNCE_MELEE", "ACT_TERROR_IDLE_ACQUIRE", "ACT_TERROR_IDLE_ALERT", "ACT_TERROR_IDLE_ALERT_AHEAD",
+    "ACT_TERROR_IDLE_ALERT_BEHIND", "ACT_TERROR_IDLE_ALERT_INJURED_AHEAD", "ACT_TERROR_IDLE_ALERT_INJURED_BEHIND",
+    "ACT_TERROR_IDLE_ALERT_INJURED_LEFT", "ACT_TERROR_IDLE_ALERT_INJURED_RIGHT", "ACT_TERROR_IDLE_ALERT_LEFT", "ACT_TERROR_IDLE_ALERT_RIGHT",
+    "ACT_TERROR_IDLE_NEUTRAL", "ACT_TERROR_JOCKEY_RIDE", "ACT_TERROR_JUMP_LANDING", "ACT_TERROR_JUMP_LANDING_HARD",
+    "ACT_TERROR_JUMP_LANDING_HARD_NEUTRAL", "ACT_TERROR_JUMP_OVER_GAP", "ACT_TERROR_LADDER_DISMOUNT", "ACT_TERROR_LEAN_BACKWARD_IDLE",
+    "ACT_TERROR_LEAN_FORWARD_IDLE", "ACT_TERROR_LEAN_LEFTWARD_IDLE", "ACT_TERROR_LEAN_RIGHTWARD_IDLE", "ACT_TERROR_LIE_FROM_STAND",
+    "ACT_TERROR_LIE_IDLE", "ACT_TERROR_LIE_TO_SIT", "ACT_TERROR_LIE_TO_STAND", "ACT_TERROR_LIE_TO_STAND_ALERT", "ACT_TERROR_NEUTRAL_TO_ALERT",
+    "ACT_TERROR_REACH_THROUGH_DOOR", "ACT_TERROR_RUN_INTENSE", "ACT_TERROR_RUN_INTENSE_TO_STAND_ALERT", "ACT_TERROR_RUN_ON_FIRE",
+    "ACT_TERROR_RUN_ON_FIRE_INTENSE", "ACT_TERROR_SHAMBLE", "ACT_TERROR_SHOVED_BACKWARD", "ACT_TERROR_SHOVED_BACKWARD_FROM_SIT",
+    "ACT_TERROR_SHOVED_BACKWARD_INTO_WALL", "ACT_TERROR_SHOVED_FORWARD", "ACT_TERROR_SHOVED_FORWARD_INTO_WALL", "ACT_TERROR_SHOVED_LEFTWARD",
+    "ACT_TERROR_SHOVED_LEFTWARD_FROM_SIT", "ACT_TERROR_SHOVED_LEFTWARD_INTO_WALL", "ACT_TERROR_SHOVED_RIGHTWARD",
+    "ACT_TERROR_SHOVED_RIGHTWARD_FROM_SIT", "ACT_TERROR_SHOVED_RIGHTWARD_INTO_WALL", "ACT_TERROR_SIT_FROM_STAND", "ACT_TERROR_SIT_IDLE",
+    "ACT_TERROR_SIT_TO_LIE", "ACT_TERROR_SIT_TO_STAND", "ACT_TERROR_SIT_TO_STAND_ALERT", "ACT_TERROR_SLAM_GROUND",
+    "ACT_TERROR_SMOKER_CRITICAL_ATTACK_IDLE", "ACT_TERROR_SMOKER_END_TONGUE_ATTACK", "ACT_TERROR_SMOKER_PREPARE_TONGUE_LAUNCH",
+    "ACT_TERROR_SMOKER_REELING_IN_TONGUE_IDLE", "ACT_TERROR_SMOKER_SENDING_OUT_TONGUE", "ACT_TERROR_SMOKER_SENDING_OUT_TONGUE_IDLE",
+    "ACT_TERROR_SPITTER_SPIT", "ACT_TERROR_UNABLE_TO_REACH_TARGET", "ACT_TERROR_WALK_NEUTRAL", "ACT_TERROR_WITCH_ANGRY",
+    "ACT_TERROR_WITCH_ANGRY_HIGH", "ACT_TERROR_WITCH_IDLE", "ACT_TERROR_WITCH_IDLE_PRE_RETREAT", "ACT_TERROR_WITCH_KILL_DISPLAY",
+    "ACT_TERROR_WITCH_KILL_LOOP", "ACT_TERROR_WITCH_RETREAT", "ACT_TERROR_WITCH_WANDER_ACQUIRE", "ACT_TERROR_WITCH_WANDER_IDLE",
+    "ACT_TERROR_WITCH_WANDER_WALK", "ACT_WALK"};
+
 // A full-body punch clip (commons), as opposed to the hunter's claw gesture over an idle.
 bool punching(const Agent* a) { return strcmp(a->activity, kAttack[0]) == 0 || strcmp(a->activity, kAttackLow[0]) == 0; }
 
@@ -163,6 +193,13 @@ void enter(Agent* a, State s, const Tuning& t) {
             a->repath_in = 1.f;
             break;
         case State::Land:
+            for (int i = 0; kLandHard[i]; ++i) {  // v1.0.1 [Data] the Tank's only adds to what he does: he does not stop for it
+                const anim::SeqRef s = anim::select_weighted(*a->rig, kLandHard[i], &a->rng);
+                if (!s.valid()) continue;
+                if (!anim::additive(*a->rig, s)) break;
+                a->anim.play_gesture(s);
+                return;
+            }
             if (!play_first(a, kLandHard)) return;  // no clip: just carry on
             break;
         case State::Climb:
@@ -754,8 +791,7 @@ const char* const kSpecialIdle[] = {"ACT_IDLE", nullptr};
 // v0.51 [Data] anim_hulk: the punch (AE_ATTACK_HIT at 0.51), the low punch at a survivor on the
 // ground, and the throws (AE_ATTACK_HIT: the rock leaves the hand; [Bin] tank_rock_overhead_percent
 // 100: always overhead).
-const char* const kTankPunch[] = {"ACT_TERROR_ATTACK", nullptr};
-const char* const kTankPunchLow[] = {"ACT_HULK_ATTACK_LOW", "ACT_TERROR_ATTACK", nullptr};
+const char* const kTankPunchLow[] = {"ACT_HULK_ATTACK_LOW", nullptr};
 const char* const kTankThrow[] = {"ACT_TANK_OVERHEAD_THROW", "ACT_HULK_THROW", nullptr};
 // [Data] anim_witch.
 const char* const kWitchSit[] = {"ACT_TERROR_WITCH_IDLE", "ACT_IDLE", nullptr};
@@ -799,6 +835,17 @@ void enter_phase(Agent* a, Phase ph, const char* const* clip) {
     if (clip) play_first(a, clip);
     clear_path(a);
 }
+
+// v1.0.1 [Data] the Tank's punch is a wrapper too (kSwipe): nothing but layers, which goes over his standing. Until now it
+// was all he played, and at its first and last frame, where its layers have no weight, he lay flat: his model's bind
+// pose does.
+void punch(Agent* a, bool low) {
+    if (low && anim::count_activity(*a->rig, kTankPunchLow[0]) > 0) return enter_phase(a, Phase::Punch, kTankPunchLow);
+    enter_phase(a, Phase::Punch, kSpecialIdle);
+    const anim::SeqRef g = anim::select_weighted(*a->rig, kSwipe, &a->rng);
+    if (g.valid()) a->anim.play_gesture(g);
+}
+bool punched(const Agent* a) { return strcmp(a->activity, kTankPunchLow[0]) == 0 ? a->anim.finished() : !a->anim.gesture_active(); }
 
 // The ability is over: back to the chase (after `cooldown` seconds it may be used again).
 void end_ability(Agent* a, float cooldown, const Tuning& t) {
@@ -885,7 +932,7 @@ void claw_step(Agent* a, float dt, const Context& ctx, const Tuning&) {
     }
     if (fabsf(wrap180(a->smash_yaw - a->yaw_deg)) > 11.5f) return;
     if (tank) {
-        if (a->swing_in <= 0) enter_phase(a, Phase::Punch, kTankPunch);
+        if (a->swing_in <= 0) punch(a, false);
         return;
     }
     if (a->claw_in > 0) return;
@@ -1173,7 +1220,7 @@ bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
         // the last swing's interval is over; a throw at one farther than tank_throw_allow_range in
         // sight, every z_tank_throw_interval.
         if (a->swing_in <= 0 && hull_range(a, ctx, t) <= sp.tank_attack_range) {
-            enter_phase(a, Phase::Punch, ctx.player_down ? kTankPunchLow : kTankPunch);
+            punch(a, ctx.player_down);
             a->smash = -1;
             return true;
         }
@@ -1459,7 +1506,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                         a->shots |= 8;  // a punch landed
                     }
                 }
-                if (a->anim.finished()) {
+                if (punched(a)) {
                     a->smash = -1;
                     a->swing_in = (a->shots & 8) || a->tick > 0 ? sp.tank_swing_interval : sp.tank_swing_miss;
                     a->tick = 0;
@@ -2351,6 +2398,11 @@ void consume_sounds(Agent* a, bool busy) {
     a->say = nullptr;
     a->sfx_n = 0;
     a->voice_busy = busy;
+}
+
+const char* const* activities(int* count) {
+    *count = static_cast<int>(sizeof kActivities / sizeof kActivities[0]);
+    return kActivities;
 }
 
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {

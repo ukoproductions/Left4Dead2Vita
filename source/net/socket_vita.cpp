@@ -29,42 +29,51 @@ bool s_linked = false, s_dialog = false;  // v0.59.2: joined the ad hoc link; it
 Traffic s_traffic;
 
 // v0.67.0 looking up names (vita_resolve).
-constexpr int kNames = 8;
+constexpr int kNames = 8, kNameThreads = 3, kNameTries = 3;
 const NamedPlace* s_names = nullptr;
-int s_names_n = 0, s_names_read = 0;
+int s_names_n = 0;
 Address s_named[kNames];
-std::atomic<int> s_named_n{0};      // written by the thread, read by the app
+std::atomic<int> s_named_state[kNames];  // 0 not found, 1 found, 2 handed out
+std::atomic<int> s_names_next{0}, s_names_busy{0};
 std::atomic<bool> s_names_stop{false};
-std::atomic<int> s_resolver{-1};
-SceUID s_names_thread = -1;
+std::atomic<int> s_resolver[kNameThreads];
+SceUID s_names_thread[kNameThreads] = {-1, -1, -1};
 
-int resolve_entry(SceSize, void*) {
+int resolve_entry(SceSize, void* arg) {
+    const int me = *static_cast<const int*>(arg);
     const int rid = sceNetResolverCreate("l4d2vita_names", nullptr, 0);
     if (rid >= 0) {
-        s_resolver = rid;
-        for (int k = 0; k < s_names_n && !s_names_stop; ++k) {
+        s_resolver[me] = rid;
+        while (!s_names_stop) {
+            const int turn = s_names_next++;
+            if (turn >= s_names_n * kNameTries) break;
+            const int k = turn % s_names_n;
+            if (s_named_state[k]) continue;
+            if (turn >= s_names_n) sceKernelDelayThread(700 * 1000);
             SceNetInAddr a;
             memset(&a, 0, sizeof a);
-            if (sceNetResolverStartNtoa(rid, s_names[k].host, &a, 0, 0, 0) < 0 || !a.s_addr) continue;  // the system's own times
-            const int n = s_named_n;
-            s_named[n].ip = sceNetNtohl(a.s_addr);
-            s_named[n].port = s_names[k].port;
-            s_named_n = n + 1;
+            if (s_names_stop || sceNetResolverStartNtoa(rid, s_names[k].host, &a, 2 * 1000 * 1000, 2, 0) < 0 || !a.s_addr) continue;  // [Obs] 2 s, twice
+            s_named[k].ip = sceNetNtohl(a.s_addr);
+            s_named[k].port = s_names[k].port;
+            s_named_state[k] = 1;
         }
-        s_resolver = -1;
+        s_resolver[me] = -1;
         sceNetResolverDestroy(rid);
     }
+    --s_names_busy;
     return 0;
 }
 
 void end_resolve() {
-    if (s_names_thread < 0) return;
     s_names_stop = true;
-    const int rid = s_resolver;
-    if (rid >= 0) sceNetResolverAbort(rid, 0);
-    sceKernelWaitThreadEnd(s_names_thread, nullptr, nullptr);
-    sceKernelDeleteThread(s_names_thread);
-    s_names_thread = -1;
+    for (int t = 0; t < kNameThreads; ++t) {
+        if (s_names_thread[t] < 0) continue;
+        const int rid = s_resolver[t];
+        if (rid >= 0) sceNetResolverAbort(rid, 0);
+        sceKernelWaitThreadEnd(s_names_thread[t], nullptr, nullptr);
+        sceKernelDeleteThread(s_names_thread[t]);
+        s_names_thread[t] = -1;
+    }
 }
 
 int count_send(int r, size_t n) {
@@ -118,6 +127,65 @@ public:
 private:
     int fd_;
     uint16_t port_;
+};
+
+// v1.0.1 [Obs] the errors of this stack are BSD's: while a connection is being made, sending and receiving say that
+// there is none yet; what became of it is reported by the next call after.
+class TcpStream : public Stream {
+public:
+    explicit TcpStream(int fd) : fd_(fd) {}
+    ~TcpStream() override { sceNetSocketClose(fd_); }
+    int send(const uint8_t* p, size_t n) override {
+        const int r = sceNetSend(fd_, p, static_cast<unsigned>(n), 0);
+        if (r > 0) stands_ = true;
+        return r >= 0 ? r : not_now(r) ? 0 : -1;
+    }
+    int recv(uint8_t* p, size_t cap) override {
+        const int r = sceNetRecv(fd_, p, static_cast<unsigned>(cap), 0);
+        if (r > 0) return r;
+        return r == 0 ? (stands_ ? -1 : 0) : not_now(r) ? 0 : -1;
+    }
+
+private:
+    bool not_now(int r) const {
+        const unsigned e = static_cast<unsigned>(r);
+        return e == SCE_NET_ERROR_EAGAIN || e == SCE_NET_ERROR_EINTR || e == SCE_NET_ERROR_ENOBUFS ||
+               (!stands_ && (e == SCE_NET_ERROR_EINPROGRESS || e == SCE_NET_ERROR_EALREADY || e == SCE_NET_ERROR_ENOTCONN));
+    }
+    int fd_;
+    bool stands_ = false;
+};
+
+class TcpDialer : public Dialer {
+public:
+    Stream* dial(const Address& to) override {
+        if (to.adhoc || !vita_net_up()) return nullptr;
+        const int fd = sceNetSocket("l4d2vita_tcp", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, SCE_NET_IPPROTO_TCP);
+        if (fd < 0) return nullptr;
+        int on = 1, room = 16 * 1024;  // [Ours] small messages only: four of these must fit into the pool with the game's socket
+        sceNetSetsockopt(fd, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &on, sizeof on);
+        sceNetSetsockopt(fd, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &room, sizeof room);
+        sceNetSetsockopt(fd, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDBUF, &room, sizeof room);
+        sceNetSetsockopt(fd, SCE_NET_IPPROTO_TCP, SCE_NET_TCP_NODELAY, &on, sizeof on);
+        SceNetSockaddrIn a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = SCE_NET_AF_INET;
+#ifdef L4D2VITA_ONLINE_TEST  // a test program in an emulator (never a release): nothing leaves that computer
+        a.sin_addr.s_addr = sceNetHtonl(0x7F000001u);
+        sceNetBind(fd, reinterpret_cast<SceNetSockaddr*>(&a), sizeof a);
+#endif
+        a.sin_port = sceNetHtons(to.port);
+        a.sin_addr.s_addr = sceNetHtonl(to.ip);
+        const int r = sceNetConnect(fd, reinterpret_cast<SceNetSockaddr*>(&a), sizeof a);
+        const unsigned e = static_cast<unsigned>(r);
+        if (r < 0 && e != SCE_NET_ERROR_EINPROGRESS && e != SCE_NET_ERROR_EAGAIN && e != SCE_NET_ERROR_EALREADY) {
+            LOGI("net: no connection (0x%08X)", e);
+            sceNetSocketClose(fd);
+            return nullptr;
+        }
+        return new TcpStream(fd);
+    }
 };
 
 class AdhocSocket : public Socket {
@@ -208,21 +276,40 @@ void vita_resolve(const NamedPlace* places, int n) {
     end_resolve();
     s_names = places;
     s_names_n = n < kNames ? n : kNames;
-    s_names_read = 0;
-    s_named_n = 0;
+    for (std::atomic<int>& k : s_named_state) k = 0;
+    s_names_next = 0;
     s_names_stop = false;
-    s_names_thread = sceKernelCreateThread("net_names", resolve_entry, 0x10000100 + 20, 0x10000, 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, nullptr);
-    if (s_names_thread < 0 || sceKernelStartThread(s_names_thread, 0, nullptr) < 0) {
-        LOGI("net: no thread to look up names");
-        if (s_names_thread >= 0) sceKernelDeleteThread(s_names_thread);
-        s_names_thread = -1;
+    static const int which[kNameThreads] = {0, 1, 2};
+    for (int t = 0; t < kNameThreads; ++t) {
+        s_resolver[t] = -1;
+        SceUID id = sceKernelCreateThread("net_names", resolve_entry, 0x10000100 + 20, 0x10000, 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, nullptr);
+        ++s_names_busy;
+        if (id < 0 || sceKernelStartThread(id, sizeof which[t], const_cast<int*>(&which[t])) < 0) {
+            LOGI("net: no thread to look up names");
+            if (id >= 0) sceKernelDeleteThread(id);
+            id = -1;
+            --s_names_busy;
+        }
+        s_names_thread[t] = id;
     }
 }
 
-bool vita_resolved(Address* out) {
-    if (s_names_read >= s_named_n) return false;
-    *out = s_named[s_names_read++];
-    return true;
+bool vita_resolved(int* which, Address* out) {
+    for (int k = 0; k < s_names_n; ++k) {
+        if (s_named_state[k] != 1) continue;
+        s_named_state[k] = 2;
+        *which = k;
+        *out = s_named[k];
+        return true;
+    }
+    return false;
+}
+
+bool vita_resolving() { return s_names_busy > 0; }
+
+Dialer* vita_dialer() {
+    static TcpDialer d;
+    return &d;
 }
 
 void vita_net_down() {

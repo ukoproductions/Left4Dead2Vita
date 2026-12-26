@@ -415,7 +415,8 @@ Fixture& spit_fixture() {
     if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
     gamefs::GameFS fs;
     if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return f;
-    if (!pcfc::convert(fs, {"spitter_projectile", "spitter_areaofdenial", "molotov_groundfire", "tanker_fireball"}, &f.r, &err)) {
+    if (!pcfc::convert(fs, {"spitter_projectile", "spitter_areaofdenial", "molotov_groundfire", "tanker_fireball", "smoker_tongue",
+                                "smoker_tongue_fall", "weapon_laser_sight"}, &f.r, &err)) {
         std::printf("  convert: %s\n", err.c_str());
         return f;
     }
@@ -582,6 +583,58 @@ TEST(the_acid_covers_its_pieces_and_goes) {
 }
 
 // [Bin] 0x103bf8b0: the sheet runs by the second, whatever the particle's lifetime.
+// v1.0.1 the Smoker's tongue: a rope of 25 particles from his mouth to its tip.
+TEST(the_tongue_reaches_from_the_mouth_to_its_tip) {
+    Fixture& f = spit_fixture();
+    if (!f.ok) return;
+    const vpcf::View& v = f.sys.view();
+    // Its material is the game's "Cable": the picture along the way, by the picture's height.
+    const vpcf::System& t = v.systems[v.find("smoker_tongue")];
+    CHECK_EQ(v.looks[t.material].look, static_cast<uint32_t>(vpcf::LOOK_CABLE));
+    CHECK_EQ(v.looks[t.material].tall, 256u);
+    // A rope has no visibility inputs: read as such, the zeros in their place hid it.
+    for (const char* name : {"smoker_tongue", "smoker_tongue_fall", "spitter_projectile_trail", "weapon_laser_sight"}) {
+        const int n = v.find(name);
+        CHECK(n >= 0);
+        const vpcf::Op* op = n >= 0 ? particles::draw_op(v, v.systems[n]) : nullptr;
+        CHECK(op && op->type == vpcf::RENDER_ROPE && !particles::vis_enabled(v, *op));
+    }
+    particles::System& s = f.sys;
+    const float mouth[3] = {0, 0, 120}, victim[3] = {400, 0, 100};
+    particles::ControlPoint cp[2];
+    std::memcpy(cp[0].pos, mouth, sizeof mouth);
+    std::memcpy(cp[1].pos, mouth, sizeof mouth);
+    const int id = s.start("smoker_tongue", cp, 2);
+    CHECK(id > 0);
+    float gap = 0, bend = 0, near_end = 0, far_end = 0;
+    for (int frame = 0; frame < 60; ++frame) {
+        const float at = std::min(1.f, static_cast<float>(frame) / 18.f);  // it flies there, then holds
+        for (int k = 0; k < 3; ++k) cp[1].pos[k] = mouth[k] + (victim[k] - mouth[k]) * at;
+        s.move(id, 0, cp[0]);
+        s.move(id, 1, cp[1]);
+        s.update(1.f / 30.f);
+        s.drawn();
+        CHECK(finite_particles(s));
+        const particles::Instance* rope = instance_of(s, "smoker_tongue");
+        CHECK(rope && rope->visible && rope->p.size() == 25);
+        if (!rope || frame < 30) continue;
+        std::vector<particles::Particle> q = rope->p;
+        std::sort(q.begin(), q.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        float lo = 1e9f, hi = -1e9f;
+        for (size_t i = 0; i < q.size(); ++i) {
+            lo = std::min(lo, q[i].pos[0]), hi = std::max(hi, q[i].pos[0]);
+            if (i) gap = std::max(gap, std::fabs(q[i].pos[0] - q[i - 1].pos[0]));
+            bend = std::max(bend, std::fabs(q[i].pos[2] - (120.f - 20.f * q[i].pos[0] / 400.f)));
+        }
+        near_end = std::max(near_end, std::fabs(lo)), far_end = std::max(far_end, std::fabs(hi - 400.f));
+    }
+    std::printf("  tongue: ends %.1f and %.1f from where they belong, widest gap %.1f, at most %.1f off the line\n", near_end, far_end, gap, bend);
+    CHECK(near_end < 25.f && far_end < 25.f);
+    CHECK(gap < 40.f);
+    CHECK(bend < 12.f);
+    s.kill(id);
+}
+
 TEST(sheets_run_by_the_second) {
     Fixture& f = spit_fixture();
     if (!f.ok) return;

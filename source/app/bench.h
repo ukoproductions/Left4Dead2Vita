@@ -14,7 +14,7 @@
 //
 //   play <map> <seconds> [shots=<s>] [walk=<s>] [stand=<s>] [look=<deg>] [run=<at>,<s>,<yaw>]
 //          v0.65.0 a round of the map with its bots and infected, the player walking to its end
-//          (app/play_script.h); a picture every `shots` seconds
+//          (app/play_script.h); a picture every `shots` seconds (named by the second, below one a second by the tenth)
 //
 //   keys <at s> <button>[:<s>] ...                  v0.67.0 the pad, by the clock from the first menu on: up down left
 //          right cross circle square triangle l r start select; fwd back stepl stepr (left stick), turnl turnr
@@ -62,15 +62,20 @@ struct Play {  // v0.65.0
     // fuel barrel (e), dead body (r) or button to hold down (t), which it then uses; before a Charger (k) or a Spitter (s); before a molotov's fire (f); shooting for 2 s (u). "put=t:<name>,<at s>":
     // the button of that name. "put=g:<name>,<at s>": to the middle of the entity of that name, on its floor.
     // v0.67.0 (also "t:@<entity number>") "put=p,<at s>": a gas can in hand before the map's nozzle, and poured.
-    struct Put { char what = 0; char name[40] = {}; float at = 0; } puts[6];
+    // v1.0.1 "put=x:<model>,<at s>": before any special infected, by its model's name (smoker, boomer, ..., hulk).
+    // "put=y:...": and the two of them are looked at from the side from then on.
+    // "put=i:<weapon class>,<at s>": that into the player's hands. "put=n,<at s>": the nearest mounted gun, fired for 3 s.
+    // "put=j:<button>,<at s>": that button pressed (named as in "keys"). "put=z,<at s>": the special placed last dies of a shot.
+    struct Put { char what = 0; char name[40] = {}; float at = 0; } puts[12];
     int put_count = 0;
     // v0.67.0 "eye=<at s>,<x>,<y>,<z>,<yaw>,<pitch>": what is drawn is seen from there from then on; with ",<entity>" that
     // far from it. "hud=1": the pictures show the screen's own display.
     bool hud = false;
+    bool alone = false;  // v1.0.1 "alone=1": no bots
     struct Eye { float at = 0, pos[3] = {0, 0, 0}, yaw = 0, pitch = 0; char entity[40] = {}; } eyes[6];  // entity: from where that one is
     int eye_count = 0;
     // v0.67.0 "do=<at s>,<entity>,<input>": that input to the entity of that name.
-    struct Do { float at = 0; char entity[40] = {}, input[24] = {}; } dos[4];
+    struct Do { float at = 0; char entity[40] = {}, input[24] = {}; } dos[12];
     int do_count = 0;
     // v0.66.2 "look=<degrees>": where they stand, the player looks this far down (up: negative).
     // "run=<at s>,<s>,<yaw>": they run straight on that way, their speed in the log.

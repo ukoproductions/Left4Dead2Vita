@@ -120,7 +120,12 @@ const std::vector<OpDef>& op_defs() {
         {"Position Along Path Sequential", KIND_INIT, INIT_PATH,
          {{"start control point number", 1, {0}}, {"end control point number", 1, {0}}, {"particles to map from start to end", 1, {100}}}},
         {"Movement Maintain Position Along Path", KIND_OP, OP_PATH,
-         {{"start control point number", 1, {0}}, {"end control point number", 1, {0}}, {"particles to map from start to end", 1, {100}}}},
+         {{"start control point number", 1, {0}}, {"end control point number", 1, {0}}, {"particles to map from start to end", 1, {100}},
+          {"maximum distance", 1, {0}}, {"cohesion strength", 1, {1}}}},  // v1.0.1 the last two
+        // v1.0.1 the Smoker's tongue, and where it lies when it has come loose.
+        {"Movement Dampen Relative to Control Point", KIND_OP, OP_DAMPEN,
+         {{"control_point_number", 1, {0}}, {"falloff range", 1, {0}}, {"dampen scale", 1, {1}}}},
+        {"Collision via traces", KIND_CONSTRAINT, CONSTRAINT_TRACE, {{"radius scale", 1, {1}}}},
         {"Noise Scalar", KIND_OP, OP_NOISE_SCALAR,
          {{"output minimum", 1, {0}}, {"output maximum", 1, {1}}, {"output field", 1, {3}}, {"Noise Coordinate Scale", 1, {0.1f}}}},
         {"Remap Distance to Control Point to Scalar", KIND_OP, OP_REMAP_DISTANCE,
@@ -359,6 +364,10 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             m.blendframes = 0;
             m.maxsize = m.startfadesize = 1e6f;  // [Bin] 0x103c3e10, 0x103c2ca0: no size rules but the card's
             m.endfadesize = 2e6f;
+        } else if (vm.shader == "cable") {
+            // v1.0.1 [Bin] cable_ps20b (particles.cpp's renderer has the rule); a rope repeats the
+            // texture by its height as the .vtf gives it ([Bin] client.dll 0x103c1c82).
+            look.look = LOOK_CABLE;
         } else if (vm.flag("$distancealpha")) {
             // [Bin] spritecard_ps20b static 6144 n: the texture's alpha is a distance: cut at a half,
             // with an outline round it. These variants don't blend frames. ($softedges: none has it.)
@@ -386,7 +395,9 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         std::vector<uint8_t> vb;
         vtf::Texture t;
         std::string e;
-        if (fs.read("materials/" + tex + ".vtf", vb) && vtf::parse(std::move(vb), t, &e) && t.sheet_size >= 8) {
+        const bool have = fs.read("materials/" + tex + ".vtf", vb) && vtf::parse(std::move(vb), t, &e);
+        if (have && looks.back().look == LOOK_CABLE) looks.back().tall = static_cast<uint32_t>(t.height);
+        if (have && t.sheet_size >= 8) {
             const uint8_t* p = t.bytes.data() + t.sheet_offset;
             const uint8_t* end = p + t.sheet_size;
             auto i32 = [&](int32_t* v) { if (p + 4 > end) return false; std::memcpy(v, p, 4); p += 4; return true; };

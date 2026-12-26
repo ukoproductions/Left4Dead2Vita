@@ -85,6 +85,41 @@ int main(int argc, char** argv) {
             }
         return true;
     };
+    // v1.0.1 the sounds `all` to sound/<file>, each wave written as soon as it is decoded: with every voice
+    // line they pass 2 GB, more memory than many a PC has free. 0, or what this program ends with. Until
+    // it is whole the file has another name: a run that was broken off leaves nothing that looks like a bank.
+    auto write_bank = [&](const std::vector<std::string>& all, const char* file, const char* title, sndc::Result* r) -> int {
+        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound" / file;
+        std::filesystem::path part = p;
+        part += ".part";
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+        std::filesystem::remove(p, ec);  // the drive may not have room for the old one and the new one
+        std::ofstream f(part, std::ios::binary);
+        r->to = &f;
+        const bool ok = sndc::convert(fs, all, r, &err);
+        r->to = nullptr;
+        f.close();
+        for (const std::string& w : r->warnings) std::printf("warning   %s\n", w.c_str());
+        if (f) {
+            if (ok) std::filesystem::rename(part, p, ec);
+            if (ok && !ec) {
+                std::printf("%-9s %d scripts, %d waves, %.1f MB of samples -> sound/%s\n", title, r->scripts, r->waves, r->sample_bytes / 1048576.0, file);
+                return 0;
+            }
+            std::fprintf(stderr, "error     sound/%s: %s\n", file, ok ? ec.message().c_str() : err.c_str());
+            std::filesystem::remove(part, ec);
+            return ok ? 4 : 3;
+        }
+        // Almost always a full drive: say so. The partial bank is unusable and would keep the space that
+        // the other steps need.
+        std::filesystem::remove(part, ec);
+        const std::filesystem::space_info si = std::filesystem::space(p.parent_path(), ec);
+        std::fprintf(stderr, "error     could not finish writing sound/%s. ", file);
+        if (!ec) std::fprintf(stderr, "%.0f MB free on that drive: free up space and run this step again.\n", si.available / 1048576.0);
+        else std::fprintf(stderr, "Is the drive full?\n");
+        return 4;
+    };
     // v0.66.0 [Data] the music between fights, one piece for the calm and one for the unease of each
     // campaign: a bank of its own, which the game does without when it is not there.
     auto is_calm = [](std::string k) {
@@ -114,7 +149,7 @@ int main(int argc, char** argv) {
     // v0.62.8 the second bank, sound/sounds2.vsnd: every sound of the game's own script files
     // (the Special Infected, Witch and Tank, the music, players, doors, the world and the HUD),
     // which the game names in its code. The game reads both; what is in the first wins.
-    auto write_second = [&]() -> bool {
+    auto write_second = [&]() -> int {
         static const char* const kFiles[] = {
             "scripts/game_sounds_infected_common.txt", "scripts/game_sounds_infected_special.txt", "scripts/game_sounds_terror.txt",
             "scripts/game_sounds_terror_dlc1.txt", "scripts/game_sounds_player.txt", "scripts/game_sounds_music.txt",
@@ -143,29 +178,12 @@ int main(int argc, char** argv) {
             }
         }
         sndc::Result r;
-        if (!sndc::convert(fs, all, &r, &err)) {
-            std::fprintf(stderr, "sndconv: %s\n", err.c_str());
-            return false;
-        }
-        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
-        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/sounds2.vsnd";
-        std::filesystem::create_directories(p.parent_path());
-        std::ofstream f(p, std::ios::binary);
-        r.write(f);
-        f.close();
-        if (!f) {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-            std::fprintf(stderr, "error     could not finish writing sound/sounds2.vsnd. Is the drive full?\n");
-            return false;
-        }
-        std::printf("sounds 2  %d scripts, %d waves, %.1f MB of samples -> sound/sounds2.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
-        return true;
+        return write_bank(all, "sounds2.vsnd", "sounds 2", &r);
     };
     // v0.65.0 the third bank, sound/footsteps.vsnd: [Data] every script named
     // "...RunLeft/RunRight/WalkLeft/WalkRight" in the manifest's files: each class's steps on each
     // surface ("Survivor.Concrete.RunLeft") and the surfaces' own.
-    auto write_steps = [&]() -> bool {
+    auto write_steps = [&]() -> int {
         std::vector<std::string> files, all;
         std::vector<uint8_t> mb;
         if (fs.read("scripts/game_sounds_manifest.txt", mb)) {
@@ -181,6 +199,15 @@ int main(int argc, char** argv) {
         // [Data] and the cry of a survivor falling to their death, in each one's own voice.
         all.push_back("Player.Fall");
         std::set<std::string> seen;
+        // v1.0.1 [Data] whole files that no bank had: the M60 and the golf club (they made no sound at all), what falls
+        // and hits something (the dying infected's animations ask for "Flesh.ImpactHard"), the fairground's games.
+        static const char* const kWhole[] = {"scripts/game_sounds_weapons_dlc1.txt", "scripts/game_sounds_weapons_dlc2.txt",
+                                             "scripts/game_sounds_physics.txt", "scripts/game_sounds_physics_patch.txt",
+                                             "scripts/game_sounds_ambient_generic.txt", "scripts/level_sounds_general.txt",
+                                             "scripts/game_sounds_moustachio.txt"};
+        std::set<std::string> have;
+        in_bank(first_bank.empty() ? std::filesystem::path(out_dir) / "sound/sounds.vsnd" : std::filesystem::path(first_bank), &have);
+        in_bank(std::filesystem::path(out_dir) / "sound/sounds2.vsnd", &have);
         for (const std::string& fn : files) {
             std::vector<uint8_t> b;
             if (!fs.read(fn, b)) continue;
@@ -189,69 +216,40 @@ int main(int argc, char** argv) {
                 for (const kv::Node& n : d.root.children) {
                     std::string k(n.key);
                     for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    if (!n.is_block || k.size() < 8) continue;
+                    if (!n.is_block || k.empty()) continue;
                     static const char* const kEnds[] = {"runleft", "runright", "walkleft", "walkright"};
-                    bool step = false;
-                    for (const char* e : kEnds) step |= k.size() >= std::strlen(e) && k.compare(k.size() - std::strlen(e), std::string::npos, e) == 0;
-                    if (step && seen.insert(k).second) all.emplace_back(n.key);
+                    bool take = false;
+                    for (const char* e : kEnds) take |= k.size() >= std::strlen(e) && k.compare(k.size() - std::strlen(e), std::string::npos, e) == 0;
+                    for (const char* w : kWhole) take |= kv::iequals(fn, w) && !have.count(k);
+                    if (take && seen.insert(k).second) all.emplace_back(n.key);
                 }
             } catch (const std::exception& e) {
                 std::printf("warning   %s: %s\n", fn.c_str(), e.what());
             }
         }
         sndc::Result r;
-        if (!sndc::convert(fs, all, &r, &err)) {
-            std::fprintf(stderr, "sndconv: footsteps: %s\n", err.c_str());
-            return false;
-        }
-        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
-        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/footsteps.vsnd";
-        std::filesystem::create_directories(p.parent_path());
-        std::ofstream f(p, std::ios::binary);
-        r.write(f);
-        f.close();
-        if (!f) {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-            std::fprintf(stderr, "error     could not finish writing sound/footsteps.vsnd. Is the drive full?\n");
-            return false;
-        }
-        std::printf("footsteps %d scripts, %d waves, %.1f MB of samples -> sound/footsteps.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
-        return true;
+        return write_bank(all, "footsteps.vsnd", "footsteps", &r);
     };
     // v0.66.0 sound/atmosphere.vsnd: the quiet music (is_calm).
-    auto write_calm = [&]() -> bool {
+    auto write_calm = [&]() -> int {
         std::vector<std::string> all;
-        if (pieces.empty() && !write_music()) return false;
+        if (pieces.empty() && !write_music()) return 4;
         for (const std::string& n : pieces)
             if (is_calm(n)) all.push_back(n);
         sndc::Result r;
         std::printf("waves     reading the quiet music of %zu pieces (about 1 GB)\n", all.size());
-        if (!sndc::convert(fs, all, &r, &err)) {
-            std::fprintf(stderr, "sndconv: %s\n", err.c_str());
-            return false;
-        }
-        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
-        const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/atmosphere.vsnd";
-        std::ofstream f(p, std::ios::binary);
-        r.write(f);
-        f.close();
-        if (!f) {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-            std::fprintf(stderr, "error     could not finish writing sound/atmosphere.vsnd (%.0f MB). Is the drive full?\n", r.sample_bytes / 1048576.0);
-            return false;
-        }
-        std::printf("quiet     %d scripts, %d waves, %.1f MB of samples -> sound/atmosphere.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
-        return true;
+        return write_bank(all, "atmosphere.vsnd", "quiet", &r);
     };
     // v0.66.0 sound/extra.vsnd: those of `wanted` that neither of the first two banks has (the maps'
     // scenes and the radio voices in banks made before it).
-    auto write_extra = [&](const std::vector<std::string>& wanted) -> bool {
+    auto write_extra = [&](const std::vector<std::string>& wanted) -> int {
         std::set<std::string> have;
         const std::filesystem::path dir = std::filesystem::path(out_dir) / "sound";
-        if (!in_bank(first_bank.empty() ? dir / "sounds.vsnd" : std::filesystem::path(first_bank), &have))
-            std::printf("warning   sound/sounds.vsnd not found: sound/extra.vsnd repeats what it has\n");
+        if (!in_bank(first_bank.empty() ? dir / "sounds.vsnd" : std::filesystem::path(first_bank), &have)) {
+            // v1.0.1 (without it the game has no sound at all, and every voice line would go in here)
+            std::fprintf(stderr, "error     sound/sounds.vsnd is not there yet: \"Sounds, music and voices\" has to be converted first.\n");
+            return 4;
+        }
         in_bank(dir / "sounds2.vsnd", &have);
         std::vector<std::string> all;
         for (const std::string& n : wanted) {
@@ -263,29 +261,14 @@ int main(int argc, char** argv) {
         std::error_code ec;
         if (all.empty()) {
             std::filesystem::remove(p, ec);
-            return true;
+            return 0;
         }
         sndc::Result r;
-        if (!sndc::convert(fs, all, &r, &err)) {
-            std::fprintf(stderr, "sndconv: %s\n", err.c_str());
-            return false;
-        }
-        for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
-        std::filesystem::create_directories(dir);
-        std::ofstream f(p, std::ios::binary);
-        r.write(f);
-        f.close();
-        if (!f) {
-            std::filesystem::remove(p, ec);
-            std::fprintf(stderr, "error     could not finish writing sound/extra.vsnd. Is the drive full?\n");
-            return false;
-        }
-        std::printf("sounds 3  %d scripts, %d waves, %.1f MB of samples -> sound/extra.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
-        return true;
+        return write_bank(all, "extra.vsnd", "sounds 3", &r);
     };
-    if (steps_only) return write_steps() ? 0 : 4;
-    if (second_only) return write_second() ? 0 : 4;
-    if (calm_only) return write_calm() ? 0 : 4;
+    if (steps_only) return write_steps();
+    if (second_only) return write_second();
+    if (calm_only) return write_calm();
     if (!write_music()) return 4;
     // v0.66.0 the scenes a map plays itself ([Data] logic_choreographed_scene "SceneFile"): the rescue
     // pilot's voice, the introductions, what the survivors say to each other at a place.
@@ -542,16 +525,12 @@ int main(int argc, char** argv) {
         // ... and the music the banks lack (the jukeboxes' songs).
         for (const std::string& n : pieces)
             if (!is_calm(n)) names.push_back(n);
-        return !extra || write_extra(names) ? 0 : 4;
+        return extra ? write_extra(names) : 0;
     }
     sndc::Result r;
     std::printf("waves     reading %zu sounds (with every voice line this is over 2 GB and takes several minutes)\n", names.size());
     r.progress = [](int waves, size_t bytes) { std::printf("waves     %d read, %.0f MB\n", waves, bytes / 1048576.0); };
-    if (!sndc::convert(fs, names, &r, &err)) {
-        std::fprintf(stderr, "sndconv: %s\n", err.c_str());
-        return 3;
-    }
-    for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
+    if (const int code = write_bank(names, "sounds.vsnd", "sounds", &r)) return code;
     // The soundscapes used, as KeyValues text for the runtime (sound/soundscapes.txt).
     {
         std::function<void(std::string&, const kv::Node&, int)> write = [&](std::string& o, const kv::Node& n, int depth) {
@@ -593,23 +572,6 @@ int main(int argc, char** argv) {
             std::printf("warning   scripts/soundmixers.txt not found: every sound at its script volume\n");
         }
     }
-    const std::filesystem::path p = std::filesystem::path(out_dir) / "sound/sounds.vsnd";
-    std::filesystem::create_directories(p.parent_path());
-    std::ofstream f(p, std::ios::binary);
-    r.write(f);
-    f.close();
-    if (!f) {
-        // Almost always a full drive: say so, and remove the partial bank (it is unusable and
-        // would keep the space the other steps need).
-        std::error_code ec;
-        const std::filesystem::space_info si = std::filesystem::space(p.parent_path(), ec);
-        std::fprintf(stderr, "error     could not finish writing sound/sounds.vsnd (%.1f MB). ", r.sample_bytes / 1048576.0);
-        if (!ec) std::fprintf(stderr, "%.0f MB free on that drive: free up space and run this step again.\n", si.available / 1048576.0);
-        else std::fprintf(stderr, "Is the drive full?\n");
-        std::filesystem::remove(p, ec);
-        return 4;
-    }
-    std::printf("sounds    %d scripts, %d waves, %.1f MB of samples -> sound/sounds.vsnd\n", r.scripts, r.waves, r.sample_bytes / 1048576.0);
-    if (!write_second()) return 4;
-    return write_steps() ? 0 : 4;
+    if (const int code = write_second()) return code;
+    return write_steps();
 }

@@ -29,7 +29,7 @@ constexpr uint32_t kMaxSkinBones = 128;  // v0.43: the rescue helicopter has 81 
 struct FaceMesh {
     std::vector<int16_t> to;        // per model vertex: its place here, -1 none
     std::vector<uint16_t> from;     // the model vertex of each
-    std::vector<vchrfmt::VchrVertex> cur;
+    std::vector<vchrfmt::VchrVertex> cur, bind;  // bind: as in the bind pose (v1.0.1 the model's own are gone)
     std::vector<int32_t> first;     // per mesh: its first index in ibo, -1 drawn as ever
     unsigned vbo = 0, ibo = 0;
     bool moved = false;             // draw from here
@@ -49,12 +49,14 @@ struct CharacterModel {
     float* tint = nullptr;
     uint32_t tex_bytes = 0, tex_loaded = 0, tex_failed = 0, tex_shared = 0;
     bool ok = false;
-    // Loads "<data_dir>/<dir>/<name>.vchr" and its textures.
-    bool load(const char* data_dir, const char* name, TexFilter filter, const char* dir = "characters");
+    // Loads "<data_dir>/<dir>/<name>.vchr" and its textures. v1.0.1 Its vertices and indices, 97 % of the file, leave the memory
+    // once the GPU has them (view.vertices and view.indices are null then); `keep_mesh`: they stay, for who measures or cuts them.
+    bool load(const char* data_dir, const char* name, TexFilter filter, const char* dir = "characters", bool keep_mesh = false);
+    void drop_mesh();  // later, after make_face()
     void unload();
     // v0.63.0 the face: `flexed` (one byte per vertex) marks those a flex moves.
     FaceMesh face;
-    bool make_face(const uint8_t* flexed);
+    bool make_face(const uint8_t* flexed);  // before drop_mesh()
     void reset_face();   // cur = the bind pose
     void upload_face();  // before drawing it, each frame
 };
@@ -77,13 +79,21 @@ struct AnimLibrary {
     // Loads "<data_dir>/<dir>/<name>.vanm".
     bool load(const char* data_dir, const char* name, const char* dir = "characters");
     void unload();
+    // v1.0.1 Reads what these activities can show (anim::reach) before it is needed, off the main thread
+    // (anim/read_ahead.h). Nothing happens for a library that is whole in memory.
+    void want(const char* const* activities, int count);
+    void want_all();  // every animation of it; its file is closed once it has them
     // Sequence index by label (-1 if absent).
     int find_sequence(const char* label) const;
 
   private:
+    void ask(std::vector<uint8_t>& marked);
+    uint32_t left = 0;  // animations not in memory yet
+    void close_when_whole();
     bool load_file(const char* data_dir, const char* name, const char* dir);
     bool load_split(const char* path);
     const uint8_t* fetch(uint32_t anim);
+    bool take(uint32_t anim, uint8_t* data);  // v1.0.1 what the reader thread read; false: it has it, or the data is bad
     static const uint8_t* fetch_thunk(void* ctx, uint32_t anim) { return static_cast<AnimLibrary*>(ctx)->fetch(anim); }
 };
 
@@ -91,6 +101,9 @@ struct AnimLibrary {
 // sampled since it loaded and how many bytes of animation data those take, against the whole
 // file. One total line; with per_library, a line per library too.
 void anim_usage_report(bool per_library);
+
+// v1.0.1 Waits until all that AnimLibrary::want asked for is read, `ms` at most. False: some is still to be read.
+bool animations_read(int ms);
 
 struct CharacterDrawStats {
     uint32_t characters = 0, draws = 0, triangles = 0, bones = 0;

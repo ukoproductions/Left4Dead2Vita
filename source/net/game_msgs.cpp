@@ -229,6 +229,16 @@ bool write(Writer& w, const InfectedMsg& m) {
         w.u8(static_cast<uint8_t>((a.dead ? 1 : 0) | (a.burning ? 2 : 0) | (a.mood & 7) << 2 | (a.sees ? 32 : 0) | (a.fallen ? 64 : 0) |
                                   (a.head_shot ? 128 : 0)));
     }
+    // v1.0.1 the tongues that are out: whose, whether it holds somebody, its tip.
+    uint8_t at[kNetMaxTongues], n = 0;
+    for (int i = 0; i < m.count && i < kNetMaxInfected && n < kNetMaxTongues; ++i)
+        if (m.a[i].tongue) at[n++] = static_cast<uint8_t>(i);
+    w.u8(n);
+    for (int k = 0; k < n; ++k) {
+        w.u8(static_cast<uint8_t>(at[k] | (m.a[at[k]].tongue == 2 ? 128 : 0)));
+        for (float c : m.a[at[k]].tip)  // to half a unit: with a full list there is no room for more
+            w.u16(static_cast<uint16_t>(static_cast<int16_t>(fmaxf(-32768.f, fminf(32767.f, roundf(c * 2.f))))));
+    }
     return w.ok();
 }
 bool read(Reader& r, InfectedMsg* m) {
@@ -258,6 +268,17 @@ bool read(Reader& r, InfectedMsg* m) {
         a.sees = (f & 32) != 0;
         a.fallen = (f & 64) != 0;
         a.head_shot = (f & 128) != 0;
+    }
+    const int n = r.u8_max(kNetMaxTongues);
+    for (int k = 0; k < n && r.ok(); ++k) {
+        const uint8_t who = r.u8();
+        float tip[3];
+        for (float& c : tip) c = static_cast<float>(static_cast<int16_t>(r.u16())) * 0.5f;
+        if ((who & 127) >= m->count) r.fail();
+        if (!r.ok()) break;
+        NetInfected& a = m->a[who & 127];
+        a.tongue = who & 128 ? 2 : 1;
+        for (int c = 0; c < 3; ++c) a.tip[c] = tip[c];
     }
     return done(r);
 }

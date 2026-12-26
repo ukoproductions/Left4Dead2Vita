@@ -115,9 +115,7 @@ void LampGlows::load(const char* data_dir, const vlampfmt::View& file, const ent
         } else {
             find(g.model.c_str(), &m.look, &m.tex);
             // [Bin] CSprite::Spawn: a yaw without a roll is one.
-            float a[3];
-            ents.angles(g.entity, a);
-            m.roll = a[2] != 0 ? a[2] : a[1];
+            m.roll = g.angles[2] != 0 ? g.angles[2] : g.angles[1];
             if (m.look) m.half = 0.5f * fmaxf(m.look->up - m.look->down, m.look->right - m.look->left);
         }
         if (!m.look || !m.tex) ++missing;
@@ -127,8 +125,8 @@ void LampGlows::load(const char* data_dir, const vlampfmt::View& file, const ent
 }
 
 void LampGlows::sprite(const View& v, const ent::System& ents, const ent::Glow& g, Mine& m, uint32_t key, render::PixelVis& vis) {
-    float at[3], axis[3][3], to[3];
-    ents.placement(g.entity, at, axis);
+    float at[3], to[3];
+    ents.glow_at(g, at);
     const float half = m.half * g.scale;
     const float mn[3] = {at[0] - half, at[1] - half, at[2] - half}, mx[3] = {at[0] + half, at[1] + half, at[2] + half};
     if (rmath::aabb_outside(frustum_, mn, mx)) return;  // [Bin] 0x1019d040: its bounds; glows of the sky's own room are never in sight
@@ -157,6 +155,8 @@ void LampGlows::sprite(const View& v, const ent::System& ents, const ent::Glow& 
         u[0] = u[1] = 0, u[2] = 1;
         right = r, up = u;
     } else if (way == 3) {
+        float axis[3][3];
+        ents.glow_axes(g, axis);
         for (int k = 0; k < 3; ++k) r[k] = -axis[1][k], u[k] = axis[2][k];
         right = r, up = u;
     } else if (way == 4) {
@@ -203,7 +203,8 @@ void LampGlows::spotlight(const View& v, const ent::System& ents, const ent::Glo
         if (m.turn < 0) m.turn += 360.f;
     }
     float at[3], dir[3];
-    ents.spotlight_place(g.entity, g.axis, m.turn, at, dir);
+    ents.glow_at(g, at);
+    ents.glow_points(g, m.turn, dir);
     if (m.lit != g.lit) {
         m.lit = g.lit;
         memcpy(m.rgb, g.rgb, sizeof m.rgb);

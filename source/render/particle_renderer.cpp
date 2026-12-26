@@ -321,7 +321,9 @@ void ParticleRenderer::load(const char* data_dir, const vpcf::View& v) {
         }
         // Sheet frames reach the texture's edges: no wrapping into the opposite side (a
         // clamped texture is its own entry in the shared registry).
-        tex_[i] = acquire_vtex(data_dir, name, TexFilter::Bilinear, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+        // v1.0.1 A rope's goes on along it.
+        const bool ends = !(v.looks && v.looks[i].look == vpcf::LOOK_CABLE);
+        tex_[i] = acquire_vtex(data_dir, name, TexFilter::Bilinear, nullptr, nullptr, nullptr, nullptr, nullptr, ends);
         LOGI("particles: material %s -> %s %s", v.str(v.materials[i].name), name, tex_[i] ? "loaded" : "MISSING");
     }
     noise_.assign(tex_.size(), 0u);  // v0.66.2
@@ -442,44 +444,87 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         // game's curve through points on a line is that line), and the texture read across its
         // middle: at the laser sights' texel_size it repeats every eighth of a unit along the
         // beam, which the game's mip levels average.
+        // v1.0.1 The Smoker's tongue is a rope whose texture is seen along it: a Catmull-Rom curve through
+        // the particles in "subdivision_count" pieces between two, and the way along it so far divided by
+        // (the texture's height x "texel_size") for the texture ([Bin] client.dll 0x103c8490, 0x103c1c82).
+        // Its shader ([Bin] cable_ps20b): texture x colour (taken as light, not as a shown colour) x the
+        // normal map's height squared: over the part of the rope's width the tongue covers that is 1 in
+        // the middle and 0.94 at its sides, here a straight line between them.
         if (rope) {
             std::sort(order_.begin(), order_.end(), [&](uint32_t a, uint32_t b) { return in.p[a].id < in.p[b].id; });
-            float prev[2][3] = {}, pc[4] = {};
+            const bool cable = look && look->look == vpcf::LOOK_CABLE && look->tall;
+            const int cuts = cable ? static_cast<int>(fminf(8.f, fmaxf(1.f, r->p[0]))) : 1;
+            const float per = cable ? 1.f / (static_cast<float>(look->tall) * (r->p[1] > 0.f ? r->p[1] : 1.f)) : 0.f;
+            float along = cable ? in.time * r->p[2] * per : 0.5f;
+            if (cable) {
+                along -= floorf(along);
+                verts_.resize(in.p.size() * static_cast<size_t>(cuts) * 2 * 4 * kFloats);
+                out = verts_.data();
+            }
+            struct Row {
+                float edge[2][3], mid[3], color[4], v;
+            } prev{}, now{};
             bool have = false;
-            for (size_t i = 0; i < order_.size(); ++i) {
-                const particles::Particle& p = in.p[order_[i]];
-                const particles::Particle& a = in.p[order_[i ? i - 1 : 0]];
-                const particles::Particle& b = in.p[order_[i + 1 < order_.size() ? i + 1 : i]];
-                const float rel[3] = {p.pos[0] - pv.eye[0], p.pos[1] - pv.eye[1], p.pos[2] - pv.eye[2]};
-                const float dir[3] = {b.pos[0] - a.pos[0], b.pos[1] - a.pos[1], b.pos[2] - a.pos[2]};
-                float side[3] = {dir[1] * rel[2] - dir[2] * rel[1], dir[2] * rel[0] - dir[0] * rel[2], dir[0] * rel[1] - dir[1] * rel[0]};
-                const float sl = sqrtf(dot3(side, side));
-                if (sl < 1e-6f || dot3(rel, pv.fwd) <= 0.1f) {
-                    have = false;
-                    continue;
-                }
-                float edge[2][3];
-                for (int k = 0; k < 3; ++k) {
-                    edge[0][k] = p.pos[k] - side[k] * (p.radius / sl);
-                    edge[1][k] = p.pos[k] + side[k] * (p.radius / sl);
-                }
-                const float al = fminf(1.f, fmaxf(0.f, p.alpha * p.alpha2));
-                const float cc[4] = {p.color[0], p.color[1], p.color[2], al};
-                if (have) {
-                    const float* vtx[4] = {prev[0], prev[1], edge[1], edge[0]};
-                    const float us[4] = {0.f, 1.f, 1.f, 0.f};
-                    for (int c4 = 0; c4 < 4; ++c4) {
-                        memcpy(out, vtx[c4], 12);
-                        out[3] = out[5] = us[c4];
-                        out[4] = out[6] = 0.5f;
-                        memcpy(out + 7, c4 < 2 ? pc : cc, 16);
+            const int n = static_cast<int>(order_.size());
+            auto at = [&](int i) -> const particles::Particle& { return in.p[order_[static_cast<size_t>(i < 0 ? 0 : i >= n ? n - 1 : i)]]; };
+            float last[3] = {0, 0, 0};
+            for (int i = 0; i < n; ++i) {
+                const particles::Particle &p = at(i), &q = at(i + 1);
+                for (int c = 0; c < (i + 1 < n ? cuts : 1); ++c) {
+                    const float t = static_cast<float>(c) / static_cast<float>(cuts);
+                    float pos[3], dir[3];
+                    if (!cable) {
+                        for (int k = 0; k < 3; ++k) pos[k] = p.pos[k], dir[k] = q.pos[k] - at(i - 1).pos[k];
+                    } else {
+                        const float *a0 = at(i - 1).pos, *a1 = p.pos, *a2 = q.pos, *a3 = at(i + 2).pos;
+                        for (int k = 0; k < 3; ++k) {
+                            const float c1 = a2[k] - a0[k], c2 = 2.f * a0[k] - 5.f * a1[k] + 4.f * a2[k] - a3[k], c3 = 3.f * (a1[k] - a2[k]) + a3[k] - a0[k];
+                            pos[k] = a1[k] + 0.5f * t * (c1 + t * (c2 + t * c3));
+                            dir[k] = c1 + t * (2.f * c2 + t * 3.f * c3);
+                        }
+                        if (i || c) {
+                            const float d[3] = {pos[0] - last[0], pos[1] - last[1], pos[2] - last[2]};
+                            along += sqrtf(dot3(d, d)) * per;
+                        }
+                        memcpy(last, pos, sizeof last);
+                    }
+                    const float rel[3] = {pos[0] - pv.eye[0], pos[1] - pv.eye[1], pos[2] - pv.eye[2]};
+                    const float side[3] = {dir[1] * rel[2] - dir[2] * rel[1], dir[2] * rel[0] - dir[0] * rel[2], dir[0] * rel[1] - dir[1] * rel[0]};
+                    const float sl = sqrtf(dot3(side, side));
+                    if (sl < 1e-6f || dot3(rel, pv.fwd) <= 0.1f) {
+                        have = false;
+                        continue;
+                    }
+                    const float wide = (p.radius + (q.radius - p.radius) * t) / sl;
+                    for (int k = 0; k < 3; ++k) {
+                        now.edge[0][k] = pos[k] - side[k] * wide;
+                        now.edge[1][k] = pos[k] + side[k] * wide;
+                        now.mid[k] = pos[k];
+                        const float col = p.color[k] + (q.color[k] - p.color[k]) * t;
+                        now.color[k] = cable ? powf(fmaxf(col, 0.f), 1.f / 2.2f) : col;
+                    }
+                    const float ap = p.alpha * p.alpha2, aq = q.alpha * q.alpha2;
+                    now.color[3] = fminf(1.f, fmaxf(0.f, ap + (aq - ap) * t));
+                    now.v = along;
+                    auto put = [&](const float* x, const Row& w, float u, float f) {
+                        memcpy(out, x, 12);
+                        out[3] = out[5] = u;
+                        out[4] = out[6] = w.v;
+                        for (int k = 0; k < 3; ++k) out[7 + k] = w.color[k] * f;
+                        out[10] = w.color[3];
                         out[11] = 0.f;
                         out += kFloats;
+                    };
+                    if (have && !cable) {
+                        put(prev.edge[0], prev, 0.f, 1.f), put(prev.edge[1], prev, 1.f, 1.f), put(now.edge[1], now, 1.f, 1.f), put(now.edge[0], now, 0.f, 1.f);
+                    } else if (have) {
+                        constexpr float kSide = 0.87f;  // at the rope's edge, so that the tongue's own side has 0.94
+                        put(prev.edge[0], prev, 0.f, kSide), put(prev.mid, prev, 0.5f, 1.f), put(now.mid, now, 0.5f, 1.f), put(now.edge[0], now, 0.f, kSide);
+                        put(prev.mid, prev, 0.5f, 1.f), put(prev.edge[1], prev, 1.f, kSide), put(now.edge[1], now, 1.f, kSide), put(now.mid, now, 0.5f, 1.f);
                     }
+                    prev = now;
+                    have = true;
                 }
-                memcpy(prev, edge, sizeof prev);
-                memcpy(pc, cc, sizeof pc);
-                have = true;
             }
             if (stats) stats->particles += static_cast<uint32_t>(order_.size());
             order_.clear();

@@ -72,6 +72,7 @@ public:
 
     // The lobby. Change it, then call lobby_changed() to send it.
     Lobby& lobby() { return lobby_; }
+    Info info() const;  // v1.0.1 what the lists show of it
     void lobby_changed() { lobby_dirty_ = true; }
     void start_game(const Start& start);
     // v0.67.0 whoever was kicked stays out of this lobby ([Ours] told by the address, whatever the port).
@@ -212,14 +213,15 @@ public:
     void update(double now);  // asks again every second; forgets games not heard from in 4
     const std::vector<Game>& games() const { return games_; }
     // v0.67.0 there may be a game at `a`: it is asked itself, again and again but ever less often while nothing
-    // comes back.
-    void ask(const Address& a, double now);
+    // comes back. v1.0.1 `sure`: its host has just given this address and knocks at ours now, so ask in quick succession.
+    void ask(const Address& a, double now, bool sure = false);
     size_t asked() const { return asked_.size(); }
 
 private:
     struct Asked {
         Address addr;
         double first = 0, next = 0, last = -1, answered = -1;
+        bool sure = false;
     };
     void question(const Address& to);
     std::vector<Asked> asked_;

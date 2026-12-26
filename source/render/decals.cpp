@@ -323,6 +323,12 @@ void Decals::draw(const DecalView& v) {
             n += d.corners - 2;
         }
         if (!n) continue;
+        // v1.0.1 An odd number of triangles is an odd number of 16-bit indices: vitaGL copies them into the
+        // frame's pool as they are ([vitaGL source] vgl_reserve_data_pool aligns nothing), and all the frame
+        // draws from its own arrays after them (particles, the HUD) then began two bytes off a multiple of
+        // four. [Obs, Vita3K] Its floats were not read right there: the HUD turned into coloured areas over
+        // half the picture. One empty triangle more keeps the number even.
+        if (idx_.size() & 1) idx_.insert(idx_.end(), 3, idx_.back());
         const Prog& p = progs_[s.mod2x ? 1 : 0];
         glUseProgram(p.id);
         glUniformMatrix4fv(p.vp, 1, GL_FALSE, v.view_proj.m);
@@ -339,7 +345,7 @@ void Decals::draw(const DecalView& v) {
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, base);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, base + 3);
         glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, base + 5);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n * 3), GL_UNSIGNED_SHORT, idx_.data());
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(idx_.size()), GL_UNSIGNED_SHORT, idx_.data());
     }
     for (int i = 0; i < 3; ++i) glDisableVertexAttribArray(static_cast<GLuint>(i));
     glDisable(GL_POLYGON_OFFSET_FILL);

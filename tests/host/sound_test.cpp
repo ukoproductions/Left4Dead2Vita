@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 #include <vector>
 
 #include "gamefs.h"
@@ -405,6 +406,102 @@ TEST(the_music_plays_through_the_mixer) {
     CHECK_EQ(st.underruns, 0u);
     run(s, 8192, &l);
     CHECK(l > 0);
+}
+
+// v1.0.1 the converter writes a bank's samples as it decodes them: the same bank as when it is put
+// together in memory, but for a few unused bytes before the samples where a wave is there and can't be used.
+TEST(a_bank_written_wave_by_wave_is_the_same) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    const std::vector<std::string> names = {"Zombie.Rage", "Pistol.Fire", "Player.Fall", "Event.MissionStart_Mall", "No.SuchSound", "ambient/no_such_wave.wav",
+                                            "(ambient/fire/Interior_Fire02_stereo.wav", ")ambient/fire/interior_fire02_stereo.wav", "pistol.fire"};
+    sndc::Result whole, piece;
+    CHECK(sndc::convert(fs, names, &whole, &err));
+    std::stringstream kept, file;
+    CHECK(whole.write(kept));
+    int told = 0;
+    piece.to = &file;
+    piece.progress = [&](int, size_t) { ++told; };
+    CHECK(sndc::convert(fs, names, &piece, &err));
+    CHECK(piece.samples.empty());
+    CHECK(static_cast<bool>(piece.progress));
+    const std::string a = kept.str(), b = file.str();
+    vsnd::View va, vb;
+    const char* why = "";
+    CHECK(vsnd::parse(a.data(), a.size(), &va, &why));
+    CHECK(vsnd::parse(b.data(), b.size(), &vb, &why));
+    CHECK_EQ(piece.scripts, whole.scripts);
+    CHECK_EQ(piece.waves, whole.waves);
+    CHECK_EQ(piece.sample_bytes, whole.sample_bytes);
+    CHECK_EQ(piece.warnings.size(), whole.warnings.size());
+    CHECK_EQ(vb.header->samples.count, va.header->samples.count);
+    CHECK_EQ(b.size() - vb.header->samples.offset, a.size() - va.header->samples.offset);
+    CHECK(vb.header->samples.offset >= va.header->samples.offset && vb.header->samples.offset < va.header->samples.offset + 256);
+    CHECK(!std::memcmp(b.data() + vb.header->samples.offset, a.data() + va.header->samples.offset, a.size() - va.header->samples.offset));
+    CHECK(!std::memcmp(b.data() + sizeof(vsnd::Header), a.data() + sizeof(vsnd::Header), va.header->samples.offset - sizeof(vsnd::Header)));
+    std::printf("  %d scripts, %d waves, %zu KB; samples from byte %u (in memory: %u)\n", piece.scripts, piece.waves, b.size() / 1024,
+                vb.header->samples.offset, va.header->samples.offset);
+    // A drive that is full: it says so, and does not decode on.
+    struct Full : std::streambuf {
+        size_t left = 3000000;
+        std::streamsize xsputn(const char*, std::streamsize n) override {
+            if (static_cast<size_t>(n) > left) return 0;
+            left -= static_cast<size_t>(n);
+            return n;
+        }
+        int overflow(int) override { return -1; }
+    } full;
+    std::ostream drive(&full);
+    sndc::Result none;
+    none.to = &drive;
+    CHECK(!sndc::convert(fs, names, &none, &err));
+    std::printf("  a full drive: \"%s\"\n", err.c_str());
+}
+
+// [Data] scripts/soundmixers.txt "unaliveLayer": while the theme of a won finale plays (it does until the
+// credits are over), nothing of the level is heard: its ambience, the shots and the infected fade within 1 s.
+TEST(the_credits_music_silences_the_level) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    std::vector<uint8_t> text;
+    CHECK(fs.read("scripts/soundmixers.txt", text));
+    snd::SoundMixers m;
+    CHECK(m.load(reinterpret_cast<const char*>(text.data()), text.size()));
+    auto source = [](const char* wave, bool local = false, const char* cls = "") {
+        snd::MixSource ms;
+        ms.wave = wave;
+        ms.local_player = local;
+        ms.classname = cls;
+        ms.soundlevel = 75;
+        return ms;
+    };
+    const snd::MixSource theme = source("music/unalive/themonsterswithin.wav");
+    const snd::MixSource level[] = {source("npc/infected/action/rage/female/rage_64.wav"), source("npc/infected/idle/breathing/breathing01.wav"),
+                                    source("ambient/ambience/tunnel_tone_loop.wav"),
+                                    source("weapons/pistol/gunfire/pistol_fire.wav", true, "player"), source("weapons/rifle/gunfire/rifle_fire_1.wav"),
+                                    source("ambient/fire/interior_fire02_stereo.wav"), source("animation/plane_c1_outro.wav"), source("vehicles/c130/c130_idle.wav"),
+                                    source("physics/glass/glass_impact_hard1.wav"), source("doors/checkpoint_door_open.wav"), source("music/mob/mallgermm1a.wav")};
+    for (const snd::MixSource& s : level) CHECK(m.volume(s) > 0.05f);
+    CHECK(m.volume(theme) > 0.05f);
+    std::vector<float> sums(m.group_count(), 0.f);
+    const snd::MixMatch hit = m.match(theme);
+    for (int i = 0; i < hit.count; ++i) sums[static_cast<size_t>(hit.groups[i])] = 0.7f;
+    double t = 100;
+    for (int i = 0; i < 11; ++i) m.update(sums.data(), t += 0.101);  // (it moves every 0.1 s)
+    for (const snd::MixSource& s : level) {
+        if (m.volume(s) > 1e-4f) std::printf("  %s: %.3f\n", s.wave, m.volume(s));
+        CHECK_NEAR(m.volume(s), 0.f, 1e-4);
+    }
+    CHECK_NEAR(m.volume(theme), 1.f, 1e-4);
+    // [Data] Default_Mix gives the survivors' voices a solo of their own (0.35): what they still say stays audible.
+    CHECK_NEAR(m.volume(source("player/survivor/voice/gambler/reloading01.wav")), 1.2f * 0.35f, 1e-4);
+    std::fill(sums.begin(), sums.end(), 0.f);
+    m.update(sums.data(), t += 0.101);
+    for (const snd::MixSource& s : level) CHECK(m.volume(s) > 0.05f);  // the theme is over
 }
 
 // [Data] scripts/soundmixers.txt: the first group (top to bottom) that includes a sound and that

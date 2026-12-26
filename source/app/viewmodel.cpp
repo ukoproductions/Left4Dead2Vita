@@ -39,47 +39,111 @@ float seq_seconds(const vchrfmt::VanmView& v, int seq) {
 
 }  // namespace
 
+void ViewModel::unload(Gun* g) {
+    g->rig = anim::Rig();
+    for (int i = 0; i < g->lib_count; ++i) g->lib[i].unload();
+    g->lib_count = 0;
+    g->model.unload();
+    g->model.name[0] = 0;
+    g->used = g->arms = 0;
+    g->family[0] = 0;
+}
+
+ViewModel::Gun* ViewModel::load_gun(const char* data_dir, const char* name, render::TexFilter filter) {
+    Gun* to = nullptr;
+    for (Gun& g : guns_) {
+        if (g.model.ok && strcmp(g.model.name, name) == 0) return &g;
+        if (&g != gun_ && (!to || g.used < to->used)) to = &g;  // an empty one, or the one unused for longest
+    }
+    unload(to);
+    if (!to->model.load(data_dir, name, filter, "weapons")) {
+        LOGI("viewmodel: no weapons/%s.vchr (run chrconv --dir weapons)", name);
+        return nullptr;
+    }
+    const vchrfmt::VanmView* libs[anim::kMaxRigLibs];
+    const vchrfmt::VchrView& v = to->model.view;
+    for (uint32_t k = 0; k < v.header->anim_libs.count && to->lib_count < anim::kMaxRigLibs; ++k) {
+        render::AnimLibrary& l = to->lib[to->lib_count];
+        if (l.load(data_dir, v.str(v.anim_libs[k]), "weapons")) libs[to->lib_count++] = &l.view;
+    }
+    if (!to->rig.init(v, libs, to->lib_count)) {
+        LOGI("viewmodel %s: no animation library binds", name);
+        unload(to);
+        return nullptr;
+    }
+    for (int k = 0; k < to->lib_count; ++k) to->lib[k].want_all();
+    anim::viewmodel_family(to->rig, to->family, sizeof to->family);
+    if (to->family[0]) LOGI("viewmodel %s: activities named with %s", name, to->family);
+    return to;
+}
+
+ViewModel::Arms* ViewModel::load_arms(const char* data_dir, const char* name, render::TexFilter filter) {
+    if (!name) return nullptr;
+    Arms* to = nullptr;
+    for (Arms& a : arm_) {
+        if (a.model.ok && strcmp(a.model.name, name) == 0) return &a;
+        if (&a != arms_ && (!to || a.used < to->used)) to = &a;
+    }
+    to->used = 0;
+    if (!to->model.load(data_dir, name, filter, "weapons")) return nullptr;
+    to->serial = ++serial_;
+    return to;
+}
+
+bool ViewModel::ready(const char* data_dir, const char* gun, const char* arms, render::TexFilter filter) {
+    for (Gun& g : guns_)
+        if (g.model.ok && strcmp(g.model.name, gun) == 0) return true;
+    // [Ours] not into the last of the GPU's memory (the largest viewmodel takes 1.5 MB with its picture).
+    if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < 12u << 20) return false;
+    Gun* const g = load_gun(data_dir, gun, filter);
+    if (g) g->used = ++clock_;
+    if (Arms* const a = load_arms(data_dir, arms, filter)) a->used = ++clock_;
+    return g != nullptr;
+}
+
+void ViewModel::drop_others() {
+    for (Gun& g : guns_)
+        if (&g != gun_ && g.model.ok) unload(&g);
+    for (Arms& a : arm_)
+        if (&a != arms_ && a.model.ok) {
+            a.model.unload();
+            a.used = 0;
+        }
+}
+
 bool ViewModel::init(const char* data_dir, const char* gun, const char* arms, render::TexFilter filter) {
     ok_ = false;
     posed_ = false;
     idle_base_ = false;
     if (!renderer_.ready() && !renderer_.init()) return false;
-    // v0.44: a weapon switch loads another viewmodel in place of this one.
-    for (int i = 0; i < anim::kMaxRigLibs; ++i) lib_[i].unload();
-    arms_.unload();
     snprintf(idle_, sizeof idle_, "ACT_VM_IDLE");
-    if (!gun_.load(data_dir, gun, filter, "weapons")) {
-        LOGI("viewmodel: no weapons/%s.vchr (run chrconv --dir weapons)", gun);
-        return false;
-    }
-    const vchrfmt::VanmView* libs[anim::kMaxRigLibs];
-    lib_count_ = 0;
-    for (uint32_t k = 0; k < gun_.view.header->anim_libs.count && lib_count_ < anim::kMaxRigLibs; ++k) {
-        render::AnimLibrary& l = lib_[lib_count_];
-        if (l.load(data_dir, gun_.view.str(gun_.view.anim_libs[k]), "weapons")) libs[lib_count_++] = &l.view;
-    }
-    if (!rig_.init(gun_.view, libs, lib_count_)) {
-        LOGI("viewmodel %s: no animation library binds", gun);
-        return false;
-    }
-    anim_.reset(&rig_);
-    anim::viewmodel_family(rig_, family_, sizeof family_);
-    if (family_[0]) LOGI("viewmodel %s: activities named with %s", gun, family_);
-    arms_ok_ = arms && arms_.load(data_dir, arms, filter, "weapons");
-    if (arms_ok_) {
-        int bound = 0;
-        const uint32_t na = arms_.view.header->bones.count, ng = gun_.view.header->bones.count;
-        for (uint32_t b = 0; b < na; ++b) {
-            arms_map_[b] = -1;
-            const char* n = arms_.view.str(arms_.view.bones[b].name);
-            for (uint32_t g = 0; g < ng; ++g)
-                if (strcasecmp(n, gun_.view.str(gun_.view.bones[g].name)) == 0) {
-                    arms_map_[b] = static_cast<int16_t>(g);
-                    ++bound;
-                    break;
-                }
+    // [Ours] short of memory: what is not in hand goes first.
+    if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < 4u << 20) drop_others();
+    Gun* const g = load_gun(data_dir, gun, filter);
+    if (!g) return false;
+    gun_ = g;
+    g->used = ++clock_;
+    anim_.reset(&g->rig);
+    arms_ = load_arms(data_dir, arms, filter);
+    if (arms_) {
+        arms_->used = ++clock_;
+        if (g->arms != arms_->serial) {
+            int bound = 0;
+            const vchrfmt::VchrView &av = arms_->model.view, &gv = g->model.view;
+            const uint32_t na = av.header->bones.count, ng = gv.header->bones.count;
+            for (uint32_t b = 0; b < na; ++b) {
+                g->arms_map[b] = -1;
+                const char* n = av.str(av.bones[b].name);
+                for (uint32_t k = 0; k < ng; ++k)
+                    if (strcasecmp(n, gv.str(gv.bones[k].name)) == 0) {
+                        g->arms_map[b] = static_cast<int16_t>(k);
+                        ++bound;
+                        break;
+                    }
+            }
+            g->arms = arms_->serial;
+            LOGI("viewmodel: arms %s, %d of %u bones follow the weapon", arms, bound, na);
         }
-        LOGI("viewmodel: arms %s, %d of %u bones follow the weapon", arms, bound, na);
     }
     ok_ = true;
     play("ACT_VM_DEPLOY");
@@ -98,25 +162,26 @@ anim::SeqRef ViewModel::layered(const char* activity, uint32_t* rng) const {
         {"ACT_VM_MELEE", "ACT_VM_SECONDARYATTACK"},
     };
     char n[80];
-    snprintf(n, sizeof n, "%s%s_LAYER", activity, family_);
-    anim::SeqRef s = anim::select_weighted(rig_, n, rng);
+    snprintf(n, sizeof n, "%s%s_LAYER", activity, gun_->family);
+    anim::SeqRef s = anim::select_weighted(gun_->rig, n, rng);
     for (const auto& a : kAlias) {
         if (s.valid()) break;
         if (strcmp(activity, a[0]) != 0) continue;
-        snprintf(n, sizeof n, "%s%s_LAYER", a[1], family_);
-        s = anim::select_weighted(rig_, n, rng);
+        snprintf(n, sizeof n, "%s%s_LAYER", a[1], gun_->family);
+        s = anim::select_weighted(gun_->rig, n, rng);
     }
     return s;
 }
 
 bool ViewModel::play(const char* activity, const char* label, float rate) {
+    if (!ok_) return false;
     uint32_t rng = 1;
     anim::SeqRef s;
     if (label) {
         char ln[80];
         snprintf(ln, sizeof ln, "%s_layer", label);
-        s = anim::find_sequence(rig_, ln);
-        if (!s.valid()) s = anim::find_sequence(rig_, label);
+        s = anim::find_sequence(gun_->rig, ln);
+        if (!s.valid()) s = anim::find_sequence(gun_->rig, label);
     }
     // [Data] two kinds of "_layer" copy: a full sequence (the shotguns' reload start, loop and
     // end; their bare versions hold only the reference pose, off screen) replaces the bare one;
@@ -127,31 +192,31 @@ bool ViewModel::play(const char* activity, const char* label, float rate) {
     anim::SeqRef overlay;
     if (!s.valid()) {
         const anim::SeqRef ly = layered(activity, &rng);
-        if (ly.valid() && (rig_.lib[ly.lib]->sequences[ly.seq].flags & vchrfmt::VANMS_DELTA)) overlay = ly;
+        if (ly.valid() && (gun_->rig.lib[ly.lib]->sequences[ly.seq].flags & vchrfmt::VANMS_DELTA)) overlay = ly;
         else s = ly;
     }
     // v0.50 [Data] the melee viewmodels' own swings (v_bat swing_ne2sw_02, ACT_VM_HITRIGHT) and
     // draws are additive themselves: over the idle too (as the main sequence they put the bat
     // 80 to 114 units away from its place).
     if (!overlay.valid() && !s.valid()) {
-        const anim::SeqRef b = anim::select_viewmodel(rig_, activity, family_, &rng);
-        if (b.valid() && (rig_.lib[b.lib]->sequences[b.seq].flags & vchrfmt::VANMS_DELTA)) overlay = b;
+        const anim::SeqRef b = anim::select_viewmodel(gun_->rig, activity, gun_->family, &rng);
+        if (b.valid() && (gun_->rig.lib[b.lib]->sequences[b.seq].flags & vchrfmt::VANMS_DELTA)) overlay = b;
         else s = b;
     }
-    if (s.valid() && !overlay.valid() && (rig_.lib[s.lib]->sequences[s.seq].flags & vchrfmt::VANMS_DELTA)) {
+    if (s.valid() && !overlay.valid() && (gun_->rig.lib[s.lib]->sequences[s.seq].flags & vchrfmt::VANMS_DELTA)) {
         overlay = s;
         s = anim::SeqRef();
     }
     if (overlay.valid()) {
         // The idle under it: kept going if it already plays, else started.
         if (!idle_base_) {
-            anim::SeqRef base = anim::select_viewmodel(rig_, idle_, family_, &rng);
-            if (!base.valid()) base = anim::select_viewmodel(rig_, "ACT_VM_IDLE", family_, &rng);
+            anim::SeqRef base = anim::select_viewmodel(gun_->rig, idle_, gun_->family, &rng);
+            if (!base.valid()) base = anim::select_viewmodel(gun_->rig, "ACT_VM_IDLE", gun_->family, &rng);
             if (base.valid()) {
                 anim_.play(base);
                 idle_base_ = true;
             } else {
-                s = anim::select_viewmodel(rig_, activity, family_, &rng);  // no idle: the bare motion alone
+                s = anim::select_viewmodel(gun_->rig, activity, gun_->family, &rng);  // no idle: the bare motion alone
                 if (!s.valid()) return false;
                 anim_.play(s);
                 anim_.stop_gesture();
@@ -164,7 +229,7 @@ bool ViewModel::play(const char* activity, const char* label, float rate) {
         anim_.play_gesture(overlay);
         return true;
     }
-    if (!s.valid()) s = anim::select_viewmodel(rig_, activity, family_, &rng);
+    if (!s.valid()) s = anim::select_viewmodel(gun_->rig, activity, gun_->family, &rng);
     if (!s.valid()) return false;
     anim_.stop_gesture();
     anim_.play(s);
@@ -174,11 +239,12 @@ bool ViewModel::play(const char* activity, const char* label, float rate) {
 }
 
 float ViewModel::duration(const char* activity) const {
+    if (!ok_) return 0;
     uint32_t rng = 1;
     anim::SeqRef s = layered(activity, &rng);
-    if (s.valid() && (rig_.lib[s.lib]->sequences[s.seq].flags & vchrfmt::VANMS_DELTA)) s = anim::SeqRef();
-    if (!s.valid()) s = anim::select_viewmodel(rig_, activity, family_, &rng);
-    return s.valid() ? seq_seconds(*rig_.lib[s.lib], s.seq) : 0.f;
+    if (s.valid() && (gun_->rig.lib[s.lib]->sequences[s.seq].flags & vchrfmt::VANMS_DELTA)) s = anim::SeqRef();
+    if (!s.valid()) s = anim::select_viewmodel(gun_->rig, activity, gun_->family, &rng);
+    return s.valid() ? seq_seconds(*gun_->rig.lib[s.lib], s.seq) : 0.f;
 }
 
 bool ViewModel::is_idle(const char* activity) const {
@@ -200,19 +266,19 @@ void ViewModel::draw(const rmath::Mat4& proj, const rmath::Mat4& view, const flo
     // [SDK] the viewmodel's model space: +X forward, +Y left, +Z up, origin at the eye.
     const float model[12] = {fwd[0], -right[0], up[0], eye[0], fwd[1], -right[1], up[1], eye[1], fwd[2], -right[2], up[2], eye[2]};
     anim_.pose(&pose_, &scratch_);
-    anim::skin_matrices(gun_.view, pose_, model, gun_skin_, &scratch_);
-    memcpy(gun_world_, scratch_.world, gun_.view.header->bones.count * 12 * sizeof(float));
+    anim::skin_matrices(gun_->model.view, pose_, model, gun_skin_, &scratch_);
+    memcpy(gun_world_, scratch_.world, gun_->model.view.header->bones.count * 12 * sizeof(float));
     memcpy(model_, model, sizeof model_);
     posed_ = true;
-    if (arms_ok_) {
+    if (arms_) {
         // scratch_.world holds the weapon's bone transforms; arms bones without a match hang
         // off their parent in their own bind pose.
         static float world[render::kMaxSkinBones * 12];
-        const uint32_t na = arms_.view.header->bones.count;
+        const uint32_t na = arms_->model.view.header->bones.count;
         for (uint32_t b = 0; b < na; ++b) {
-            const vchrfmt::VchrBone& bn = arms_.view.bones[b];
-            if (arms_map_[b] >= 0) {
-                memcpy(world + b * 12, scratch_.world + arms_map_[b] * 12, 12 * sizeof(float));
+            const vchrfmt::VchrBone& bn = arms_->model.view.bones[b];
+            if (gun_->arms_map[b] >= 0) {
+                memcpy(world + b * 12, scratch_.world + gun_->arms_map[b] * 12, 12 * sizeof(float));
             } else {
                 float local[12];
                 quat_pos(bn.quat, bn.pos, local);
@@ -225,14 +291,14 @@ void ViewModel::draw(const rmath::Mat4& proj, const rmath::Mat4& view, const flo
     const float no_fog[3] = {0, 0, 0}, black[3] = {0, 0, 0};
     renderer_.begin(rmath::mul(proj, view), no_fog, black);
     renderer_.light_at(eye);  // v0.50: the map's light where the player stands
-    if (arms_ok_) renderer_.draw(arms_, arms_skin_, 0, stats);
-    renderer_.draw(gun_, gun_skin_, 0, stats);
+    if (arms_) renderer_.draw(arms_->model, arms_skin_, 0, stats);
+    renderer_.draw(gun_->model, gun_skin_, 0, stats);
     renderer_.end();
 }
 
 bool ViewModel::attachment(const char* name, float pos[3], float axis[3][3]) const {
     if (!ok_ || !posed_) return false;
-    const vchrfmt::VchrView& v = gun_.view;
+    const vchrfmt::VchrView& v = gun_->model.view;
     for (uint32_t i = 0; i < v.header->attachments.count; ++i) {
         const vchrfmt::VchrAttachment& a = v.attachments[i];
         if (strcasecmp(v.str(a.name), name) != 0) continue;

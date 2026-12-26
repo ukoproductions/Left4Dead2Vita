@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 
 #include "kv.h"
 #include "vsnd_format.h"
@@ -59,6 +60,16 @@ void range(std::string_view sv, float def, float out[2], bool level) {
     const std::string a = s.substr(0, c), b = c == std::string::npos ? a : s.substr(c + 1);
     out[0] = level ? soundlevel(a) : named(a, def);
     out[1] = level ? soundlevel(b) : named(b, def);
+}
+// A wave as the scripts spell it ("^)weapons/x.wav"): its path under sound/, and what the characters
+// before it say.
+std::string wave_path(std::string spelled, uint32_t* flags = nullptr) {
+    while (!spelled.empty() && std::strchr(")^*#@<>!?&~`+%(", spelled[0])) {
+        if (flags && spelled[0] == ')') *flags |= vsnd::WAVE_SPATIAL_STEREO;
+        if (flags && spelled[0] == '#') *flags |= vsnd::WAVE_MUSIC;
+        spelled.erase(0, 1);
+    }
+    return lower(spelled);
 }
 uint8_t channel(std::string_view sv) {
     const std::string v = lower(std::string(sv));
@@ -166,7 +177,13 @@ bool decode_wav(const std::vector<uint8_t>& b, Pcm* out, std::string* err) {
 }
 
 bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Result* out, std::string* err) {
-    *out = Result();
+    {   // (what the caller set stays; v1.0.1: until then the progress was never told)
+        Result fresh;
+        fresh.to = out->to;
+        fresh.progress = std::move(out->progress);
+        *out = std::move(fresh);
+    }
+    std::ostream* const to = out->to;
     std::vector<uint8_t> mb;
     if (!fs.read("scripts/game_sounds_manifest.txt", mb)) {
         if (err) *err = "no scripts/game_sounds_manifest.txt";
@@ -213,18 +230,12 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         return str_at[s] = o;
     };
     std::vector<vsnd::Wave> waves;
-    std::vector<int16_t>& samples = out->samples;
-    samples.clear();
+    uint64_t sample_count = 0, samples_at = 0;  // samples_at: where they begin in the stream
     std::map<std::string, int> wave_index;
-    // A wave by its script spelling ("^)weapons/x.wav"): index into waves, -1 if unusable.
-    auto wave = [&](std::string spelled) -> int {
+    // A wave by its script spelling: index into waves, -1 if unusable.
+    auto wave = [&](const std::string& spelled) -> int {
         uint32_t flags = 0;
-        while (!spelled.empty() && std::strchr(")^*#@<>!?&~`+%(", spelled[0])) {
-            if (spelled[0] == ')') flags |= vsnd::WAVE_SPATIAL_STEREO;
-            if (spelled[0] == '#') flags |= vsnd::WAVE_MUSIC;
-            spelled.erase(0, 1);
-        }
-        const std::string path = lower(spelled);
+        const std::string path = wave_path(spelled, &flags);
         auto it = wave_index.find(path);
         if (it != wave_index.end()) return it->second;
         std::vector<uint8_t> wb;
@@ -242,12 +253,14 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             w.channels = pcm.channels;
             w.frames = static_cast<uint32_t>(pcm.samples.size() / pcm.channels);
             w.loop_start = pcm.loop_start;
-            w.first = static_cast<uint32_t>(samples.size());
+            w.first = static_cast<uint32_t>(sample_count);
             w.flags = flags;
-            samples.insert(samples.end(), pcm.samples.begin(), pcm.samples.end());
+            if (to) to->write(reinterpret_cast<const char*>(pcm.samples.data()), static_cast<std::streamsize>(pcm.samples.size() * sizeof(int16_t)));
+            else out->samples.insert(out->samples.end(), pcm.samples.begin(), pcm.samples.end());
+            sample_count += pcm.samples.size();
             idx = static_cast<int>(waves.size());
             waves.push_back(w);
-            if (out->progress && waves.size() % 500 == 0) out->progress(static_cast<int>(waves.size()), samples.size() * 2);
+            if (out->progress && waves.size() % 500 == 0) out->progress(static_cast<int>(waves.size()), static_cast<size_t>(sample_count * 2));
         }
         return wave_index[path] = idx;
     };
@@ -292,6 +305,14 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             todo.push_back({name, ""});
         }
     }
+    // What each of them is made of; no wave is read for that.
+    struct Plan {
+        std::string name, key, queue;
+        vsnd::Script script{};
+        std::vector<std::string> waves;  // as the script spells them, for this speaker
+    };
+    std::vector<Plan> plans;
+    std::set<std::string> planned;
     for (const auto& [name, speaker] : todo) {
         // A bare wave's script name drops its prefix characters ("(ambient/x.wav" ->
         // "ambient/x.wav"); the wave itself keeps them for its flags.
@@ -299,16 +320,17 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
         if (bare.size() > 4 && bare.compare(bare.size() - 4, 4, ".wav") == 0)
             while (!bare.empty() && std::strchr(")^*#@<>!?&~`+%(", bare[0])) bare.erase(0, 1);
         const std::string key = bare + (speaker.empty() ? "" : "@" + speaker);
-        if (scripts.count(key) || pending.count(key)) continue;
+        if (!planned.insert(key).second) continue;
+        plans.push_back({name, key, {}, {}, {}});
+        vsnd::Script& s = plans.back().script;
+        std::vector<std::string>& ws = plans.back().waves;
         auto gwave = [&](std::string w) {
             for (const char* what : {kGender, kSurvivor}) {
                 const size_t g = w.find(what);
                 if (g != std::string::npos) w.replace(g, std::strlen(what), speaker);
             }
-            return wave(w);
+            return w;
         };
-        vsnd::Script s{};
-        std::vector<int> ws;
         auto e = entries.find(lower(name));
         if (e != entries.end()) {
             const kv::Node& n = *e->second;
@@ -316,8 +338,7 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             if (preload[e->first]) s.flags |= vsnd::SCRIPT_PRELOAD;
             if (const kv::Node* gd = n.find("GameData")) {
                 s.fade_out = static_cast<float>(std::atof(std::string(gd->get("MusicFadeOut", "0")).c_str()));
-                const std::string q = lower(std::string(gd->get("MusicAutoQueue")));
-                if (!q.empty()) queue_of[key] = q;
+                plans.back().queue = lower(std::string(gd->get("MusicAutoQueue")));
             }
             range(n.get("volume"), 1.f, s.volume, false);
             range(n.get("pitch"), 100.f, s.pitch, false);
@@ -336,19 +357,60 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             s.volume[0] = s.volume[1] = 1.f;
             s.pitch[0] = s.pitch[1] = 100.f;
             s.soundlevel[0] = s.soundlevel[1] = 75.f;
-            ws.push_back(wave(name));
+            ws.push_back(name);
         } else {
             out->warnings.push_back("sound " + name + " is not in the sound scripts");
-            continue;
+            plans.pop_back();
+        }
+    }
+    if (to) {
+        // The most the tables can take, laid out as below: every wave that is there counts as usable.
+        std::set<std::string> said;
+        std::map<std::string, bool> there;
+        uint64_t text = 1, count = 0, used = 0;
+        auto say = [&](const std::string& s) {
+            if (said.insert(s).second) text += s.size() + 1;
+        };
+        for (const Plan& p : plans) {
+            uint64_t n = 0;
+            for (const std::string& w : p.waves) {
+                const std::string path = wave_path(w);
+                auto it = there.find(path);
+                if (it == there.end()) it = there.emplace(path, fs.exists("sound/" + path)).first;
+                if (!it->second) continue;
+                say(path);
+                ++n;
+            }
+            if (!n) continue;
+            say(p.key);
+            ++count;
+            used += n;
+        }
+        for (const uint64_t n : {uint64_t(sizeof(vsnd::Header)), text, count * sizeof(vsnd::Script), used * sizeof(vsnd::Wave)})
+            samples_at = (samples_at + n + vmapfmt::kSectionAlign - 1) / vmapfmt::kSectionAlign * vmapfmt::kSectionAlign;
+        const std::vector<char> room(static_cast<size_t>(samples_at), 0);
+        to->write(room.data(), static_cast<std::streamsize>(room.size()));
+    }
+    for (Plan& p : plans) {
+        std::vector<int> ws;
+        for (const std::string& w : p.waves) ws.push_back(wave(w));
+        if (to && !*to) {
+            if (err) *err = "the sound bank could not be written";
+            return false;
+        }
+        if (samples_at + sample_count * sizeof(int16_t) > 0xFFFFFFF0ull) {
+            if (err) *err = "sound bank over 4 GB";
+            return false;
         }
         ws.erase(std::remove(ws.begin(), ws.end(), -1), ws.end());
         if (ws.empty()) {
-            out->warnings.push_back("sound " + name + ": no usable wave");
+            out->warnings.push_back("sound " + p.name + ": no usable wave");
             continue;
         }
-        s.name = add_str(key);
-        scripts[key] = s;
-        pending[key] = ws;
+        if (!p.queue.empty()) queue_of[p.key] = p.queue;
+        p.script.name = add_str(p.key);
+        scripts[p.key] = p.script;
+        pending[p.key] = ws;
     }
     // Each script's waves, contiguous.
     std::vector<vsnd::Wave> ordered;
@@ -383,9 +445,17 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     h.scripts = put(list.data(), list.size() * sizeof(vsnd::Script), list.size());
     h.waves = put(ordered.data(), ordered.size() * sizeof(vsnd::Wave), ordered.size());
     while (b.size() % vmapfmt::kSectionAlign) b.push_back(0);
-    h.samples = {samples.empty() ? 0u : static_cast<uint32_t>(b.size()), static_cast<uint32_t>(samples.size())};
-    uint64_t total = b.size() + samples.size() * sizeof(int16_t);
-    while (total % vmapfmt::kSectionAlign) samples.push_back(0), total += 2;  // pad: whole samples
+    if (to) {
+        if (b.size() > samples_at) {  // (cannot be)
+            if (err) *err = "the sound bank's tables do not fit before its samples";
+            return false;
+        }
+        b.resize(static_cast<size_t>(samples_at), 0);
+    }
+    h.samples = {sample_count ? static_cast<uint32_t>(b.size()) : 0u, static_cast<uint32_t>(sample_count)};
+    uint64_t total = b.size() + sample_count * sizeof(int16_t);
+    std::vector<int16_t> pad;  // whole samples
+    while (total % vmapfmt::kSectionAlign) pad.push_back(0), total += 2;
     if (total > 0xFFFFFFFFull) {
         if (err) *err = "sound bank over 4 GB";
         return false;
@@ -394,8 +464,18 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     std::memcpy(b.data(), &h, sizeof h);
     out->scripts = static_cast<int>(list.size());
     out->waves = static_cast<int>(waves.size());
-    out->sample_bytes = samples.size() * 2;
-    return true;
+    out->sample_bytes = static_cast<size_t>(sample_count + pad.size()) * 2;
+    if (!to) {
+        out->samples.insert(out->samples.end(), pad.begin(), pad.end());
+        return true;
+    }
+    to->write(reinterpret_cast<const char*>(pad.data()), static_cast<std::streamsize>(pad.size() * sizeof(int16_t)));
+    to->seekp(0);
+    to->write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    to->flush();
+    if (*to) return true;
+    if (err) *err = "the sound bank could not be written";
+    return false;
 }
 
 bool music_table(const gamefs::GameFS& fs, std::string* text, std::vector<std::string>* names, std::string* err) {

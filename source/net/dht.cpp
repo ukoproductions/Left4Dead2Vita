@@ -4,6 +4,8 @@
 // See dht.h.
 #include "dht.h"
 
+#include <algorithm>
+
 #include "bencode.h"
 
 namespace net {
@@ -246,7 +248,11 @@ void Dht::step(int i, double now) {
     }
     if (!t.keep_n)
         for (int k = 0; k < old_n; ++k) t.keep[t.keep_n++] = old[k];  // better than none
-    t.next = now + (!t.keep_n ? kAgain : t.poll > 0 ? kRenewPoll : kRenew);
+    // v1.0.1 fewer than eight: answers were lost, and the others may have found other places. Looked up again soon,
+    // then less and less often (perhaps there are no more).
+    const double whole = t.poll > 0 ? kRenewPoll : kRenew;
+    t.thin = t.keep_n >= kClosest ? 0 : t.keep_n && t.thin < 8 ? static_cast<uint8_t>(t.thin + 1) : t.thin;
+    t.next = now + (!t.keep_n ? kAgain : t.thin ? std::min(whole, kAgain * (1 << (t.thin - 1))) : whole);
     t.searching = false;
     t.pool.clear();
 }

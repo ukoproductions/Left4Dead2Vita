@@ -174,6 +174,8 @@ struct FoundGame {
     int players = 0, max_players = 4, difficulty = 1;
     bool in_game = false, compatible = true;
     int ping = 0;  // v0.67.0 milliseconds
+    int reach = 0;  // v1.0.1 0 this Vita talks to its host, 1 the way there is being opened, 2 the routers don't let it through
+    bool open() const { return compatible && !in_game && players < max_players && reach != 2; }
 };
 // v0.59.0: the lobby as the app sees it (names are PSN names).
 struct LobbyView {

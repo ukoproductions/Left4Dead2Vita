@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "vnav_reader.h"
+#include "../platform/mutex.h"
 
 namespace navm {
 
@@ -351,7 +352,7 @@ private:
         From from[8];
     };
     struct Reaches {
-        std::mutex lock;  // the infected ask on every core
+        plat::Mutex lock;  // the infected ask on every core (v1.0.1 it does lock now)
         Reach r[8];
         uint32_t used = 0;
     };

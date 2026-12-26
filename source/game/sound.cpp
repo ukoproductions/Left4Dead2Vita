@@ -192,8 +192,8 @@ bool Sounds::add(const char* path, const char** err) {
         memcpy(t.data() + h.waves.offset + size_t(wa + i) * sizeof w, &w, sizeof w);
     }
     // The mixer and loader threads may already run (no voice plays yet): swap under their locks.
-    std::lock_guard<std::mutex> l(m_);
-    std::lock_guard<std::mutex> fl(fm_);
+    std::lock_guard<plat::Mutex> l(m_);
+    std::lock_guard<plat::Mutex> fl(fm_);
     Extra e;
     e.samples_offset = o.samples_offset_;
     e.first_wave = wa;
@@ -209,7 +209,10 @@ bool Sounds::add(const char* path, const char** err) {
     v_.strings_size = h.strings.count;
     v_.scripts = reinterpret_cast<const vsnd::Script*>(p + h.scripts.offset);
     v_.waves = reinterpret_cast<const vsnd::Wave*>(p + h.waves.offset);
+    for (const int i : loaded_) free(clips_[static_cast<size_t>(i)].data);
     clips_.assign(h.waves.count, Clip());
+    wanted_.clear();
+    loaded_.clear();
     return true;
 }
 
@@ -228,7 +231,7 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
     }
     {
         // Drop the resident waves no longer wanted (those playing stay until the next precache).
-        std::lock_guard<std::mutex> l(m_);
+        std::lock_guard<plat::Mutex> l(m_);
         for (size_t i = 0; i < clips_.size(); ++i) {
             Clip& c = clips_[i];
             if (!count && c.failed && !c.users) c = Clip();  // v0.66.6 it may be read the next time
@@ -247,7 +250,7 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
             free(d);
             continue;
         }
-        std::lock_guard<std::mutex> l(m_);
+        std::lock_guard<plat::Mutex> l(m_);
         Clip& c = clips_[i];
         if (c.ready) {  // the loader got it meanwhile: keep its copy, now resident
             free(d);
@@ -262,17 +265,30 @@ uint32_t Sounds::precache(const char* const* names, size_t count) {
         c.samples = n;
         c.ready = c.resident = true;
         c.failed = false;
+        list(static_cast<int>(i));
         st_.resident_bytes += n * 2u;
     }
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     return st_.resident_bytes;
+}
+
+// The room for it first, and apart: when memory is short, asking for it drops clips (give_back, on this very
+// thread), and those leave loaded_ meanwhile.
+void Sounds::list(int clip) {
+    if (loaded_.size() == loaded_.capacity()) {
+        std::vector<int> more;
+        more.reserve(loaded_.size() * 2 + 256);
+        more.assign(loaded_.begin(), loaded_.end());
+        loaded_.swap(more);
+    }
+    loaded_.push_back(clip);
 }
 
 int Sounds::oldest(bool resident) const {
     int lru = -1;
-    for (size_t i = 0; i < clips_.size(); ++i) {
+    for (const int i : loaded_) {
         const Clip& o = clips_[i];
-        if (o.ready && o.resident == resident && !o.users && (lru < 0 || o.last_use < clips_[lru].last_use)) lru = int(i);
+        if (o.ready && o.resident == resident && !o.users && (lru < 0 || o.last_use < clips_[lru].last_use)) lru = i;
     }
     return lru;
 }
@@ -283,11 +299,17 @@ size_t Sounds::drop(int clip) {
     free(c.data);
     (c.resident ? st_.resident_bytes : st_.cache_bytes) -= bytes;
     c = Clip();
+    for (int& i : loaded_)
+        if (i == clip) {
+            i = loaded_.back();
+            loaded_.pop_back();
+            break;
+        }
     return bytes;
 }
 
 size_t Sounds::give_back(size_t need, bool* busy) {
-    std::unique_lock<std::mutex> l(m_, std::try_to_lock);
+    std::unique_lock<plat::Mutex> l(m_, std::try_to_lock);
     *busy = !l.owns_lock();
     size_t got = 0;
     for (int kept = 0; kept < 2 && !*busy; ++kept)
@@ -300,7 +322,7 @@ size_t Sounds::give_back(size_t need, bool* busy) {
 }
 
 bool Sounds::read_wave(int wave, uint32_t frame, uint32_t frames, int16_t* out) {
-    std::lock_guard<std::mutex> fl(fm_);
+    std::lock_guard<plat::Mutex> fl(fm_);
     const vsnd::Wave& w = v_.waves[wave];
     const Extra* bank = nullptr;  // the last bank whose waves start at or before it
     for (const Extra& x : extra_)
@@ -400,6 +422,8 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
         Stream& st = streams_[si];
         st.cap = w.rate * 4u;  // four seconds (rides out card stalls while a map loads)
         st.ring.assign(size_t(st.cap) * w.channels, 0);
+        if (++serial_ == 0) serial_ = 1;
+        st.serial = serial_;
     }
     v->id = next_id_++;
     if (next_id_ <= 0) next_id_ = 1;
@@ -429,8 +453,13 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
     v->held = p.held;
     v->music = p.music;
     if (!stream) {
-        ++clips_[wave].users;
-        clips_[wave].last_use = ++tick_;
+        Clip& c = clips_[wave];
+        ++c.users;
+        c.last_use = ++tick_;
+        if (!c.ready && !c.failed && !c.wanted) {
+            c.wanted = true;
+            wanted_.push_back(wave);
+        }
     }
     gains(*v);
     v->gl = v->tl;
@@ -448,11 +477,12 @@ int Sounds::play(const char* name, const PlayParams& p) {
     }
     if (si < 0) si = v_.find(name);
     if (si < 0) {
-        std::lock_guard<std::mutex> l(m_);
+        std::lock_guard<plat::Mutex> l(m_);
         ++st_.missing;
+        if (unknown_.size() < 64 && std::find(unknown_.begin(), unknown_.end(), name) == unknown_.end()) unknown_.push_back(name);
         return 0;
     }
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     const vsnd::Script& s = v_.scripts[si];
     auto rnd = [&]() {
         rng_ ^= rng_ << 13;
@@ -469,8 +499,13 @@ int Sounds::play(const char* name, const PlayParams& p) {
     return start_voice(si, int(s.wave_first + k), p, vol, lvl, pitch);
 }
 
+std::string Sounds::next_unknown() {
+    std::lock_guard<plat::Mutex> l(m_);
+    return unknown_told_ < unknown_.size() ? unknown_[unknown_told_++] : std::string();
+}
+
 void Sounds::move(int id, const float pos[3]) {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     for (Voice& v : voices_)
         if (v.id == id && v.placed) {
             memcpy(v.pos, pos, sizeof v.pos);
@@ -479,7 +514,7 @@ void Sounds::move(int id, const float pos[3]) {
 }
 
 void Sounds::set_volume(int id, float volume) {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     for (Voice& v : voices_)
         if (v.id == id) {
             v.volume = volume;
@@ -488,7 +523,7 @@ void Sounds::set_volume(int id, float volume) {
 }
 
 void Sounds::set_share(int id, float share) {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     for (Voice& v : voices_)
         if (v.id == id) {
             v.volume = v.own * share;
@@ -497,7 +532,7 @@ void Sounds::set_share(int id, float share) {
 }
 
 void Sounds::stop(int id, float fade) {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     for (Voice& v : voices_)
         if (v.id == id) {
             if (fade > 0.f && !v.held) v.fade_rate = 1.f / (fade * kRate);
@@ -506,7 +541,7 @@ void Sounds::stop(int id, float fade) {
 }
 
 void Sounds::go(int id) {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     for (Voice& v : voices_)
         if (v.id == id && v.held) {
             v.held = false;
@@ -517,7 +552,7 @@ void Sounds::go(int id) {
 }
 
 bool Sounds::clock(int id, Clock* out) const {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     for (const Voice& v : voices_) {
         if (!id || v.id != id) continue;
         const vsnd::Wave& w = v_.waves[v.wave];
@@ -531,14 +566,14 @@ bool Sounds::clock(int id, Clock* out) const {
 }
 
 bool Sounds::playing(int id) const {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     for (const Voice& v : voices_)
         if (v.id == id) return true;
     return false;
 }
 
 void Sounds::set_listener(const float pos[3], const float right[3]) {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     memcpy(lpos_, pos, sizeof lpos_);
     memcpy(lright_, right, sizeof lright_);
     for (Voice& v : voices_)
@@ -548,13 +583,13 @@ void Sounds::set_listener(const float pos[3], const float right[3]) {
 bool Sounds::known(const char* name) const { return v_.find(name) >= 0; }
 
 void Sounds::set_layer(const char* name, float amount) {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     if (mixers_) mixers_->set_layer(name, amount);
 }
 
 void Sounds::update(double now) {
     {
-        std::lock_guard<std::mutex> l(m_);
+        std::lock_guard<plat::Mutex> l(m_);
         // v0.65.0 the mix layers and the groups' solo change every playing voice's level.
         if (mixers_ && mixers_->ready()) {
             group_vol_.assign(mixers_->group_count(), 0.f);
@@ -575,9 +610,11 @@ void Sounds::mix(int16_t* out, int frames) {
     if (frames > 2048) frames = 2048;
     memset(acc, 0, sizeof(float) * 2 * size_t(frames));
     {
-        std::lock_guard<std::mutex> l(m_);
         int active = 0, waiting = 0, streams = 0;
         for (Voice& v : voices_) {
+            // v1.0.1 for one voice at a time: whoever starts or moves a sound meanwhile waits a tenth of a
+            // millisecond at most, not for the whole mix.
+            std::lock_guard<plat::Mutex> l(m_);
             if (!v.id) continue;
             ++active;
             if (v.held) continue;
@@ -710,6 +747,7 @@ void Sounds::mix(int16_t* out, int frames) {
             v.gr = v.tr;
             if (v.done) release(v);
         }
+        std::lock_guard<plat::Mutex> l(m_);
         st_.voices = active;
         st_.waiting = waiting;
         st_.streams = streams;
@@ -727,11 +765,11 @@ bool Sounds::service() {
     // Streams: refill the free part of each ring.
     for (int k = 0; k < kMaxStreams; ++k) {
         int wave = -1;
-        uint32_t src = 0, cap = 0;
+        uint32_t src = 0, cap = 0, serial = 0;
         uint64_t written = 0, consumed = 0;
         {
-            std::lock_guard<std::mutex> l(m_);
-            Stream& st = streams_[k];
+            std::lock_guard<plat::Mutex> l(m_);
+            const Stream& st = streams_[k];
             if (!st.cap || st.end != ~0ull) continue;
             for (const Voice& v : voices_)
                 if (v.id && v.stream == k) {
@@ -741,52 +779,61 @@ bool Sounds::service() {
             if (wave < 0) continue;
             src = st.src;
             cap = st.cap;
+            serial = st.serial;
             written = st.written;
         }
         const vsnd::Wave& w = v_.waves[wave];
-        uint64_t room = cap - (written - (consumed < written ? consumed : written));
+        const uint64_t room = cap - (written - (consumed < written ? consumed : written));
         if (room < kChunk / 4) continue;
+        const uint32_t ch = w.channels, left = src < w.frames ? w.frames - src : 0;
         uint32_t n = uint32_t(room > kChunk ? kChunk : room);
         bool ended = false;
-        if (src + n >= w.frames) n = w.frames - src;
-        std::vector<int16_t> tmp(size_t(n) * w.channels);
-        if (n && !read_wave(wave, src, n, tmp.data())) n = 0;
+        if (n >= left) n = left;
+        if (refill_.size() < size_t(kChunk) * 2) refill_.resize(size_t(kChunk) * 2);
+        if (n && !read_wave(wave, src, n, refill_.data())) n = 0;
         src += n;
         if (src >= w.frames) {
             if (w.loop_start >= 0) src = uint32_t(w.loop_start);
             else ended = true;
         }
-        std::lock_guard<std::mutex> l(m_);
+        std::lock_guard<plat::Mutex> l(m_);
         Stream& st = streams_[k];
-        if (!st.cap || st.written != written) continue;  // released meanwhile
-        for (uint32_t i = 0; i < n; ++i)
-            for (uint32_t c = 0; c < w.channels; ++c) st.ring[((st.written + i) % st.cap) * w.channels + c] = tmp[size_t(i) * w.channels + c];
+        if (st.serial != serial) continue;  // v1.0.1 released meanwhile, or another sound's by now
+        const uint32_t at = uint32_t(st.written % st.cap), first = n < st.cap - at ? n : st.cap - at;
+        memcpy(st.ring.data() + size_t(at) * ch, refill_.data(), size_t(first) * ch * 2);
+        memcpy(st.ring.data(), refill_.data() + size_t(first) * ch, size_t(n - first) * ch * 2);
         st.written += n;
         st.src = src;
         if (ended) st.end = st.written;
-        did = true;
+        if (n || ended) did = true;  // (v1.0.1 not when the card gave nothing: it is asked again in a moment)
     }
     // One waiting clip.
     int want = -1;
     {
-        std::lock_guard<std::mutex> l(m_);
-        for (size_t i = 0; i < clips_.size(); ++i)
-            if (clips_[i].users && !clips_[i].ready && !clips_[i].failed) {
-                want = int(i);
-                break;
-            }
+        std::lock_guard<plat::Mutex> l(m_);
+        size_t looked = 0;
+        while (want < 0 && looked < wanted_.size()) {
+            const int i = wanted_[looked++];
+            Clip& c = clips_[i];
+            c.wanted = false;
+            if (c.users && !c.ready && !c.failed) want = i;  // (else whoever asked has gone)
+        }
+        wanted_.erase(wanted_.begin(), wanted_.begin() + static_cast<std::ptrdiff_t>(looked));
     }
     if (want >= 0) {
         const vsnd::Wave& w = v_.waves[want];
         const uint32_t n = w.frames * w.channels;
         int16_t* d = static_cast<int16_t*>(malloc(size_t(n) * 2));
         const bool ok = d && read_wave(want, 0, w.frames, d);
-        std::lock_guard<std::mutex> l(m_);
+        std::lock_guard<plat::Mutex> l(m_);
         Clip& c = clips_[want];
-        if (ok) {
+        if (c.ready) {  // v1.0.1 the map's preload got it meanwhile
+            free(d);
+        } else if (ok) {
             c.data = d;
             c.samples = n;
             c.ready = true;
+            list(want);
             st_.cache_bytes += n * 2u;
             ++st_.loads;
         } else {
@@ -805,7 +852,7 @@ bool Sounds::service() {
 }
 
 Stats Sounds::stats() const {
-    std::lock_guard<std::mutex> l(m_);
+    std::lock_guard<plat::Mutex> l(m_);
     return st_;
 }
 

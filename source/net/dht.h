@@ -90,6 +90,7 @@ private:
         std::vector<Node> pool;  // the search under way, the closest first
         Keeper keep[kClosest];
         int keep_n = 0;
+        uint8_t thin = 0;        // v1.0.1 lookups in a row that found fewer than eight
     };
     enum Kind : uint8_t { Search, Poll, Tell };
     struct Request {

@@ -193,6 +193,12 @@ void heap_mark(const char* step) {
     last = use;
 }
 
+size_t heap_room() {
+    constexpr size_t kBlock = 0x8000000;  // VitaSDK's default _newlib_heap_size_user
+    const size_t use = static_cast<size_t>(mallinfo().uordblks);
+    return use < kBlock ? kBlock - use : 0;
+}
+
 void heap_trace_report() {
     static uint32_t last_arena = 0;
     const struct mallinfo mi = mallinfo();

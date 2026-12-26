@@ -217,24 +217,28 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
         case Oob::Query: {
             Query m;
             if (!read(r, &m) || !lobby_.listed) break;  // v1.0.0 a private game is not for the lists
-            Info info;
-            info.build = cfg_.build;
-            copy_str(info.host_name, sizeof info.host_name, cfg_.name);
-            copy_str(info.mode, sizeof info.mode, lobby_.mode);
-            copy_str(info.map, sizeof info.map, lobby_.map);
-            info.players = static_cast<uint8_t>(lobby_.count());
-            info.max_players = cfg_.max_players;
-            info.difficulty = lobby_.difficulty;
-            info.state = lobby_.state;
-            info.network = cfg_.network;
-            info.lobby = cfg_.lobby;
-            reply(from, out, write_oob(out, sizeof out, info));
+            reply(from, out, write_oob(out, sizeof out, info()));
             return;
         }
         default:
             break;  // only clients get the others
     }
     ++dropped_;
+}
+
+Info Host::info() const {
+    Info i;
+    i.build = cfg_.build;
+    copy_str(i.host_name, sizeof i.host_name, cfg_.name);
+    copy_str(i.mode, sizeof i.mode, lobby_.mode);
+    copy_str(i.map, sizeof i.map, lobby_.map);
+    i.players = static_cast<uint8_t>(lobby_.count());
+    i.max_players = cfg_.max_players;
+    i.difficulty = lobby_.difficulty;
+    i.state = lobby_.state;
+    i.network = cfg_.network;
+    i.lobby = cfg_.lobby;
+    return i;
 }
 
 // v0.62.8 a survivor is one player's: the first to take it has it. Random is anyone's.
@@ -654,10 +658,16 @@ void Browser::question(const Address& to) {
     if (n) socket_->send(to, out, n);
 }
 
-void Browser::ask(const Address& a, double now) {
+void Browser::ask(const Address& a, double now, bool sure) {
     if (!socket_ || !a.valid()) return;
-    for (const Asked& k : asked_)
-        if (k.addr == a) return;
+    for (Asked& k : asked_) {
+        if (k.addr != a) continue;
+        if (sure && (k.answered < 0 || now - k.answered > 8.0)) {  // v1.0.1 another try from the start
+            k.sure = true;
+            k.first = k.next = now;
+        }
+        return;
+    }
     if (asked_.size() >= 48) {  // [Ours] a fixed cap: the one that has been silent longest goes
         size_t w = asked_.size();
         for (size_t i = 0; i < asked_.size(); ++i)
@@ -668,6 +678,7 @@ void Browser::ask(const Address& a, double now) {
     Asked k;
     k.addr = a;
     k.first = k.next = now;
+    k.sure = sure;
     asked_.push_back(k);
 }
 
@@ -731,7 +742,7 @@ void Browser::update(double now) {
         const double age = now - k.first;
         // [Ours] one that answers keeps its place in the list (asked again sooner if a packet was lost); the others
         // are tried ever less often.
-        k.next = now + (k.answered >= 0 && now - k.answered < 8.0 ? (heard ? 2.0 : 0.7) : age < 4.0 ? 1.0 : age < 12.0 ? 2.0 : age < 60.0 ? 5.0 : 15.0);
+        k.next = now + (k.answered >= 0 && now - k.answered < 8.0 ? (heard ? 2.0 : 0.7) : k.sure && age < 3.0 ? 0.2 : age < 4.0 ? 1.0 : age < 12.0 ? 2.0 : age < 60.0 ? 5.0 : 15.0);
     }
     for (size_t i = 0; i < games_.size();) {
         bool direct = false;

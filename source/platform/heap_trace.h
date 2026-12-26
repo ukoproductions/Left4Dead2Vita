@@ -40,5 +40,7 @@ void heap_reclaim(size_t (*give)(void* who, size_t need), void* who);
 // Logs the heap in use now and the change since the last mark: "heap: +N KB for <step>".
 // Called between the map load's steps.
 void heap_mark(const char* step);
+// v1.0.1 bytes of the heap's block that nothing has now (the free pieces and what it has not grown into yet).
+size_t heap_room();
 
 }  // namespace plat

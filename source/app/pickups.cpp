@@ -108,7 +108,7 @@ int Pickups::model_index(const std::string& stem, const char* data_dir, render::
         if (stem == models_[i].body.name) return models_[i].ok ? i : -1;
     if (model_count_ == kMaxModels) return -1;
     Model& m = models_[model_count_++];
-    m.ok = m.body.load(data_dir, stem.c_str(), filter, "pickups");
+    m.ok = m.body.load(data_dir, stem.c_str(), filter, "pickups", true);  // (extent() measures the mesh)
     snprintf(m.body.name, sizeof m.body.name, "%s", stem.c_str());
     if (!m.ok && log_) log_("pickups: no pickups/%s.vchr (convert the weapons): not drawn", stem.c_str());
     if (m.ok && m.body.view.header->bones.count > render::kMaxSkinBones) m.ok = false;

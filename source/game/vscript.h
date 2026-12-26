@@ -77,6 +77,10 @@ public:
     void reset_director_scopes();
     // v0.56.1: the root table's string slot `name` ("" if absent or not a string).
     std::string read_root_string(const char* name);
+    // v0.56.1 [Bin] the music of a finale that goes from state `from` to `to` (server.dll 0x1028a3b0): a custom stage's
+    // (`number`, 1-based; 0: none) own A_CustomFinaleMusic<number>, else what the options' OnChangeFinaleStage(from, to)
+    // puts into OnChangeFinaleMusic (director_base.nut picks it from a list). "" for none.
+    std::string finale_music(int number, int from, int to);
     // Reads root.<table>.DirectorOptions.<names[i]> (numbers, bools); has[i] false if absent.
     // False if the table or its DirectorOptions does not exist.
     bool read_numbers(const char* table, const char* const* names, int n, float* out, bool* has);

@@ -69,6 +69,9 @@ SeqRef select_viewmodel(const Rig& rig, const char* activity, const char* family
 // ACT_VM_IDLE_SNIPER); empty when it has one.
 void viewmodel_family(const Rig& rig, char* out, size_t n);
 
+// v1.0.1 [SDK] STUDIO_DELTA: only what it adds to a pose; on its own it is no pose.
+inline bool additive(const Rig& rig, SeqRef s) { return s.valid() && (rig.lib[s.lib]->sequences[s.seq].flags & vchrfmt::VANMS_DELTA) != 0; }
+
 // Root motion of a single-animation sequence at `cycle` (model space, units; +X forward): the
 // animation's movement pieces, each interpolated with its start and end speeds (the engine's
 // Studio_AnimPosition). `end` (optional) gets the position at cycle 1. False if it has none.

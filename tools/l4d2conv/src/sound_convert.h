@@ -31,6 +31,11 @@ struct Result {
     std::vector<uint8_t> vsnd;
     std::vector<int16_t> samples;
     bool write(std::ostream& o) const;
+    // v1.0.1 set before convert(): an empty stream that can go back to its start. The bank goes into it, each
+    // wave as soon as it is decoded, so that only the tables are ever in memory; `samples` stays empty and
+    // write() is not needed. The samples begin where the tables would end if every wave could be used, so
+    // the tables' last bytes may be zeros.
+    std::ostream* to = nullptr;
     // Called every few hundred waves read (count, sample bytes so far); may be empty.
     std::function<void(int, size_t)> progress;
     int scripts = 0, waves = 0;

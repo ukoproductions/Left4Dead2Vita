@@ -273,9 +273,13 @@ struct WorldCommand {
 };
 
 // v0.66.4 what is drawn over a lamp: a glow sprite (env_sprite), or a spotlight's beam with a halo where it
-// starts (beam_spotlight, point_spotlight). Where it is: System::placement.
+// starts (beam_spotlight, point_spotlight). Where it is: System::glow_at.
 struct Glow {
     int entity = -1;
+    // v1.0.1 its origin and axes, and its "angles", as the map has them: kept, because every lamp of the map is asked for its
+    // place in every frame (reading the text each time took 1.3 to 1.9 ms a frame).
+    Xf home;
+    float angles[3] = {0, 0, 0};
     bool beam = false, on = false;
     uint8_t mode = 0, fx = 0;         // [SDK] RenderMode_t, RenderFx_t
     uint8_t rgb[3] = {255, 255, 255};
@@ -417,8 +421,10 @@ public:
     const std::vector<Glow>& glows() const { return glows_; }
     const autoexp::Rule& tone_rule() const { return tone_; }
     // Where a spotlight is and points once it has turned by `turn` degrees about one of its angles.
-    void spotlight_place(int e, int axis, float turn, float pos[3], float dir[3]) const;
-    void angles(int e, float out[3]) const;  // its "angles" as the map has them
+    // v1.0.1 a glow's origin now; its axes (forward, left, up); and which way a spotlight points, turned by `turn` degrees.
+    void glow_at(const Glow& g, float pos[3]) const;
+    void glow_axes(const Glow& g, float axis[3][3]) const;
+    void glow_points(const Glow& g, float turn, float dir[3]) const;
     bool alive(int e) const;                 // spawned and not killed
     bool locked(int e) const;
     // v0.52 [Bin] a bot whose path runs into a door (CBotDoorEnumerator, "Look at door to open

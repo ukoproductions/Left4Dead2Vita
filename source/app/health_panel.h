@@ -50,6 +50,9 @@ public:
         const char* pills = nullptr;
     };
     void draw_teammate(int slot, const Mate& m, int screen_w, int screen_h);
+    // v1.0.1 what the panels will show, loaded while the map is: a survivor's portraits, a weapon's icon.
+    void ready(const char* who) { head_of(who); }
+    void ready_icon(const char* name) { icon(name); }
 
 private:
     struct Icon {

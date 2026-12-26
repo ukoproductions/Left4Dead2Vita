@@ -119,6 +119,8 @@ TEST(infected_full_fits) {
         m.a[i].sees = (i & 2) != 0;
         m.a[i].fallen = (i & 4) != 0;
         m.a[i].head_shot = (i & 8) != 0;
+        m.a[i].tongue = i == 3 || i == 20 ? 1 : i == 0 || i == 31 ? 2 : 0;
+        for (int k = 0; k < 3; ++k) m.a[i].tip[k] = static_cast<float>(i * 7 + k);
     }
     uint8_t buf[kMaxMessage];
     const size_t n = encode(m, buf, sizeof buf);
@@ -132,6 +134,10 @@ TEST(infected_full_fits) {
     CHECK(o.a[31].dead);
     for (int i = 0; i < o.count; ++i)
         CHECK(o.a[i].mood == m.a[i].mood && o.a[i].sees == m.a[i].sees && o.a[i].fallen == m.a[i].fallen && o.a[i].head_shot == m.a[i].head_shot);
+    for (int i = 0; i < o.count; ++i) {
+        CHECK_EQ(o.a[i].tongue, m.a[i].tongue);
+        for (int k = 0; k < 3; ++k) CHECK_NEAR(o.a[i].tip[k], m.a[i].tongue ? m.a[i].tip[k] : 0.f, 0.1f);
+    }
     CHECK(strict(m));
 }
 

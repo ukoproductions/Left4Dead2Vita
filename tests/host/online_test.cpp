@@ -3,14 +3,17 @@
 
 // v0.67.0 online games: the DHT's client (net/dht.h), and hosts and seekers meeting through it (net/online.h), in a
 // small internet of our own: computers that hold the table (some gone, slow or lying), home routers of every kind,
-// packets that take their time, get lost or overtake each other. Nothing leaves this process.
+// packets that take their time, get lost or overtake each other. v1.0.1 and the open message servers (net/meet.h), which
+// are written here straight from MQTT 5's specification. Nothing leaves this process.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -40,6 +43,14 @@ net::Address at(uint32_t ip, uint16_t port) {
     a.port = port;
     return a;
 }
+
+struct Secret {
+    uint8_t b[32];
+    explicit Secret(uint64_t seed) {
+        Rng g{seed};
+        for (uint8_t& x : b) x = static_cast<uint8_t>(g.next());
+    }
+};
 
 std::string bytes(const uint8_t* p, size_t n) { return std::string(reinterpret_cast<const char*>(p), n); }
 std::string bstr(const std::string& s) { return std::to_string(s.size()) + ":" + s; }
@@ -324,7 +335,7 @@ struct Setup {
             for (int k = 0; k < 12 && k < static_cast<int>(o.size()); ++k) l.push_back(o[static_cast<size_t>(k)]);
             for (int k = 0; k < 24; ++k) l.push_back(static_cast<int>(g.below(static_cast<uint32_t>(n))));
         }
-        for (int i = 0; i < 2 && silent < 100; ++i) {
+        for (int i = 0; i < 2 && n > 0 && silent < 100; ++i) {
             auto t = std::make_unique<TableNode>();
             t->net = &net;
             t->all = &all;
@@ -381,13 +392,13 @@ struct Pair {
         strcpy(host.lobby().mode, "coop");
     }
     void open_host() {
-        honl.begin(net::Online::Role::Host, 1234, false, s.net.now);
+        honl.begin(net::Online::Role::Host, Secret(1234).b, false, s.net.now);
         for (const net::Address& a : s.begin) honl.guide(a);
         for (const net::Address& a : kept) honl.node(a);
     }
     void open_list() {
         list.start(&gonl, net::kDefaultPort, s.net.now, 1);
-        gonl.begin(net::Online::Role::Seeker, 4321, false, s.net.now);
+        gonl.begin(net::Online::Role::Seeker, Secret(4321).b, false, s.net.now);
         for (const net::Address& a : s.begin) gonl.guide(a);
     }
     void step() {
@@ -420,6 +431,425 @@ struct Pair {
         client.connect(&gonl, to, c, s.net.now);
         for (int i = 0; i < 90 && client.state() != net::Client::State::Connected; ++i) step();
         return client.state() == net::Client::State::Connected;
+    }
+};
+
+// ---- v1.0.1 the message servers and the mirrors ----
+
+// One connection: what is on its way in each direction, with the time it arrives.
+struct Wire {
+    struct End {
+        std::deque<std::pair<double, std::string>> coming;
+        bool gone = false;     // this end hung up...
+        double gone_at = 0;    // ... which the other one notices then
+    };
+    End client, server;
+    double made = 0;  // the connection stands
+};
+
+// [MQTT 5] a server, strict: whatever a client may not send is counted as an error of ours.
+struct MessageServer {
+    Internet* net = nullptr;
+    net::Address me;
+    enum Kind { Good, Dead, Refuses, Deaf, Forgets } kind = Good;  // Deaf: takes the connection and never answers. Forgets: keeps nothing
+    double wait = 0;
+    struct Session {
+        std::shared_ptr<Wire> w;
+        std::string in, id, will_topic, will;
+        bool greeted = false, has_will = false, will_keep = false;
+        double heard = 0, alive = 0;
+        uint32_t most = 0;
+        std::vector<std::string> topics;
+        double tokens = 10, at = 0;
+    };
+    std::vector<Session> sessions;
+    struct Kept {
+        std::string data;
+        double until;
+    };
+    std::map<std::string, Kept> kept;
+    int errors = 0, published = 0, dropped = 0, greetings = 0;
+    std::vector<std::pair<std::string, std::string>> all;  // everything ever published
+    std::function<void(std::string*)> mangle;               // what is sent to clients
+
+    static std::string text(const std::string& t) { return std::string(1, static_cast<char>(t.size() >> 8)) + static_cast<char>(t.size()) + t; }
+    static std::string whole(int first, const std::string& body) {
+        std::string s(1, static_cast<char>(first));
+        size_t n = body.size();
+        do {
+            s += static_cast<char>((n & 127) | (n > 127 ? 128 : 0));
+            n >>= 7;
+        } while (n);
+        return s + body;
+    }
+    void say(Session& c, std::string s) {
+        if (c.most && s.size() > c.most) return;  // [3.1.2.11.4] a client is not sent what it said is too long
+        if (mangle) mangle(&s);
+        for (size_t at = 0; at < s.size();) {  // in pieces, as they come over the internet
+            const size_t n = 1 + net->rng.below(200);
+            c.w->client.coming.push_back({std::max(net->now + 0.03 + 0.05 * net->rng.unit(), c.w->client.coming.empty() ? 0 : c.w->client.coming.back().first), s.substr(at, n)});
+            at += n;
+        }
+    }
+    static bool fits(const std::string& filter, const std::string& topic) {
+        size_t a = 0, b = 0;
+        while (a < filter.size() && b < topic.size()) {
+            if (filter[a] == '+') {
+                while (b < topic.size() && topic[b] != '/') ++b;
+                ++a;
+            } else if (filter[a++] != topic[b++]) {
+                return false;
+            }
+        }
+        return a == filter.size() && b == topic.size();
+    }
+    void send_message(Session& c, const std::string& topic, const std::string& data, bool was_kept, double until) {
+        std::string props;
+        if (until > 0) {
+            const uint32_t left = static_cast<uint32_t>(std::max(1.0, until - net->now));
+            props += std::string(1, 0x02) + static_cast<char>(left >> 24) + static_cast<char>(left >> 16) + static_cast<char>(left >> 8) + static_cast<char>(left);
+        }
+        if (net->rng.below(3) == 0) props += std::string(1, 0x26) + text("via") + text("a public server");  // others' properties come along
+        say(c, whole(0x30 | (was_kept ? 1 : 0), text(topic) + static_cast<char>(props.size()) + props + data));
+    }
+    void publish(const std::string& topic, const std::string& data, bool keep, double until) {
+        ++published;
+        all.push_back({topic, data});
+        if (keep) {
+            if (data.empty()) kept.erase(topic);
+            else kept[topic] = {data, until > 0 ? until : 1e18};
+        }
+        for (Session& c : sessions)
+            for (const std::string& t : c.topics)
+                if (fits(t, topic)) {
+                    send_message(c, topic, data, false, until);
+                    break;
+                }
+    }
+    void over(Session& c) {
+        if (c.greeted && c.has_will) publish(c.will_topic, c.will, c.will_keep, 0);
+        c.has_will = false;
+        c.greeted = false;
+        c.w->server.gone = true;
+        c.w->server.gone_at = net->now + 0.05;
+    }
+    // One packet of a client's. False: against the rules.
+    bool take(Session& c, int first, const std::string& b) {
+        size_t at = 0;
+        bool ok = true;
+        auto u8 = [&]() -> unsigned { return at < b.size() ? static_cast<uint8_t>(b[at++]) : (ok = false, 0u); };
+        auto u16 = [&]() -> unsigned { const unsigned h = u8(); return h << 8 | u8(); };
+        auto str = [&]() -> std::string { const unsigned n = u16(); if (at + n > b.size()) { ok = false; return ""; } at += n; return b.substr(at - n, n); };
+        c.heard = net->now;
+        switch (first >> 4) {
+            case 1: {  // [3.1]
+                if (c.greeted || first != 0x10 || str() != "MQTT" || u8() != 5) return false;
+                const unsigned flags = u8();
+                c.alive = u16();
+                const size_t props_end = u8() + at;
+                while (ok && at < props_end) {
+                    if (u8() != 0x27) return false;
+                    const uint32_t hi = u16();
+                    c.most = hi << 16 | u16();
+                }
+                if (at != props_end || (flags & 1) || !(flags & 2) || (flags & 0xC0) || (flags & 0x18)) return false;
+                c.id = str();
+                for (const char ch : c.id) ok &= isalnum(static_cast<unsigned char>(ch)) != 0;  // [3.1.3-5] what every server must take
+                ok &= !c.id.empty() && c.id.size() <= 23;
+                if (flags & 4) {
+                    if (u8() != 0) return false;
+                    c.will_topic = str();
+                    c.will = str();
+                    c.has_will = true;
+                    c.will_keep = flags & 0x20;
+                }
+                if (!ok || at != b.size()) return false;
+                ++greetings;
+                for (Session& o : sessions)
+                    if (&o != &c && o.greeted && o.id == c.id) return false;  // two with one name
+                if (kind == Refuses) {
+                    say(c, whole(0x20, std::string(1, 0) + static_cast<char>(0x87) + std::string(1, 0)));
+                    over(c);
+                    return true;
+                }
+                c.greeted = true;
+                std::string props = std::string("\x21", 1) + std::string("\x00\x20", 2) + std::string("\x22\x00\x0a", 3);
+                if (kind == Forgets) props += std::string("\x25\x00", 2);
+                say(c, whole(0x20, std::string(2, 0) + static_cast<char>(props.size()) + props));
+                return true;
+            }
+            case 3: {  // [3.3]
+                if (!c.greeted || (first & 0x0E)) return false;
+                const std::string topic = str();
+                double until = 0;
+                const size_t props_end = u8() + at;
+                while (ok && at < props_end) {
+                    if (u8() != 0x02) return false;
+                    const uint32_t hi = u16();
+                    until = net->now + static_cast<double>(hi << 16 | u16());
+                }
+                if (!ok || at != props_end || topic.empty() || topic.find_first_of("+#") != std::string::npos) return false;
+                c.tokens = std::min(10.0, c.tokens + (net->now - c.at) * 10.0);
+                c.at = net->now;
+                if (c.tokens < 1) {
+                    ++dropped;  // [Obs] as one of the public ones does, without a word
+                    return true;
+                }
+                c.tokens -= 1;
+                publish(topic, b.substr(at), first & 1, until);
+                return true;
+            }
+            case 8: {  // [3.8]
+                if (!c.greeted || first != 0x82) return false;
+                const unsigned id = u16();
+                if (!id || u8() != 0) return false;
+                const std::string t = str();
+                if (u8() != 0 || !ok || at != b.size() || t.empty()) return false;
+                c.topics.push_back(t);
+                say(c, whole(0x90, std::string(1, static_cast<char>(id >> 8)) + static_cast<char>(id) + std::string(2, 0)));
+                if (kind != Forgets)
+                    for (const auto& k : kept)
+                        if (fits(t, k.first) && k.second.until > net->now) send_message(c, k.first, k.second.data, true, k.second.until > 1e17 ? 0 : k.second.until);
+                return true;
+            }
+            case 12:
+                if (!c.greeted || first != 0xC0 || !b.empty()) return false;
+                say(c, whole(0xD0, ""));
+                return true;
+            default: return false;
+        }
+    }
+    void step() {
+        for (auto k = kept.begin(); k != kept.end();) k = k->second.until <= net->now ? kept.erase(k) : std::next(k);
+        for (size_t i = 0; i < sessions.size(); ++i) {  // (more may come in meanwhile)
+            if (sessions[i].w->server.gone) continue;
+            auto& q = sessions[i].w->server.coming;
+            while (!q.empty() && q.front().first <= net->now) {
+                sessions[i].in += q.front().second;
+                q.pop_front();
+            }
+            while (kind != Deaf) {
+                std::string& in = sessions[i].in;
+                size_t n = 0, head = 1;
+                bool full = false;
+                for (int k = 0; k < 4 && head < in.size(); ++k) {
+                    const uint8_t v = static_cast<uint8_t>(in[head++]);
+                    n |= static_cast<size_t>(v & 127) << (7 * k);
+                    if (!(v & 128)) {
+                        full = true;
+                        break;
+                    }
+                }
+                if (!full || in.size() < head + n) break;
+                const std::string b = in.substr(head, n);
+                const int first = static_cast<uint8_t>(in[0]);
+                in.erase(0, head + n);
+                if (!take(sessions[i], first, b)) {
+                    ++errors;
+                    over(sessions[i]);
+                    break;
+                }
+            }
+            Session& c = sessions[i];
+            if (c.w->server.gone) continue;
+            if (c.w->client.gone && net->now >= c.w->client.gone_at && q.empty()) over(c);
+            else if (c.greeted && c.alive > 0 && net->now - c.heard > 1.5 * c.alive) over(c);  // [3.1.2.10]
+        }
+        for (size_t i = 0; i < sessions.size();)
+            if (sessions[i].w->server.gone && net->now - sessions[i].w->server.gone_at > 5) sessions.erase(sessions.begin() + static_cast<long>(i));
+            else ++i;
+    }
+};
+
+struct HomeStream : net::Stream {
+    std::shared_ptr<Wire> w;
+    Internet* net;
+    bool* cut;  // the home's line is dead
+    uint64_t* sent;
+    int send(const uint8_t* p, size_t n) override {
+        if (w->server.gone && net->now >= w->server.gone_at) return -1;
+        if (*cut || net->now < w->made) return 0;
+        n = std::min<size_t>(n, 1 + net->rng.below(300));  // not always everything at once
+        *sent += n;
+        auto& q = w->server.coming;
+        q.push_back({std::max(net->now + 0.03 + 0.05 * net->rng.unit(), q.empty() ? 0 : q.back().first), bytes(p, n)});
+        return static_cast<int>(n);
+    }
+    int recv(uint8_t* p, size_t cap) override {
+        if (*cut) return 0;
+        auto& q = w->client.coming;
+        if (q.empty() || q.front().first > net->now) return w->server.gone && net->now >= w->server.gone_at && q.empty() ? -1 : 0;
+        std::string& s = q.front().second;
+        const size_t n = std::min(cap, s.size());
+        memcpy(p, s.data(), n);
+        if (n == s.size()) q.pop_front();
+        else s.erase(0, n);
+        return static_cast<int>(n);
+    }
+    ~HomeStream() override {
+        w->client.gone = true;
+        w->client.gone_at = *cut ? 1e18 : net->now + 0.05;
+    }
+};
+
+struct HomeDialer : net::Dialer {
+    Internet* net = nullptr;
+    std::vector<MessageServer*> servers;
+    bool cut = false;
+    uint64_t sent = 0;
+    int dialled = 0;
+    net::Stream* dial(const net::Address& to) override {
+        ++dialled;
+        auto w = std::make_shared<Wire>();
+        w->made = 1e18;
+        for (MessageServer* m : servers)
+            if (m->me == to && m->kind != MessageServer::Dead && !cut) {
+                w->made = net->now + 0.05 + m->wait;
+                MessageServer::Session c;
+                c.w = w;
+                c.heard = c.at = net->now;
+                m->sessions.push_back(c);
+            }
+        HomeStream* h = new HomeStream;
+        h->w = w;
+        h->net = net;
+        h->cut = &cut;
+        h->sent = &sent;
+        return h;
+    }
+};
+
+// [RFC 8489] says what address it sees a question come from.
+struct Mirror : Machine {
+    Internet* net = nullptr;
+    net::Address me;
+    bool dead = false;
+    int asked = 0, bad = 0;
+    void take(const net::Address& from, const net::Address& to, const std::string& d) override {
+        if (dead || !(to == me)) return;
+        ++asked;
+        if (d.size() != 20 || d.compare(0, 8, std::string("\x00\x01\x00\x00\x21\x12\xA4\x42", 8)) != 0) {
+            ++bad;
+            return;
+        }
+        const uint16_t port = from.port ^ 0x2112;
+        const uint32_t ip = from.ip ^ 0x2112A442u;
+        std::string a("\x80\x22\x00\x05Test!\x00\x00\x00", 12);  // something else first (SOFTWARE), filled up to four
+        a += std::string("\x00\x20\x00\x08\x00\x01", 6) + static_cast<char>(port >> 8) + static_cast<char>(port);
+        for (int k = 24; k >= 0; k -= 8) a += static_cast<char>(ip >> k);
+        net->put(me, from, std::string("\x01\x01\x00", 3) + static_cast<char>(a.size()) + d.substr(4, 16) + a);
+    }
+};
+
+// Servers and mirrors, homes and players.
+struct Party {
+    Setup s;
+    std::vector<std::unique_ptr<MessageServer>> servers;
+    std::vector<std::unique_ptr<Mirror>> mirrors;
+    struct Player {
+        Party& p;
+        std::unique_ptr<Router> own;
+        Router* r;
+        HomeSocket socket;
+        HomeDialer dialer;
+        net::Online onl;
+        net::Host host;
+        net::Browser list;
+        net::Client client;
+        bool hosting = false, looking = false, joining = false, frozen = false, guided = false;
+        // At home behind a router of their own, or behind somebody's.
+        Player(Party& party, uint32_t ip, bool varies, Router::Filter f, uint16_t port, Router* shared = nullptr)
+            : p(party), own(shared ? nullptr : new Router), r(shared ? shared : own.get()), socket(r, port) {
+            if (own) p.s.router(own.get(), ip, varies, f);
+            dialer.net = &p.s.net;
+            for (auto& m : p.servers) dialer.servers.push_back(m.get());
+            onl.carry(&socket);
+            onl.dialer(&dialer);
+        }
+        void begin(net::Online::Role role, uint64_t seed) {
+            onl.begin(role, Secret(seed).b, false, p.s.net.now);
+            for (auto& m : p.servers) onl.server(m->me);
+            for (auto& m : p.mirrors) onl.mirror(m->me);
+        }
+        void open_lobby(const char* name, uint32_t lobby, uint64_t seed) {
+            host.start(&onl, host_config(name, lobby), p.s.net.now);
+            strcpy(host.lobby().map, "c8m1_apartment");
+            strcpy(host.lobby().mode, "coop");
+            begin(net::Online::Role::Host, seed);
+            hosting = true;
+        }
+        void open_list(uint64_t seed) {
+            list.start(&onl, net::kDefaultPort, p.s.net.now, 1);
+            begin(net::Online::Role::Seeker, seed);
+            looking = true;
+        }
+        void step() {
+            if (frozen) return;
+            const double now = p.s.net.now;
+            if (hosting) onl.offer(host.info());
+            if (onl.table() && !guided) {
+                guided = true;
+                for (const net::Address& a : p.s.begin) onl.guide(a);
+            }
+            onl.update(now, looking ? &list : nullptr);
+            if (hosting) host.update(now);
+            if (looking) list.update(now);
+            if (joining) client.update(now);
+        }
+        bool join() {
+            net::ClientConfig c;
+            c.build = kBuild;
+            strcpy(c.name, "Louis");
+            c.nonce = 99;
+            const net::Address to = list.games()[0].addr;
+            list.stop();
+            onl.end();
+            looking = false;
+            joining = true;
+            client.connect(&onl, to, c, p.s.net.now);
+            for (int i = 0; i < 90 && client.state() != net::Client::State::Connected; ++i) p.step();
+            return client.state() == net::Client::State::Connected;
+        }
+    };
+    std::vector<std::unique_ptr<Player>> players;
+    Party(int n_servers, int n_mirrors, int table = 0, uint64_t seed = 5) : s(table, 0, 0, 0, seed) {
+        for (int i = 0; i < n_servers; ++i) {
+            servers.push_back(std::make_unique<MessageServer>());
+            servers.back()->net = &s.net;
+            servers.back()->me = at(0x2F000001u + static_cast<uint32_t>(i) * 0x101u, 1883);
+        }
+        for (int i = 0; i < n_mirrors; ++i) {
+            mirrors.push_back(std::make_unique<Mirror>());
+            mirrors.back()->net = &s.net;
+            mirrors.back()->me = at(0x30000001u + static_cast<uint32_t>(i) * 0x101u, 3478);
+            s.net.who[mirrors.back()->me.ip] = mirrors.back().get();
+        }
+    }
+    Player& player(uint32_t ip, bool varies, Router::Filter f, uint16_t port, Router* shared = nullptr) {
+        players.push_back(std::make_unique<Player>(*this, ip, varies, f, port, shared));
+        return *players.back();
+    }
+    void step() {
+        s.net.step(1.0 / 30);
+        for (auto& m : servers) m->step();
+        for (auto& p : players) p->step();
+    }
+    void run(double seconds) {
+        for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5); ++i) step();
+    }
+    double until(double most, const std::function<bool()>& done) {
+        const double t0 = s.net.now;
+        while (s.net.now - t0 < most) {
+            step();
+            if (done()) return s.net.now - t0;
+        }
+        return -1;
+    }
+    int errors() const {
+        int n = 0;
+        for (auto& m : servers) n += m->errors;
+        for (auto& m : mirrors) n += m->bad;
+        return n;
     }
 };
 
@@ -701,6 +1131,299 @@ TEST(mangled_packets_never_break_anything) {
     }
     std::printf("  %d of 3 found each other all the same\n", games);
     CHECK(games >= 2);
+}
+
+// ---- v1.0.1 through the message servers ----
+
+TEST(players_meet_within_seconds_through_every_kind_of_router_that_allows_it) {
+    const Router::Filter f[3] = {Router::Open, Router::ByAddress, Router::ByPort};
+    const char* const name[3] = {"open", "by address", "by port"};
+    double worst = 0, sum = 0;
+    int met = 0;
+    for (int hv = 0; hv < 2; ++hv)
+        for (int hf = 0; hf < 3; ++hf)
+            for (int gv = 0; gv < 2; ++gv)
+                for (int gf = 0; gf < 3; ++gf) {
+                    if ((hv && !hf) || (gv && !gf)) continue;
+                    Party p(4, 2, 0, static_cast<uint64_t>(hv * 27 + hf * 9 + gv * 3 + gf + 1));
+                    auto& h = p.player(0x50010203u, hv, f[hf], 27015);
+                    auto& g = p.player(0x5B0A0B0Cu, gv, f[gf], 50001);
+                    h.open_lobby("Zoey", 777, 1);
+                    p.run(3);
+                    CHECK(h.onl.state(p.s.net.now) == net::Online::State::Up && h.onl.meet().shown() == 4 && !h.onl.table());
+                    CHECK(h.onl.strict() == (hv != 0));
+                    g.open_list(2);
+                    const double took = p.until(12, [&] { return !g.list.games().empty(); });
+                    const bool can = (!hv && !gv) || (hv && !gv && gf != 2) || (gv && !hv && hf != 2);
+                    if (can != (took >= 0)) std::printf("  host %s%s, seeker %s%s: %.1f s\n", hv ? "varies, " : "", name[hf], gv ? "varies, " : "", name[gf], took);
+                    CHECK(can == (took >= 0));
+                    const auto far = g.onl.meet().far(p.s.net.now, g.list);
+                    if (can && took >= 0) {
+                        worst = std::max(worst, took);
+                        sum += took;
+                        ++met;
+                        CHECK(!strcmp(g.list.games()[0].info.host_name, "Zoey") && g.list.games()[0].ping > 0.03f && g.list.games()[0].ping < 0.4f);
+                        CHECK(far.empty());
+                        CHECK(g.join());
+                        p.run(5);
+                        CHECK(h.host.lobby().count() == 2);
+                    } else {
+                        // The player is told that there is a game, and that there is no way to it.
+                        CHECK(far.size() == 1 && far[0].hopeless && !strcmp(far[0].info.host_name, "Zoey"));
+                        CHECK(h.onl.strict() || g.onl.strict());
+                    }
+                    CHECK(p.errors() == 0);
+                }
+    std::printf("  on the list after %.1f s on average, %.1f s at most\n", sum / met, worst);
+    CHECK(worst < 3.5);
+}
+
+TEST(two_players_of_one_home_meet) {
+    // Their router does not lead back in what they send to its outer address. (The local broadcast is not simulated.)
+    struct Home : Router {
+        void out_of(uint16_t port, const net::Address& to, const std::string& d) { out(port, to, d); }
+    } home;
+    struct HouseSocket : HomeSocket {
+        uint32_t ip;
+        std::map<uint32_t, HouseSocket*>* house;
+        HouseSocket(Router* r, uint16_t p, uint32_t i, std::map<uint32_t, HouseSocket*>* h) : HomeSocket(r, p), ip(i), house(h) { (*h)[i] = this; }
+        bool send(const net::Address& to, const uint8_t* d, size_t n) override {
+            auto o = house->find(to.ip);
+            if (o != house->end()) {
+                if (o->second->port == to.port) o->second->inbox.push_back({local(), bytes(d, n)});
+                return true;
+            }
+            return to.ip == 0x50010203u ? true : HomeSocket::send(to, d, n);
+        }
+        net::Address local() const override { return at(ip, port); }
+    };
+    Party p(3, 2);
+    p.s.router(&home, 0x50010203u, false, Router::ByPort);
+    std::map<uint32_t, HouseSocket*> house;
+    HouseSocket a(&home, 27015, 0xC0A80005u, &house), b(&home, 50002, 0xC0A80009u, &house);
+    auto& h = p.player(0, false, Router::ByPort, 1, &home);
+    auto& g = p.player(0, false, Router::ByPort, 2, &home);
+    h.onl.carry(&a);
+    g.onl.carry(&b);
+    h.open_lobby("Zoey", 777, 1);
+    g.open_list(2);
+    const double t = p.until(10, [&] { return !g.list.games().empty(); });
+    std::printf("  after %.1f s\n", t);
+    CHECK(t >= 0 && g.list.games()[0].addr == at(0xC0A80005u, 27015));
+    CHECK(g.join());
+}
+
+TEST(a_new_lobby_and_one_that_closes_show_at_once) {
+    Party p(4, 2);
+    auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+    auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+    g.open_list(2);
+    p.run(20);
+    CHECK(g.list.games().empty() && g.onl.state(p.s.net.now) == net::Online::State::Up && !g.onl.table());
+    h.open_lobby("Zoey", 777, 1);
+    double t = p.until(10, [&] { return !g.list.games().empty(); });
+    std::printf("  a new one after %.1f s", t);
+    CHECK(t >= 0 && t < 3);
+    p.run(100);  // said again now and then, and the way stays open
+    CHECK(g.list.games().size() == 1 && g.onl.meet().games() == 1);
+    // The game's settings change.
+    strcpy(h.host.lobby().map, "c1m1_hotel");
+    h.host.lobby_changed();
+    p.run(1.5);
+    for (auto& m : p.servers) CHECK(m->kept.size() == 1 && m->kept.begin()->second.data.find("c1m1_hotel") != std::string::npos);
+    h.host.stop(p.s.net.now);
+    h.onl.end();
+    h.hosting = false;
+    t = p.until(10, [&] { return g.onl.meet().games() == 0; });
+    std::printf(", gone from the servers after %.1f s\n", t);
+    CHECK(t >= 0 && t < 1);
+    for (auto& m : p.servers) CHECK(m->kept.empty());
+    CHECK(p.errors() == 0);
+    // One whose Vita is switched off: the servers notice by themselves.
+    p.run(10);
+    CHECK(g.list.games().empty());
+    h.open_lobby("Zoey", 778, 3);
+    CHECK(p.until(10, [&] { return !g.list.games().empty() && g.onl.meet().games() == 1; }) >= 0);
+    h.frozen = true;
+    h.dialer.cut = true;
+    t = p.until(120, [&] { return g.onl.meet().games() == 0; });
+    std::printf("  one that was switched off is gone after %.0f s\n", t);
+    CHECK(t > 0 && t < 60 && g.list.games().empty());
+    CHECK(g.onl.meet().far(p.s.net.now, g.list).empty());
+}
+
+TEST(some_servers_may_fail_and_the_table_is_there_if_all_do) {
+    using K = MessageServer;
+    // Only one of five is of any use.
+    Party p(5, 2);
+    p.servers[0]->kind = K::Dead;
+    p.servers[1]->kind = K::Refuses;
+    p.servers[2]->kind = K::Deaf;
+    p.servers[3]->kind = K::Forgets;
+    auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+    auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+    h.open_lobby("Zoey", 777, 1);
+    p.run(4);
+    g.open_list(2);
+    double t = p.until(10, [&] { return !g.list.games().empty(); });
+    std::printf("  with one server of five: %.1f s", t);
+    CHECK(t >= 0 && t < 4 && !g.onl.table() && !h.onl.table());
+    p.run(120);
+    CHECK(g.list.games().size() == 1);
+    CHECK(g.dialer.dialled < 40);  // the others are tried again, but not all the time
+    CHECK(p.errors() == 0);
+    // That one stops too, for a while: whoever has met stays in sight; then it goes on as before.
+    p.servers[4]->kind = K::Dead;
+    for (auto& c : p.servers[4]->sessions) p.servers[4]->over(c);
+    p.servers[4]->kept.clear();
+    p.run(5);
+    CHECK(g.list.games().size() == 1 && g.onl.meet().up() == 0);
+    p.servers[4]->kind = K::Good;
+    p.run(40);
+    CHECK(h.onl.meet().shown() == 1 && g.onl.meet().games() == 1);
+    // None at all: the table.
+    Party q(3, 2, 150, 9);
+    for (auto& m : q.servers) m->kind = K::Dead;
+    auto& h2 = q.player(0x50010203u, false, Router::ByPort, 27015);
+    auto& g2 = q.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+    h2.open_lobby("Zoey", 777, 1);
+    q.run(20);
+    CHECK(h2.onl.table() && h2.onl.state(q.s.net.now) == net::Online::State::Up);
+    g2.open_list(2);
+    t = q.until(60, [&] { return !g2.list.games().empty(); });
+    std::printf(", with none, by the table: %.1f s\n", t);
+    CHECK(t >= 0 && t < 40);
+    // Nothing answers anywhere.
+    Party r(2, 2);
+    r.servers[0]->kind = r.servers[1]->kind = K::Dead;
+    for (auto& m : r.mirrors) m->dead = true;
+    auto& h3 = r.player(0x50010203u, false, Router::ByPort, 27015);
+    h3.open_lobby("Zoey", 777, 1);
+    r.run(5);
+    CHECK(h3.onl.state(r.s.net.now) == net::Online::State::Looking);
+    r.run(30);
+    CHECK(h3.onl.state(r.s.net.now) == net::Online::State::Nobody);
+}
+
+TEST(nobody_else_can_read_the_addresses) {
+    Party p(2, 2);
+    auto& h = p.player(0x50010203u, true, Router::ByAddress, 27015);
+    auto& g = p.player(0x5B0A0B0Cu, false, Router::Open, 50001);
+    h.open_lobby("Zoey", 777, 1);
+    g.open_list(2);
+    CHECK(p.until(10, [&] { return !g.list.games().empty(); }) >= 0);
+    p.run(60);
+    int messages = 0;
+    for (auto& m : p.servers)
+        for (const auto& a : m->all) {
+            ++messages;
+            for (const uint32_t ip : {0x50010203u, 0x5B0A0B0Cu, 0xC0A80002u}) {
+                const std::string be = {static_cast<char>(ip >> 24), static_cast<char>(ip >> 16), static_cast<char>(ip >> 8), static_cast<char>(ip)};
+                const std::string le(be.rbegin(), be.rend());
+                CHECK(a.first.find(be) == std::string::npos && a.second.find(be) == std::string::npos && a.second.find(le) == std::string::npos);
+            }
+        }
+    CHECK(messages > 4);
+    // Letters never repeat a number under the same key.
+    std::set<std::string> heads;
+    for (const auto& a : p.servers[0]->all)
+        if (a.first[11] != 'g') CHECK(heads.insert(a.second.substr(0, 38)).second);
+}
+
+TEST(a_crowd_and_a_vandal_stay_within_their_limits) {
+    Party p(2, 2);
+    auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+    h.open_lobby("Zoey", 777, 1);
+    p.run(3);
+    // Quiet company: what one lobby costs the servers in ten minutes.
+    const int before = p.servers[0]->published;
+    p.run(600);
+    std::printf("  a lobby: %d messages in ten minutes at each server", p.servers[0]->published - before);
+    CHECK(p.servers[0]->published - before <= 22);
+    // Twelve look at once.
+    for (int i = 0; i < 12; ++i) p.player(0x60000001u + static_cast<uint32_t>(i) * 0x10101u, false, Router::ByPort, 50001).open_list(static_cast<uint64_t>(100 + i));
+    double t = p.until(20, [&] {
+        for (size_t i = 1; i < p.players.size(); ++i)
+            if (p.players[i]->list.games().empty()) return false;
+        return true;
+    });
+    std::printf(", twelve at once all see it after %.1f s\n", t);
+    CHECK(t >= 0 && t < 5 && h.onl.meet().people() == 12);
+    // Garbage under the host's name and in the list, as fast as the servers pass it on.
+    Rng g{7};
+    const std::string door = "l4d2vita/1/h/" + p.servers[0]->kept.begin()->first.substr(13);
+    const std::string real = p.servers[0]->kept.begin()->second.data;
+    for (int i = 0; i < 30 * 30; ++i) {
+        for (int k = 0; k < 6; ++k) {
+            std::string junk;
+            for (uint32_t n = g.below(120); n; --n) junk += static_cast<char>(g.next());
+            if (junk.size() > 40 && g.below(2)) junk[0] = 1, junk[1] = 1;  // looks like a letter
+            p.servers[g.below(2)]->publish(door, junk, false, 0);
+            std::string name;
+            for (int c = 0; c < 32; ++c) name += "0123456789abcdef"[g.below(16)];
+            std::string list = g.below(2) ? junk : real;
+            if (!list.empty() && g.below(2)) list[g.below(static_cast<uint32_t>(list.size()))] ^= 4;
+            p.servers[g.below(2)]->publish("l4d2vita/1/g/" + name, list, true, p.s.net.now + 60);
+        }
+        p.step();
+    }
+    int see = 0;
+    for (size_t i = 1; i < p.players.size(); ++i) see += !p.players[i]->list.games().empty();
+    CHECK(see == 12);
+    CHECK(p.players[1]->onl.meet().games() <= 64);
+    CHECK(h.onl.meet().people() <= 64);
+    CHECK(p.errors() == 0);
+}
+
+TEST(what_a_broken_server_sends_never_breaks_anything) {
+    int met = 0, sessions = 0;
+    for (uint64_t seed = 1; seed <= 12; ++seed) {
+        Party p(3, 2, 0, seed * 13);
+        auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+        auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+        Rng r{seed};
+        for (int k = 0; k < 2; ++k)  // the third one is sound
+            p.servers[static_cast<size_t>(k)]->mangle = [&r](std::string* s) {
+                if (s->empty() || r.below(4)) return;
+                const size_t where = r.below(static_cast<uint32_t>(s->size()));
+                switch (r.below(5)) {
+                    case 0: (*s)[where] = static_cast<char>(r.next()); break;
+                    case 1: s->resize(where); break;
+                    case 2: s->insert(where, 1, static_cast<char>(r.next())); break;
+                    case 3: s->insert(where, s->substr(0, where)); break;
+                    default: (*s)[std::min<size_t>(where, 4)] = static_cast<char>(0xFF); break;
+                }
+            };
+        h.open_lobby("Zoey", 777, seed);
+        g.open_list(seed + 100);
+        p.run(60);
+        met += !g.list.games().empty() && !strcmp(g.list.games()[0].info.host_name, "Zoey");
+        for (auto& m : p.servers) sessions += m->greetings;
+        CHECK(p.errors() == 0);
+    }
+    std::printf("  %d of 12 met all the same, %d connections\n", met, sessions);
+    CHECK(met == 12);
+}
+
+TEST(a_mirror_only_counts_when_it_was_asked) {
+    Party p(1, 1);
+    auto& h = p.player(0x50010203u, false, Router::Open, 27015);
+    p.mirrors[0]->dead = true;
+    h.open_lobby("Zoey", 777, 1);
+    p.run(1);
+    Rng r{3};
+    for (int i = 0; i < 5000; ++i) {  // answers with any number, from the mirror's address and from others
+        std::string s("\x01\x01\x00\x0c\x21\x12\xA4\x42", 8);
+        for (int k = 0; k < 12; ++k) s += static_cast<char>(r.next());
+        s += std::string("\x00\x01\x00\x08\x00\x01\x30\x39\x61\x01\x01\x01", 12);
+        if (r.below(3) == 0) s.resize(r.below(static_cast<uint32_t>(s.size())));
+        h.socket.inbox.push_back({i & 1 ? p.mirrors[0]->me : at(0x62000001u, 3478), s});
+    }
+    p.run(1);
+    CHECK(!h.onl.meet().found_self());
+    p.mirrors[0]->dead = false;
+    p.run(11);
+    CHECK(h.onl.meet().found_self() && !h.onl.strict());
 }
 
 TEST_MAIN()

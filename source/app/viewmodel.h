@@ -21,8 +21,16 @@ namespace demo {
 
 class ViewModel {
 public:
-    // `gun` and `arms`: file stems in <data_dir>/weapons/ (e.g. "v_pistolA", "v_arms_gambler_new").
+    // Takes them in hand, loaded if they are not. `gun` and `arms`: file stems in <data_dir>/weapons/ (e.g. "v_pistolA",
+    // "v_arms_gambler_new").
     bool init(const char* data_dir, const char* gun, const char* arms, render::TexFilter filter);
+    // v1.0.1 [Ours] the game loads every viewmodel of a map with the map. Here the last kGuns that were in hand or made ready stay
+    // loaded: switching between what a survivor carries reads nothing (each switch froze the picture for 70 to 310 ms).
+    // Loads one without taking it in hand; false: it is not there, or the GPU's memory is short.
+    bool ready(const char* data_dir, const char* gun, const char* arms, render::TexFilter filter);
+    // Unloads all but what is in hand, before another map takes the memory.
+    void drop_others();
+    static constexpr int kGuns = 10, kArms = 2;
     bool active() const { return ok_; }
     // Starts the sequence labelled `label` if given and present, else the one tagged
     // `activity`; false if neither exists.
@@ -62,24 +70,41 @@ public:
                        float pos[3], float axis[3][3]) const;
 
 private:
+    struct Arms {
+        render::CharacterModel model;
+        uint32_t used = 0;    // the later, the more recently
+        uint32_t serial = 0;  // each load is another
+    };
+    struct Gun {
+        render::CharacterModel model;
+        render::AnimLibrary lib[anim::kMaxRigLibs];
+        int lib_count = 0;
+        anim::Rig rig;
+        char family[24] = "";  // v0.48: [Data] the activities' family suffix ("_SNIPER"), "" if none
+        uint32_t used = 0;
+        uint32_t arms = 0;                                   // the Arms::serial arms_map is for
+        int16_t arms_map[render::kMaxSkinBones] = {};        // arms bone -> gun bone (-1: own bind pose)
+    };
+    Gun guns_[kGuns];
+    Arms arm_[kArms];
+    Gun* gun_ = nullptr;    // in hand
+    Arms* arms_ = nullptr;  // null: none
+    uint32_t clock_ = 0, serial_ = 0;
+    Gun* load_gun(const char* data_dir, const char* name, render::TexFilter filter);
+    Arms* load_arms(const char* data_dir, const char* name, render::TexFilter filter);
+    static void unload(Gun* g);
     render::CharacterRenderer renderer_;
-    render::CharacterModel gun_, arms_;
-    render::AnimLibrary lib_[anim::kMaxRigLibs];
-    int lib_count_ = 0;
-    anim::Rig rig_;
     anim::Animator anim_;
-    int16_t arms_map_[render::kMaxSkinBones] = {};  // arms bone -> gun bone (-1: own bind pose)
     float gun_skin_[render::kMaxSkinBones * 12] = {};
     float arms_skin_[render::kMaxSkinBones * 12] = {};
     float gun_world_[render::kMaxSkinBones * 12] = {};
     float model_[12] = {};  // v0.51.2: the last draw's eye frame  // the weapon's bones in world space (last draw)
     anim::Pose pose_;
     anim::PoseScratch scratch_;
-    bool ok_ = false, arms_ok_ = false, posed_ = false;
+    bool ok_ = false, posed_ = false;
     bool idle_base_ = false;  // v0.50: the main sequence is the idle (the layers go over it)
     bool is_idle(const char* activity) const;
     char idle_[48] = "ACT_VM_IDLE";
-    char family_[24] = "";  // v0.48: [Data] the activities' family suffix ("_SNIPER"), "" if none
     anim::SeqRef layered(const char* activity, uint32_t* rng) const;
     struct SoundSink : anim::EventSink {
         char names[8][64];

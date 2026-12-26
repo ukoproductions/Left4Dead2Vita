@@ -42,7 +42,9 @@ struct Effects;
 namespace demo {
 
 // v0.50: the commons' model slots, then one per special infected class.
+// The commons' models come first, then one of each special infected (special_slot).
 constexpr int kMaxCommonModels = 10, kMaxModels = kMaxCommonModels + special::kClassCount, kMaxLibs = 32, kMaxAgents = 32;
+constexpr int special_slot(int cls) { return kMaxCommonModels + cls - 1; }  // cls: special::Class, from 1 on
 
 struct CrowdStats {
     int agents = 0, by_state[static_cast<int>(infected::State::kCount)] = {};
@@ -78,8 +80,11 @@ public:
         // v0.66.0 for its voice and the music there; `fallen`: its ragdoll lies here already.
         infected::Mood mood = infected::Mood::Calm;
         bool sees = false, fallen = false, head_shot = false;
+        // v1.0.1 a Smoker's tongue: 0 in, 1 on its way, 2 it holds somebody; and its tip.
+        uint8_t tongue = 0;
+        float tip[3] = {};
     };
-    int export_net(NetAgent* out, int max) const;
+    int export_net(NetAgent* out, int max);
     // The appearance of infected `i`: its model's name, class, variant and body parts.
     void net_look(int i, const char** model, uint8_t* cls, uint8_t* variant, uint32_t* body) const;
     void set_puppet(bool on) { puppet_ = on; }
@@ -124,6 +129,7 @@ public:
     bool place_special(special::Class c, const float at[3], float yaw_deg);
     // [Ours] for test rounds (app/play_script.h) alone: the infected placed last has this much health.
     void set_newest_health(float health) { if (agent_count_) agents_[agent_count_ - 1].health = health; }
+    uint32_t newest() const { return agent_count_ ? uid_[agent_count_ - 1] : 0; }
     // [Bin] (0x10358b70) room for a hull `half` to each side and `height` high; infected do not count.
     static bool fits(const coll::World& world, const float at[3], float half, float height);
     // [Bin] what takes infected away again out of everyone's sight. A common (0x10400280): one that
@@ -483,8 +489,14 @@ public:
     int last_biled() const { return last_biled_ >= 0 && surv_bile_[last_biled_] > 0 ? last_biled_ : -1; }
     // v0.66.0 [Bin] living Tanks that are not calm.
     int tanks_awake() const;
-    // Smokers' tongues (mouth to the survivor or the tongue's tip), up to `max`.
-    int tongues(float (*from)[3], float (*to)[3], int max) const;
+    // The Smokers' tongues that are out, up to `max`: from the mouth ([Bin] client.dll 0x1028eef2: the
+    // "smoker_mouth" attachment) to the tip; whom it holds (-1 the player, 0.. a bot; -2 nobody yet).
+    struct Tongue {
+        uint32_t id;
+        float from[3], to[3];
+        int who;
+    };
+    int tongues(Tongue* out, int max);
     // Spit in flight and acid on the ground (centres), for their effects.
     int spit_blobs(float (*out)[3], int max, uint32_t* ids = nullptr) const;
     int acid_pools(float (*out)[3], int max, uint32_t* ids = nullptr) const;
@@ -510,6 +522,13 @@ public:
         float yaw;
     };
     int take_fx(FxEvent* out, int max);
+    // v1.0.1 Effects that go with a piece of a burst Boomer, or with his legs: which, and where it is now.
+    struct Trailing {
+        uint32_t id;
+        const char* name;
+        float pos[3];
+    };
+    int trailing(Trailing* out, int max) const;
 
 private:
     int lib_index(const char* name);
@@ -534,6 +553,9 @@ private:
     int by_uid(uint32_t uid) const;
     void look_up_eyes(int i);  // [Bin] by its model's "forward" point (cmind::set_eyes)
     int16_t forward_[kMaxModels];              // that point of each model, -1: it has none
+    int16_t mouth_[kMaxModels];                // v1.0.1 the Smoker's "smoker_mouth", -1: it has none
+    bool tongue_of(int i, Tongue* out);        // agent i's, when it is out (not a puppet's)
+    void mouth_of(int i, float out[3]);
     Scene scene_;
     cmind::Around around_;
     cmind::Other near_[cmind::kMaxOthers];
@@ -626,6 +648,8 @@ private:
         render::CharacterModel m;
         bool tried = false;
         std::vector<float> rebind[kMaxModels];
+        float ref[ragdoll::kMaxBodies][4];  // v1.0.1 its ragdoll's joints (ragdoll::bind_reference)
+        bool rag_ok = false;
     };
     std::vector<Part*> parts_;
     int part(const char* name);  // loads on first use; -1 when missing
@@ -645,9 +669,24 @@ private:
     uint32_t cut_rng_ = 0x51ed270bu;
     void apply_wound(int i, int w, const float at[3], const float dir[3]);
     void step_gibs(float dt, const coll::World& world);
-    void draw_wounds_and_gibs(render::CharacterDrawStats* stats);
+    void draw_wounds_and_gibs(const rmath::Mat4& vp, render::CharacterDrawStats* stats);
+    // v1.0.1 What a Boomer leaves when he bursts: his legs fall in his place (rag_ with the model legs_ says),
+    // and his head, an arm and three chunks fly off, small ragdolls of their own. The oldest five go first.
+    int16_t legs_[kMaxAgents];
+    struct Piece {
+        int part = -1;
+        uint32_t id = 0;
+        ragdoll::Ragdoll rag;
+    };
+    static constexpr int kMaxPieces = 10;
+    Piece pieces_[kMaxPieces];
+    int piece_next_ = 0;
+    uint32_t next_piece_ = 1;
+    bool burst(int i, const vchrfmt::VchrView& body, const float* prev, const float* now, float back);
+    const render::CharacterModel& body_model(int i) const { return legs_[i] >= 0 ? parts_[static_cast<size_t>(legs_[i])]->m : models_[agents_[i].model]; }
     render::AnimLibrary libs_[kMaxLibs];
     int lib_count_ = 0;
+    void read_ahead(int model);  // v1.0.1 what this model can show, before it is needed
     infected::Tuning tuning_;
     infected::Agent agents_[kMaxAgents];
     float skin_[kMaxAgents][render::kMaxSkinBones * 12] = {};

@@ -554,7 +554,7 @@ const NavMesh::Reach::From& NavMesh::reach(const Can& can, int team, bool walk, 
 
 int NavMesh::nearest_reached(const Can& can, int team, int start, int goal, const float at[3]) const {
     if (blocked(start, team)) return start;  // (search goes nowhere from there)
-    std::lock_guard<std::mutex> hold(reaches_->lock);
+    std::lock_guard<plat::Mutex> hold(reaches_->lock);
     const Reach* r = nullptr;
     const Reach::From& f = reach(can, team, false, start, &r);
     auto in = [&](size_t a) {
@@ -593,7 +593,7 @@ bool NavMesh::reachable(int start, int goal, const float goal_at[3], const Toll&
         std::vector<Step> way;
         return search(start, goal, goal_at, toll, team, &way);
     }
-    std::lock_guard<std::mutex> hold(reaches_->lock);
+    std::lock_guard<plat::Mutex> hold(reaches_->lock);
     const Reach* r = nullptr;
     const Reach::From& f = reach(can, team, false, start, &r);
     const uint32_t p = static_cast<uint32_t>(r->part[static_cast<size_t>(goal)]);
@@ -727,7 +727,7 @@ bool NavMesh::find_path(const float from[3], const float to[3], float max_step, 
     if (!ladders && !blocked(goal, team)) {  // v0.67.0 no way: known at once
         Can can;
         can.up = std::max(max_step, max_climb);
-        std::lock_guard<std::mutex> hold(reaches_->lock);
+        std::lock_guard<plat::Mutex> hold(reaches_->lock);
         const Reach* r = nullptr;
         const Reach::From& f = reach(can, team, true, start, &r);
         const uint32_t p = static_cast<uint32_t>(r->part[static_cast<size_t>(goal)]);

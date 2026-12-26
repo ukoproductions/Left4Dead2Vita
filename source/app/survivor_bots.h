@@ -172,6 +172,9 @@ public:
     // third person. False when the gun is not drawn.
     bool has_laser(int i) { return i >= 0 && i < count_ && gun(bots_[i]).state.laser; }
     bool laser_from(int i, float pos[3], float fwd[3]) const;
+    // v1.0.1 where a Smoker's tongue has hold of survivor i ([Bin] client.dll 0x1028efee: the "medkit"
+    // attachment, on the back), as last drawn. i -1: the player's own body. False: it has not been drawn.
+    bool back_of(int i, const float feet[3], float pos[3]) const;
     // v0.63.0 whom bot i is healing or reviving: -1 the player, 0.. a bot (itself when i), -2 nobody.
     int helping(int i) const {
         if (i < 0 || i >= count_) return -2;
@@ -324,6 +327,7 @@ public:
     // after spawn() (kept while the model stays the same), posed from the player each frame it
     // is shown with `act` (nullptr: what the bots would play), drawn by draw() while shown.
     bool load_self(const char* model);
+    void read_ahead();  // v1.0.1 the animations of the survivors with what they hold (after a map's load)
     void pose_self(const player::Player& p, const items::Inventory& inv, const Hold& hold, float dt);
     void hide_self() { self_shown_ = false; }
     // v0.65.0 in first person: the player's own survivor's animation runs on (not drawn), for
@@ -484,6 +488,8 @@ private:
         render::CharacterModel model;
         render::AnimLibrary libs[anim::kMaxRigLibs];
         int lib_count = 0;
+        const items::Kind* ahead[6] = {};  // v1.0.1 read_ahead: done with these in hand
+        int ahead_n = 0;
         anim::Rig rig;
         anim::Animator anim;
         char act[48] = {};
@@ -574,6 +580,10 @@ private:
         int laser_att = -1;       // v0.62.8 the gun's "flashlight" attachment, -1 none
         bool laser_ok = false;    // laser_m holds its place this frame
         float laser_m[12];
+        const void* back_body = nullptr;  // v1.0.1 back_of: the body its attachment was looked up for
+        int back_att = -1;
+        bool back_ok = false;
+        float back[3] = {0, 0, 0};  // from its feet
         // v0.54.3: the gun's bone-merge map (gun bone -> survivor bone of the same name, -1 none),
         // built when the gun or the body changes instead of matched by name every frame.
         int merge_gun = -1;
@@ -615,6 +625,14 @@ private:
     void light_body(const Bot& b, const float feet[3]);  // v0.66.4
     items::Held& gun(Bot& b);  // the gun in hand: the primary while it has ammo, else the pistol
     int gun_model(const items::Kind* k);  // index in guns_ (loaded on first use), -1 if none
+public:
+    // v1.0.1 [Ours] what lies near the start is loaded with the map: a bot that took a gun nobody had held before froze the
+    // picture for about 75 ms (its model, and how long its reload takes).
+    void know(const items::Kind* k) {
+        gun_model(k);
+        reload_len(k, false);
+    }
+private:
     float seq_time(Bot& b, anim::SeqRef s);  // the sequence's length (s), 0 if none
     anim::SeqRef find_act(Bot& b, const char* act);
     const char* fire_act(Bot& b, const items::Held& g);
@@ -701,7 +719,7 @@ private:
     void start_reload(int i, items::Held& g, std::vector<Event>* ev);
 
     render::CharacterRenderer renderer_;
-    static constexpr int kMaxGuns = 16;
+    static constexpr int kMaxGuns = 48;  // v1.0.1 16 before: from the 17th kind of thing on, a survivor's hands were drawn empty
     render::CharacterModel guns_[kMaxGuns];
     int gun_count_ = 0;
     ReloadLen reloads_[kMaxGuns];
@@ -718,6 +736,8 @@ private:
     weapon::ShoveTuning shove_;
     Bot bots_[kMax + 1];
     bool load_body(Bot& b, const char* model);
+    // v1.0.1 what the survivor can show with this in hand, read before it is needed (once for each thing).
+    void read_ahead(Bot& b, const items::Kind* k, bool dual);
     int count_ = 0;
     float clock_ = 0;
     // v0.48: the end saferoom (MoveOn's destination): [Bin] the largest of its nav areas, here the

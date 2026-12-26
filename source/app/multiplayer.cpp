@@ -23,9 +23,12 @@ constexpr uint16_t kAdhocClientPort = net::kDefaultPort + 1;
 
 // v0.67.0 [Ours] seconds: a list that is empty for this long says so; Quick Match looks for a game for a time in
 // this range (by lot: of two who look at once, the first to give up hosts and the other finds it).
-constexpr double kNoneFound = 25.0;
-constexpr double kQuickOnline[2] = {14.0, 24.0}, kQuickHere[2] = {3.0, 7.0};
+// v1.0.1 kQuickServed: through the message servers (net/meet.h), once one of them is reached: all lobbies there are known
+// at once, and a new one within a second.
+constexpr double kNoneFound = 25.0, kNoneServed = 6.0;
+constexpr double kQuickOnline[2] = {14.0, 24.0}, kQuickHere[2] = {3.0, 7.0}, kQuickServed[2] = {4.0, 9.0};
 constexpr double kQuickPick = 1.5;  // after the first game that fits: a better one may answer
+constexpr double kReach = 12.0;     // v1.0.1 so long a chosen game's way is waited for
 
 #ifdef L4D2VITA_ONLINE_TEST
 // A test program (never a release): its table is the one on this computer that online_test.txt names, a line
@@ -33,6 +36,12 @@ constexpr double kQuickPick = 1.5;  // after the first game that fits: a better 
 constexpr bool kAnywhere = true;
 #else
 constexpr bool kAnywhere = false;
+// v1.0.1 where players meet (net/meet.h): MQTT servers open to everybody without a name or password ([Obs] their makers' pages:
+// HiveMQ, EMQX, Eclipse Mosquitto and Eclipse), then two that tell a computer its address (Google's and Cloudflare's).
+// They are other people's and promise nothing: any one of them is enough, and without any of them the table below is used.
+const net::NamedPlace kServers[] = {{"broker.hivemq.com", 1883}, {"broker.emqx.io", 1883}, {"test.mosquitto.org", 1883}, {"mqtt.eclipseprojects.io", 1883},
+                                    {"stun.l.google.com", 19302}, {"stun.cloudflare.com", 3478}};
+constexpr int kServersN = static_cast<int>(sizeof kServers / sizeof kServers[0]), kMirrorsFrom = 4;
 // [Obs] where clients of the table begin when they know nobody yet: run for everybody by the makers of BitTorrent,
 // Transmission, uTorrent and libtorrent (each in its own program's sources or manual).
 const net::NamedPlace kPlaces[] = {{"router.bittorrent.com", 6881},
@@ -123,23 +132,47 @@ void Multiplayer::close_socket() {
 void Multiplayer::go_online(net::Online::Role role, double now) {
     leave_online();
     if (!allowed_ || access_ != menu::kAccessPublic || !socket_) return;
-    uint64_t seed = 0;
-    sceKernelGetRandomNumber(&seed, sizeof seed);
-    online_.begin(role, seed, kAnywhere, now);
-    int known = 0;
+    uint8_t secret[32];
+    sceKernelGetRandomNumber(secret, sizeof secret);
+    online_.dialer(net::vita_dialer());
+    online_.begin(role, secret, kAnywhere, now);
+    places_known_ = false;
+    named_at_ = online_since_ = now;
 #ifdef L4D2VITA_ONLINE_TEST
+    // Lines "server a.b.c.d:port", "mirror a.b.c.d:port"; those without a word are the table's.
     plat::FileData f;
     const std::string list = places_.substr(0, places_.rfind('/')) + "/online_test.txt";
     if (plat::read_file(list.c_str(), &f)) {
-        const std::string text(reinterpret_cast<const char*>(f.data), f.size);
+        test_list_.assign(reinterpret_cast<const char*>(f.data), f.size);
         f.release();
-        for (size_t at = 0; at < text.size();) {
-            const size_t end = text.find_first_of("\r\n", at);
-            net::Address a;
-            if (net::parse_address(text.substr(at, end - at).c_str(), 1, &a)) online_.node(a), ++known;
-            if (end == std::string::npos) break;
-            at = end + 1;
+    }
+    for (size_t at = 0; at < test_list_.size();) {
+        const size_t end = test_list_.find_first_of("\r\n", at);
+        const std::string line = test_list_.substr(at, end - at);
+        net::Address a;
+        if (line.size() > 7 && net::parse_address(line.c_str() + 7, 1, &a)) {
+            if (line.compare(0, 7, "server ") == 0) online_.server(a);
+            if (line.compare(0, 7, "mirror ") == 0) online_.mirror(a);
         }
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+#else
+    net::vita_resolve(kServers, kServersN);
+#endif
+    LOGI("mp: online as %s", role == net::Online::Role::Host ? "host" : "seeker");
+}
+
+void Multiplayer::begin_places() {
+    places_known_ = true;
+    int known = 0;
+#ifdef L4D2VITA_ONLINE_TEST
+    for (size_t at = 0; at < test_list_.size();) {
+        const size_t end = test_list_.find_first_of("\r\n", at);
+        net::Address a;
+        if (net::parse_address(test_list_.substr(at, end - at).c_str(), 1, &a)) online_.node(a), ++known;
+        if (end == std::string::npos) break;
+        at = end + 1;
     }
 #else
     // Those that answered the last time, 6 bytes each, and the well-known ones.
@@ -156,15 +189,19 @@ void Multiplayer::go_online(net::Online::Role role, double now) {
     }
     net::vita_resolve(kPlaces, static_cast<int>(sizeof kPlaces / sizeof kPlaces[0]));
 #endif
-    LOGI("mp: online as %s, %d places known", role == net::Online::Role::Host ? "host" : "seeker", known);
+    LOGI("mp: no message server answers: by the table, %d places known", known);
 }
 
 void Multiplayer::leave_online() {
     if (!online_.on()) return;
+    const net::Meet& t = online_.meet();
+    LOGI("mp: no longer online: %d servers, %d games, %d answered, %d people, %d knocks, own address %s%s", t.up(), t.games(), t.answered(), t.people(), t.knocks(),
+         t.found_self() ? "known" : "unknown", t.strict() ? ", strict router" : "");
     net::Address good[32];
-    const int n = online_.dht().good(good, 32);
-    LOGI("mp: no longer online: %d answers, %u requests, %d places kept, router %d", online_.dht().answers(), static_cast<unsigned>(online_.dht().sent()), n,
-         static_cast<int>(online_.dht().router()));
+    const int n = online_.table() ? online_.dht().good(good, 32) : 0;
+    if (online_.table())
+        LOGI("mp: the table: %d answers, %u requests, %d places kept, router %d", online_.dht().answers(), static_cast<unsigned>(online_.dht().sent()), n,
+             static_cast<int>(online_.dht().router()));
 #ifndef L4D2VITA_ONLINE_TEST
     if (n >= 4) {
         uint8_t b[32 * 6];
@@ -185,13 +222,22 @@ std::string Multiplayer::online_line() const {
     const bool host = role_ == Role::Hosting;
     if (!online_.on()) return host ? "" : "Games on this Wi-Fi only";
     switch (online_.state(clock_)) {
-        case net::Online::State::Looking: return "Going online...";
+        case net::Online::State::Looking: return online_.table() ? "The game servers don't answer: looking another way..." : "Going online...";
         case net::Online::State::Nobody:
             return host ? "Can't reach the internet: only players on this Wi-Fi see this lobby" : "Can't reach the internet: games on this Wi-Fi only";
         default: break;
     }
-    if (online_.strict()) return host ? "Online. Your router is strict: some players can't join" : "Online. Your router is strict: some games won't show";
-    return host ? "Online: everyone can find this lobby" : "Online";
+    std::string s = "Online";
+    const net::Meet& t = online_.meet();
+    if (!t.up()) s = "Online by the slow way: it can take half a minute";
+    else if (!t.found_self() && clock_ - online_since_ > 6.0) return "Online, but this network lets nobody through to this Vita";
+    if (online_.strict()) return s + (host ? ". Your router is strict: some players can't join" : ". Your router is strict: some games can't be joined");
+    if (host && t.up()) {
+        s = t.shown() ? "Online: everyone can find this lobby" : "Online: putting this lobby on the list...";
+        const int n = t.games();
+        if (t.shown() && n) s += n == 1 ? " (1 other is open)" : " (" + std::to_string(n) + " others are open)";
+    }
+    return s;
 }
 
 // Quick Match: the best of the games that fit, or a lobby of one's own ([Data] "#L4D360UI_QuickMatch_Tip": "Join a
@@ -206,7 +252,9 @@ bool Multiplayer::quick_match(const menu::Menu& m, double now) {
     if (!socket_) return false;
     const double* const t = m.online() ? kQuickOnline : kQuickHere;
     quick_ = true;
-    quick_until_ = now + t[0] + (t[1] - t[0]) * (random32() % 1024) / 1023.0;
+    const double lot = (random32() % 1024) / 1023.0;
+    quick_until_ = now + t[0] + (t[1] - t[0]) * lot;
+    quick_more_ = m.online() ? kQuickServed[0] + (kQuickServed[1] - kQuickServed[0]) * lot : 0;
     quick_seen_ = 0;
     quick_no_.clear();
     LOGI("mp: quick match (%s), looking for %.0f s", host_mode_.c_str(), quick_until_ - now);
@@ -231,6 +279,10 @@ void Multiplayer::quick_update(double now, menu::Menu* m) {
     v = menu::LobbyView();
     v.state = menu::LobbyView::State::Searching;
     v.access = access_;
+    if (quick_more_ > 0 && online_.meet().up()) {  // v1.0.1 a message server is there: it won't be long now
+        if (quick_until_ > now + quick_more_) quick_until_ = now + quick_more_;
+        quick_more_ = 0;
+    }
     const net::Browser::Game* best = nullptr;
     for (const net::Browser::Game& g : browser_.games()) {
         if (g.info.protocol != net::kProtocolVersion || g.info.build != build_ || g.info.state != net::LobbyState::Lobby) continue;
@@ -250,6 +302,8 @@ void Multiplayer::quick_update(double now, menu::Menu* m) {
         return;
     }
     if (now < quick_until_) return;
+    for (const net::Meet::Far& g : online_.meet().far(now, browser_))  // v1.0.1 the way to one that fits is just being opened
+        if (!g.hopeless && g.info.build == build_ && g.info.players < g.info.max_players && host_mode_ == g.info.mode && has_map(g.info.map)) return;
     // Nobody has one: this Vita hosts.
     quick_ = false;
     LOGI("mp: quick match found no game: hosting");
@@ -278,6 +332,8 @@ void Multiplayer::browse(int access, bool online, double now) {
     quick_ = false;
     looking_since_ = now;
     found_.clear();
+    found_lobby_.clear();
+    wanted_ = 0;
     pending_ = Pending::None;
     if (access == menu::kAccessLan && net::adhoc_poll() != 1) {
         // v0.59.2: join the ad hoc link first (the system's dialog); update() goes on.
@@ -381,9 +437,14 @@ void Multiplayer::log_traffic(double now) {
     LOGI("mp: role %d, packets sent %u (failed %u, last error 0x%08X), received %u", static_cast<int>(role_),
          static_cast<unsigned>(t.sent), static_cast<unsigned>(t.send_failed), static_cast<unsigned>(t.last_error),
          static_cast<unsigned>(t.received));
-    if (online_.on())
-        LOGI("mp: online: state %d, %d answers, %u requests, noted at %d+%d places, %d looking, %d knocks, router %d", static_cast<int>(online_.state(now)),
-             online_.dht().answers(), static_cast<unsigned>(online_.dht().sent()), online_.dht().told(0), online_.dht().told(1), online_.people(), online_.knocks(),
+    if (!online_.on()) return;
+    const net::Meet& w = online_.meet();  // v1.0.1
+    LOGI("mp: online: state %d, servers %d (last failures %d %d %d %d), shown on %d, %d games, %d answered, %d people, %d knocks, own address %s, router %s",
+         static_cast<int>(online_.state(now)), w.up(), w.why(0), w.why(1), w.why(2), w.why(3), w.shown(), w.games(), w.answered(), w.people(), w.knocks(),
+         w.found_self() ? "known" : "unknown", w.strict() ? "strict" : "fine");
+    if (online_.table())
+        LOGI("mp: the table: %d answers, %u requests, noted at %d+%d places, %d looking, %d knocks, router %d", online_.dht().answers(),
+             static_cast<unsigned>(online_.dht().sent()), online_.dht().told(0), online_.dht().told(1), online_.people(), online_.knocks(),
              static_cast<int>(online_.dht().router()));
 }
 
@@ -404,12 +465,21 @@ void Multiplayer::start_client(const net::Address& to, const std::string& host_n
 
 bool Multiplayer::join_found(int index, double now) {
     if (role_ != Role::Browsing || index < 0 || index >= static_cast<int>(found_.size()) || !socket_) return false;
-    const auto& games = browser_.games();
+    const net::Address to = found_[static_cast<size_t>(index)];
+    if (!to.valid()) {  // v1.0.1 its host has answered, the way is still being opened: update() goes on
+        wanted_ = found_lobby_[static_cast<size_t>(index)];
+        wanted_until_ = now + kReach;
+        joining_host_.clear();
+        for (const net::Meet::Far& g : online_.meet().far(now, browser_))
+            if (g.info.lobby == wanted_) joining_host_ = g.info.host_name;
+        LOGI("mp: joining %s's game, once there is a way to it", joining_host_.c_str());
+        return true;
+    }
     std::string name;
-    for (const auto& g : games)
-        if (g.addr == found_[static_cast<size_t>(index)]) name = g.info.host_name;
+    for (const auto& g : browser_.games())
+        if (g.addr == to) name = g.info.host_name;
     LOGI("mp: joining %s's game", name.c_str());
-    start_client(found_[static_cast<size_t>(index)], name, now);
+    start_client(to, name, now);
     return true;
 }
 
@@ -531,6 +601,8 @@ void Multiplayer::leave(double now) {
     role_ = Role::None;
     pending_ = Pending::None;
     found_.clear();
+    found_lobby_.clear();
+    wanted_ = 0;
 }
 
 void Multiplayer::update(double now, menu::Menu* m) {
@@ -567,8 +639,24 @@ void Multiplayer::update(double now, menu::Menu* m) {
     }
     log_traffic(now);
     if (online_.on()) {  // v0.67.0
+#ifndef L4D2VITA_ONLINE_TEST
         net::Address a;
-        while (net::vita_resolved(&a)) online_.guide(a);
+        int which;
+        while (net::vita_resolved(&which, &a)) {
+            if (places_known_) online_.guide(a);
+            else if (which < kMirrorsFrom) online_.server(a);
+            else online_.mirror(a);
+        }
+        // v1.0.1 no name was found (no Wi-Fi yet?): again.
+        if (!places_known_ && !online_.meet().up() && now - named_at_ > 20.0 && !net::vita_resolving()) {
+            named_at_ = now;
+            net::vita_resolve(kServers, kServersN);
+        }
+        if (online_.table() && !places_known_ && !net::vita_resolving()) begin_places();
+#else
+        if (online_.table() && !places_known_) begin_places();
+#endif
+        if (role_ == Role::Hosting && host_.running()) online_.offer(host_.info());
         online_.update(now, role_ == Role::Browsing ? &browser_ : nullptr);
     }
     clock_ = now;
@@ -581,23 +669,50 @@ void Multiplayer::update(double now, menu::Menu* m) {
                 quick_update(now, m);
                 return;
             }
-            m->none_found = now - looking_since_ > kNoneFound;
+            if (wanted_) {  // v1.0.1
+                menu::LobbyView& v = m->lobby;
+                for (const auto& g : browser_.games())
+                    if (g.info.lobby == wanted_) {
+                        wanted_ = 0;
+                        start_client(net::Address(g.addr), std::string(g.info.host_name), now);
+                        return;
+                    }
+                bool there = false;
+                for (const net::Meet::Far& g : online_.meet().far(now, browser_)) there |= g.info.lobby == wanted_;
+                v.state = menu::LobbyView::State::Joining;
+                v.access = access_;
+                v.players[0].name = joining_host_;
+                if (there && now < wanted_until_) return;
+                LOGI("mp: join ended (%s)", there ? "no way through" : "the lobby is gone");
+                leave(now);
+                v.state = menu::LobbyView::State::Failed;
+                v.failure = there ? "The two routers don't let you connect to this player. Another game may work, or another network."  // [Ours]
+                                  : "#L4D360UI_MsgBx_DisconnectedFromSession";
+                return;
+            }
+            m->none_found = now - looking_since_ > (online_.meet().up() ? kNoneServed : kNoneFound);
             m->games.clear();
             found_.clear();
-            for (const auto& g : browser_.games()) {
+            found_lobby_.clear();
+            auto show = [&](const net::Info& i, const net::Address& at, float ping, int reach) {
                 menu::FoundGame f;
-                f.host = g.info.host_name;  // the host's PSN name
-                f.mode = g.info.mode;
-                f.map = g.info.map;
-                f.players = g.info.players;
-                f.max_players = g.info.max_players;
-                f.difficulty = g.info.difficulty;
-                f.in_game = g.info.state == net::LobbyState::InGame;
-                f.ping = static_cast<int>(g.ping * 1000.f + 0.5f);
-                f.compatible = g.info.protocol == net::kProtocolVersion && g.info.build == build_;
+                f.host = i.host_name;  // the host's PSN name
+                f.mode = i.mode;
+                f.map = i.map;
+                f.players = i.players;
+                f.max_players = i.max_players;
+                f.difficulty = i.difficulty;
+                f.in_game = i.state == net::LobbyState::InGame;
+                f.ping = static_cast<int>(ping * 1000.f + 0.5f);
+                f.compatible = i.protocol == net::kProtocolVersion && i.build == build_;
+                f.reach = reach;
                 m->games.push_back(f);
-                found_.push_back(g.addr);
-            }
+                found_.push_back(at);
+                found_lobby_.push_back(i.lobby);
+            };
+            for (const auto& g : browser_.games()) show(g.info, g.addr, g.ping, 0);
+            // v1.0.1 then those whose host has answered, but which this Vita doesn't reach itself (yet).
+            for (const net::Meet::Far& g : online_.meet().far(now, browser_)) show(g.info, net::Address(), 0, g.hopeless ? 2 : 1);
             return;
         }
         case Role::Hosting: {

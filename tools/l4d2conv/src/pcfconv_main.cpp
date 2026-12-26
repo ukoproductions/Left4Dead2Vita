@@ -106,6 +106,8 @@ int main(int argc, char** argv) {
     for (const char* n : {"boomer_vomit", "boomer_explode", "spitter_projectile", "spitter_projectile_explode", "spitter_areaofdenial",
                           "smoker_smokecloud", "hunter_leap_dust", "charger_wall_impact"})
         names.push_back(n);
+    // v1.0.1 [Bin] client.dll 0x1028f3d0, 0x1028f650: the Smoker's tongue, and the tongue come loose.
+    for (const char* n : {"smoker_tongue", "smoker_tongue_fall", "boomer_leg_smoke", "boomer_chunk_smoke"}) names.push_back(n);
     // v0.66.0 [Bin] client.dll: the bile running down a covered survivor's view, the bile on
     // another survivor's body, and the blood under one who is down or killed.
     for (const char* n : {"boomer_vomit_screeneffect", "boomer_vomit_survivor", "blood_incapacitated", "blood_bleedout"}) names.push_back(n);

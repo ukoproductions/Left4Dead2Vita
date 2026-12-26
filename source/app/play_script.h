@@ -20,6 +20,17 @@
 
 namespace demo {
 
+// A button by its name in bench.txt; 0: none is called that.
+inline uint32_t button_named(const char* name) {
+    static const struct { const char* name; uint32_t bit; } kButtons[] = {
+        {"up", SCE_CTRL_UP}, {"down", SCE_CTRL_DOWN}, {"left", SCE_CTRL_LEFT}, {"right", SCE_CTRL_RIGHT}, {"cross", SCE_CTRL_CROSS}, {"circle", SCE_CTRL_CIRCLE},
+        {"square", SCE_CTRL_SQUARE}, {"triangle", SCE_CTRL_TRIANGLE}, {"l", SCE_CTRL_LTRIGGER}, {"r", SCE_CTRL_RTRIGGER}, {"start", SCE_CTRL_START}, {"select", SCE_CTRL_SELECT},
+        {"lb", btn::kCrouch}, {"rb", btn::kTurnAround}, {"ls", btn::kSpeak}, {"rs", btn::kZoom}};
+    for (const auto& b : kButtons)
+        if (!strcmp(name, b.name)) return b.bit;
+    return 0;
+}
+
 // v0.67.0 bench.txt "keys": the pad by the clock, for the menus and for games of more than one Vita.
 class KeyScript {
 public:
@@ -32,10 +43,6 @@ public:
     float time() const { return t_; }
     // This frame's controls; *shot: a picture is wanted.
     plat::InputState drive(float dt, bool* shot) {
-        static const struct { const char* name; uint32_t bit; } kButtons[] = {
-            {"up", SCE_CTRL_UP}, {"down", SCE_CTRL_DOWN}, {"left", SCE_CTRL_LEFT}, {"right", SCE_CTRL_RIGHT}, {"cross", SCE_CTRL_CROSS}, {"circle", SCE_CTRL_CIRCLE},
-            {"square", SCE_CTRL_SQUARE}, {"triangle", SCE_CTRL_TRIANGLE}, {"l", SCE_CTRL_LTRIGGER}, {"r", SCE_CTRL_RTRIGGER}, {"start", SCE_CTRL_START}, {"select", SCE_CTRL_SELECT},
-            {"lb", btn::kCrouch}, {"rb", btn::kTurnAround}, {"ls", btn::kSpeak}, {"rs", btn::kZoom}};
         const float was = t_;
         t_ += dt;
         plat::InputState in;
@@ -44,11 +51,9 @@ public:
             const bench::Key& k = s_.keys[i];
             if (t_ < k.at || was >= k.at + k.seconds) continue;
             const bool first = was < k.at;
-            for (const auto& b : kButtons)
-                if (!strcmp(k.what, b.name)) {
-                    in.held |= b.bit;
-                    if (first) in.pressed |= b.bit;
-                }
+            const uint32_t bit = button_named(k.what);
+            in.held |= bit;
+            if (first) in.pressed |= bit;
             if (!strcmp(k.what, "fwd")) in.ly = -1.f;
             if (!strcmp(k.what, "back")) in.ly = 1.f;
             if (!strcmp(k.what, "stepl")) in.lx = -1.f;
@@ -98,12 +103,15 @@ public:
         dropped_ = put_ = ran_ = done_ = 0;
         push_ = 0;
         use_ = fire_ = 0;
+        press_ = 0;
     }
     // The trigger, again and again, for this long; or held down.
     void hold_fire(float seconds, bool down = false) {
         fire_ = seconds;
         down_ = down;
     }
+    // v1.0.1 a button, pressed once.
+    void press(const char* name) { press_ = button_named(name); }
     // USE is held down from now on, for this long.
     void hold_use(float seconds) { use_ = seconds; }
     // v0.67.0 the place it is seen from now (bench::Play::Eye); null: the player's own eye.
@@ -112,6 +120,13 @@ public:
         for (int i = 0; i < run_.eye_count; ++i)
             if (t_ >= run_.eyes[i].at) e = &run_.eyes[i];
         return e;
+    }
+    void watch(const float pos[3], float yaw, float pitch) {  // v1.0.1 from now on, from there
+        bench::Play::Eye& e = run_.eyes[run_.eye_count < 6 ? run_.eye_count++ : 5];
+        e = bench::Play::Eye();
+        e.at = t_;
+        for (int c = 0; c < 3; ++c) e.pos[c] = pos[c];
+        e.yaw = yaw, e.pitch = pitch;
     }
     const bench::Play::Do* do_due() {
         return done_ < run_.do_count && t_ >= run_.dos[done_].at ? &run_.dos[done_++] : nullptr;
@@ -131,6 +146,7 @@ public:
     bool over() const { return t_ >= run_.seconds; }
     bool active() const { return run_.map[0] && !over(); }  // v0.67.0
     float time() const { return t_; }
+    float shots() const { return run_.shots; }
     // In the part of each round where the player walks (the rest of it: stands and looks at `look`).
     bool walking() const { return fmodf(t_, run_.walk + run_.stand) < run_.walk; }
     // A picture is due (once each time).
@@ -149,6 +165,19 @@ public:
         memcpy(was_, at, sizeof was_);
         if (pl.life != player::Life::Alive) {
             push_ = 0;  // it hangs: no more pushing once it is pulled up
+            if (pl.life == player::Life::Dead) return in;
+            if (press_) {  // v1.0.1 down on the ground the buttons work
+                in.held = in.pressed = press_;
+                press_ = 0;
+            } else if (fire_ > 0) {
+                fire_ -= dt;
+                if (down_ || fmodf(fire_ + 1.f, 0.2f) > 0.1f) in.held = SCE_CTRL_RTRIGGER;
+            }
+            return in;
+        }
+        if (press_) {
+            in.held = in.pressed = press_;
+            press_ = 0;
             return in;
         }
         if (use_ > 0) {
@@ -245,6 +274,7 @@ private:
     navm::Path way_;
     int next_ = 0, dropped_ = 0, put_ = 0, ran_ = 0, done_ = 0;
     float push_ = 0, use_ = 0, fire_ = 0;
+    uint32_t press_ = 0;
     bool stuck_ = false, using_ = false, pulls_ = false;
     bool down_ = false;  // held, not pulled again and again
     float t_ = 0, repath_ = 0, still_ = 0, shot_at_ = 0, was_[3] = {0, 0, 0};

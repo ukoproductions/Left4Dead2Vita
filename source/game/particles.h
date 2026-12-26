@@ -34,6 +34,7 @@ struct ControlPoint {
 struct Particle {
     uint32_t id;                // per instance: seeds the particle's own random values
     float pos[3], vel[3];
+    float was[3];               // v1.0.1 where it was before this step's movement
     float radius, radius0;
     float rot, spin;            // radians
     float color[3], color0[3];

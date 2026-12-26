@@ -17,6 +17,7 @@ constexpr double kPatience = 30.0;       // ... each at least this long, so fals
 constexpr float kKnocks = 5.f;           // [Ours] knocks a second, and at once
 constexpr double kKeepOpen = 25.0;       // [Est] a router forgets an opening for UDP after 30 s at the earliest
 constexpr double kNobody = 20.0;         // [Ours]
+constexpr double kFallback = 7.0;        // [Ours] v1.0.1 so long without any message server, and the table is used too
 
 // The two keys: 20 bytes made from what they are for and the protocol (others could not read each other anyway).
 DhtId key_of(int topic) {
@@ -37,20 +38,31 @@ void Online::carry(Socket* s) {
     if (!s) end();
 }
 
-void Online::begin(Role r, uint64_t seed, bool anywhere, double now) {
+void Online::begin(Role r, const uint8_t secret[32], bool anywhere, double now) {
     end();
     if (!s_ || r == Role::None) return;
     role_ = r;
-    now_ = since_ = last_ = now;
+    anywhere_ = anywhere;
+    memcpy(&seed_, secret, sizeof seed_);
+    now_ = since_ = last_ = served_ = now;
     allow_ = kKnocks;
-    dht_.start(s_, seed, anywhere, now);
+    meet_.start(r == Role::Host ? Meet::Role::Host : Meet::Role::Seeker, s_, dial_, secret, anywhere, now);
+    if (!meet_.on()) begin_table(now);
+}
+
+void Online::begin_table(double now) {
+    table_ = true;
+    table_since_ = now;
+    dht_.start(s_, seed_, anywhere_, now);
     // A host is noted as one and looks for seekers; a seeker the other way round.
-    dht_.topic(kHosts, key_of(kHosts), r == Role::Host, r == Role::Host ? 0 : kLook, now);
-    dht_.topic(kSeekers, key_of(kSeekers), r == Role::Seeker, r == Role::Seeker ? 0 : kLook, now);
+    dht_.topic(kHosts, key_of(kHosts), role_ == Role::Host, role_ == Role::Host ? 0 : kLook, now);
+    dht_.topic(kSeekers, key_of(kSeekers), role_ == Role::Seeker, role_ == Role::Seeker ? 0 : kLook, now);
 }
 
 void Online::end() {
+    meet_.stop();
     dht_.stop();
+    table_ = false;
     role_ = Role::None;
     people_.clear();
     knocks_ = 0;
@@ -62,7 +74,8 @@ int Online::recv(Address* from, uint8_t* buf, size_t cap) {
     for (int budget = 256; budget > 0; --budget) {
         const int n = s_->recv(from, in, sizeof in);
         if (n < 0) return -1;
-        if (!from->adhoc && dht_.packet(*from, in, static_cast<size_t>(n), now_)) continue;
+        if (!from->adhoc && meet_.packet(*from, in, static_cast<size_t>(n), now_)) continue;
+        if (!from->adhoc && table_ && dht_.packet(*from, in, static_cast<size_t>(n), now_)) continue;
         if (static_cast<size_t>(n) > cap) continue;
         if (n) memcpy(buf, in, static_cast<size_t>(n));
         return n;
@@ -72,13 +85,19 @@ int Online::recv(Address* from, uint8_t* buf, size_t cap) {
 
 Online::State Online::state(double now) const {
     if (role_ == Role::None) return State::Off;
+    if (meet_.up()) return State::Up;
+    if (!table_) return State::Looking;
     if (role_ == Role::Host ? dht_.told(kHosts) > 0 : dht_.found_nodes(kHosts)) return State::Up;
-    return now - since_ < kNobody || dht_.answers() ? State::Looking : State::Nobody;
+    return now - table_since_ < kNobody || dht_.answers() ? State::Looking : State::Nobody;
 }
 
 void Online::update(double now, Browser* list) {
     now_ = now;
     if (role_ == Role::None || !s_) return;
+    meet_.update(now, list);
+    if (meet_.up()) served_ = now;
+    if (!table_ && now - served_ > kFallback) begin_table(now);
+    if (!table_) return;
     dht_.update(now);
     int topic;
     Address a;
