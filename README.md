@@ -18,8 +18,8 @@ This is a fan project. It is not made, supported or endorsed by Valve. Left 4 De
 
 ## Installing
 
-1. Download `Left4Dead2Vita-1.0.2.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
-2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.2.vpk`.
+1. Download `Left4Dead2Vita-1.0.3.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
+2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.3.vpk`.
 3. Copy the folder to `ux0:data/` on the Vita. Copy the `.vpk` over too and install it with VitaShell (press Cross on it).
 4. The Vita needs `libshacccg.suprx` in `ur0:data/`, Sony's shader compiler (see below). Many homebrew games need it, so it may be there already.
 
@@ -43,13 +43,16 @@ The same steps from WSL or Linux are the tools in `build/host` (see Host tools b
 
 ## Playing together
 
-Every player needs the same version (1.0.1 and 1.0.2 play together), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
+Every player needs the same version (1.0.1, 1.0.2 and 1.0.3 play together; for invites both need 1.0.3), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
 
-- **Open a lobby:** Campaign (or another mode) > **Play Online** > Create Lobby. Everyone who looks for a public game can see it. **LAN Game** under Game Access keeps it to Vitas in the
-  same room.
-- **Find one:** Campaign > **Play With Friends** lists the games found, with their ping. Left and right switch between public and LAN games. **Join by address** takes a host's address.
+- **Find a lobby:** Campaign (or another mode) > **Play Online** lists every open lobby, whatever its mode, with its campaign, its players and the ping. Pick one and press Cross to join. **Play With Friends** lists the ones of that
+  mode only. Left and right switch between public and LAN games. **Join by address** takes a host's address.
+- **Open a lobby:** the row below that list. Everyone who looks for a public game can see it. **LAN Game** under Permissions keeps it to Vitas in the same room.
+- **Invite a friend by PSN name:** in the lobby, **Invite Friends** > Enter a PSN name. The game keeps the name for the next time. If your friend's game is running, in the menu or in a game, it asks them, and Cross brings them into your lobby.
+  If it isn't, the invite waits as long as your lobby is open. This works for private lobbies too: only those you invite get in. Your friend must have said yes to going online once; after that they can be invited each time they start the game,
+  until they answer "No, only this Wi-Fi" there.
 - **Quick Match** joins the best game of that mode it finds, or opens one for others to find.
-- **In the lobby** the leader starts the game. **Edit Game Settings** changes the campaign, chapter and difficulty. **Permissions** makes the lobby private (on nobody's list; friends use Join by address) or public again. To send a
+- **In the lobby** the leader starts the game. **Edit Game Settings** changes the campaign, chapter and difficulty. **Permissions** makes the lobby private (on nobody's list; for those you invite) or public again. To send a
   player away, the leader presses right, chooses them and presses Cross twice.
 
 There is no server of ours behind this. The Vitas find each other through free public message servers (HiveMQ, EMQX, Mosquitto, Eclipse), then talk to each other directly. **Those servers and the players you meet
@@ -160,14 +163,15 @@ The layout is the game's own for the Xbox 360 controller (`cfg/360controller.cfg
 | Triangle | Y | Back to the last weapon |
 | D-pad up | the same | Flashlight |
 | D-pad left / right / down | the same | Throwable / first aid / pills |
-| Screen, upper left corner | LB | Crouch; touch it again to stand up |
-| Screen, upper right corner | RB | Turn around |
+| Rear touchpad, upper left | LB | Crouch; touch it again to stand up |
+| Rear touchpad, upper right | RB | Turn around |
 | Screen, lower left corner | Left stick pressed | Speak about what you look at (not in yet) |
 | Screen, lower right corner | Right stick pressed | Zoom of the scoped rifles (not in yet) |
 | START | START | Pause menu |
 | SELECT | BACK | Scores (not in yet) |
 
-The Vita has no LB and RB, and its sticks can't be pressed, so the corners of its screen stand in for those four.
+The Vita has no LB and RB, and its sticks can't be pressed, so its touchpads stand in for those four. The lower half of the rear touchpad does nothing: the fingers that hold the Vita can rest there. A PS TV has no rear touchpad; there the
+screen's upper corners are LB and RB.
 
 **Test builds** (`cmake -S source -B build/vita_test -DL4D2VITA_TEST_DISPLAY=ON`) also have a test display and test keys. Releases don't.
 SELECT goes through the display: off, compact, full. While it is on, and you have not joined somebody's game, SELECT works together with:

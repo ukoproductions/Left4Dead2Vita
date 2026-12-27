@@ -37,5 +37,6 @@ private:
 
 // over_game: the pause menu over the frozen game (its smear instead of the background).
 void draw(const Menu& m, const Strings& s, Art& a, int screen_w, int screen_h, bool over_game);
+void draw_note(const char* text, Art& a, int screen_w, int screen_h);  // v1.0.3
 
 }  // namespace menu

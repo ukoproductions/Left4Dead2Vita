@@ -10,7 +10,8 @@
 namespace demo {
 
 namespace {
-// v1.0.0 the 360's bindings (controls.h) on the Vita's buttons. A small letter is a corner of the screen.
+// v1.0.0 the 360's bindings (controls.h) on the Vita's buttons. A small letter is a corner to touch: a, b on the rear pad, c, d
+// on the screen.
 const struct {
     const char* bind;
     HintKey key;
@@ -42,7 +43,20 @@ void sign(char shape, float cx, float cy, float r, uint32_t c) {
         render::hud_line(cx + r, cy + r * 0.8f, cx - r, cy + r * 0.8f, w, c);
         render::hud_line(cx - r, cy + r * 0.8f, cx, cy - r, w, c);
     } else if (shape >= 'a' && shape <= 'd') {  // [Ours] the Vita's screen, with the corner to touch filled in
-        const float hx = r * 1.5f, hy = r * 0.9f, thin = fmaxf(1.f, w * 0.6f);
+        float hx = r * 1.5f, hy = r * 0.9f;
+        const float thin = fmaxf(1.f, w * 0.6f);
+        if (shape <= 'b') {  // v1.0.3 the rear pad: smaller, in the Vita's outline with its round ends
+            const float ox = hx * 1.35f, oy = hy * 1.35f;
+            render::hud_line(cx - hx, cy - oy, cx + hx, cy - oy, thin, c);
+            render::hud_line(cx - hx, cy + oy, cx + hx, cy + oy, thin, c);
+            for (float s : {-1.f, 1.f}) {
+                render::hud_line(cx + s * hx, cy - oy, cx + s * ox, cy - oy * 0.4f, thin, c);
+                render::hud_line(cx + s * ox, cy - oy * 0.4f, cx + s * ox, cy + oy * 0.4f, thin, c);
+                render::hud_line(cx + s * ox, cy + oy * 0.4f, cx + s * hx, cy + oy, thin, c);
+            }
+            hx *= 0.85f;
+            hy *= 0.75f;
+        }
         render::hud_line(cx - hx, cy - hy, cx + hx, cy - hy, thin, c);
         render::hud_line(cx + hx, cy - hy, cx + hx, cy + hy, thin, c);
         render::hud_line(cx + hx, cy + hy, cx - hx, cy + hy, thin, c);

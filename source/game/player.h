@@ -90,6 +90,12 @@ struct Player {
     float health = 100;            // permanent health
     float temp_health = 0;         // temporary health (pills, revive), decays
     float damage_taken = 0;        // v0.60.0: all take_damage has taken, for the stats (the app empties it)
+    // v1.0.3 [Bin] (server.dll 0x1024a592) what the marks round the crosshair are told: a tick's first hit
+    // (the app takes it each frame), whatever it was but the bleeding of whoever is down.
+    struct Struck {
+        float amount = 0;  // 0: none
+        dmg::By by;
+    } struck;
     float attacked_ago = 1e9f;     // v0.65.0 [Bin] seconds since an infected last hurt it (the "in combat" test)
     stress::Felt felt;             // v0.66.0 what wore it down since the director last asked (stress.h)
     float enemy_seen_ago = 1e9f;   // v0.66.0 [Bin] seconds since it saw an infected that is not calm near it

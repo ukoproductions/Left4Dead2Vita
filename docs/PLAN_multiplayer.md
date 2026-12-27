@@ -20,8 +20,8 @@ User decisions (2026-12-17):
 | The game (360 build) | Ours |
 | --- | --- |
 | mainmenu.res BtnGameModes: X on a mode opens its flyout (CampaignFlyout.res, RealismFlyout...). | The same: X on a mode opens its flyout. |
-| Flyout: Quick Match (`QuickMatch_coop`), Single Player (`SoloPlay_coop`), Custom Match (`CustomMatch_coop`), Play with Friends (`FriendsMatch_coop`). | Quick Match joins a public game of that mode, or opens one (1.0.0). Play with Friends lists the games found, public or on the LAN. Single Player is today's path. Custom Match (Play Online) opens the create screen. |
-| gamesettings_coopcreate.res: Mission, Difficulty, Game Access (DropDownGameAccess.res: Invite Only, Friends Only, Public, **System Link Game** `GameNetwork_lan`), Server Type, Create Lobby. | Mission, Chapter, Difficulty, **Game Access**: "System Link Game" is ad hoc. **Public** is seen by everyone who looks for a game (1.0.0), and can be joined by its address as well. The friends and invite entries need a service and stay disabled. Then Create Lobby. |
+| Flyout: Quick Match (`QuickMatch_coop`), Single Player (`SoloPlay_coop`), Custom Match (`CustomMatch_coop`), Play with Friends (`FriendsMatch_coop`). | Quick Match joins a public game of that mode, or opens one (1.0.0). Play with Friends lists that mode's games, public or on the LAN. Single Player is today's path. Custom Match (Play Online) lists the open lobbies of every mode, with Create Lobby below them (1.0.3; until then it opened the create screen at once). |
+| gamesettings_coopcreate.res: Mission, Difficulty, Game Access (DropDownGameAccess.res: Invite Only, Friends Only, Public, **System Link Game** `GameNetwork_lan`), Server Type, Create Lobby. | Mission, Chapter, Difficulty, **Game Access**: "System Link Game" is ad hoc. **Public** is seen by everyone who looks for a game (1.0.0), and can be joined by its address as well. **Private** is for those who are invited (1.0.3). Friends Only stays disabled. Then Create Lobby. |
 | Joining a System Link game: the found games list (systemlinksearchresults.res, "SYSTEM LINK GAMES FOUND", FoundGames.res). | Play with Friends' place lists the games found: in the public table (1.0.0), by ad hoc or by LAN beacons, plus **Join by address** [Ours] (the Vita's text input dialog) for Direct IP. |
 | gamelobby.res: the lobby (players, settings, start). | The lobby, after gamelobby.res. |
 
@@ -79,7 +79,14 @@ For two who press it at nearly the same moment the lot is not enough: a new lobb
 "Searching for Game..." until it has been on the lists for 3 s. If there is another game that fits by then, one of the two closes their lobby and goes over: the one with the higher lobby number at once, the other one only if nobody has come after 2.5 s
 (a lobby opened by hand, or by 1.0.1, never comes). Each lobby is gone to once, and four at most.
 
-**Limits, against misuse:** 64 games and 64 people at most, 10 key calculations and 10 answers a second, 40 knocks a second. Packets over 2048 bytes are not taken, and a server that breaks a rule is hung up on.
+**Invites by PSN name (1.0.3).** The Vita's own invitations go through Sony's servers and need a game that Sony knows. Ours go through the same message servers as the search:
+
+- **Who can be invited** (a player who has said yes to going online) listens under `l4d2vita/1/i/<box>`. `<box>` is the first half of the SHA-256 of a fixed text and the player's name in small letters: the servers see no names, but whoever knows a name can work it out.
+- **The host** leaves a sealed letter there: who asks, which lobby, what is played. It is said again after 1.5 s (three times), then every 10 s, and every 15 s once the friend's game has answered that it has it. When the lobby closes it says so, and the question goes away.
+- **Who presses Cross** goes to the lobby the way everybody does, by knocking. A private lobby is on no list, and answers only those its leader has invited.
+- Measured in the simulated internet: an invite arrives after at most 0.3 s, and who accepts is in the lobby after at most 0.9 s. A friend who starts the game a minute and a half later has it after 10 s.
+
+**Limits, against misuse:** 8 invites, 64 games and 64 people at most, 10 key calculations and 10 answers a second, 40 knocks a second. Packets over 2048 bytes are not taken, and a server that breaks a rule is hung up on.
 
 **Privacy.** The message servers and the two STUN computers see the address one connects from, as every server does. The players one meets see it too. It is not written down anywhere for others to read, unless the
 public table has to step in.
@@ -165,13 +172,13 @@ there after 4.3 s on average (10 % of packets lost, 30 % of the computers dead).
 - Remote humans take the bots' survivor slots. A survivor body is driven by network input
   instead of the bot brain, and a bot takes it back when its player leaves.
 
-## Where it stands (1.0.2)
+## Where it stands (1.0.3)
 
 - Steps 1 to 3: 0.59.0 to 0.59.2. Step 4: 0.61.0 to 0.62.8. Played on two Vitas over the home network with
-  0.61 and 0.62. The ad hoc link has not been seen working, and nothing since 0.65.0 has been played on two Vitas.
+  0.61 and 0.62. On 2026-12-26 four players were in one lobby and in the game, with 1.0.1 and 1.0.2 (by word, without a log). The ad hoc link has not been seen working.
 - Online lobbies: written, and tried with two copies of Vita3K on one PC, which met through the real message servers and through a stand-in for the public table. The table itself has been
   used from a Vita (the log of 1.0.0); of the message servers there is no log from a Vita yet.
-- The protocol is version 14, so every Vita needs the same build (`kPlaysWith` in `source/app/main.cpp`: 1.0.1 and 1.0.2 count as one). What is still different from the game is in
+- The protocol is version 14, so every Vita needs the same build (`kPlaysWith` in `source/app/main.cpp`: 1.0.1 to 1.0.3 count as one). What is still different from the game is in
   `KNOWN_ISSUES.md`.
 
 ## Steps

@@ -13,6 +13,7 @@
 //   sce_sys/livearea/contents/bg0.png      840 x 500  the hand again, darker
 //   sce_sys/livearea/contents/frame1.png   537 x 294  the logo (vgui/left4dead2logo), its splash red as on the start-up screen
 //   loading.rgba                           960 x 544  the start-up screen, shown by the app while it loads
+//   pain.rgba                              128 x 64   v1.0.3 the mark that says where a hit came from (sprites/640_pain_up)
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -200,11 +201,14 @@ std::vector<File> pictures(const gamefs::GameFS& fs) {
     for (size_t i = 3; i < screen.px.size(); i += 4) screen.px[i] = 255;
     out.push_back({"sce_sys/pic0.png", packing::png8(screen, true)});
     out.push_back({"loading.rgba", screen.px});
+    Picture pain;
+    if (texture(fs, "materials/sprites/640_pain_up.vtf", &pain)) out.push_back({"pain.rgba", packing::scaled(pain, 128, 64).px});
+    else std::printf("  sprites/640_pain_up: not found: no marks for hits\n");
     return out;
 }
 
 bool own_file(const std::string& name) {
-    for (const char* n : {"sce_sys/icon0.png", "sce_sys/pic0.png", "sce_sys/livearea/contents/bg0.png", "sce_sys/livearea/contents/frame1.png", "loading.rgba"})
+    for (const char* n : {"sce_sys/icon0.png", "sce_sys/pic0.png", "sce_sys/livearea/contents/bg0.png", "sce_sys/livearea/contents/frame1.png", "loading.rgba", "pain.rgba"})
         if (name == n) return false;
     return true;
 }

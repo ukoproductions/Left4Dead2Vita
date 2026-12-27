@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <functional>
 #include <vector>
 
 #include "connection.h"
@@ -77,6 +78,8 @@ public:
     void start_game(const Start& start);
     // v0.67.0 whoever was kicked stays out of this lobby ([Ours] told by the address, whatever the port).
     void kick(int slot, double now);
+    // v1.0.3 a private lobby shows itself to those `f` knows: who was invited (net/meet.h).
+    void expect(std::function<bool(const Address&)> f) { expects_ = std::move(f); }
 
     bool poll_event(Event* e);
     // v0.61.0 the game's messages. send_game queues one for `slot` (false: too big, or the
@@ -127,6 +130,7 @@ private:
     };
     Bucket buckets_[32];
     std::vector<Address> kicked_;
+    std::function<bool(const Address&)> expects_;
     uint64_t salt_state_ = 0;
     uint32_t dropped_ = 0, rate_limited_ = 0;
     std::vector<GameMessage> inbox_;  // v0.61.0

@@ -606,4 +606,18 @@ bool read(Reader& r, SpitMsg* m) {
     return done(r);
 }
 
+bool write(Writer& w, const HurtMsg& m) {
+    w.u8(m.amount);
+    w.u8(m.kind);
+    w.u32(m.id);
+    return w.ok();
+}
+bool read(Reader& r, HurtMsg* m) {
+    m->amount = r.u8_max(100);
+    m->kind = r.u8_max(3);
+    m->id = r.u32();
+    if (m->amount == 0 || (m->kind == 3 ? m->id > 3 : m->kind != 2 && m->id != 0)) r.fail();
+    return done(r);
+}
+
 }  // namespace net

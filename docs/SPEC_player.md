@@ -158,3 +158,19 @@ source/app/player_view.*  camera from Player: eye, view punch (claw kick), damag
 
 The screen effects of being down, in bile, on a tongue and on the last life came with 0.66.0
 (`source/game/screen_effect.h`). Still open: a sniper rifle's zoom, and swimming.
+
+## 5. The marks for hits (1.0.3)
+
+The red marks round the crosshair that say where a hit came from are the game's `HudDamageIndicator`. Code: `source/game/hit_marks.*`, tests: `hit_marks_test`.
+
+- **What is told** [Bin] (server.dll 0x1024a592): the damage as a whole number from 0 to 100, and whose it was. Every kind of damage counts but the bleeding of whoever is down. One hit a tick is told, the first; the others of that tick give no mark.
+- **Whose it was:** each infected and each survivor by itself; a fire's or an explosion's is the one who threw or shot it. The world's own (a fall) points to the middle of the map [SDK]. Who hurts through a trigger is not known to the player's game: that mark stands at the top.
+- **One mark for each attacker** [Bin] (client.dll 0x102985f0): another hit by the same one starts it anew, as large as the hardest of them.
+- **Size** [Data] (`scripts/hudlayout.res`): 40 x 30 for no damage to 80 x 60 for 100, on a screen 480 high.
+- **Place** [Bin] (0x10297120): on a circle round the middle of the screen, 120 wide at first and 80 after 0.1 s. Where on it: a point 20 units before the eye is moved 10 units toward the attacker, for one behind also up to 72 down, and the side of the
+  screen's middle on which that point is seen is the mark's. The attacker counts from 20 above its eyes, so one in front gives a mark at the top. The direction has a little chance in it (0.1 on each axis).
+- **It follows the attacker** while there is one, and stays where it was when the attacker is gone.
+- **It lasts 2 s:** full for 70 % of them, then it fades evenly to nothing.
+- **The picture** [Data] (`VGUI/damageindicator`: `sprites/640_pain_up`, added to what is behind it) comes from the player's own game: the converter puts it into the app it makes (`appconv`).
+- **Together:** the host does the hurting, so it tells each player who hit them (`net::GameMsg::Hurt`). Versions before 1.0.3 pass over it.
+- [Ours] An infected's eyes are where our own infected look from (62 above the feet for those of a host, on the Vitas that joined). At most 64 marks at once.

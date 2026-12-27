@@ -6,7 +6,8 @@
 //   about what you look at, right stick pressed: zoom, D-pad up flashlight, left throwable, right first aid, down pills, START
 //   menu, BACK scores.
 // The Vita's face buttons lie where the 360's do. Its two shoulder buttons are the triggers. [Ours] it has no bumpers and its
-// sticks can't be pressed: those four are the corners of its screen (plat::touch_button), where they sit on the 360's pad.
+// sticks can't be pressed. v1.0.3 the bumpers are the upper left and right of the rear touchpad (asked for by players), the
+// pressed sticks the lower corners of the screen (plat::touch_button).
 #pragma once
 
 #include <stdint.h>

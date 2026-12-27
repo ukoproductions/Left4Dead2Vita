@@ -109,14 +109,25 @@ TEST(frame_times_median_and_tail) {
     CHECK_EQ(one.p99, 12.5f);
 }
 
-// v1.0.0 the corners of the screen stand for the 360's bumpers and pressed sticks.
-TEST(the_corners_of_the_screen_are_buttons) {
-    CHECK_EQ(plat::touch_button(0.05f, 0.1f), plat::kTouchLB);
-    CHECK_EQ(plat::touch_button(0.05f, 0.9f), plat::kTouchLS);
-    CHECK_EQ(plat::touch_button(0.95f, 0.1f), plat::kTouchRB);
-    CHECK_EQ(plat::touch_button(0.95f, 0.9f), plat::kTouchRS);
-    for (float x : {0.25f, 0.5f, 0.75f}) CHECK_EQ(plat::touch_button(x, 0.1f), 0u);  // the middle is no button
-    for (float bad : {-0.1f, 1.1f, NAN}) CHECK_EQ(plat::touch_button(bad, 0.1f), 0u);
+// v1.0.0 the 360's bumpers and pressed sticks are touched; v1.0.3 the bumpers on the rear pad.
+TEST(touches_are_buttons) {
+    auto screen = [](float x, float y) { return plat::touch_button(x, y, false, false); };
+    auto rear = [](float x, float y) { return plat::touch_button(x, y, true, false); };
+    CHECK_EQ(rear(0.05f, 0.1f), plat::kTouchLB);
+    CHECK_EQ(rear(0.45f, 0.45f), plat::kTouchLB);
+    CHECK_EQ(rear(0.95f, 0.1f), plat::kTouchRB);
+    CHECK_EQ(rear(0.55f, 0.45f), plat::kTouchRB);
+    for (float x : {0.05f, 0.5f, 0.95f}) CHECK_EQ(rear(x, 0.55f), 0u);  // fingers rest on its lower half
+    CHECK_EQ(screen(0.05f, 0.9f), plat::kTouchLS);
+    CHECK_EQ(screen(0.95f, 0.9f), plat::kTouchRS);
+    for (float x : {0.05f, 0.25f, 0.5f, 0.75f, 0.95f}) CHECK_EQ(screen(x, 0.1f), 0u);
+    for (float x : {0.25f, 0.5f, 0.75f}) CHECK_EQ(screen(x, 0.9f), 0u);  // the middle is no button
+    // A PS TV has no rear pad.
+    CHECK_EQ(plat::touch_button(0.05f, 0.1f, false, true), plat::kTouchLB);
+    CHECK_EQ(plat::touch_button(0.95f, 0.1f, false, true), plat::kTouchRB);
+    CHECK_EQ(plat::touch_button(0.5f, 0.1f, false, true), 0u);
+    for (float bad : {-0.1f, 1.1f, NAN})
+        for (bool r : {false, true}) CHECK_EQ(plat::touch_button(bad, 0.1f, r, true) | plat::touch_button(0.1f, bad, r, true), 0u);
     CHECK_EQ((plat::kTouchLB | plat::kTouchRB | plat::kTouchLS | plat::kTouchRS) & 0x40FFFFFFu, 0u);  // none is a SCE_CTRL_* bit
 }
 

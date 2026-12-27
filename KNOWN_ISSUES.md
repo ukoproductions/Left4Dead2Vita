@@ -83,7 +83,7 @@
   - Not counted yet: witch disturbances (0), bots' throws (bots don't throw). Damage taken is what take_damage applied. Special Infected killed leaves out the Tank and the Witch [Est]. A lost round counts as a restart [Est].
   - One player: CROSS returns to the menu after 8 s ("Return to Lobby", the 360's single-player text); with more players everyone has to vote. The button is drawn as our key cap with "X" [Ours], as the instructor hints do; the game's button font isn't converted.
   - RollCredits (the Credits map's Valve names) rolls the stats crawl [Ours].
-- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62; nothing since 0.65.0. Every Vita needs the same build (protocol 14 since 1.0.1; 1.0.1 and 1.0.2 play together). What is not exact yet:
+- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62. On 2026-12-26 four players, some with 1.0.1 and one with 1.0.2, were in a lobby and then in the game together (by word, without a log). Every Vita needs the same build (protocol 14 since 1.0.1; 1.0.1, 1.0.2 and 1.0.3 play together). What is not exact yet:
   - The others' teammate panels on the HUD show their weapon in hand only, not their whole inventory.
   - A thrown item's trail (molotov flame, pipe bomb fuse) shows only on the Vita that threw it when it is the host. On a client, an item thrown by anyone flies without its trail (its beeps and burst still show).
   - A thrown item flies on each Vita with that Vita's frame times. It can land a little apart; the host's place counts.
@@ -93,28 +93,30 @@
   - The outro vote shows "Vote to Skip" but not the count of votes.
   - The Spitter's spit and acid reach the Vitas that joined since 0.66.2, tested on the PC only. A molotov's flames spread on each Vita by themselves and can lie a little differently; the host's hurt.
   - A melee swing isn't shown to the others (only gunfire plays the firing gesture).
+  - **The marks for hits** (1.0.3) of a player who joined come from the host, so the host's Vita needs 1.0.3 as well.
   - A survivor held by a special stands in its ordinary pose on the Vitas that joined; only the host shows the hold.
   - The ad hoc link has not been seen working between two Vitas. Its set-up calls (sceNetAdhocInit, then sceNetAdhocctlInit with our title id) are [Est].
   - Ad hoc and Wi-Fi may not work at the same time on the Vita: switching the found games list between LAN and Public changes the socket, not the Vita's network mode.
   - Joining a game already in progress is refused ("Game in progress" [Ours]: the game has no string for it).
   - Some words are ours, not the game's: "Join by address...", the keyboard's title, "Ready", "Friends join with:", "Game in progress", "Joining..." (Public) and the start-game notice.
 - **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. **The way through the message servers has been looked at closely from one home only:** in a simulated internet, and with two copies of Vita3K that met
-  through the real servers and played together (2026-12-26). That two different homes meet has not been confirmed yet. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
+  through the real servers and played together (2026-12-26). Four players met in a lobby on Vitas on 2026-12-26 (by word); whether they were in different homes is not known, so that two homes meet has not been confirmed yet. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
   - **The message servers belong to others** (HiveMQ, EMQX, Mosquitto, Eclipse). They are free test servers without any promise: they can be slow, full or gone. The game uses all of them at once, and BitTorrent's table when none answers.
   - **Your internet address can be seen** by those servers and by the players you meet. When the public table is used, anyone can see it there for up to about an hour. The game asks before the first use after each start.
   - **Strict routers:** two players whose routers both show a different port to everybody (some mobile, company and hostel networks) can't meet. There is no relay. The lobby says when your own router is strict.
-  - **A private game over the internet** needs a port forwarded on the leader's router (UDP 27015): the opening that public games get comes from the search, and a private game isn't in it. On the same Wi-Fi it needs nothing.
-  - The lobby shows the leader's address on their own Wi-Fi. Friends elsewhere need the internet address of that home instead.
-  - Friends-Only Game and Invite Friends are missing: both need a friends service.
-  - No friends list and no invites. A friend finds your lobby by its name in Public Game, or joins by address (for that the host's router must forward UDP port 27015).
+  - **Invites (1.0.3)** go by the PSN name, through the same message servers, and need 1.0.3 on both Vitas. Tried in the simulated internet and with two copies of Vita3K, not on a Vita.
+    - Nobody checks a name: somebody could call themselves like your friend, and whoever knows your name can find out whether your game is running. The question on the screen says who asks; nothing happens until you press Cross.
+    - They need a message server; BitTorrent's table is not used for them. The game only knows names you typed in: the Vita's own friends list can't be read here yet.
+    - Friends-Only Game is still missing.
+  - **Joining by address** from another home needs a port forwarded on the leader's router (UDP 27015), and the internet address of that home; the lobby shows the one on the leader's own Wi-Fi. An invite needs neither.
   - The host can send players away in the lobby, not during a game. That goes by address, so others in the same home are kept out of that lobby too.
   - Nobody checks what a host's Vita says: whoever hosts decides about the game. No files, scripts or code go from one Vita to another.
 - **Multiplayer menus (0.59.2):**
   - LAN needs the system's ad hoc dialog to finish on every Vita.
   - The background video needs the menu data from hudconv 0.59.2 with FFmpeg; without it the still picture shows.
   - (0.63.4) The video plays only until the first map loads. Its decoder needs about 20 MB of contiguous memory of its own; from the first map on, that memory is vitaGL's (the textures need it: without it c1m2's survivors went white), so later visits to the main menu show the still picture until the game is restarted. Giving the memory back at the menu would mean changing vitaGL (it has no way to release that pool). The hardware logs of 0.63.4 and 0.64.0 show the video's first frames coming in before the first map.
-  - [Ours] INVITE FRIENDS says "Coming soon": there's no invite service. (The leader's game settings and permissions work since 1.0.0.) The 360's X-button prompt beside Create New Lobby is not drawn (no button-glyph font); the row is picked with Cross instead.
-  - [Ours] The found games list has our line to switch between "Public Game" and "LAN Game", which the game doesn't have. So are the question before going online and the line that says how the search goes [Ours].
+  - [Ours] (1.0.3) The box in which you type a friend's name and the words on that screen; the original opens the Xbox's own list there. The question to the one invited is the original's box with our words. The 360's X-button prompt beside Create New Lobby is not drawn (no button-glyph font); the row is picked with Cross instead.
+  - [Ours] The found games list shows six lobbies at a time (1.0.3; the original's seventh line lies under "Create New Lobby"). It has our line to switch between "Public Game" and "LAN Game", which the game doesn't have. So are the question before going online and the line that says how the search goes [Ours].
   - The 360 footer (button hints) is not drawn, though the dialogs are placed above where it would be.
   - [SDK] The button fonts and the dialog's search text come from Alien Swarm's copy of the same UI code; the frame's numbers and the selected row were checked in L4D2's gameui.dll, but the fonts were not.
 - **Special infected and mobs (0.59.1):**
@@ -145,6 +147,7 @@
 - **Controls (1.0.0):** the buttons are the game's 360 layout. Three of them do nothing yet: the scores (BACK), speaking about what you look at (left stick pressed) and
   the zoom of the scoped rifles (right stick pressed). The layout can't be changed. The look stick turns evenly with how far it is pushed [Ours]; the 360's curve, acceleration
   and aim assist (`joy_response_look`, `joy_accelscale`, `joy_autoaimdampen`, `sk_autoaim_mode`) are not in. On a PS TV the screen's corners need its touch pointer.
+  LB and RB are on the rear touchpad by request (1.0.3), so the hand that holds the Vita can touch them by accident.
 - **In test builds, the full test display costs about 4.2 ms a frame on the PS Vita 1000** (SELECT twice; 5.71 ms against 1.51 ms with the compact one, vsync off). Since 1.0.0 the game starts without it.
 - **The first start after an update is slow:** it compiles the shaders. Since 0.66.0 the result is kept on the
   card (`ux0:data/l4d2vita/shaders.bin`), and later starts load it. Seen in Vita3K, not timed on hardware.
@@ -318,7 +321,8 @@
   - Inputs that are not handled are accepted and listed in the log with counts.
 - **Hints and glows:**
   - The hints show the Vita's buttons as our own drawings on the game's key cap [Ours]: the game's console button glyphs (the
-    `InstructorButtons` / `GameUIButtons` fonts) are not in the PC install's scheme. A small screen with one corner filled means: touch that corner.
+    `InstructorButtons` / `GameUIButtons` fonts) are not in the PC install's scheme. A small screen with one corner filled means: touch that corner. The Vita's
+    outline with a filled quarter means the rear touchpad (1.0.3).
   - An item's hint sits 4 units above the floor [Ours].
 - **Flashlight albedo:** two-layer blends use both layers and UnlitGeneric surfaces are not lit since 0.64.1 (UnlitGeneric needs maps converted with 0.64.1's mapconv). Still open: [SDK] DrawFlashlight_dx90 binds TEXTURE_GREY as the albedo of a material with no base texture; its value is not in the public SDK, so ours lights such surfaces (MAT_NO_TEXTURE) with white.
 - **Sound (0.65.0):** the engine also lowers a sound the listener has no clear line to by 2.7 dB (its traces' details are not read yet), and has room effects (dsp), which are not done.

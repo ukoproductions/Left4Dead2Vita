@@ -40,6 +40,7 @@ struct Blob {
     int still = 0;       // looks in a row at which it hardly moved
     bool falls = false, slowed = false;
     uint32_t id = 0;
+    uint32_t by = 0;     // v1.0.3 the Spitter's uid
 };
 
 // The nearest survivor in the way of a box of 2 to each side from a to b: how far along (above 1: none),

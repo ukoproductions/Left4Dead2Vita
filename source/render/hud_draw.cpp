@@ -28,6 +28,7 @@ struct V {
 struct Batch {
     unsigned tex;
     int first, count;
+    bool added;  // v1.0.3 drawn by adding ($additive)
 };
 constexpr int kMaxVerts = 6 * 2000;
 V g_v[kMaxVerts];
@@ -166,12 +167,17 @@ void hud_begin(int screen_w, int screen_h) {
     glLoadIdentity();
 }
 
-void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
-    if (!tex || g_n + 6 > kMaxVerts) return;
-    if (g_nb == 0 || g_b[g_nb - 1].tex != tex) {
-        if (g_nb == static_cast<int>(sizeof g_b / sizeof g_b[0])) return;
-        g_b[g_nb++] = {tex, g_n, 0};
-    }
+namespace {
+// Room for one more quad of `tex`, in the last batch or a new one.
+bool batch_for(unsigned tex, bool added) {
+    if (!tex || g_n + 6 > kMaxVerts) return false;
+    if (g_nb && g_b[g_nb - 1].tex == tex && g_b[g_nb - 1].added == added) return true;
+    if (g_nb == static_cast<int>(sizeof g_b / sizeof g_b[0])) return false;
+    g_b[g_nb++] = {tex, g_n, 0, added};
+    return true;
+}
+
+void put(float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
     const float cx = x + w * 0.5f, cy = y + h * 0.5f, cs = cosf(angle), sn = sinf(angle);
     const float lx[4] = {-w * 0.5f, w * 0.5f, w * 0.5f, -w * 0.5f}, ly[4] = {-h * 0.5f, -h * 0.5f, h * 0.5f, h * 0.5f};
     const float us[4] = {u0, u1, u1, u0}, vs[4] = {v0, v0, v1, v1};
@@ -189,6 +195,15 @@ void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float
         v.c[3] = static_cast<uint8_t>(c);
     }
     g_b[g_nb - 1].count += 6;
+}
+}  // namespace
+
+void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
+    if (batch_for(tex, false)) put(x, y, w, h, u0, v0, u1, v1, c, angle);
+}
+
+void hud_image_added(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
+    if (batch_for(tex, true)) put(x, y, w, h, u0, v0, u1, v1, c, angle);
 }
 
 namespace {
@@ -211,11 +226,7 @@ void hud_rect(float x, float y, float w, float h, uint32_t c) { hud_image(white_
 
 void hud_rect_fade(float x, float y, float w, float h, uint32_t rgb, int a0, int a1, bool horizontal) {
     const unsigned tex = white_texture();
-    if (!tex || g_n + 6 > kMaxVerts) return;
-    if (g_nb == 0 || g_b[g_nb - 1].tex != tex) {
-        if (g_nb == static_cast<int>(sizeof g_b / sizeof g_b[0])) return;
-        g_b[g_nb++] = {tex, g_n, 0};
-    }
+    if (!batch_for(tex, false)) return;
     const float xs[4] = {x, x + w, x + w, x}, ys[4] = {y, y, y + h, y + h};
     // Corners 0..3 clockwise from top left: horizontal fades start on the left (0, 3).
     const int al[4] = {a0, horizontal ? a1 : a0, a1, horizontal ? a0 : a1};
@@ -306,7 +317,9 @@ void hud_end() {
         glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(V), &g_v[0].c[0]);
         for (int b = 0; b < g_nb; ++b) {
             glBindTexture(GL_TEXTURE_2D, g_b[b].tex);
+            if (g_b[b].added) glBlendFunc(GL_SRC_ALPHA, GL_ONE);
             glDrawArrays(GL_TRIANGLES, g_b[b].first, g_b[b].count);
+            if (g_b[b].added) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
         glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);

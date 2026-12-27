@@ -116,7 +116,7 @@ extern const char* const kCharacterPortraitsL4D1[kCharacterCount];
 
 // v0.59.0: Browse is the found games list ([Data] FoundGames.res), Lobby the game lobby
 // ([Data] gamelobby.res).
-enum class Screen { None, Main, Solo, Pause, Browse, Lobby };
+enum class Screen { None, Main, Solo, Pause, Browse, Lobby, Invite };  // Invite: v1.0.3 [Data] InviteFriends.res
 enum class Action {
     None, StartMap, Resume, ExitToMain, Quit,
     // v0.59.0 multiplayer: the app acts on these.
@@ -131,6 +131,12 @@ enum class Action {
     LobbySettings,  // v1.0.0 the host changed the lobby's mission, chapter or difficulty (start_map(), difficulty())
     LobbyAccess,    // v1.0.0 the host changed who may join (access())
     LeaveLobby,     // leave (or close) the lobby; the menu is back on the main menu
+    // v1.0.3 invites by PSN name.
+    InviteType,     // ask for a friend's name (the Vita's text dialog), then invite them
+    InviteFriend,   // invite friend_name()
+    InviteForget,   // take friend_name() off the list
+    InviteJoin,     // go to the lobby of `invite`
+    InviteLater,    // don't
     FrameRate,      // v0.67.0 the player changed lock30()
 };
 // v0.51.6 [SDK] the menu's interface sounds (Alien Swarm's CBaseModPanel::PlayUISound, the
@@ -175,7 +181,9 @@ struct FoundGame {
     bool in_game = false, compatible = true;
     int ping = 0;  // v0.67.0 milliseconds
     int reach = 0;  // v1.0.1 0 this Vita talks to its host, 1 the way there is being opened, 2 the routers don't let it through
-    bool open() const { return compatible && !in_game && players < max_players && reach != 2; }
+    uint32_t id = 0;  // v1.0.3 another number for each game
+    bool have_map = true;
+    bool open() const { return compatible && have_map && !in_game && players < max_players && reach != 2; }
 };
 // v0.59.0: the lobby as the app sees it (names are PSN names).
 struct LobbyView {
@@ -199,13 +207,34 @@ struct LobbyView {
         return false;
     }
 };
+// v1.0.3 [Data] InviteFriends.res, InviteFriendItem.res: who can be invited, and how it goes with that.
+struct Friend {
+    std::string name;
+    enum class Word { None, Sent, Away, Has, Here } word = Word::None;  // Away: invited, but their game has not answered
+};
+// ... and an invite that has come in.
+struct Invite {
+    bool on = false;
+    uint32_t id = 0;  // another number for each
+    std::string from, mode, map;
+    int players = 0, max_players = 4, difficulty = 1;
+    bool compatible = true, have_map = true;
+    bool open() const { return compatible && have_map && players < max_players; }
+};
+
 // v0.59.2 Lobby rows ([Data] gamelobby.res $X360: BtnChangeGameSettings, DrpCharacter,
 // DrpInviteFriends, DrpGameAccess, BtnStartGame; Circle leaves, as the 360 has no Leave row). A
 // joined player's start row is the game's BtnRequestStart, kept as our Ready toggle [Ours].
 enum LobbyRow { kLobbySettings, kLobbyCharacter, kLobbyInvite, kLobbyAccess, kLobbyStart, kLobbyRows };
 // The lobby rows that work. v1.0.0 the settings and the permissions are the leader's, and a LAN game's access stays as it
-// is ([Data] their "disabled" tips). [Ours] inviting needs a service that the Vita build does not have.
+// is ([Data] their "disabled" tips). v1.0.3 Inviting: [Data] not in a LAN game, nor when it is full; [Ours] the leader's.
+inline bool lobby_full(const LobbyView& v) {
+    for (const LobbyView::Player& p : v.players)
+        if (!p.present) return false;
+    return true;
+}
 inline bool lobby_row_works(int row, const LobbyView& v) {
+    if (row == kLobbyInvite) return v.host && v.access != kAccessLan && !lobby_full(v);
     if (row == kLobbySettings) return v.host;
     if (row == kLobbyAccess) return v.host && v.access != kAccessLan;
     return row == kLobbyCharacter || row == kLobbyStart;
@@ -226,6 +255,8 @@ public:
     std::vector<Mutation> mutations;  // v0.57.1: Mutation's choices (the app fills it)
     std::vector<FoundGame> games;     // v0.59.0: the found games (the app fills it)
     LobbyView lobby;                  // v0.59.0: the lobby (the app fills it)
+    std::vector<Friend> friends;      // v1.0.3 (the app fills it)
+    Invite invite;                    // v1.0.3 (the app fills it)
     std::string net_line;             // v0.67.0: how it goes with the internet (the app fills it)
     bool none_found = false;          // v0.67.0: looked long enough to say that there are no games now
 
@@ -279,6 +310,8 @@ public:
     bool editing() const { return edit_; }
     int access() const { return access_; }
     int browse_access() const { return browse_access_; }
+    // v1.0.3 the list is Play Online's (all open lobbies), not Play With Friends'.
+    bool browse_all() const { return browse_all_; }
     int browse_game() const { return focus_ < static_cast<int>(games.size()) ? focus_ : -1; }
     // v0.59.2: the games, then [Data] FoundGames.res DrpCreateGame ("Create New <mode> Lobby"),
     // then (Public) Join by address [Ours].
@@ -290,6 +323,12 @@ public:
     // public screens keep to this Wi-Fi, and the next one asks again.
     bool asking() const { return ask_ != Action::None; }
     bool ask_yes() const { return ask_yes_; }  // which button is chosen
+    // v1.0.3 what the player said this time: -1 not asked yet, 0 no, 1 yes. After a yes friends can invite them.
+    int answer() const { return answer_; }
+    // The question of an invite is on the screen; it comes up over any menu (in a game, over the pause menu).
+    bool invited() const { return invite.on && ask_ == Action::None && screen_ != Screen::None; }
+    bool leaves() const { return screen_ == Screen::Pause || screen_ == Screen::Lobby || screen_ == Screen::Invite; }  // it means leaving something
+    const std::string& friend_name() const { return friend_name_; }
     // v0.67.0 [Data] gamelobby.res: right from the lobby's rows are the players, and a player opens a flyout. Of the
     // leader's (DropDownLobbySteamPlayerLeader.res) only Kick Player works here, so only the host goes there.
     int lobby_player() const { return player_; }   // the chosen player's slot; -1: the rows have the focus
@@ -313,6 +352,8 @@ public:
 private:
     void pick_first_available_chapter();
     void settle();  // the mode's own maps, on a campaign that is there
+    int64_t browse_at(int row) const;
+    void follow_list(float dt);
     Action ask_first(Action a);
     Action update_inner(const Input& in, float dt);
     UISound ui_sound_ = UISound::None;
@@ -335,9 +376,18 @@ private:
     int kept_[4] = {};  // v1.0.0 the lobby's mission, chapter, difficulty and mutation while they are edited
     // v0.67.0 Public first: it finds games on this Wi-Fi and, if the player agrees, on the internet.
     int access_ = kAccessPublic, browse_access_ = kAccessPublic;
+    // v1.0.3 what the list's focus is on: a game (its id), or one of these.
+    static constexpr int64_t kOnFirst = -1, kOnCreate = -2, kOnAddress = -3;
+    int64_t browse_on_ = kOnFirst, browse_seen_ = kOnFirst;
+    float browse_age_ = 0;
+    bool browse_all_ = false, said_no_ = false;
     bool ready_ = false;
     Action ask_ = Action::None;  // what goes on once the question is answered
     bool ask_yes_ = true, online_ = false, answered_ = false;
+    int answer_ = -1;
+    uint32_t invite_seen_ = 0;
+    bool rings_ = false;
+    std::string friend_name_;
     float ask_age_ = 0;
     int player_ = -1, kick_slot_ = -1;
     bool kick_open_ = false;

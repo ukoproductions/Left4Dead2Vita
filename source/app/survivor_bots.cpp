@@ -404,6 +404,7 @@ player::Result SurvivorBots::take_knock(player::Player& p, const demo::InfectedC
     d.attacker = dmg::Attacker::Infected;
     d.has_from = true;
     memcpy(d.from, k.from, sizeof d.from);
+    d.by = dmg::By::infected(k.uid);
     return player::take_damage(p, d);
 }
 
@@ -822,7 +823,8 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
         special::Class cls[32];
         // v0.57.1: the stationed team (the L4D1 survivors) is not among the crowd's victims,
         // whose indices are the player's team's.
-        const int nh = c.crowd && !c.stationed ? c.crowd->take_other_hits(i, from, 32, cls) : 0;
+        uint32_t uids[32];  // v1.0.3
+        const int nh = c.crowd && !c.stationed ? c.crowd->take_other_hits(i, from, 32, cls, uids) : 0;
         for (int h = 0; h < nh; ++h) {
             dmg::Info d;
             const bool down = p.life == player::Life::Incapacitated;
@@ -846,6 +848,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             d.attacker = dmg::Attacker::Infected;
             d.has_from = true;
             memcpy(d.from, from[h], sizeof d.from);
+            d.by = dmg::By::infected(uids[h]);
             const player::Result hit = player::take_damage(p, d);
             if (hit.taken > 0 && cls[h] != special::Class::Tank) flinch(i);  // v0.65.0
             if (brain) hurt_by(i, from[h]);  // v0.65.0
@@ -857,6 +860,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             d.amount = sd;
             d.type = dmg::kSlash;
             d.attacker = dmg::Attacker::Infected;
+            d.by = c.crowd->damage_by(i);
             if (player::take_damage(p, d).taken > 0) flinch(i);
         }
         float push[3];
@@ -867,6 +871,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             d.amount = acid;
             d.type = dmg::kAcid;
             d.attacker = dmg::Attacker::Infected;
+            d.by = c.crowd->acid_by(i);
             if (player::take_damage(p, d).taken > 0) flinch(i);
         }
         demo::InfectedCrowd::Knock knock;  // v0.66.1

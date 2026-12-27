@@ -26,6 +26,16 @@ enum Type : uint32_t {
 
 enum class Attacker : uint8_t { World, Infected, Survivor, Debug };
 
+// v1.0.3 Whose hit it is, for the marks round the crosshair (hit_marks.h). Unknown: nothing the
+// player's own game knows of ([Bin] a trigger, the map's own fire or explosion).
+struct By {
+    enum class Kind : uint8_t { Unknown, World, Infected, Survivor, kCount } kind = Kind::Unknown;
+    int32_t id = 0;  // Infected: its uid; Survivor: -1 this Vita's own, 0.. another
+    static By infected(uint32_t uid) { return {Kind::Infected, static_cast<int32_t>(uid)}; }
+    static By survivor(int who) { return {Kind::Survivor, who}; }
+    bool operator==(const By& o) const { return kind == o.kind && id == o.id; }
+};
+
 struct Info {
     float amount = 0;
     uint32_t type = kGeneric;
@@ -34,6 +44,7 @@ struct Info {
     bool common = false;     // v0.66.1: a common infected's hit (only theirs are scaled: take_damage)
     bool has_from = false;   // from[] is valid: the attacker's position (direction of the hit)
     float from[3] = {0, 0, 0};
+    By by;                   // v1.0.3
 };
 
 }  // namespace dmg

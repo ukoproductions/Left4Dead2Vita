@@ -230,6 +230,8 @@ TEST(fuzz) {
         if (decode(buf, n, &it)) CHECK(static_cast<int>(it.item) < static_cast<int>(ItemUse::kCount));
         MusicMsg mu;
         if (decode(buf, n, &mu)) CHECK(static_cast<int>(mu.cue) < static_cast<int>(Cue::kCount));
+        HurtMsg hurt;
+        if (decode(buf, n, &hurt)) CHECK(hurt.amount >= 1 && hurt.amount <= 100 && hurt.kind <= 3 && (hurt.kind != 3 || hurt.id <= 3));
         SpitMsg blob;
         if (decode(buf, n, &blob)) {
             CHECK(blob.count <= kNetMaxPieces && blob.age >= 0.f && blob.age <= kMaxSpitAge);
@@ -319,6 +321,22 @@ TEST(v062_messages) {
     n = encode(es, buf, sizeof buf);
     EntSpawnMsg eso;
     CHECK(!decode(buf, n, &eso));
+}
+
+TEST(who_hurt_a_player) {  // v1.0.3
+    uint8_t buf[kMaxMessage];
+    HurtMsg m, o;
+    m.amount = 5, m.kind = 2, m.id = 0x80000001u;
+    CHECK(strict(m));
+    size_t n = encode(m, buf, sizeof buf);
+    CHECK(decode(buf, n, &o) && o.amount == 5 && o.kind == 2 && o.id == 0x80000001u);
+    auto bad = [&](int amount, int kind, uint32_t id) {
+        m.amount = static_cast<uint8_t>(amount), m.kind = static_cast<uint8_t>(kind), m.id = id;
+        const size_t k = encode(m, buf, sizeof buf);
+        return !decode(buf, k, &o);
+    };
+    CHECK(bad(0, 2, 1) && bad(101, 2, 1) && bad(5, 4, 0) && bad(5, 3, 4) && bad(5, 1, 7) && bad(5, 0, 7));
+    CHECK(!bad(100, 3, 3) && !bad(1, 0, 0) && !bad(1, 1, 0));
 }
 
 TEST(a_spit_and_its_pool) {  // v0.66.2

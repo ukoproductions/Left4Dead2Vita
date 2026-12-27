@@ -23,6 +23,7 @@
 #include <deque>
 #include <vector>
 
+#include "../game/damage.h"
 #include "../net/interp.h"
 #include "../net/game_msgs.h"
 #include "../net/session.h"
@@ -83,6 +84,7 @@ public:
         std::function<void(const char* character, const char* sound)> speak;
         std::function<void(int cls, const char* by)> feed;
         std::function<void(const net::MusicMsg& m)> music;  // v0.66.0
+        std::function<void(float amount, const dmg::By& by)> hurt;  // v1.0.3 a client: who hurt its survivor
         // v0.63.0 the host: a client's survivor has something to say (a concept of its rules).
         std::function<void(const char* character, const char* concept)> ask;
         // Both: another survivor fired (its gun's sound at its place).
@@ -180,7 +182,8 @@ private:
         std::vector<uint8_t> body;
     };
     std::vector<Queued> pending_[net::kMaxPlayers];
-    template <class M> void queue_all(net::GameMsg t, const M& m);
+    template <class M> void queue_all(net::GameMsg t, const M& m, int only = 0);  // `only`: to one slot
+    void host_hurts();            // v1.0.3
     int shots_[4] = {};           // by character (who[]): shots fired
     int seen_shots_[4] = {};      // the counts last heard
     bool vote_[net::kMaxPlayers] = {};

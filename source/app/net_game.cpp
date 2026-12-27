@@ -534,7 +534,7 @@ void NetGame::host_receive(double now) {
 }
 
 template <class M>
-void NetGame::queue_all(net::GameMsg t, const M& m) {
+void NetGame::queue_all(net::GameMsg t, const M& m, int only) {
     uint8_t buf[net::kMaxMessage];
     net::Writer w(buf, sizeof buf);
     if (!net::write(w, m)) {
@@ -545,7 +545,7 @@ void NetGame::queue_all(net::GameMsg t, const M& m) {
     q.type = static_cast<uint8_t>(t);
     q.body.assign(buf, buf + w.size());
     for (int s = 1; s < net::kMaxPlayers; ++s)
-        if (host_->connected(s)) pending_[s].push_back(q);
+        if (host_->connected(s) && (!only || s == only)) pending_[s].push_back(q);
 }
 
 void NetGame::host_drain() {
@@ -676,7 +676,10 @@ void NetGame::host_send(double now) {
             const char* model = "";
             uint8_t cls = 0, variant = 0;
             uint32_t body = 0;
-            w_.crowd->net_look(i, &model, &cls, &variant, &body);
+            w_.crowd->net_look(agents[i].uid, &model, &cls, &variant, &body);
+#ifdef L4D2VITA_ONLINE_TEST
+            LOGI("look: %u is %s, class %u", static_cast<unsigned>(agents[i].uid), model, cls);
+#endif
             net::NetSpawn& o = sp.s[sp.count++];
             o.uid = agents[i].uid;
             o.cls = cls;
@@ -728,6 +731,7 @@ void NetGame::host_send(double now) {
 
     // The four survivors.
     if (w_.self && w_.bots) {
+        host_hurts();
         net::SurvivorsMsg sm;
         sm.tick = tick_;
         sm.time_ms = stamp_ms(now);
@@ -795,6 +799,28 @@ void NetGame::host_send(double now) {
             for (int32_t& c : r.chapter) c = c < 0 ? 0 : c;
         }
         queue_all(net::GameMsg::Stats, st);
+    }
+}
+
+// v1.0.3 who hurt each player's survivor since the last frame, told to that player alone.
+void NetGame::host_hurts() {
+    static_assert(static_cast<int>(dmg::By::Kind::kCount) == 4, "net::HurtMsg's kinds");
+    for (int s = 1; s < net::kMaxPlayers; ++s) {
+        const int b = host_->connected(s) ? bot_of_slot(s) : -1;
+        if (b < 0) continue;
+        player::Player::Struck& hit = w_.bots->body(b).struck;
+        if (hit.amount <= 0) continue;
+        net::HurtMsg m;
+        m.amount = static_cast<uint8_t>(fmaxf(1.f, fminf(100.f, hit.amount)));
+        m.kind = static_cast<uint8_t>(hit.by.kind);
+        if (hit.by.kind == dmg::By::Kind::Infected) m.id = static_cast<uint32_t>(hit.by.id);
+        if (hit.by.kind == dmg::By::Kind::Survivor) {
+            const int c = character_index(hit.by.id < 0 ? w_.self_name : hit.by.id < w_.bots->count() ? w_.bots->name(hit.by.id) : "");
+            if (c < 0) m.kind = static_cast<uint8_t>(dmg::By::Kind::Unknown);
+            else m.id = static_cast<uint32_t>(c);
+        }
+        hit = {};
+        queue_all(net::GameMsg::Hurt, m, s);
     }
 }
 
@@ -931,9 +957,13 @@ bool NetGame::client_handle(net::GameMessage& g) {
         case net::GameMsg::Spawn: {
             net::SpawnMsg m;
             if (!decode(g, &m) || !w_.crowd || !loaded_) break;
-            for (int k = 0; k < m.count; ++k)
+            for (int k = 0; k < m.count; ++k) {
                 if (!w_.crowd->puppet_spawn(m.s[k].uid, m.s[k].model, m.s[k].cls, m.s[k].variant, m.s[k].body))
                     LOGI("net game: infected model %s not on this Vita", m.s[k].model);
+#ifdef L4D2VITA_ONLINE_TEST
+                LOGI("look: %u is %s, class %u", static_cast<unsigned>(m.s[k].uid), m.s[k].model, m.s[k].cls);
+#endif
+            }
             break;
         }
         case net::GameMsg::Infected: {
@@ -1125,6 +1155,20 @@ bool NetGame::client_handle(net::GameMessage& g) {
             net::MusicMsg m;
             if (!decode(g, &m) || !loaded_) break;
             if (hooks_.music) hooks_.music(m);
+            break;
+        }
+        case net::GameMsg::Hurt: {  // v1.0.3
+            net::HurtMsg m;
+            if (!decode(g, &m) || !hooks_.hurt || !w_.bots || !loaded_) break;
+            dmg::By by;
+            by.kind = static_cast<dmg::By::Kind>(m.kind);
+            if (by.kind == dmg::By::Kind::Infected) by.id = static_cast<int32_t>(m.id);
+            if (by.kind == dmg::By::Kind::Survivor) {
+                by.id = -1;  // its own, unless one of the others has that name
+                for (int b = 0; b < w_.bots->count(); ++b)
+                    if (character_index(w_.bots->name(b)) == static_cast<int>(m.id)) by.id = b;
+            }
+            hooks_.hurt(static_cast<float>(m.amount), by);
             break;
         }
         case net::GameMsg::Spit: {  // v0.66.2

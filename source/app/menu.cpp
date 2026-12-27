@@ -58,7 +58,11 @@ const char* lobby_row_tip(int row, const LobbyView& v) {
     switch (row) {
         case kLobbySettings: return v.host ? "#L4D360UI_Lobby_Change_GameSettings_Tip" : "#L4D360UI_Lobby_Change_GameSettings_DisabledTip";
         case kLobbyCharacter: return "#L4D360UI_GameSettings_Tooltip_Character";
-        case kLobbyInvite: return "#L4D360UI_Lobby_InviteFriends_Tip";
+        case kLobbyInvite:  // v1.0.3
+            return v.access == kAccessLan ? "#L4D360UI_InGameMainMenu_InviteAFriend_Disabled"
+                   : lobby_full(v)        ? "#L4D360UI_InGameMainMenu_InviteAFriend_Disabled_Full"
+                   : v.host               ? "#L4D360UI_Lobby_InviteFriends_Tip"
+                                          : "Only the lobby leader can invite.";  // [Ours]
         case kLobbyAccess:
             return v.access == kAccessLan ? "#L4D360UI_Lobby_Change_GameAccess_Disabled_Syslink_Tip"
                    : v.host               ? "#L4D360UI_Lobby_Change_GameAccess_Tip"
@@ -380,6 +384,11 @@ void Menu::open(Screen s) {
     kick_open_ = false;
     edit_ = false;
     if (s == Screen::Lobby) ready_ = false;
+    if (s == Screen::Main) said_no_ = false;
+    if (s == Screen::Browse) {
+        browse_on_ = kOnFirst;
+        browse_age_ = 0;
+    }
     // v0.56.1: the main menu stays on the mode last chosen (Single Player at first).
     if (s == Screen::Solo) {
         // Focus starts on the first dropdown ([Ours]: the file names no initial focus); its $X360
@@ -406,8 +415,9 @@ Action Menu::ask_first(Action a) {
         answered_ = false;
         return a;
     }
-    const bool net = a == Action::QuickMatch || (a == Action::Browse && browse_access_ == kAccessPublic) || ((a == Action::CreateLobby || a == Action::LobbyAccess) && access_ == kAccessPublic);
+    const bool net = a == Action::QuickMatch || a == Action::InviteType || a == Action::InviteFriend || (a == Action::Browse && browse_access_ == kAccessPublic) || ((a == Action::CreateLobby || a == Action::LobbyAccess) && access_ == kAccessPublic);
     if (!net || online_) return a;
+    if (said_no_ && (a == Action::Browse || a == Action::CreateLobby)) return a;  // v1.0.3 that holds until the main menu
     ask_ = a;
     ask_yes_ = true;
     ask_age_ = 0;
@@ -423,6 +433,32 @@ void Menu::pick_first_available_chapter() {
             chapter_ = static_cast<int>(k);
             return;
         }
+}
+
+// v1.0.3 The list changes while it is on the screen. The focus stays on the game or the button it was put on; until the
+// player has moved it, it is on the first line. [Ours] When something else has come under it by itself, X waits a moment:
+// it was meant for what was there before.
+int64_t Menu::browse_at(int row) const {
+    if (row < browse_create_row()) return games[static_cast<size_t>(row)].id;
+    return row == browse_create_row() ? kOnCreate : kOnAddress;
+}
+
+void Menu::follow_list(float dt) {
+    const int last = browse_rows() - 1;
+    if (browse_on_ == kOnFirst) focus_ = 0;
+    else if (browse_on_ == kOnCreate) focus_ = browse_create_row();
+    else if (browse_on_ == kOnAddress) focus_ = last;
+    else
+        for (size_t i = games.size(); i-- > 0;)
+            if (games[i].id == browse_on_) focus_ = static_cast<int>(i);
+    if (focus_ > last) focus_ = last;
+    const int64_t at = browse_at(focus_);
+    const bool new_list = browse_age_ == 0;  // it has just been opened
+    browse_age_ += dt;
+    if (at == browse_seen_) return;
+    browse_seen_ = at;
+    if (browse_on_ != kOnFirst) browse_on_ = at;  // the game is gone
+    browse_age_ = new_list ? 1.f : 0.001f;
 }
 
 const char* Menu::start_map() const {
@@ -470,6 +506,11 @@ Action Menu::update(const Input& in, float dt) {
     bool changed = screen_ != s0;
     for (size_t k = 0; k < sizeof st0 / sizeof st0[0]; ++k) changed |= st0[k] != st1[k];
     ui_sound_ = UISound::None;
+    if (rings_) {  // v1.0.3 [Ours] an invite has come in
+        rings_ = false;
+        ui_sound_ = UISound::Accept;
+        return a;
+    }
     if (in.back && (changed || a != Action::None)) ui_sound_ = UISound::Back;
     else if (in.confirm && notice_ >= 2.f) ui_sound_ = UISound::Invalid;  // just set
     else if ((in.confirm || in.start) && (changed || a != Action::None)) ui_sound_ = UISound::Accept;
@@ -489,17 +530,34 @@ Action Menu::update_inner(const Input& in, float dt) {
         // [Ours] not before it can have been read: a second press of the button that led here is no answer.
         if ((!in.confirm && !in.back) || ask_age_ < 0.6f) return Action::None;
         online_ = in.confirm && ask_yes_;
+        answer_ = online_;
+        said_no_ = !online_;
         const Action a = ask_;
         ask_ = Action::None;
         answered_ = true;
         return a;
     }
+    if (invited()) {  // v1.0.3
+        if (invite_seen_ != invite.id) {
+            invite_seen_ = invite.id;
+            ask_age_ = 0;
+            ask_yes_ = !leaves();
+            rings_ = true;
+        }
+        if (!invite.open()) ask_yes_ = false;
+        else if (vert) ask_yes_ = !ask_yes_;
+        ask_age_ += dt;
+        if ((!in.confirm && !in.back) || ask_age_ < 0.6f) return Action::None;  // [Ours] as above
+        invite.on = false;
+        return in.confirm && ask_yes_ ? Action::InviteJoin : Action::InviteLater;
+    }
     switch (screen_) {
         case Screen::None: return Action::None;
         case Screen::Main:
             // v0.59.0 [Data] a mode's flyout (CampaignFlyout.res ...): Quick Match, Single
-            // Player, Play Online (Custom Match's create screen), Play With Friends (the found
-            // games). It opens on Quick Match, the file's first focus.
+            // Player, Play Online (v1.0.3 [Data] FoundPublicGames.res: the public games, and Create
+            // Lobby below them), Play With Friends (the found games). It opens on Quick Match, the
+            // file's first focus.
             if (mode_fly_) {
                 if (vert) mode_fly_item_ = step(mode_fly_item_, vert, kFlyItems);
                 if (in.back) {
@@ -511,10 +569,12 @@ Action Menu::update_inner(const Input& in, float dt) {
                             open(Screen::Solo);
                             break;
                         case kFlyCustomMatch:
-                            create_ = true;
-                            open(Screen::Solo);
-                            break;
+                            browse_access_ = kAccessPublic;
+                            browse_all_ = true;
+                            open(Screen::Browse);
+                            return Action::Browse;
                         case kFlyFriends:
+                            browse_all_ = false;
                             open(Screen::Browse);
                             return Action::Browse;
                         default:  // v0.67.0 Quick Match
@@ -643,6 +703,10 @@ Action Menu::update_inner(const Input& in, float dt) {
                 return changed ? Action::LobbySettings : Action::None;
             }
             if (in.back) {
+                if (create_) {  // v1.0.3 to the list it was opened from
+                    open(Screen::Browse);
+                    return Action::Browse;
+                }
                 open(Screen::Main);
                 return Action::None;
             }
@@ -673,9 +737,12 @@ Action Menu::update_inner(const Input& in, float dt) {
             // v0.59.0: the found games, then (v0.59.2) Create New Lobby, then (Public: the
             // internet) Join by address [Ours]. Left/right changes where to look: the local
             // network (ad hoc) or Public (Wi-Fi).
-            const int n = browse_rows();
-            if (focus_ >= n) focus_ = n > 0 ? n - 1 : 0;
-            if (vert && n > 0) focus_ = step(focus_, vert, n);
+            follow_list(dt);
+            if (vert) {
+                focus_ = step(focus_, vert, browse_rows());
+                browse_on_ = browse_seen_ = browse_at(focus_);
+                browse_age_ = 1.f;
+            }
             if (in.back) {
                 open(Screen::Main);
                 return Action::LeaveLobby;  // the app stops looking
@@ -683,9 +750,10 @@ Action Menu::update_inner(const Input& in, float dt) {
             if (horiz) {
                 browse_access_ = step(browse_access_, horiz, kBrowseCount);
                 focus_ = 0;
+                browse_on_ = kOnFirst;
                 return Action::Browse;
             }
-            if (in.confirm) {
+            if (in.confirm && browse_age_ >= 0.4f) {
                 const int g = browse_game();
                 if (g >= 0) {
                     const FoundGame& fg = games[static_cast<size_t>(g)];
@@ -796,6 +864,9 @@ Action Menu::update_inner(const Input& in, float dt) {
                     kept_[3] = mutation_;
                     screen_ = Screen::Solo;
                     focus_ = mode_ == kChallengeMode ? kRowMutation : kRowMission;
+                } else if (focus_ == kLobbyInvite) {  // v1.0.3 the lobby goes on
+                    screen_ = Screen::Invite;
+                    focus_ = friends.empty() ? 0 : 1;
                 } else if (focus_ == kLobbyAccess) {
                     flyout_ = kRowAccess;
                     fly_item_ = access_ == lobby_access(0) ? 0 : 1;
@@ -807,6 +878,24 @@ Action Menu::update_inner(const Input& in, float dt) {
                 }
             }
             return Action::None;
+        }
+        case Screen::Invite: {  // v1.0.3 a name to type, then the friends
+            if (in.back || lobby.state != LobbyView::State::In || !lobby.host) {
+                screen_ = Screen::Lobby;  // not open(): the lobby goes on
+                focus_ = kLobbyInvite;
+                return Action::None;
+            }
+            const int n = 1 + static_cast<int>(friends.size());
+            if (focus_ >= n) focus_ = n - 1;
+            if (vert) focus_ = step(focus_, vert, n);
+            if (!in.confirm && !(in.left && focus_ > 0)) return Action::None;
+            if (focus_ > 0) friend_name_ = friends[static_cast<size_t>(focus_ - 1)].name;
+            if (in.left) return Action::InviteForget;
+            if (!lobby_row_works(kLobbyInvite, lobby) || (focus_ > 0 && friends[static_cast<size_t>(focus_ - 1)].word == Friend::Word::Here)) {
+                notice_ = 2.f;
+                return Action::None;
+            }
+            return focus_ == 0 ? Action::InviteType : Action::InviteFriend;
         }
         case Screen::Pause:
             if (vert) focus_ = step(focus_, vert, kPauseRows);

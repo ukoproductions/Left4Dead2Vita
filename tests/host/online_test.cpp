@@ -759,6 +759,8 @@ struct Party {
         net::Browser list;
         net::Client client;
         bool hosting = false, looking = false, joining = false, frozen = false, guided = false;
+        net::Meet ear;  // v1.0.3 waits to be invited
+        std::vector<net::Meet::Invitation> got;
         // At home behind a router of their own, or behind somebody's.
         Player(Party& party, uint32_t ip, bool varies, Router::Filter f, uint16_t port, Router* shared = nullptr)
             : p(party), own(shared ? nullptr : new Router), r(shared ? shared : own.get()), socket(r, port) {
@@ -797,6 +799,35 @@ struct Party {
             if (hosting) host.update(now);
             if (looking) list.update(now);
             if (joining) client.update(now);
+            if (ear.on()) ear.update(now, nullptr);
+            net::Meet::Invitation v;
+            while (ear.take_invitation(&v)) got.push_back(v);
+        }
+        void listen(const char* name, uint64_t seed) {
+            ear.call_me(name);
+            ear.start(net::Meet::Role::Listener, nullptr, &dialer, Secret(seed).b, false, p.s.net.now);
+            for (auto& m : p.servers) ear.server(m->me);
+        }
+        // A lobby that is on no list.
+        void open_private(const char* name, uint32_t lobby, uint64_t seed) {
+            open_lobby(name, lobby, seed);
+            host.lobby().listed = false;
+            host.expect([this](const net::Address& a) { return onl.meet().expects(a); });
+            onl.invites().hide(true);
+            onl.only_servers(true);
+        }
+        // To the game of the last invite. Seconds until its host has answered this Vita itself, or -1.
+        double accept(uint64_t seed) {
+            const net::Meet::Invitation v = got.back();
+            ear.stop();
+            open_list(seed);
+            onl.only_servers(true);
+            onl.invites().want(v.key, v.info);
+            return p.until(12, [&] {
+                for (const auto& g : list.games())
+                    if (g.info.lobby == v.info.lobby) return true;
+                return false;
+            });
         }
         bool join() {
             net::ClientConfig c;
@@ -1590,6 +1621,179 @@ TEST(quick_match_gives_up_on_one_it_cannot_reach) {
         p.run(3);
         CHECK(who[0]->me.onl.meet().shown() == 3 && who[1]->me.onl.meet().shown() == 3 && p.errors() == 0);
     }
+}
+
+// ---- v1.0.3 invites by name ----
+
+TEST(a_friend_is_invited_by_name_to_a_private_lobby) {
+    using Word = net::Meet::Word;
+    CHECK(net::Meet::plain_name("  Louis_99 ") == "louis_99" && net::Meet::plain_name("   ").empty() && net::Meet::plain_name("a\nb").empty());
+    CHECK(net::Meet::plain_name(std::string(40, 'x')).empty());
+    const Router::Filter f[3] = {Router::Open, Router::ByAddress, Router::ByPort};
+    double worst = 0, worst_in = 0;
+    for (int hv = 0; hv < 2; ++hv)
+        for (int hf = 0; hf < 3; ++hf)
+            for (int gv = 0; gv < 2; ++gv)
+                for (int gf = 0; gf < 3; ++gf) {
+                    if ((hv && !hf) || (gv && !gf)) continue;
+                    Party p(4, 2, 0, static_cast<uint64_t>(hv * 27 + hf * 9 + gv * 3 + gf + 1));
+                    auto& h = p.player(0x50010203u, hv, f[hf], 27015);
+                    auto& g = p.player(0x5B0A0B0Cu, gv, f[gf], 50001);
+                    auto& other = p.player(0x5C0A0B0Cu, false, Router::Open, 50002);
+                    auto& nosy = p.player(0x5D0A0B0Cu, false, Router::Open, 50003);
+                    g.listen("Louis_99", 5);
+                    other.listen("Louis_9", 6);
+                    h.open_private("Zoey", 777, 1);
+                    nosy.open_list(7);
+                    p.run(8);
+                    CHECK(g.got.empty() && h.onl.meet().up() == 4 && g.ear.up() == 2);
+                    CHECK(h.onl.meet().invited("louis_99") == Word::None && !h.onl.invites().invite("  "));
+                    CHECK(h.onl.invites().invite(" louis_99") && h.onl.meet().invited("LOUIS_99") == Word::Sent);
+                    const double t = p.until(5, [&] { return !g.got.empty(); });
+                    CHECK(t >= 0 && !strcmp(g.got[0].info.host_name, "Zoey") && g.got[0].info.lobby == 777 && !strcmp(g.got[0].info.map, "c8m1_apartment") && !g.got[0].gone);
+                    worst = std::max(worst, t);
+                    CHECK(p.until(3, [&] { return h.onl.meet().invited("louis_99") == Word::Has; }) >= 0);
+                    CHECK(other.got.empty());
+                    const bool can = (!hv && !gv) || (hv && !gv && gf != 2) || (gv && !hv && hf != 2);
+                    const double in = g.accept(8);
+                    CHECK(can == (in >= 0));
+                    if (in >= 0) {
+                        worst_in = std::max(worst_in, in);
+                        CHECK(g.join());
+                        p.run(3);
+                        CHECK(h.host.lobby().count() == 2);
+                    }
+                    // Nobody else: not by the list, not by asking the host's own address.
+                    nosy.list.ask(at(0x50010203u, 27015), p.s.net.now, true);
+                    p.run(5);
+                    CHECK(nosy.list.games().empty() && nosy.onl.meet().games() == 0);
+                    CHECK(p.errors() == 0);
+                }
+    std::printf("  the invite is there after %.1f s at most, and who accepts reaches the lobby after %.1f s at most\n", worst, worst_in);
+    CHECK(worst < 1.0 && worst_in < 4.0);
+}
+
+TEST(an_invite_waits_and_ends_with_the_lobby) {
+    using Word = net::Meet::Word;
+    Party p(3, 2);
+    p.servers[0]->kind = MessageServer::Dead;
+    p.servers[1]->kind = MessageServer::PassesOn;
+    auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+    auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+    h.open_lobby("Zoey", 777, 1);  // (a public one: inviting works there too)
+    p.run(3);
+    CHECK(h.onl.invites().invite("Louis"));
+    p.run(95);
+    CHECK(h.onl.meet().invited("Louis") == Word::Sent);
+    g.listen("louis", 5);
+    const double t = p.until(20, [&] { return !g.got.empty(); });
+    std::printf("  a friend who comes a minute and a half later has it after %.1f s\n", t);
+    CHECK(t >= 0 && t < 12);
+    p.run(1);
+    CHECK(h.onl.meet().invited("Louis") == Word::Has);
+    // It goes on being said, so they know that the lobby is there, with who is in it.
+    g.got.clear();
+    p.run(31);
+    CHECK(g.got.size() == 2 && !g.got[1].gone);
+    // Once more by the host: the next round.
+    const uint8_t round = g.got[1].round;
+    CHECK(h.onl.invites().invite("Louis") && h.onl.meet().invited("Louis") == Word::Sent);
+    p.run(2);
+    CHECK(g.got.back().round == round + 1 && h.onl.meet().invited("Louis") == Word::Has);
+    // The lobby closes.
+    h.onl.end();
+    p.run(1);
+    CHECK(g.got.back().gone);
+    // Hidden and shown again, the list follows.
+    auto& w = p.player(0x5C0A0B0Cu, false, Router::ByPort, 50001);
+    w.open_list(9);
+    h.open_lobby("Zoey", 778, 2);
+    p.run(4);
+    CHECK(w.onl.meet().games() == 1);
+    h.onl.invites().hide(true);
+    p.run(1);
+    CHECK(w.onl.meet().games() == 0);
+    p.run(60);
+    CHECK(w.onl.meet().games() == 0);
+    h.onl.invites().hide(false);
+    p.run(2);
+    CHECK(w.onl.meet().games() == 1);
+    // Eight at most.
+    int n = 0;
+    for (int i = 0; i < 20; ++i) n += h.onl.invites().invite("friend" + std::to_string(i));
+    CHECK(n == static_cast<int>(net::Meet::kGuests));
+    CHECK(p.errors() == 0);
+}
+
+TEST(invites_say_nothing_to_strangers_and_bad_ones_do_no_harm) {
+    Party p(2, 2);
+    auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+    auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+    h.open_private("Zoey", 777, 1);
+    g.listen("Louis_99", 5);
+    p.run(2);
+    CHECK(h.onl.invites().invite("Louis_99"));
+    p.run(120);
+    std::string box, call, has;
+    std::set<std::string> heads;
+    for (auto& m : p.servers)
+        for (const auto& a : m->all) {
+            for (const char* word : {"ouis", "oey", "apartment", "coop"}) CHECK(a.first.find(word) == std::string::npos && a.second.find(word) == std::string::npos);
+            if (a.first[11] == 'i') box = a.first, call = a.second;
+            if (a.first[11] == 'h') has = a.first;
+            if (&m == &p.servers[0]) CHECK(a.first[11] == 'q' || heads.insert(a.second.substr(0, 38)).second);
+        }
+    CHECK(!box.empty() && !has.empty());
+    // Junk and mangled ones where the friend listens, and in the host's letters.
+    Rng r{7};
+    g.got.clear();
+    const std::string key = call.substr(2, 32);
+    for (int i = 0; i < 30 * 60; ++i) {
+        for (int k = 0; k < 4; ++k) {
+            std::string s = call;
+            if (r.below(2)) {
+                s.clear();
+                for (uint32_t n = r.below(400); n; --n) s += static_cast<char>(r.next());
+                if (s.size() > 2) s[0] = 1, s[1] = static_cast<char>(3 + r.below(2));
+            } else {
+                s[r.below(static_cast<uint32_t>(s.size()))] ^= static_cast<char>(1 + r.below(255));
+                if (r.below(3) == 0) s.resize(r.below(static_cast<uint32_t>(s.size())));
+            }
+            p.servers[r.below(2)]->publish(r.below(3) ? box : has, s, false, 0);
+        }
+        p.step();
+    }
+    for (const auto& v : g.got) CHECK(std::string(reinterpret_cast<const char*>(v.key), 32) == key && v.info.lobby == 777);
+    CHECK(g.got.size() >= 3 && h.onl.meet().people() == 0);
+    // Somebody who knows the name and is a nuisance: a new host every tenth of a second. They come in, but only so many
+    // are answered, and the friend's own invite still gets through.
+    std::vector<std::unique_ptr<net::Meet>> many;
+    HomeDialer d;
+    d.net = &p.s.net;
+    for (auto& m : p.servers) d.servers.push_back(m.get());
+    HomeSocket sock(g.r, 50009);
+    const int before = p.servers[0]->published;
+    g.got.clear();
+    for (int i = 0; i < 300; ++i) {
+        many.push_back(std::make_unique<net::Meet>());
+        many.back()->start(net::Meet::Role::Host, &sock, &d, Secret(static_cast<uint64_t>(1000 + i)).b, false, p.s.net.now);
+        many.back()->server(p.servers[0]->me);
+        net::Info info = h.host.info();
+        info.lobby = static_cast<uint32_t>(5000 + i);
+        many.back()->offer(info);
+        many.back()->hide(true);
+        CHECK(many.back()->invite("louis_99"));
+        for (int k = 0; k < 3; ++k) {
+            for (size_t m = many.size() > 20 ? many.size() - 20 : 0; m < many.size(); ++m) many[m]->update(p.s.net.now, nullptr);
+            p.step();
+        }
+    }
+    std::set<uint32_t> lobbies;
+    for (const auto& v : g.got) lobbies.insert(v.info.lobby);
+    std::printf("  300 strangers in 30 s: %d invites seen, %d messages in all\n", static_cast<int>(lobbies.size()), p.servers[0]->published - before);
+    CHECK(lobbies.count(777) == 1 && lobbies.size() > 200);
+    for (auto& m : many) m->stop();
+    CHECK(p.errors() == 0);
 }
 
 TEST(nobody_else_can_read_the_addresses) {

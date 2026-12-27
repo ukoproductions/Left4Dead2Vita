@@ -48,6 +48,7 @@ enum class GameMsg : uint8_t {
     Skip,              // reliable: everyone voted: the outro ends
     Music,             // v0.66.0 reliable: what the music of every player answers to
     Spit,              // v0.66.2 reliable: a Spitter's spit in the air, a pool of her acid
+    Hurt,              // v1.0.3 reliable, only to whom it concerns: who hurt its survivor (older versions pass over it)
     kLast
 };
 
@@ -306,6 +307,14 @@ struct SpitMsg {
     float at[kNetMaxPieces][3] = {};
 };
 
+// v1.0.3 the client's own survivor was hurt: how much, and by whom (dmg::By), for the marks round its
+// crosshair ([Bin] the game's "Damage" message: 7 bits of damage, at most 100, and who did it).
+struct HurtMsg {
+    uint8_t amount = 1;   // 1..100
+    uint8_t kind = 0;     // dmg::By::Kind
+    uint32_t id = 0;      // Infected: its uid; Survivor: 0..3, the character; else 0
+};
+
 // Each writes the body (false: it did not fit); each read fails unless the body is exactly one
 // well-formed message.
 bool write(Writer& w, const CmdMsg& m);
@@ -333,6 +342,7 @@ bool write(Writer& w, const SpeakMsg& m);
 bool write(Writer& w, const FeedMsg& m);
 bool write(Writer& w, const MusicMsg& m);
 bool write(Writer& w, const SpitMsg& m);
+bool write(Writer& w, const HurtMsg& m);
 bool read(Reader& r, CmdMsg* m);
 bool read(Reader& r, HitsMsg* m);
 bool read(Reader& r, ShoveMsg* m);
@@ -358,6 +368,7 @@ bool read(Reader& r, SpeakMsg* m);
 bool read(Reader& r, FeedMsg* m);
 bool read(Reader& r, MusicMsg* m);
 bool read(Reader& r, SpitMsg* m);
+bool read(Reader& r, HurtMsg* m);
 
 // How many NetInput fit in one message after the ones already counted (the host batches).
 size_t input_size(const NetInput& in);

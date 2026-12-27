@@ -26,7 +26,7 @@ public:
     // The build number both ends must share, and this Vita's PSN name.
     void set_identity(uint32_t build, const std::string& name);
     // v0.67.0 where the addresses to begin at the next time are kept (net/online.h).
-    void set_data_dir(const char* dir) { places_ = std::string(dir) + "/online.dat"; }
+    void set_data_dir(const char* dir);  // v1.0.3 ... and the names of the friends who were invited
     bool active() const { return role_ != Role::None; }
 
     // The menu's actions.
@@ -48,6 +48,15 @@ public:
     // one of those is left with the game's own message. Without a list every map counts as there.
     void add_map(const char* name) { maps_.push_back(name); }
     bool has_map(const char* name) const;
+
+    // v1.0.3 invites by PSN name (net/meet.h). The host's lobby screen shows how they fare (m->friends).
+    // Every frame while !active(): waits to be invited, if the player `agreed` to go online. `playing`: a map is on.
+    void listen(bool agreed, bool playing, double now);
+    bool invite(const std::string& name, double now);  // Action::InviteFriend, or a name that was typed. False: it can't be now
+    void forget(const std::string& name);              // Action::InviteForget
+    void show_invite(double now, menu::Menu* m);        // the invite to ask about, into m->invite; every frame
+    bool join_invite(double now);                       // Action::InviteJoin: the one shown
+    void refuse_invite();                               // Action::InviteLater
 
     // v0.61.0 the game itself (app/net_game.h).
     bool hosting() const { return role_ == Role::Hosting && pending_ == Pending::None; }
@@ -82,6 +91,10 @@ private:
     std::string online_line() const;  // how it goes, in words
     void quick_update(double now, menu::Menu* m);
     void look_again(double now);
+    void hear(net::Meet& from, double now);
+    void show_friends(double now, menu::Menu* m) const;
+    void remember(const std::string& name, double now);
+    void save_friends() const;
     void near_start(double now);
     void near_stop();
     void log_traffic(double now);
@@ -125,6 +138,27 @@ private:
     net::Socket* near_socket_ = nullptr;
     net::Browser near_;
     bool places_known_ = false;  // v1.0.1 begin_places was called
+    // v1.0.3
+    struct Friend {
+        std::string name;
+        double sent = -1;
+    };
+    std::vector<Friend> friends_;  // who was invited last comes first; kept in friends.txt
+    std::string friends_file_;
+    net::Meet ear_;  // waits to be invited while nothing else is online
+    double ear_at_ = 0, ear_named_ = 0;
+    struct Called {
+        net::Meet::Invitation v;
+        double heard = 0;
+        uint32_t id = 0;
+    };
+    std::vector<Called> called_;  // the invites that stand
+    struct Refused {
+        net::Meet::Invitation v;
+    };
+    std::vector<Refused> refused_;
+    uint32_t called_id_ = 0, asked_id_ = 0;
+    bool by_invite_ = false;  // wanted_ is where this player was invited to
     double named_at_ = 0, online_since_ = 0;  // the servers' names were looked up last; go_online
     bool have_start_ = false;  // v0.61.0 a client: the host's start, kept for take_start
     net::Start start_;

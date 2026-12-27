@@ -18,6 +18,13 @@
 // The addresses are sealed (net/seal.h): neither the servers nor others who listen there can read them. A server does see
 // the address that somebody connects from, as every server does.
 //
+// v1.0.3 Inviting somebody by name. Whoever may be invited listens to l4d2vita/1/i/<their name, scrambled>, in the menus
+// and while playing alone. A host writes there: "come to my game", with its key, again and again until their game says that
+// it has it, and then now and then, so that they see whether the lobby is still there. Such a letter is sealed with the name
+// and the host's key: who doesn't know the name learns nothing from it. The host's lobby need not be on the list (hide):
+// then only who was invited can find it. Nobody checks names here, neither the invited one's nor the host's, and somebody who
+// knows a name can find out whether that player's game is on. Addresses are told only once the invited one comes.
+//
 // What the router makes of this Vita's own address is asked of two public computers that tell it ("STUN", [RFC 8489]). If
 // each of them sees another port, the router is strict: it shows everybody a different one, and nobody can be told where
 // to knock. Two strict routers, or one and a careful one, don't come together; the list says so.
@@ -41,7 +48,7 @@ namespace net {
 
 class Meet {
 public:
-    enum class Role : uint8_t { None, Host, Seeker };
+    enum class Role : uint8_t { None, Host, Seeker, Listener };  // v1.0.3 Listener: only waits to be invited (needs no `out`)
     static constexpr int kServers = 6, kMirrors = 4;
     static constexpr size_t kGames = 64, kPeople = 64;  // [Ours] so many are kept in mind
 
@@ -62,6 +69,25 @@ public:
         bool hopeless;  // both have knocked for a while: the routers don't let them come together
     };
     std::vector<Far> far(double now, const Browser& list) const;
+
+    // v1.0.3 invites.
+    static constexpr size_t kGuests = 8;  // [Ours] so many can be invited to a lobby at a time
+    void call_me(const std::string& name);        // the name this Vita's player is invited by; before start(), and it stays
+    void hide(bool on);                           // a host: off the list, or on it again
+    bool invite(const std::string& name);         // a host: also once more. False: no name, or too many
+    enum class Word : uint8_t { None, Sent, Has };  // not invited; no answer (yet); their game has it
+    Word invited(const std::string& name) const;
+    bool inviting() const { return !guests_.empty(); }
+    bool expects(const Address& from) const;      // a host: somebody at this address has written to it
+    struct Invitation {
+        Info info;
+        uint8_t key[32];
+        uint8_t round = 0;  // the host's how manieth to this name
+        bool gone = false;  // it is over: the lobby has closed, or its game has begun
+    };
+    bool take_invitation(Invitation* out);        // what has come in, one after the other; a lobby's comes again and again
+    void want(const uint8_t key[32], const Info& info);  // a seeker: the game it was invited to
+    static std::string plain_name(const std::string& name);  // as names are compared ("" if it can't be one)
 
     // How it goes.
     int up() const;                                               // servers reached
@@ -109,6 +135,7 @@ private:
         double next = 0, answered = -1;
         int tries = 0, version = -1;
         uint32_t last = 0;
+        bool wanted = false;  // v1.0.3 invited: it need not be on the list
     };
     struct Person {
         uint8_t key[32];
@@ -119,11 +146,31 @@ private:
         int knocked = 0;
         uint32_t last = 0;
     };
+    struct Guest {  // v1.0.3 a host: whom it invites
+        std::string name, box;  // plain_name, and where their game listens
+        uint8_t key[32];
+        uint8_t round = 0;
+        bool has = false;
+        int told = 0;
+        double next = 0;
+    };
+    struct Caller {  // who invites this Vita's player
+        uint8_t key[32];
+        uint32_t last = 0;
+        bool keyed = false;
+        Keys keys;
+        double told = -100;
+    };
     void serve(int k, double now);
     void message(int k, const Mqtt::Message& m, double now);
     void listing(int k, const std::string& name, const uint8_t* p, size_t n, bool kept, double now);
     void letter(int k, const uint8_t* p, size_t n, double now);
     void tell_all(double now);
+    void call(Guest& g, bool gone);
+    void call_guests(double now);
+    void invitation(const uint8_t* p, size_t n, double now);
+    void has_it(const uint8_t* p, size_t n, double now);
+    void to_all(const std::string& topic, const std::string& letter);
     void knock(double now);
     void ask(double now, Browser* list);
     void ask_mirrors(double now);
@@ -153,6 +200,11 @@ private:
     Browser* list_ = nullptr;  // while update() runs
     std::vector<Game> games_;
     std::vector<Person> people_;
+    std::string called_, box_;  // v1.0.3 this Vita's player
+    bool hidden_ = false;
+    std::vector<Guest> guests_;
+    std::vector<Caller> callers_;
+    std::vector<Invitation> came_;
     float reckon_ = 0, reply_ = 0, send_ = 0;  // what may be done now
     int knocks_ = 0;
 };

@@ -25,11 +25,12 @@ void stick_normalize(uint8_t raw_x, uint8_t raw_y, float dead_zone, float* out_x
     *out_y = y / mag * scaled;
 }
 
-uint32_t touch_button(float x, float y) {
+uint32_t touch_button(float x, float y, bool rear, bool tv) {
     if (!(x >= 0.f && x <= 1.f && y >= 0.f && y <= 1.f)) return 0;
-    if (x < 0.25f) return y < 0.5f ? kTouchLB : kTouchLS;
-    if (x > 0.75f) return y < 0.5f ? kTouchRB : kTouchRS;
-    return 0;
+    if (rear) return y >= 0.5f ? 0 : x < 0.5f ? kTouchLB : kTouchRB;
+    if (x >= 0.25f && x <= 0.75f) return 0;
+    if (y < 0.5f) return !tv ? 0 : x < 0.5f ? kTouchLB : kTouchRB;
+    return x < 0.5f ? kTouchLS : kTouchRS;
 }
 
 void buttons_to_string(uint32_t held, char* buf, int size) {

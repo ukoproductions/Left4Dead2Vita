@@ -552,6 +552,12 @@ if(L4D2CONV_TESTS)
   target_compile_options(lamp_test PRIVATE -Wall -Wextra)
   add_test(NAME lamp_test COMMAND lamp_test)
 
+  # v1.0.3: the marks that say where a hit came from.
+  add_executable(hit_marks_test ${TEST_DIR}/hit_marks_test.cpp ${L4D2VITA_ROOT}/source/game/hit_marks.cpp)
+  target_include_directories(hit_marks_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_compile_options(hit_marks_test PRIVATE -Wall -Wextra)
+  add_test(NAME hit_marks_test COMMAND hit_marks_test)
+
   # v0.66.2: the Spitter's spit in the air, and its acid on a map's floor.
   add_executable(spit_test ${TEST_DIR}/spit_test.cpp ${L4D2VITA_ROOT}/source/game/spit.cpp ${L4D2VITA_ROOT}/source/game/inferno.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)

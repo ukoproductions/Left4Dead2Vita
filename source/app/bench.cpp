@@ -24,7 +24,7 @@ int parse(const char* text, size_t len, Script* out) {
     *out = Script();
     size_t i = 0;
     while (i < len) {
-        char line[256];
+        char line[1024];
         size_t n = 0;
         while (i < len && text[i] != '\n') {
             if (n + 1 < sizeof line) line[n++] = text[i];

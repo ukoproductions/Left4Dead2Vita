@@ -216,7 +216,7 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
         }
         case Oob::Query: {
             Query m;
-            if (!read(r, &m) || !lobby_.listed) break;  // v1.0.0 a private game is not for the lists
+            if (!read(r, &m) || (!lobby_.listed && !(expects_ && expects_(from)))) break;  // v1.0.0 a private game is not for the lists
             reply(from, out, write_oob(out, sizeof out, info()));
             return;
         }
@@ -668,7 +668,7 @@ void Browser::ask(const Address& a, double now, bool sure) {
         }
         return;
     }
-    if (asked_.size() >= 48) {  // [Ours] a fixed cap: the one that has been silent longest goes
+    if (asked_.size() >= 96) {  // [Ours] a fixed cap: the one that has been silent longest goes
         size_t w = asked_.size();
         for (size_t i = 0; i < asked_.size(); ++i)
             if (asked_[i].answered < 0 && (w == asked_.size() || asked_[i].first < asked_[w].first)) w = i;
@@ -724,7 +724,7 @@ void Browser::update(double now) {
             if (g) g->addr = from, g->ping = ping;
         }
         if (!g) {
-            if (games_.size() >= 32) continue;  // [Ours] a fixed cap on what is listed
+            if (games_.size() >= 64) continue;  // [Ours] a fixed cap on what is listed (v1.0.3 as many as net/meet.h keeps)
             games_.push_back(Game());
             g = &games_.back();
             g->addr = from;

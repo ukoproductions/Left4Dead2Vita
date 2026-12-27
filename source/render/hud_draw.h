@@ -58,6 +58,8 @@ private:
 void hud_begin(int screen_w, int screen_h);
 // A textured quad, turned by `angle` (radians, clockwise on screen) about its centre.
 void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t rgba, float angle = 0);
+// v1.0.3 the same, added to what is there ($additive): by its alpha.
+void hud_image_added(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t rgba, float angle = 0);
 // A flat rectangle of colour `rgba` (vgui FillRect).
 void hud_rect(float x, float y, float w, float h, uint32_t rgba);
 // v0.59.2 [SDK] vgui DrawFilledRectFade: colour `rgb` (0xRRGGBB00), its alpha going from a0 to

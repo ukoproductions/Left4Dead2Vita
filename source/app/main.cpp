@@ -55,6 +55,7 @@
 #include "../game/items.h"
 #include "../game/screen_fade.h"
 #include "../game/vscript.h"
+#include "../game/hit_marks.h"
 #include "../game/inferno.h"
 #include "../game/inferno_ground.h"
 #include "viewmodel.h"
@@ -441,10 +442,11 @@ struct ModeRules {
     }
 };
 
-constexpr const char* kVersion = "1.0.2 (online lobbies, working elevators, much less stutter)";
+constexpr const char* kVersion = "1.0.3 (invites by PSN name, every open lobby in a list, marks for hits)";
 // The build both ends of a multiplayer game must share: "a.b.c" as a*10000 + b*100 + c. v1.0.2 The first version that this one
 // plays together with. To be raised with every change of the game's rules or of what its Vitas tell each other; a new way
-// to find each other is none (that has numbers of its own: net::kProtocolVersion, net/meet.h).
+// to find each other is none (that has numbers of its own: net::kProtocolVersion, net/meet.h), nor is a word that older
+// ones pass over (v1.0.3 net::GameMsg::Hurt: without it only the marks for hits are missing).
 constexpr uint32_t kPlaysWith = 10001;
 constexpr int kMaxMaps = 128;  // all 62 shipped maps fit
 
@@ -957,22 +959,25 @@ int main() {
     // texture is freed again after each load (VRAM is tight). It stays on screen until the menu's
     // first frame: nothing else is drawn before it (vitaGL is built without its splash screen).
     static GLuint loading_tex = 0;
+    // A picture of the game's that the converter's appconv put into the app: `w` x `h` RGBA8888. 0: not there.
+    auto app_picture = [](const char* path, int w, int h) -> GLuint {
+        plat::FileData lf;
+        if (!plat::read_file(path, &lf) || lf.size != static_cast<size_t>(w) * static_cast<size_t>(h) * 4) lf.release();
+        GLuint tex = 0;
+        if (lf.data) {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, lf.data);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        lf.release();
+        return tex;
+    };
     static fade::Fade screen_fade;  // v0.52: env_fade (game/screen_fade.h)
     auto show_loading = [&]() {
-        if (!loading_tex) {
-            const size_t px = static_cast<size_t>(kScreenW) * kScreenH;
-            plat::FileData lf;
-            if (!plat::read_file("app0:loading.rgba", &lf) || lf.size != px * 4) lf.release();
-            if (lf.data) {
-                glGenTextures(1, &loading_tex);
-                glBindTexture(GL_TEXTURE_2D, loading_tex);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kScreenW, kScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, lf.data);
-                glBindTexture(GL_TEXTURE_2D, 0);
-            }
-            lf.release();
-        }
+        if (!loading_tex) loading_tex = app_picture("app0:loading.rgba", kScreenW, kScreenH);
         if (!loading_tex) return;
         for (int k = 0; k < 2; ++k) {  // both buffers, so the image stays up during the load
             glViewport(0, 0, kScreenW, kScreenH);
@@ -2045,8 +2050,10 @@ int main() {
         if (shake_asks.size() < 64) shake_asks.push_back(c);
     };
     static bool fire_of_crackers[4] = {};  // v0.66.0 a fireworks crate's: func_extinguisher asks for them by themselves
+    static int fire_by[4] = {};            // v1.0.3 whose it is (Boom::by)
     // v0.66.2 `normal`: the surface it struck (null: whatever is under it), `push`: what threw it there.
-    auto start_fire = [&](const float at[3], int most = fire::kMaxFlames, bool crackers = false, const float* normal = nullptr, const float* push = nullptr) {
+    auto start_fire = [&](const float at[3], int most = fire::kMaxFlames, bool crackers = false, const float* normal = nullptr, const float* push = nullptr,
+                          int by = Pickups::kNobody) {
         // A fire's slot: a free one, else the one with the fewest pieces ([Ours] 4 at once).
         int slot = 0;
         for (int i = 0; i < 4; ++i) {
@@ -2073,6 +2080,7 @@ int main() {
         fire_seed = fire_seed * 1664525u + 1013904223u;
         fire_ground = {&collision, &map.nav, false};
         fire_of_crackers[slot] = crackers;
+        fire_by[slot] = by;
         if (!infernos[slot].start(fire::kFire, on, up, push, fire_seed, fire::ground(&fire_ground), most)) return;  // deep water
         if (crackers) return;
         play_at("Inferno.Start", -1, on);
@@ -2148,6 +2156,7 @@ int main() {
             d.attacker = ours ? dmg::Attacker::Survivor : dmg::Attacker::World;
             d.has_from = true;
             memcpy(d.from, b.at, sizeof d.from);
+            if (ours) d.by = dmg::By::survivor(b.by);  // v1.0.3
             const float health = p.health + p.temp_health;
             const bool down = p.life != player::Life::Alive;
             const float took = player::take_damage(p, d).taken;
@@ -2202,7 +2211,7 @@ int main() {
             bm.by = b.by == ent::kPlayerEntity ? -1 : ent::is_mate(b.by) ? ent::kMateEntity - b.by : Pickups::kNobody;
             const int killed = boom(bm);
             shake_at(b.at, 20.f, 2.5f, 1.5f, 1000.f);
-            start_fire(b.at, 8);
+            start_fire(b.at, 8, false, nullptr, nullptr, bm.by);
             LOGI("fuel barrel %d goes up: %d infected killed", b.entity, killed);
         }
         ents.blown().clear();
@@ -2227,10 +2236,10 @@ int main() {
         if (s_net.host()) s_net.go_off(k, at);  // v0.62.0 the players see it go off too
         if (k->cls == "weapon_gascan") {
             fx_at("gas_explosion_pump", at);
-            start_fire(at);
+            start_fire(at, fire::kMaxFlames, false, nullptr, nullptr, by);
         } else if (k->cls == "weapon_fireworkcrate") {
             play_at("FireworksCrate.Start", -1, at);
-            start_fire(at, fire::kMaxFlames, true);
+            start_fire(at, fire::kMaxFlames, true, nullptr, nullptr, by);
         } else {
             bomb(at, "explosion_huge", "PropaneTank.Burst", by);
         }
@@ -2305,15 +2314,23 @@ int main() {
     render::hud_load_font(kDataDir, "instructortitle", &hint_font);
     static demo::HealthPanel health_panel;
     health_panel.load(kDataDir, &hud_icons);
+    // v1.0.3 the marks that say where a hit came from (game/hit_marks.h): [Data] VGUI/damageindicator's
+    // picture, sprites/640_pain_up.
+    static hitmark::Marks hit_marks;
+    const GLuint pain_tex = app_picture("app0:pain.rgba", 128, 64);
+    if (!pain_tex) LOGI("hud: no pain.rgba in the app (made without the converter): no marks for hits");
     static demo::ScavengeHud scavenge_hud;  // v0.67.0
     scavenge_hud.load(kDataDir, &hud_icons);
     // The front end (menu.h): the game's UI strings (the base file, then the update's), the
     // campaigns hudconv listed, which of their chapters are on the memory card, and its art.
     static menu::Menu ui;
+    static bool s_invites = false;  // v1.0.3 the player said yes to going online the last time: friends can invite them
     {   // v0.67.0
         plat::FileData set;
         if (plat::read_file(kSettings, &set)) {
-            ui.set_lock30(std::string(reinterpret_cast<const char*>(set.data), set.size).find("fps 30") != std::string::npos);
+            const std::string all(reinterpret_cast<const char*>(set.data), set.size);
+            ui.set_lock30(all.find("fps 30") != std::string::npos);
+            s_invites = all.find("invites on") != std::string::npos;  // v1.0.3
             set.release();
         }
         LOGI("settings: frame rate %s", ui.lock30() ? "locked at 30" : "up to 60");
@@ -3042,6 +3059,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     bool escape_held = false;
     bool rescue_here = false;  // v0.66.3 [Bin] (director + 0x164) the rescue waits for the survivors
     bool crawl_skip = false;
+    bool invite_note = false;  // v1.0.3
     // v0.62.8 [Bin] gameui.dll 0x1000bde6: going on to a chapter after the first, the loading
     // screen draws no poster: the stats panel stays up over the blurred frame until the next
     // map is in, its highlights changing every 10 s.
@@ -5324,6 +5342,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         LOGI("net game: %s helped %s (%d)", helper, target, static_cast<int>(kind));
     };
     net_hooks.go_off = [&](const items::Kind* k, const float at[3]) { prop_goes_off(k, at); };
+    static player::Player::Struck told_hit;  // v1.0.3 by a joined player's host
+    net_hooks.hurt = [&](float amount, const dmg::By& by) { told_hit = {amount, by}; };
     net_hooks.shoot_item = [&](int pk) {
         // The client's shots have used up its health (see the bullet trace below).
         set_off(pk);
@@ -5974,10 +5994,17 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             for (int i = 0; i < maps.count; ++i) s_mp.add_map(maps.names[i]);  // v1.0.0
         }
         const double mp_now = static_cast<double>(plat::now_us()) / 1e6;
+        auto save_settings = [&]() {
+            const std::string set = std::string(ui.lock30() ? "fps 30\n" : "fps 60\n") + (s_invites ? "invites on\n" : "invites off\n");
+            if (!plat::write_file(kSettings, set.data(), set.size())) LOGI("settings: could not write %s", kSettings);
+        };
+        static bool s_typing_friend = false;  // v1.0.3
         if (plat::text_input_active()) {
             std::string typed;
             const int r = plat::text_input_poll(&typed);
-            if (r == 1) {
+            if (r == 1 && s_typing_friend) {
+                if (!s_mp.invite(typed, mp_now)) ui.notify();
+            } else if (r == 1) {
                 ui.lobby = menu::LobbyView();
                 if (s_mp.join_address(typed.c_str(), mp_now)) ui.open_lobby();
                 else ui.notify();
@@ -5986,6 +6013,22 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
         laps.lap("menus");  // v0.62.6 (was part of pre-ents)
         if (s_mp.active()) s_mp.update(mp_now, &ui);
+        // v1.0.3 invites: waited for in the menus and while playing alone, once the player has said yes to going online.
+        // The answer is kept: their friends can reach them as soon as the game runs.
+        if (ui.answer() >= 0 && s_invites != (ui.answer() == 1)) {
+            s_invites = !s_invites;
+            save_settings();
+            LOGI("settings: friends can%s invite this player", s_invites ? "" : "not");
+        }
+        s_mp.listen(s_invites, map.ok, mp_now);
+        s_mp.show_invite(mp_now, &ui);
+        static uint32_t s_noted = 0;
+        static double s_note_until = 0;
+        if (map.ok && !ui.active() && ui.invite.on && s_noted != ui.invite.id) {
+            s_noted = ui.invite.id;
+            s_note_until = mp_now + 8.0;
+        }
+        invite_note = map.ok && !ui.active() && ui.invite.on && mp_now < s_note_until;
         {  // v0.61.0 a client: the host started the game (its map comes as a game message)
             net::Start st;
             int c = 0;
@@ -6080,7 +6123,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 enter_map(mname);
                 if (!map.ok) ui.open(menu::Screen::Main);
             }
-            if (act == menu::Action::ExitToMain) {
+            const bool goes = act == menu::Action::InviteJoin;  // v1.0.3 from a game or a lobby to another one
+            if (act == menu::Action::ExitToMain || (goes && map.ok)) {
                 leave_map();
                 if (s_net.active()) {  // v0.61.0 leaving the game leaves the lobby too
                     s_net.end();
@@ -6093,8 +6137,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 pickups.set_record(false);
             }
             if (act == menu::Action::FrameRate) {  // v0.67.0
-                const std::string set = ui.lock30() ? "fps 30\n" : "fps 60\n";
-                if (!plat::write_file(kSettings, set.data(), set.size())) LOGI("settings: could not write %s", kSettings);
+                save_settings();
                 LOGI("settings: frame rate %s", ui.lock30() ? "locked at 30" : "up to 60");
             }
             // v0.59.0 multiplayer.
@@ -6130,7 +6173,26 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     break;
                 case menu::Action::JoinByAddress:
                     // [Ours] the dialog's title.
+                    s_typing_friend = false;
                     if (!plat::text_input_open("Join by address (IP or IP:port)", "", 21, plat::TextInputType::Url)) ui.notify();
+                    break;
+                // v1.0.3 invites. [Ours] a PSN name has 16 characters at the most.
+                case menu::Action::InviteType:
+                    s_typing_friend = true;
+                    if (!ui.online() || !plat::text_input_open("Your friend's PSN name", "", 16, plat::TextInputType::Text)) ui.notify();
+                    break;
+                case menu::Action::InviteFriend:
+                    if (!ui.online() || !s_mp.invite(ui.friend_name(), mp_now)) ui.notify();
+                    break;
+                case menu::Action::InviteForget: s_mp.forget(ui.friend_name()); break;
+                case menu::Action::InviteLater: s_mp.refuse_invite(); break;
+                case menu::Action::InviteJoin:
+                    ui.lobby = menu::LobbyView();
+                    if (!s_mp.join_invite(mp_now)) {
+                        ui.lobby.state = menu::LobbyView::State::Failed;
+                        ui.lobby.failure = "#L4D360UI_WaitScreen_SystemLinkFailed";
+                    }
+                    ui.open_lobby();
                     break;
                 case menu::Action::LobbyChanged: s_mp.set_info(ui.character(), ui.ready()); break;
                 case menu::Action::LobbyStart: {
@@ -6302,7 +6364,35 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 s_net.host_map(maps.names[map_idx], false, s_round_seed, static_cast<double>(plat::now_us()) / 1e6);
             respawn();
         };
-        if (const int who = kTestDisplay && keys.on() && map.ok ? keys.take_loss() : 0) {
+        const int who = kTestDisplay && keys.on() && map.ok ? keys.take_loss() : 0;
+        if (who >= 4 && !s_net.client()) {  // v1.0.3
+            int n = 0;
+            if (who == 5) {
+                static const char* const kNames[] = {"smoker", "boomer", "hunter", "spitter", "jockey", "charger"};
+                for (int k = 0; k < 6; ++k) {
+                    const float yr = (pl.yaw + 50.f - 20.f * static_cast<float>(k)) * 3.14159265f / 180.f;
+                    const float at[3] = {pl.mv.pos[0] + 220.f * cosf(yr), pl.mv.pos[1] + 220.f * sinf(yr), pl.mv.pos[2] + 8.f};
+                    n += chars.spawn_named(kNames[k], at, pl.yaw + 180.f) != 0;
+                }
+            } else {
+                static demo::InfectedCrowd::NetAgent a[demo::kMaxAgents];
+                bool had[demo::kMaxAgents] = {};
+                uint32_t before[demo::kMaxAgents];
+                const int b = chars.export_net(a, demo::kMaxAgents);
+                for (int k = 0; k < b; ++k) before[k] = a[k].uid;
+                n = chars.spawn_group(collision, pl.mv.pos, pl.yaw, 4);
+                const int c = who == 4 ? chars.export_net(a, demo::kMaxAgents) : 0;
+                for (int k = 0; k < c; ++k) {
+                    for (int j = 0; j < b; ++j) had[k] |= before[j] == a[k].uid;
+                    if (!had[k]) chars.damage_uid(a[k].uid, 1000.f, false, pl.mv.pos, 0);
+                }
+                int whom = 0;  // "mob": they go for the first who joined, else for this player
+                for (int b2 = bots.count(); b2-- > 0;)
+                    if (bots.control(b2) != SurvivorBots::Control::Brain) whom = b2 + 1;
+                if (who == 6) chars.alert_within(pl.mv.pos, 1000.f, whom);
+            }
+            LOGI("keys: %d %s", n, who == 4 ? "bodies" : who == 5 ? "specials" : "infected");
+        } else if (who && who < 4) {
             pl.life = player::Life::Dead;
             for (int b = 0; b < bots.count(); ++b)
                 if (who == 2 || (who == 3 && bots.control(b) != SurvivorBots::Control::Brain)) bots.body(b).life = player::Life::Dead;
@@ -7748,7 +7838,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         launcher_blast(e.pos, e.upgrade, e.by);
                     } else if (c == "weapon_molotov") {
                         fx_at("molotov_explosion", e.pos);
-                        start_fire(e.pos, fire::kMaxFlames, false, e.normal, e.push);
+                        start_fire(e.pos, fire::kMaxFlames, false, e.normal, e.push, e.by);
                     } else if (c == "weapon_vomitjar") {
                         // [Bin] vomitjar_radius 110, vomitjar_duration_infected_bot 20 s. [Bin] the
                         // splash places an info_goal_infected_chase, whose InfectedChaseGoal.Attract
@@ -7826,6 +7916,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                         d.amount = burn;
                         d.type = dmg::kBurn;
                         d.attacker = dmg::Attacker::World;
+                        if (fire_by[i] >= -1) d.by = dmg::By::survivor(fire_by[i]);  // v1.0.3
                         player::take_damage(p, d);
                     }
                     if (s_net.client()) continue;  // the host's fire burns the map's things
@@ -9068,7 +9159,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (walk && pl.life != player::Life::Dead && !s_net.client()) {  // v0.62.3 the host's
                 float from[demo::kMaxAgents * 2][3];
                 special::Class hit_cls[demo::kMaxAgents * 2];
-                const int nh = chars.take_hits(from, demo::kMaxAgents * 2, hit_cls);
+                uint32_t hit_uid[demo::kMaxAgents * 2];  // v1.0.3
+                const int nh = chars.take_hits(from, demo::kMaxAgents * 2, hit_cls, hit_uid);
                 // v0.50: the specials' pins, spit and charges.
                 const float sd = chars.take_special_damage(-1);
                 if (sd > 0) {
@@ -9076,6 +9168,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     d.amount = sd;
                     d.type = dmg::kSlash;
                     d.attacker = dmg::Attacker::Infected;
+                    d.by = chars.damage_by(-1);
                     const player::Life before = pl.life;
                     player::take_damage(pl, d);
                     if (pl.life != before) LOGI("player: %s -> %s (special)", player::life_name(before), player::life_name(pl.life));
@@ -9086,6 +9179,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     d.amount = acid;
                     d.type = dmg::kAcid;
                     d.attacker = dmg::Attacker::Infected;
+                    d.by = chars.acid_by(-1);
                     const player::Life before = pl.life;
                     player::take_damage(pl, d);
                     if (pl.life != before) LOGI("player: %s -> %s (acid)", player::life_name(before), player::life_name(pl.life));
@@ -9118,6 +9212,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     d.attacker = dmg::Attacker::Infected;
                     d.has_from = true;
                     memcpy(d.from, from[h], sizeof d.from);
+                    d.by = dmg::By::infected(hit_uid[h]);
                     const player::Life before = pl.life;
                     const player::Result r = player::take_damage(pl, d);
                     hints.survivor_hurt(-1, from[h], hit_cls[h], static_cast<int>(d.type), r.taken);  // v0.63.0
@@ -9302,6 +9397,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                             d.attacker = dmg::Attacker::Survivor;
                             d.has_from = true;
                             memcpy(d.from, eye_p, sizeof d.from);
+                            d.by = dmg::By::survivor(-1);
                             LOGI("shot: hit %s (friendly fire, %.1f%s)", bots.name(sbh), d.amount, meant ? "" : ", not aimed at");
                             if (d.amount > 0 && player::take_damage(mate, d).taken > 0) mate_hurt(sbh, d.type);
                             --layers;
@@ -9964,7 +10060,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 y += lh;
                 render::debug_text(8, kScreenH - 3 * lh - 4, s, rgba(255, 220, 120),
                                    "X JUMP  O RELOAD  SQUARE USE  TRIANGLE LAST WEAPON  R FIRE  L SHOVE  UP LIGHT  LEFT/RIGHT/DOWN THROW, HEAL, PILLS\n"
-                                   "SCREEN CORNERS: CROUCH, TURN ROUND  START MENU  SELECT THIS TEXT  SELECT+  TRIANGLE FLY  O RESTART  SQUARE INFECTED\n"
+                                   "REAR TOUCHPAD, UPPER LEFT: CROUCH, UPPER RIGHT: TURN ROUND  START MENU  SELECT THIS TEXT  SELECT+  TRIANGLE FLY  O RESTART  SQUARE INFECTED\n"
                                    "X CLEAR  L CLIPS  R GPU TEST  LEFT DIRECTOR  RIGHT SHADE/FOG  UP VSYNC  DOWN PVS  START EXIT  LOWER LEFT CAPTURE");
             }
             render::debug_end();
@@ -10007,6 +10103,51 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (!overlay_off && (gb_cfg < 0 || gb_cfg == GpuBreakdown::kPlusHud)) {
                 render::hud_begin(kScreenW, kScreenH);
                 demo::hint_draw(instructor.locators(), hud_icons, hint_font, instructor.now());
+                render::hud_end();
+            }
+        }
+        // v1.0.3 where the hits came from. A joined player's: only what the host says, who does the hurting.
+        const player::Player::Struck struck = s_net.client() ? told_hit : pl.struck;
+        pl.struck = told_hit = {};
+        if (walk && (struck.amount > 0 || hit_marks.count())) {
+            hitmark::View hv;
+            hv.eye[0] = cam.pos.x, hv.eye[1] = cam.pos.y, hv.eye[2] = cam.pos.z;
+            hv.yaw = cam.yaw_deg;
+            hv.pitch = cam.pitch_deg;
+            hv.width = kScreenW;
+            hv.height = kScreenH;
+            const hitmark::Finder attacker = [&](const dmg::By& by, float at[3]) {
+                const player::Player* p = nullptr;
+                switch (by.kind) {
+                    case dmg::By::Kind::World: at[0] = at[1] = at[2] = 0; return true;
+                    case dmg::By::Kind::Infected: return chars.eyes_of(static_cast<uint32_t>(by.id), at);
+                    case dmg::By::Kind::Survivor: p = by.id < 0 ? &pl : by.id < bots.count() ? &bots.body(by.id) : nullptr; break;
+                    default: break;
+                }
+                if (!p) return false;
+                memcpy(at, p->mv.pos, 12);
+                at[2] += move::eye_height(p->mv, p->mp);
+                return true;
+            };
+            const double t = static_cast<double>(plat::now_us()) / 1e6;
+            if (struck.amount > 0 && pl.life != player::Life::Dead) {
+                static uint32_t seed = 1;
+                float noise[3];
+                for (float& n : noise) {
+                    seed = seed * 1664525u + 1013904223u;
+                    n = static_cast<float>(seed >> 8) / 8388607.5f - 1.f;
+                }
+                hit_marks.hit(struck.amount, struck.by, attacker, hv, t, noise);
+#ifdef L4D2VITA_ONLINE_TEST
+                LOGI("marks: %.1f by %d/%d, %d now", static_cast<double>(struck.amount), static_cast<int>(struck.by.kind), static_cast<int>(struck.by.id), hit_marks.count());
+#endif
+            }
+            hitmark::Quad q[hitmark::kMost];
+            const int n = hit_marks.draw(attacker, hv, t, q, hitmark::kMost);
+            if (n && pain_tex && pl.life != player::Life::Dead && !overlay_off && !intro.active() && outro_camera < 0 && transition_map.empty() && !crawl.active()) {
+                render::hud_begin(kScreenW, kScreenH);
+                for (int k = 0; k < n; ++k)
+                    render::hud_image_added(pain_tex, q[k].x, q[k].y, q[k].w, q[k].h, 0, 0, 1, 1, 0xffffff00u | static_cast<uint32_t>(q[k].alpha * 255.f), q[k].angle);
                 render::hud_end();
             }
         }
@@ -10200,6 +10341,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
         // The pause menu over the frozen game.
         if (ui.active()) menu::draw(ui, ui_strings, ui_art, kScreenW, kScreenH, true);
+        else if (invite_note) menu::draw_note((ui.invite.from + " invites you to a game. START to answer").c_str(), ui_art, kScreenW, kScreenH);
         overlay_ms = (plat::now_us() - to) / 1000.f;
         cpu_ms = (plat::now_us() - t) / 1000.f;  // CPU time to build/submit the frame
         laps.lap("hud");

@@ -62,7 +62,7 @@ void Online::begin_table(double now) {
 void Online::end() {
     meet_.stop();
     dht_.stop();
-    table_ = false;
+    table_ = quiet_ = false;
     role_ = Role::None;
     people_.clear();
     knocks_ = 0;
@@ -96,7 +96,7 @@ void Online::update(double now, Browser* list) {
     if (role_ == Role::None || !s_) return;
     meet_.update(now, list);
     if (meet_.up()) served_ = now;
-    if (!table_ && now - served_ > kFallback) begin_table(now);
+    if (!table_ && !quiet_ && now - served_ > kFallback) begin_table(now);
     if (!table_) return;
     dht_.update(now);
     int topic;

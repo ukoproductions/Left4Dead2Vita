@@ -20,6 +20,7 @@
 #include "../game/body_limit.h"
 #include "../game/collision.h"
 #include "../game/cutouts.h"
+#include "../game/damage.h"
 #include "../game/inferno.h"
 #include "../game/infected.h"
 #include "../game/area_state.h"
@@ -85,8 +86,8 @@ public:
         float tip[3] = {};
     };
     int export_net(NetAgent* out, int max);
-    // The appearance of infected `i`: its model's name, class, variant and body parts.
-    void net_look(int i, const char** model, uint8_t* cls, uint8_t* variant, uint32_t* body) const;
+    // The appearance of the infected of that number (NetAgent::uid): its model's name, class, variant and body parts.
+    void net_look(uint32_t uid, const char** model, uint8_t* cls, uint8_t* variant, uint32_t* body) const;
     void set_puppet(bool on) { puppet_ = on; }
     bool puppet() const { return puppet_; }
     bool puppet_spawn(uint32_t uid, const char* model, uint8_t cls, uint8_t variant, uint32_t body);
@@ -187,7 +188,12 @@ public:
     const CrowdStats& stats() const { return stats_; }
     // Claw hits on the player since the last call: up to `max` attacker positions (feet), and
     // (when `cls` is given) each attacker's class (None: a common; Tank, Witch: theirs).
-    int take_hits(float (*from)[3], int max, special::Class* cls = nullptr);
+    int take_hits(float (*from)[3], int max, special::Class* cls = nullptr, uint32_t* uids = nullptr);
+    // v1.0.3 whose take_special_damage(who) / take_acid_damage(who) was, once that was more than 0.
+    dmg::By damage_by(int who) const { return dmg::By::infected(surv_damage_by_[who + 1]); }
+    dmg::By acid_by(int who) const { return dmg::By::infected(surv_acid_by_[who + 1]); }
+    // v1.0.3 an infected's feet and how high its eyes are ([Bin] its model's "forward" point). False: it is gone.
+    bool eyes_of(uint32_t uid, float at[3]) const;
     // v0.51: 0 Easy .. 3 Expert (the Tank's health and damage, the Witch's anger on Easy).
     void set_difficulty(int d);
     // v0.51: the player's unit view direction (the Witch notices being looked at).
@@ -267,7 +273,7 @@ public:
     // `player_dead`: the player is not a target (a dead player's body is left alone).
     void set_others(const Other* o, int n, bool player_dead);
     // Claw hits on other survivor `k` since the last call (attacker feet in `from`, up to `max`).
-    int take_other_hits(int k, float (*from)[3], int max, special::Class* cls = nullptr);
+    int take_other_hits(int k, float (*from)[3], int max, special::Class* cls = nullptr, uint32_t* uids = nullptr);
 
     // Task 18/19: weapons. The first living infected whose hitboxes ([SDK] studiohdr hitbox
     // set 0, posed with this frame's bones) the segment a->b crosses: its index, `frac` along
@@ -452,6 +458,7 @@ public:
         float damage = 0;
         uint32_t type = 0;             // dmg::Type
         float from[3] = {0, 0, 0};
+        uint32_t uid = 0;              // v1.0.3 the Charger's
     };
     // Once each; it counts until the next lead().
     bool take_knock(int who, Knock* out);
@@ -542,6 +549,7 @@ private:
     int surv_slot_pinned_[kSurvivors] = {};  // agent uid holding each survivor (0 none), last step
     float surv_bile_[kSurvivors] = {};
     float surv_damage_[kSurvivors] = {};
+    uint32_t surv_damage_by_[kSurvivors] = {}, surv_acid_by_[kSurvivors] = {};  // v1.0.3 uids
     float stagger_t_[kSurvivors] = {}, stagger_dir_[kSurvivors][2] = {};
     void stagger(int sl, const float from[3]);
     // v0.66.1 the team as a charge sees it; the Charger that took its step already (its uid, 0 none).
@@ -594,6 +602,7 @@ private:
         float pos[3], vel[3];
         float age, spin;
         float damage;   // v0.66.0 0: the Tank's own
+        uint32_t uid;   // v1.0.3 the Tank's; 0: the map's
     };
     static constexpr int kMaxRocks = 10;  // v0.66.0 c7m3's end throws six
     Rock rock_[kMaxRocks];
@@ -607,16 +616,18 @@ private:
     struct Acid {
         fire::Inferno pieces;  // v0.66.2
         uint32_t id = 0;
+        uint32_t by = 0;       // v1.0.3 the Spitter's uid
     };
     Acid acid_[8];
     int acid_count_ = 0;
     uint32_t next_acid_ = 1;
     bool small_acid_ = false;
-    void pour(const float at[3], const float normal[3], int most, fire::MapGround* g);
+    void pour(const float at[3], const float normal[3], int most, fire::MapGround* g, uint32_t by);
     void step_spit(float dt, const coll::World& world);
     static float body_in_way(void* self, const float a[3], const float b[3], float feet[3]);
     const navm::NavMesh* nav_now_ = nullptr;  // the last update's
     float dying_at_[8][3];
+    uint32_t dying_by_[8];  // v1.0.3
     int dying_count_ = 0;  // Spitters that died since the last step: they leave a little acid
     void survivor_feet(int slot, float out[3]) const;
     bool survivor_alive(int slot) const;
@@ -754,6 +765,7 @@ private:
         int who;
         float from[3];
         special::Class cls;
+        uint32_t uid;
     };
     OtherHit other_hits_[64];
     int other_hit_count_ = 0;

@@ -51,6 +51,8 @@ public:
     void begin(Role r, const uint8_t secret[32], bool anywhere, double now);
     void server(const Address& a) { meet_.server(a); }  // (after begin)
     void mirror(const Address& a) { meet_.mirror(a); }
+    Meet& invites() { return meet_; }                      // v1.0.3 (net/meet.h)
+    void only_servers(bool on) { quiet_ = on; }            // (after begin) never by the table: a hidden lobby, or the way to one
     void offer(const Info& game) { meet_.offer(game); }  // a host: what the lists show of it
     bool table() const { return table_; }                // the table is used: it wants places to begin at (node, guide)
     void node(const Address& a) { dht_.begin_at(a); }  // one of the table's computers, to begin at (from the last time)
@@ -84,7 +86,7 @@ private:
     Dialer* dial_ = nullptr;
     Meet meet_;
     Dht dht_;
-    bool table_ = false, anywhere_ = false;
+    bool table_ = false, anywhere_ = false, quiet_ = false;
     uint64_t seed_ = 0;
     double served_ = 0, table_since_ = 0;
     Role role_ = Role::None;

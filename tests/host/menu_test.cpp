@@ -381,8 +381,15 @@ TEST(play_online_creates_a_lobby) {
     CHECK(m.mode_flyout_item() == menu::kFlySinglePlayer);
     m.update(press("down"), 0.016f);
     CHECK(m.mode_flyout_item() == menu::kFlyCustomMatch);
-    m.update(press("x"), 0.016f);
+    // v1.0.3 the list of all open lobbies first; Create Lobby is its last row but one.
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking());
+    CHECK(m.update(press("o"), 1.f) == menu::Action::Browse && m.screen() == menu::Screen::Browse && m.browse_all() && !m.online());
+    CHECK(m.browse_access() == menu::kAccessPublic && m.browse_game() == -1 && m.focus() == m.browse_create_row());
+    CHECK(m.update(press("x"), 1.f) == menu::Action::LeaveLobby);
     CHECK(m.screen() == menu::Screen::Solo && m.creating());
+    // Circle: back to the list, and again. The no still holds.
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::Browse && m.screen() == menu::Screen::Browse && !m.asking());
+    CHECK(m.update(press("x"), 1.f) == menu::Action::LeaveLobby && m.screen() == menu::Screen::Solo && m.creating());
     // Down through the rows: Game Access in the character's place.
     m.update(press("down"), 0.016f);
     m.update(press("down"), 0.016f);
@@ -452,8 +459,10 @@ TEST(found_games_are_joined_by_name_or_address) {
     CHECK(m.browse_access() == menu::kAccessLan && m.browse_rows() == 1);
     menu::FoundGame g;
     g.host = "Zoey_PSN";
+    g.id = 1;
     m.games.push_back(g);
     g.host = "Full";
+    g.id = 2;
     g.players = 4;
     m.games.push_back(g);
     m.update(press("down"), 0.016f);
@@ -516,7 +525,8 @@ TEST(going_online_is_asked_once) {
     m.update(press("down"), 0.016f);
     m.update(press("down"), 0.016f);
     CHECK(m.mode_flyout_item() == menu::kFlyCustomMatch);
-    m.update(press("x"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::Browse && !m.asking() && m.browse_all());
+    m.update(press("x"), 1.f);
     m.update(press("up"), 0.016f);
     CHECK(m.focus() == menu::kRowStart && m.access() == menu::kAccessPublic);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::CreateLobby && !m.asking());
@@ -530,12 +540,192 @@ TEST(going_online_is_asked_once) {
     n.update(press("down"), 0.016f);
     n.update(press("down"), 0.016f);
     n.update(press("x"), 0.016f);
+    CHECK(n.update(press("o"), 1.f) == menu::Action::Browse);
+    CHECK(n.update(press("left"), 0.016f) == menu::Action::Browse && n.browse_access() == menu::kAccessLan);
+    n.update(press("x"), 1.f);
     n.update(press("up"), 0.016f);
     n.update(press("up"), 0.016f);
-    CHECK(n.focus() == menu::kRowAccess);
-    n.update(press("left"), 0.016f);
+    CHECK(n.focus() == menu::kRowAccess && n.access() == menu::kAccessLan);
     n.update(press("down"), 0.016f);
     CHECK(n.update(press("x"), 0.016f) == menu::Action::CreateLobby && !n.asking() && !n.online());
+}
+
+// v1.0.3: Play Online lists the open lobbies. The list changes while it is looked at, the choice doesn't.
+TEST(the_open_lobbies_are_a_list_to_pick_from) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.asking() && m.update(press("x"), 1.f) == menu::Action::Browse && m.online() && m.answer() == 1);
+    auto game = [](const char* host, uint32_t id) {
+        menu::FoundGame g;
+        g.host = host;
+        g.id = id;
+        g.players = 1;
+        return g;
+    };
+    m.update(press(""), 0.5f);
+    CHECK(m.browse_rows() == 2 && m.browse_game() == -1);
+    // The first one comes just as X is pressed for Create Lobby: that is not a choice.
+    m.games.push_back(game("Zoey", 7));
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Browse && m.browse_game() == 0);
+    m.update(press("down"), 0.016f);
+    CHECK(m.focus() == m.browse_create_row());
+    m.update(press("up"), 0.016f);
+    CHECK(m.browse_game() == 0);
+    // Others come before it: the choice stays with Zoey's.
+    m.games.insert(m.games.begin(), game("Louis", 8));
+    m.games.insert(m.games.begin(), game("Bill", 9));
+    m.update(press(""), 0.016f);
+    CHECK(m.browse_game() == 2 && m.ui_sound() == menu::UISound::None);
+    m.games.erase(m.games.begin());
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::Join && m.games[1].host == "Zoey" && m.screen() == menu::Screen::Lobby);
+    // The one that was chosen goes away under the player's thumb: X doesn't join its neighbour.
+    m.open(menu::Screen::Browse);
+    m.games.push_back(game("Francis", 10));
+    m.update(press(""), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.browse_game() == 1);
+    m.games.erase(m.games.begin() + 1);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.browse_game() == 1);
+    CHECK(m.update(press("x"), 1.f) == menu::Action::Join);
+    // On a button it stays on the button.
+    m.open(menu::Screen::Browse);
+    m.update(press(""), 0.016f);
+    m.update(press("up"), 0.016f);
+    CHECK(m.focus() == m.browse_create_row() + 1);
+    m.games.push_back(game("Coach", 11));
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::JoinByAddress);
+    m.update(press("up"), 0.016f);
+    m.games.clear();
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LeaveLobby && m.screen() == menu::Screen::Solo && m.creating());
+    // Lobbies that can't be joined say so.
+    m.open(menu::Screen::Browse);
+    menu::FoundGame g = game("Rochelle", 12);
+    CHECK(g.open());
+    g.have_map = false;
+    CHECK(!g.open());
+    m.games.push_back(g);
+    CHECK(m.update(press("x"), 1.f) == menu::Action::None && m.notice() > 0 && m.ui_sound() == menu::UISound::Invalid);
+}
+
+// v1.0.3: the leader invites friends by name, from the lobby.
+TEST(the_leader_invites_friends) {
+    using Word = menu::Friend::Word;
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open_lobby();
+    menu::LobbyView& v = m.lobby;
+    v.state = menu::LobbyView::State::In;
+    v.host = true;
+    v.you = 0;
+    v.access = menu::kAccessPublic;
+    v.players[0].present = true;
+    CHECK(menu::lobby_row_works(menu::kLobbyInvite, v));
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbyInvite, v)) == "#L4D360UI_Lobby_InviteFriends_Tip");
+    m.update(press("down"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kLobbyInvite);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Invite && m.focus() == 0);
+    // A name to type; that needs the internet, so it is asked about.
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking());
+    CHECK(m.update(press("x"), 1.f) == menu::Action::InviteType && m.online());
+    menu::Friend f;
+    f.name = "Louis_99";
+    m.friends.push_back(f);
+    f.name = "Zoey";
+    m.friends.push_back(f);
+    CHECK(m.update(press("down"), 0.016f) == menu::Action::None && m.focus() == 1);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::InviteFriend && m.friend_name() == "Louis_99");
+    m.friends[0].word = Word::Sent;
+    m.update(press("up"), 0.016f);
+    m.update(press("up"), 0.016f);
+    CHECK(m.focus() == 2);
+    CHECK(m.update(press("left"), 0.016f) == menu::Action::InviteForget && m.friend_name() == "Zoey");
+    m.friends.pop_back();
+    m.friends[0].word = Word::Here;
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.focus() == 1 && m.notice() > 0);  // who is here already
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Lobby && m.focus() == menu::kLobbyInvite);
+    // With friends on the list it opens on the first of them. The lobby ends meanwhile: back there, where it says why.
+    m.update(press("x"), 0.016f);
+    CHECK(m.screen() == menu::Screen::Invite && m.focus() == 1);
+    v.state = menu::LobbyView::State::Failed;
+    m.update(press(""), 0.016f);
+    CHECK(m.screen() == menu::Screen::Lobby);
+    // Not when it is full, in a LAN game, or by somebody who has joined ([Data] the tips).
+    v.state = menu::LobbyView::State::In;
+    for (auto& p : v.players) p.present = true;
+    CHECK(!menu::lobby_row_works(menu::kLobbyInvite, v));
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Lobby && m.notice() > 0);
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbyInvite, v)) == "#L4D360UI_InGameMainMenu_InviteAFriend_Disabled_Full");
+    v.players[3].present = false;
+    v.access = menu::kAccessLan;
+    CHECK(!menu::lobby_row_works(menu::kLobbyInvite, v));
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbyInvite, v)) == "#L4D360UI_InGameMainMenu_InviteAFriend_Disabled");
+    v.access = menu::kAccessPrivate;
+    CHECK(menu::lobby_row_works(menu::kLobbyInvite, v));
+    v.host = false;
+    CHECK(!menu::lobby_row_works(menu::kLobbyInvite, v));
+}
+
+// v1.0.3: an invite is a question over whatever menu is open, and nothing else gets through meanwhile.
+TEST(an_invite_is_a_question) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Main);
+    m.update(press("right"), 0.016f);
+    auto invite = [&](uint32_t id) {
+        m.invite.on = true;
+        m.invite.id = id;
+        m.invite.from = "Zoey";
+        m.invite.map = "b2";
+        m.invite.players = 1;
+    };
+    CHECK(!m.invited() && m.answer() == -1);
+    invite(1);
+    CHECK(m.invited() && !m.leaves());
+    // It comes in just as X is pressed: that is no answer. It rings.
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.ui_sound() == menu::UISound::Accept && m.ask_yes());
+    CHECK(m.update(press("x"), 0.1f) == menu::Action::None && !m.mode_flyout_open());
+    CHECK(m.update(press("down"), 1.f) == menu::Action::None && !m.ask_yes());
+    CHECK(m.update(press("up"), 0.016f) == menu::Action::None && m.ask_yes());
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::InviteJoin && !m.invited());
+    // Not now, with either button; the menu behind is as it was.
+    invite(2);
+    m.update(press(""), 1.f);
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::InviteLater && m.screen() == menu::Screen::Main && m.mode() == 0);
+    invite(3);
+    m.update(press(""), 1.f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::InviteLater);
+    // From a game (over the pause menu) or a lobby: "Not now" is what is marked at first.
+    m.open(menu::Screen::Pause);
+    invite(4);
+    m.update(press(""), 1.f);
+    CHECK(m.leaves() && !m.ask_yes() && m.update(press("x"), 0.016f) == menu::Action::InviteLater && m.screen() == menu::Screen::Pause);
+    // While the game is on there is no question (the app shows a line instead).
+    m.close();
+    invite(5);
+    CHECK(!m.invited() && m.update(press("x"), 1.f) == menu::Action::None);
+    // One that can't be joined: only "Not now".
+    m.open(menu::Screen::Main);
+    invite(6);
+    m.invite.have_map = false;
+    m.update(press(""), 1.f);
+    m.update(press("up"), 0.016f);
+    CHECK(!m.ask_yes() && m.update(press("x"), 0.016f) == menu::Action::InviteLater);
+    // The question about the internet goes first.
+    invite(7);
+    m.invite.on = false;
+    m.update(press("x"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.asking());
+    m.invite.on = true;
+    CHECK(!m.invited() && m.update(press("o"), 1.f) == menu::Action::QuickMatch && m.answer() == 0);
 }
 
 // v0.67.0: the host goes to the players with right, and can send one away.
@@ -594,11 +784,12 @@ TEST(the_leader_edits_the_lobby) {
     m.update(press("x"), 0.016f);
     m.update(press("down"), 0.016f);
     m.update(press("down"), 0.016f);
-    m.update(press("x"), 0.016f);  // Play Online
+    m.update(press("x"), 0.016f);  // Play Online: v1.0.3 the list first, only of this Wi-Fi
+    CHECK(m.asking() && m.update(press("o"), 1.f) == menu::Action::Browse && !m.online());
+    m.update(press("x"), 1.f);
     CHECK(m.creating() && !m.editing());
     for (int i = 0; i < 4; ++i) m.update(press("down"), 0.016f);
-    m.update(press("x"), 0.016f);
-    CHECK(m.asking() && m.update(press("o"), 1.f) == menu::Action::CreateLobby && !m.online());
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::CreateLobby && !m.asking() && !m.online());  // (asked once is enough)
     CHECK(std::string(m.start_map()) == "b1" && m.difficulty() == 1);
     menu::LobbyView& v = m.lobby;
     v.state = menu::LobbyView::State::In;

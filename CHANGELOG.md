@@ -4450,6 +4450,42 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.0.3 — invite friends by PSN name, every open lobby in a list, marks for hits
+
+Not run on a Vita yet: seen on a PC, in the Vita3K emulator, with two players.
+
+**To use it:** run the new converter with the same output folder. From 1.0.1 or 1.0.2 it only makes the new app, `l4d2vita-1.0.3.vpk`: install that, the `l4d2vita` folder on the Vita can stay as it is. 1.0.1, 1.0.2 and 1.0.3 play together. Some of
+the new things need 1.0.3 on both Vitas, as said below.
+
+### Playing together
+
+- **Invite a friend by their PSN name.** In the lobby: Invite Friends, Enter a PSN name. The name stays on that list. The screen says whether the friend's game is running and has the invite, and when they are in the lobby.
+  - The friend's game asks them, in the menu or during a game: who invites, the campaign, how many players. One press joins. Sony's own messages are not involved, so the friend's game has to be running; if it isn't, the invite waits as long as the
+    lobby is open.
+  - Both need 1.0.3, and the friend must have said yes to going online once. A no switches invites off as well.
+  - A private lobby is on no list. Only who is invited can join it.
+  - Who knows a name can find out whether that player's game is on. The names can't be checked: somebody could call themselves like a friend.
+- **Play Online shows every open lobby** ("All joinable games found"), of every campaign and mode, and you pick one. Until now that list was only behind Play With Friends. Six lines are shown at a time, with a mark at the side when there are more.
+- **Joined players saw special infected as common ones** (reported; in every version since 1.0.0). The host sent the looks of the wrong body as soon as a corpse lay about. The fix is on the host's side, so the host needs 1.0.3 and the others see it with
+  1.0.1 too. In a round with two emulated players and all six kinds, both saw the same body in 38 of 38 cases.
+
+### Controls
+
+- **Crouching:** LB and RB are on the rear touchpad now, LB on its upper left half and RB on its upper right half (by request). Touch the upper left to crouch and again to stand up, the upper right to turn around. The lower half does nothing.
+  Until now they were on the upper corners of the screen, which is where nobody looked for them. On a PlayStation TV they still are, as it has no rear touchpad.
+
+### In the game
+
+- **Red marks round the crosshair say where a hit came from** (reported as missing): the game's own `HudDamageIndicator`, by its numbers. In front is at the top, behind at the bottom. One mark for each attacker, larger for harder hits, for two seconds.
+  - The picture comes from your own game, so the converter has to make the app (1.0.3's does).
+  - A joined player's marks come from the host, who needs 1.0.3 as well.
+
+### Checks
+
+- All 69 groups of PC tests pass. New ones: the rear touchpad, the marks, the message that says who hit a player, the invites (also with 300 strangers who invite in half a minute, and with servers that keep nothing).
+- Vita3K with two players and servers on the same PC: the invite by name into a private lobby, a public lobby picked from the list, the game together, crouching with LB, the host's marks.
+- **Not checked:** any of it on a Vita, the touch on the rear pad itself, invites through the real servers, and the marks of a player who joined (the message that brings them is tested on the PC).
+
 ## 1.0.2 — Quick Match finds whoever looks at the same moment
 
 Tried on a Vita before the release; the details below were seen on a PC, in the Vita3K emulator and in the simulated internet of the tests.

@@ -245,6 +245,7 @@ void land(Player& p, float speed, const coll::World& w) {
     d.amount = cost;
     d.type = dmg::kFall;
     d.attacker = dmg::Attacker::World;
+    d.by.kind = dmg::By::Kind::World;  // [SDK] the world's own hit
     p.fell = take_damage(p, d).taken;
     if (p.fell <= 0) p.fell = 0.001f;
 }
@@ -393,6 +394,7 @@ Result take_damage(Player& p, const dmg::Info& d) {
     }
     r.taken = amount;
     p.damage_taken += amount;  // v0.60.0 the stats' damage taken
+    if (p.struck.amount <= 0) p.struck = {amount, d.by};  // v1.0.3
     if (infected) p.attacked_ago = 0;
     // v0.66.0 [Bin] (0x10306260) an enemy's hit wears it down; nobody's only when it burns or shocks.
     const bool nobody = d.attacker == dmg::Attacker::World || d.attacker == dmg::Attacker::Debug;
