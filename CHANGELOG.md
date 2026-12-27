@@ -4450,6 +4450,35 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.0.4 — the game starts again after going online, and nobody falls out of the next chapter
+
+**To use it:** run the new converter with the same output folder. From 1.0.1 or later it only makes the new app, `l4d2vita-1.0.4.vpk`: install that, the `l4d2vita` folder on the Vita can stay as it is. 1.0.1 to 1.0.4 play together.
+
+### Reported
+
+- **1.0.3 froze on the loading screen from the second start on**, once you had said yes to going online. That answer is kept since 1.0.3, so that friends can invite you as soon as the game runs. The next start then looked up the message servers before
+  the Vita's network was up. The log of a Vita ends at exactly that point.
+  - The network comes up first now, and the invites wait until the menu has been on the screen for three seconds.
+  - The game can't lock itself out like that again: if a start ever stops while the invites begin, the next one goes without them.
+  - For the same reason invites never arrived in the menus or while playing alone, only in a lobby. They need 1.0.4 on the Vita that is invited.
+- **Joined players fell through the map in the next chapter**, and players who had died in the last one came back dead. The host kept every joined player's last place in the old map and put them there in the new one, outside of it. Now everything the
+  network has said about a survivor is forgotten when it is placed anew. The fix is on the host's side, so the host needs 1.0.4; the others are helped with 1.0.1 too.
+- **When the host was dead at the end of a chapter, everybody lost their weapons, items and health.** Now only whoever is dead or down starts afresh. A joined player who was dead no longer keeps the old weapons.
+
+### Seen for the first time
+
+- The log of a Vita with 1.0.3 (2026-12-26) shows an open lobby on three message servers, three players who came to it, and a game over two chapters of No Mercy with one of them, about 100 ms away. So players in different homes do meet.
+
+### Checks
+
+- All 69 groups of PC tests pass.
+- Vita3K with two players and servers on the same PC:
+  - Both started with the kept answer, as from the second start on, and could be invited. A start marked as stopped goes without the invites.
+  - A joined player walked on while the next chapter loaded. With 1.0.3 the host put them at their old map's place, outside the new map, and they fell and died; now they stand at the chapter's own start.
+  - The same for a joined player who was dead at the end of the chapter, and for everybody after a lost round.
+- **On a Vita:** the one that 1.0.3 had locked out starts again with 1.0.4, with its settings as they were. An emulator can't show that freeze: its network is always there, so 1.0.3 starts in it too.
+- **Not checked on a Vita:** the next chapter with a player who joined, and an invite that arrives in the menu.
+
 ## 1.0.3 — invite friends by PSN name, every open lobby in a list, marks for hits
 
 Not run on a Vita yet: seen on a PC, in the Vita3K emulator, with two players.

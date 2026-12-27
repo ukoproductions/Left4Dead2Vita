@@ -229,12 +229,8 @@ public:
         b.has_net = true;
     }
     void set_net_time(int i, double t) { if (i >= 0 && i < count_) bots_[i].net_show = t; }
-    void clear_net() {
-        for (int i = 0; i < count_; ++i) {
-            bots_[i].hist.clear();
-            bots_[i].has_net = false;
-            bots_[i].net_checked = false;
-        }
+    void clear_net() {  // v1.0.4 every slot's: between two maps there are none in use
+        for (Bot& b : bots_) b.forget_net();
     }
     // v0.62.6 how the other players' survivors moved on screen since the last call: frames
     // where one stepped back against its own motion (more than 1 unit), the worst such step,
@@ -475,7 +471,31 @@ private:
     sbot::Situation sit_;
     bool near_exit_ = false;  // a living teammate within 1500 flow of the end saferoom
 
-    struct Bot {
+    // What the network has said of a survivor played on another Vita (or, on a client, of the host's), and
+    // what was worked out from it. v1.0.4 all of it goes when the survivor is placed anew (place): before, the
+    // host kept a joined player's last place in the old map and put its survivor there in the next one, outside
+    // that map, where the player fell and died; and a fall that was still going on counted at the new start.
+    struct NetBody {
+        // v0.65.0 a client's survivor put somewhere by the host: it stays until the client has it there too.
+        float net_put[3] = {0, 0, 0}, net_put_until = 0;
+        bool net_air = false;     // ... falling, how fast and where, by its last word; and a landing
+        float net_down = 0, net_z = 0, landed = 0;
+        NetState net;  // the newest
+        bool has_net = false;
+        netinterp::History<NetState, 16> hist;  // v0.62.5
+        double net_show = 0;                    // the sender's time shown now
+        // v0.62.6 a remote player's samples are checked once, as they come (follow_net): the
+        // newest checked one's time and where it was put.
+        bool net_checked = false;
+        double net_checked_t = 0;
+        float net_checked_pos[3] = {};
+        float shown_pos[3] = {};  // where it was drawn last frame (NetMotion)
+        bool shown_once = false;
+        float shown_dz = 0, shown_yaw = 0, shown_dyaw = 0, shown_cycle = 0;  // v0.62.7
+        anim::SeqRef shown_seq;
+        items::Held net_held;
+    };
+    struct Bot : NetBody {
         char name[16] = {};
         // v0.63.0 the face: its flexes (faces/<model>.vface), what it is saying, its gesture.
         plat::FileData face_file;
@@ -594,28 +614,11 @@ private:
         anim::SeqRef stumbles;    // v0.66.1 the clip of its stumble, its name and for how long it runs
         char stumble_act[48] = {};
         float stumble_t = 0;
-        // v0.65.0 pulled up over an edge: how far the clip has moved it; and a client's survivor
-        // put somewhere by the host: it stays until the client has it there too.
+        // v0.65.0 pulled up over an edge: how far the clip has moved it.
         bool climbs = false;
         float climb[3] = {0, 0, 0};
-        float net_put[3] = {0, 0, 0}, net_put_until = 0;
-        bool net_air = false;     // ... falling, how fast and where, by its last word; and a landing
-        float net_down = 0, net_z = 0, landed = 0;
         Control control = Control::Brain;  // v0.61.0
-        NetState net;  // the newest
-        bool has_net = false;
-        netinterp::History<NetState, 16> hist;  // v0.62.5
-        double net_show = 0;                    // the sender's time shown now
-        // v0.62.6 a remote player's samples are checked once, as they come (follow_net): the
-        // newest checked one's time and where it was put.
-        bool net_checked = false;
-        double net_checked_t = 0;
-        float net_checked_pos[3] = {};
-        float shown_pos[3] = {};  // where it was drawn last frame (NetMotion)
-        bool shown_once = false;
-        float shown_dz = 0, shown_yaw = 0, shown_dyaw = 0, shown_cycle = 0;  // v0.62.7
-        anim::SeqRef shown_seq;
-        items::Held net_held;
+        void forget_net() { static_cast<NetBody&>(*this) = NetBody(); }
     };
     void follow_net(Bot& b, const Context& c, float dt);
     void put_by_host(Bot& b);

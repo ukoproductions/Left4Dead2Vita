@@ -391,6 +391,8 @@ void Multiplayer::listen(bool agreed, bool playing, double now) {
             if (end == std::string::npos) break;
             at = end + 1;
         }
+        static const net::NamedPlace kHere[] = {{"localhost", 1883}};  // v1.0.4 the names are looked up as in the game; this one is this computer
+        net::vita_resolve(kHere, 1);
 #else
         net::vita_resolve(kServers, kMirrorsFrom);
 #endif

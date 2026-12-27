@@ -83,7 +83,7 @@
   - Not counted yet: witch disturbances (0), bots' throws (bots don't throw). Damage taken is what take_damage applied. Special Infected killed leaves out the Tank and the Witch [Est]. A lost round counts as a restart [Est].
   - One player: CROSS returns to the menu after 8 s ("Return to Lobby", the 360's single-player text); with more players everyone has to vote. The button is drawn as our key cap with "X" [Ours], as the instructor hints do; the game's button font isn't converted.
   - RollCredits (the Credits map's Valve names) rolls the stats crawl [Ours].
-- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62. On 2026-12-26 four players, some with 1.0.1 and one with 1.0.2, were in a lobby and then in the game together (by word, without a log). Every Vita needs the same build (protocol 14 since 1.0.1; 1.0.1, 1.0.2 and 1.0.3 play together). What is not exact yet:
+- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62. On 2026-12-26 four players, some with 1.0.1 and one with 1.0.2, were in a lobby and then in the game together (by word, without a log); a log of 1.0.3 shows two in different homes playing two chapters. Every Vita needs the same build (protocol 14 since 1.0.1; 1.0.1 to 1.0.4 play together, and the host should have 1.0.4: with an older host, joined players fall out of the map at a chapter change). What is not exact yet:
   - The others' teammate panels on the HUD show their weapon in hand only, not their whole inventory.
   - A thrown item's trail (molotov flame, pipe bomb fuse) shows only on the Vita that threw it when it is the host. On a client, an item thrown by anyone flies without its trail (its beeps and burst still show).
   - A thrown item flies on each Vita with that Vita's frame times. It can land a little apart; the host's place counts.
@@ -99,12 +99,12 @@
   - Ad hoc and Wi-Fi may not work at the same time on the Vita: switching the found games list between LAN and Public changes the socket, not the Vita's network mode.
   - Joining a game already in progress is refused ("Game in progress" [Ours]: the game has no string for it).
   - Some words are ours, not the game's: "Join by address...", the keyboard's title, "Ready", "Friends join with:", "Game in progress", "Joining..." (Public) and the start-game notice.
-- **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. **The way through the message servers has been looked at closely from one home only:** in a simulated internet, and with two copies of Vita3K that met
-  through the real servers and played together (2026-12-26). Four players met in a lobby on Vitas on 2026-12-26 (by word); whether they were in different homes is not known, so that two homes meet has not been confirmed yet. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
+- **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. The way through the message servers was tried in a simulated internet, with two copies of Vita3K that met
+  through the real servers and played together, and on a Vita: a log of 1.0.3 (2026-12-26) shows three players who came to a public lobby that way and a game with one of them, about 100 ms away. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
   - **The message servers belong to others** (HiveMQ, EMQX, Mosquitto, Eclipse). They are free test servers without any promise: they can be slow, full or gone. The game uses all of them at once, and BitTorrent's table when none answers.
   - **Your internet address can be seen** by those servers and by the players you meet. When the public table is used, anyone can see it there for up to about an hour. The game asks before the first use after each start.
   - **Strict routers:** two players whose routers both show a different port to everybody (some mobile, company and hostel networks) can't meet. There is no relay. The lobby says when your own router is strict.
-  - **Invites (1.0.3)** go by the PSN name, through the same message servers, and need 1.0.3 on both Vitas. Tried in the simulated internet and with two copies of Vita3K, not on a Vita.
+  - **Invites (1.0.3)** go by the PSN name, through the same message servers, and need 1.0.4 on both Vitas (1.0.3 only heard them in a lobby). Tried in the simulated internet and with two copies of Vita3K, not on a Vita.
     - Nobody checks a name: somebody could call themselves like your friend, and whoever knows your name can find out whether your game is running. The question on the screen says who asks; nothing happens until you press Cross.
     - They need a message server; BitTorrent's table is not used for them. The game only knows names you typed in: the Vita's own friends list can't be read here yet.
     - Friends-Only Game is still missing.

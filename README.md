@@ -18,8 +18,8 @@ This is a fan project. It is not made, supported or endorsed by Valve. Left 4 De
 
 ## Installing
 
-1. Download `Left4Dead2Vita-1.0.3.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
-2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.3.vpk`.
+1. Download `Left4Dead2Vita-1.0.4.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
+2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.4.vpk`.
 3. Copy the folder to `ux0:data/` on the Vita. Copy the `.vpk` over too and install it with VitaShell (press Cross on it).
 4. The Vita needs `libshacccg.suprx` in `ur0:data/`, Sony's shader compiler (see below). Many homebrew games need it, so it may be there already.
 
@@ -43,7 +43,7 @@ The same steps from WSL or Linux are the tools in `build/host` (see Host tools b
 
 ## Playing together
 
-Every player needs the same version (1.0.1, 1.0.2 and 1.0.3 play together; for invites both need 1.0.3), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
+Every player needs the same version (1.0.1 to 1.0.4 play together; the host should have 1.0.4, and for invites both need it), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
 
 - **Find a lobby:** Campaign (or another mode) > **Play Online** lists every open lobby, whatever its mode, with its campaign, its players and the ping. Pick one and press Cross to join. **Play With Friends** lists the ones of that
   mode only. Left and right switch between public and LAN games. **Join by address** takes a host's address.

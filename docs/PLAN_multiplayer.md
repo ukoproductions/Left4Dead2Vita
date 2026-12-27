@@ -172,13 +172,13 @@ there after 4.3 s on average (10 % of packets lost, 30 % of the computers dead).
 - Remote humans take the bots' survivor slots. A survivor body is driven by network input
   instead of the bot brain, and a bot takes it back when its player leaves.
 
-## Where it stands (1.0.3)
+## Where it stands (1.0.4)
 
 - Steps 1 to 3: 0.59.0 to 0.59.2. Step 4: 0.61.0 to 0.62.8. Played on two Vitas over the home network with
-  0.61 and 0.62. On 2026-12-26 four players were in one lobby and in the game, with 1.0.1 and 1.0.2 (by word, without a log). The ad hoc link has not been seen working.
+  0.61 and 0.62. On 2026-12-26 four players were in one lobby and in the game, with 1.0.1 and 1.0.2 (by word, without a log); a log of 1.0.3 shows two homes playing two chapters together. The ad hoc link has not been seen working.
 - Online lobbies: written, and tried with two copies of Vita3K on one PC, which met through the real message servers and through a stand-in for the public table. The table itself has been
-  used from a Vita (the log of 1.0.0); of the message servers there is no log from a Vita yet.
-- The protocol is version 14, so every Vita needs the same build (`kPlaysWith` in `source/app/main.cpp`: 1.0.1 to 1.0.3 count as one). What is still different from the game is in
+  used from a Vita (the log of 1.0.0); the message servers too (the log of 1.0.3: a public lobby on three of them, three players who came to it).
+- The protocol is version 14, so every Vita needs the same build (`kPlaysWith` in `source/app/main.cpp`: 1.0.1 to 1.0.4 count as one). What is still different from the game is in
   `KNOWN_ISSUES.md`.
 
 ## Steps

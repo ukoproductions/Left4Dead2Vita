@@ -442,7 +442,7 @@ struct ModeRules {
     }
 };
 
-constexpr const char* kVersion = "1.0.3 (invites by PSN name, every open lobby in a list, marks for hits)";
+constexpr const char* kVersion = "1.0.4 (starts again after going online, nobody falls out of the next chapter)";
 // The build both ends of a multiplayer game must share: "a.b.c" as a*10000 + b*100 + c. v1.0.2 The first version that this one
 // plays together with. To be raised with every change of the game's rules or of what its Vitas tell each other; a new way
 // to find each other is none (that has numbers of its own: net::kProtocolVersion, net/meet.h), nor is a word that older
@@ -2325,12 +2325,17 @@ int main() {
     // campaigns hudconv listed, which of their chapters are on the memory card, and its art.
     static menu::Menu ui;
     static bool s_invites = false;  // v1.0.3 the player said yes to going online the last time: friends can invite them
+    // v1.0.4 this start has been listening for five seconds. Until then the settings say "invites starting": a start that
+    // stopped before that leaves it so, and the next one does without them, whatever it was (1.0.3 hung at every start
+    // once the answer had been kept, and only removing the file by hand helped).
+    static bool s_invites_proven = false;
     {   // v0.67.0
         plat::FileData set;
         if (plat::read_file(kSettings, &set)) {
             const std::string all(reinterpret_cast<const char*>(set.data), set.size);
             ui.set_lock30(all.find("fps 30") != std::string::npos);
             s_invites = all.find("invites on") != std::string::npos;  // v1.0.3
+            if (all.find("invites starting") != std::string::npos) LOGI("settings: the last start stopped while the invites began: off until this player goes online again");
             set.release();
         }
         LOGI("settings: frame rate %s", ui.lock30() ? "locked at 30" : "up to 60");
@@ -5232,7 +5237,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (strcasecmp(maps.names[i], name) == 0) idx = i;
         if (idx < 0) return false;
         // [Obs] the team keeps its weapons and items into the next chapter (as alone); the
-        // host has the health.
+        // host has the health. v1.0.4 as alone too: whoever is down or dead at the end starts afresh.
+        const bool keep = pl.life == player::Life::Alive;
         stash();
         items::Inventory keep_inv = inv;
         keep_inv.slot(items::kCarried) = items::Held();
@@ -5244,12 +5250,14 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         enter_map(maps.names[idx]);
         transition_load_end();
         if (!map.ok) return false;
-        inv = keep_inv;
-        if (!inv.slot(inv.active()).kind) {
-            items::Held none;
-            inv.select(items::kSecondary, &none);
+        if (keep) {
+            inv = keep_inv;
+            if (!inv.slot(inv.active()).kind) {
+                items::Held none;
+                inv.select(items::kSecondary, &none);
+            }
+            equip();
         }
-        equip();
         s_net.client_ready(maps.names[idx]);
         return true;
     };
@@ -5995,7 +6003,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
         const double mp_now = static_cast<double>(plat::now_us()) / 1e6;
         auto save_settings = [&]() {
-            const std::string set = std::string(ui.lock30() ? "fps 30\n" : "fps 60\n") + (s_invites ? "invites on\n" : "invites off\n");
+            const std::string set = std::string(ui.lock30() ? "fps 30\n" : "fps 60\n") + (!s_invites ? "invites off\n" : s_invites_proven ? "invites on\n" : "invites starting\n");
             if (!plat::write_file(kSettings, set.data(), set.size())) LOGI("settings: could not write %s", kSettings);
         };
         static bool s_typing_friend = false;  // v1.0.3
@@ -6020,7 +6028,15 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             save_settings();
             LOGI("settings: friends can%s invite this player", s_invites ? "" : "not");
         }
-        s_mp.listen(s_invites, map.ok, mp_now);
+        // v1.0.4 not in the menu's first three seconds: its picture, video and music come first.
+        static const double s_menu_since = mp_now;
+        const bool invites = s_invites && mp_now - s_menu_since > 3.0;
+        if (invites && !s_invites_proven) {
+            static double s_since = 0;
+            if (s_since <= 0) s_since = mp_now, save_settings();
+            else if (mp_now - s_since > 5.0) s_invites_proven = true, save_settings();
+        }
+        s_mp.listen(invites, map.ok, mp_now);
         s_mp.show_invite(mp_now, &ui);
         static uint32_t s_noted = 0;
         static double s_note_until = 0;
@@ -6274,7 +6290,8 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     if (strcasecmp(maps.names[i], next.c_str()) == 0) idx = i;
                 // v0.47: [Obs] the team keeps its weapons, items and health into the next
                 // chapter. [Ours] a carried prop stays behind; temporary health is not kept; a
-                // survivor down or dead at the end starts the chapter afresh.
+                // survivor down or dead at the end starts the chapter afresh. v1.0.4 only that one: with this
+                // player dead, the others used to lose their things too.
                 const bool keep_alive = pl.life == player::Life::Alive && idx >= 0;
                 const float keep_health = pl.health;
                 const int keep_incaps = pl.incap_count;
@@ -6301,8 +6318,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                     pl.health = keep_health;
                     pl.incap_count = keep_incaps;
                     equip();
+                }
+                if (map.ok) {
                     bots.restore(keep_bots, keep_n);
-                    LOGI("chapter: the team's weapons, items and health carried over");
+                    LOGI("chapter: the team's weapons, items and health carried over%s", keep_alive ? "" : "; this player starts afresh");
                 }
                 if (!map.ok) {
                     LOGI("next chapter %s did not load (%s): back to the main menu", next.c_str(), map.status);
@@ -6365,7 +6384,12 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             respawn();
         };
         const int who = kTestDisplay && keys.on() && map.ok ? keys.take_loss() : 0;
-        if (who >= 4 && !s_net.client()) {  // v1.0.3
+        if (who == 7) {  // v1.0.4
+            int n = 0;
+            for (int b = 0; b < bots.count(); ++b)
+                if (bots.control(b) == SurvivorBots::Control::Remote) bots.body(b).life = player::Life::Dead, ++n;
+            LOGI("keys: %d who joined dead", n);
+        } else if (who >= 4 && !s_net.client()) {  // v1.0.3
             int n = 0;
             if (who == 5) {
                 static const char* const kNames[] = {"smoker", "boomer", "hunter", "spitter", "jockey", "charger"};

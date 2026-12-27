@@ -468,6 +468,8 @@ void SurvivorBots::place(Bot& b, const float feet[3], float yaw, const coll::Wor
     b.unseen_far_for = 0;
     b.was = player::Life::Alive;
     b.act[0] = 0;
+    b.held_as = Hold();
+    b.forget_net();  // v1.0.4
 }
 
 void SurvivorBots::forget(Bot& b, float yaw) {

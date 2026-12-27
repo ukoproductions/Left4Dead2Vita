@@ -274,6 +274,11 @@ bool vita_net_up() {
 
 void vita_resolve(const NamedPlace* places, int n) {
     end_resolve();
+    // v1.0.4 the network first, from here: the threads call straight into its module, and a call into a module that is not
+    // loaded stops the program. 1.0.3 did so at every start with the invites on, before anything else had used the
+    // network; and later, between two lobbies, with the network down, no name was found.
+    s_names_n = 0;
+    if (!vita_net_up()) return;
     s_names = places;
     s_names_n = n < kNames ? n : kNames;
     for (std::atomic<int>& k : s_named_state) k = 0;

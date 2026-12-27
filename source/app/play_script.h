@@ -70,13 +70,15 @@ public:
             if (!strcmp(k.what, "bodies") && first) lose_ = 4;
             if (!strcmp(k.what, "specials") && first) lose_ = 5;
             if (!strcmp(k.what, "mob") && first) lose_ = 6;
+            if (!strcmp(k.what, "mates") && first) lose_ = 7;
         }
         return in;
     }
     // "chapter": the chapter is to be over now; once. Only the test program asks (L4D2VITA_ONLINE_TEST).
     // v1.0.0 "lose" (2): the whole team is to be dead now; v1.0.1 "die" (1): this player, "people" (3):
     // everybody but the bots, on the host. v1.0.3 on the host too: "bodies" (4) four dead infected before the
-    // player, "specials" (5) one of each, "mob" (6) four infected alive. Once, and only in a test build.
+    // player, "specials" (5) one of each, "mob" (6) four infected alive; v1.0.4 "mates" (7):
+    // whoever joined is dead. Once, and only in a test build.
     int take_loss() {
         const int l = lose_;
         lose_ = 0;
