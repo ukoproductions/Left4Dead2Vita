@@ -220,7 +220,7 @@ struct Job {
 // step was run with (the tool's output version and its arguments). A step whose record matches
 // is skipped. When a tool's output changes in a new version, its version here changes too, so
 // those steps run again.
-constexpr const wchar_t* kAppVersion = L"1.0.4";  // of the app this converter comes with (source/app/main.cpp)
+constexpr const wchar_t* kAppVersion = L"1.0.5";  // of the app this converter comes with (source/app/main.cpp)
 
 const wchar_t* tool_version(const std::wstring& tool) {
     if (tool == L"mapconv") return L"mapconv 0.66.4";
@@ -228,7 +228,7 @@ const wchar_t* tool_version(const std::wstring& tool) {
     if (tool == L"chrconv") return L"chrconv 0.63.0";
     if (tool == L"pcfconv") return L"pcfconv 1.0.1";
     if (tool == L"hudconv") return L"hudconv 1.0.0";
-    if (tool == L"appconv") return L"appconv 1.0.4";
+    if (tool == L"appconv") return L"appconv 1.0.5";
     return L"gamefile 0.53.1";
 }
 

@@ -557,6 +557,12 @@ if(L4D2CONV_TESTS)
   target_include_directories(hit_marks_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_compile_options(hit_marks_test PRIVATE -Wall -Wextra)
   add_test(NAME hit_marks_test COMMAND hit_marks_test)
+  add_executable(spectator_test ${TEST_DIR}/spectator_test.cpp ${L4D2VITA_ROOT}/source/game/spectator.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(spectator_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(spectator_test PRIVATE l4d2conv_core)
+  target_compile_options(spectator_test PRIVATE -Wall -Wextra)
+  add_test(NAME spectator_test COMMAND spectator_test)
 
   # v0.66.2: the Spitter's spit in the air, and its acid on a map's floor.
   add_executable(spit_test ${TEST_DIR}/spit_test.cpp ${L4D2VITA_ROOT}/source/game/spit.cpp ${L4D2VITA_ROOT}/source/game/inferno.cpp

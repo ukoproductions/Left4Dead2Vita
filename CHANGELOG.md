@@ -4450,6 +4450,16 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.0.5 — who is dead watches the others
+
+- **Spectating.** Whoever dies sees their own body for 6 seconds and then watches a teammate, as in the original: R next, L previous, Cross changes between the view from behind and the view through their eyes, the right stick looks around. "YOU ARE DEAD" stands at the top. It works alone with the bots, for the host and for players who joined; nobody else needs 1.0.5 for it. The rules: docs/SPEC_spectator.md.
+- Until now a dead player looked at the ground until the next chapter.
+
+### Checks
+- All 70 groups of PC tests pass; the new one covers the 6 seconds, the order of the teammates, the swing behind them, walls and the view through the eyes.
+- Vita3K with two players: the joined one died and saw their own body, then the host from behind, the next teammate, the host again, and through the host's eyes with the host's weapon while the host shot. Then the host died too and watched, the round was lost, and both started it again.
+- **Not checked:** spectating on a Vita, a defibrillator used on a player who is watching.
+
 ## 1.0.4 — the game starts again after going online, and nobody falls out of the next chapter
 
 **To use it:** run the new converter with the same output folder. From 1.0.1 or later it only makes the new app, `l4d2vita-1.0.4.vpk`: install that, the `l4d2vita` folder on the Vita can stay as it is. 1.0.1 to 1.0.4 play together.

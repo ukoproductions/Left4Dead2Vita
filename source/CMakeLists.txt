@@ -84,6 +84,7 @@ add_executable(l4d2vita
   game/survivor_brain.cpp
   game/retreat.cpp
   game/hit_marks.cpp
+  game/spectator.cpp
   game/inferno.cpp
   game/spit.cpp
   game/infected.cpp

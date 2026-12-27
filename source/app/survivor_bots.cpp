@@ -560,6 +560,7 @@ void SurvivorBots::play_shot(int i) {
     if (!g.kind || b.p.life == player::Life::Dead) return;
     team_[i + 1].combat.fired_at = clock_;  // v0.65.0
     ++motion_.gestures;  // v0.62.7
+    ++b.fired;
     b.anim.play_gesture(find_act(b, fire_act(b, g)));
 }
 
@@ -1349,6 +1350,7 @@ void SurvivorBots::fire(int i, const Context& c, items::Held& g, std::vector<Eve
     e.kind = g.kind;
     memcpy(e.pos, from, 12);
     ev->push_back(e);
+    ++b.fired;
     b.anim.play_gesture(find_act(b, fire_act(b, g)));
 }
 
@@ -2135,7 +2137,7 @@ void SurvivorBots::draw(const rmath::Mat4& vp, const float fog[3], const float f
     if (!renderer_.ready() || (count_ == 0 && !self_shown_)) return;
     renderer_.begin(vp, fog, fog_color);
     for (int i = 0; i < count_; ++i) {
-        if (!bots_[i].ok || !bots_[i].shown) continue;
+        if (!bots_[i].ok || !bots_[i].shown || i == unseen) continue;
         const float* bp = bots_[i].p.mv.pos;
         light_body(bots_[i], bp);
         bots_[i].model.upload_face();

@@ -106,6 +106,7 @@
 #include "talk_feed.h"
 #include "../game/movement.h"
 #include "../game/outside_view.h"
+#include "../game/spectator.h"
 #include "../game/player.h"
 #include "../render/camera.h"
 #include "../render/debug_draw.h"
@@ -442,7 +443,7 @@ struct ModeRules {
     }
 };
 
-constexpr const char* kVersion = "1.0.4 (starts again after going online, nobody falls out of the next chapter)";
+constexpr const char* kVersion = "1.0.5 (who is dead watches the others)";
 // The build both ends of a multiplayer game must share: "a.b.c" as a*10000 + b*100 + c. v1.0.2 The first version that this one
 // plays together with. To be raised with every change of the game's rules or of what its Vitas tell each other; a new way
 // to find each other is none (that has numbers of its own: net::kProtocolVersion, net/meet.h), nor is a word that older
@@ -1382,10 +1383,10 @@ int main() {
     struct Hands {
         std::string view, arms;
     };
-    auto hands = [&](const items::Kind* k, bool dual) {
+    auto hands = [&](const items::Kind* k, bool dual, const char* who = nullptr) {  // v1.0.5 `who`: a teammate's
         Hands h{dual && !k->view_dual.empty() ? k->view_dual : k->view, "v_arms_gambler_new"};
         for (const auto& a : k->arms)
-            if (strcasecmp(a.first.c_str(), survivor_name.c_str()) == 0) h.arms = a.second;
+            if (strcasecmp(a.first.c_str(), who ? who : survivor_name.c_str()) == 0) h.arms = a.second;
         return h;
     };
     auto equip = [&]() {
@@ -2855,6 +2856,13 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
     float pressing_frac = 0;
     static bool s_water_slows = true;           // v0.65.0 [Bin] the scripts' WaterSlowsMovement (1 unless they say)
     outside::View outside_view;                 // v0.65.0 the camera behind one's own survivor
+    spectate::Spectator spec;                   // v1.0.5 what a player sees whose survivor is dead (docs/SPEC_spectator.md)
+    spectate::Subject spec_of;                  // whom the camera is about
+    spectate::Input spec_in;
+    float spec_from[3] = {0, 0, 0}, spec_dead_for[8] = {};
+    bool vm_borrowed = false;                   // the viewmodel is that of the teammate whose eyes the view goes through
+    int vm_of = -1;
+    uint32_t vm_shots = 0;
     outside::Why outside_why = outside::Why::None;
     float outside_other[3] = {0, 0, 0};         // towards what the hands are on; the carrying Charger's velocity
     SurvivorBots::Hold self_hold;
@@ -6527,6 +6535,16 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             pin.jump = (in.pressed & btn::kJump) && !(in.held & SCE_CTRL_SELECT);
             pin.jump_held = (in.held & btn::kJump) && !(in.held & SCE_CTRL_SELECT);  // v0.65.0
             pin.turn_around = (in.pressed & btn::kTurnAround) && pl.life != player::Life::Dead;  // v1.0.0
+            spec_in = spectate::Input();
+            if (pl.life == player::Life::Dead) {  // v1.0.5 the stick turns the view, not the body
+                const bool free_pad = !(in.held & SCE_CTRL_SELECT);
+                spec_in.left = -in.rx * 150.f * dt;
+                spec_in.down = in.ry * 110.f * dt;
+                spec_in.next = free_pad && (in.pressed & btn::kFire);
+                spec_in.previous = free_pad && (in.pressed & btn::kShove);
+                spec_in.mode = free_pad && (in.pressed & btn::kJump);
+                pin.look_x = pin.look_y = 0;
+            }
             if (intro.held || intro.active() || escape_held) {  // v0.47: held in place for the intro (v0.60.0 and the escape)
                 pin.forward = pin.right = pin.look_x = pin.look_y = 0;
                 pin.jump = pin.turn_around = false;
@@ -6550,7 +6568,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             // v0.63.2: the camera behind the survivor is for drawing only. What this frame looks at,
             // reaches and uses starts from the eye again (a pour measured its range from the
             // camera it had itself moved 150 units back, so it cancelled and began again).
-            if (third_person && !intro.active() && outro_camera < 0) {
+            if ((third_person || spec.view() != spectate::View::None) && !intro.active() && outro_camera < 0) {
                 cam.pos = {player.pos[0], player.pos[1], player.pos[2] + player::eye_height(pl)};
                 cam.yaw_deg = pl.yaw + pl.punch[1];
                 cam.pitch_deg = pl.pitch + pl.punch[0];
@@ -8280,7 +8298,81 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 cam.roll_deg = 0;
                 intro.fov = outro_fov;
             }
-            if (!intro.active() && outro_camera < 0) {
+            {  // v1.0.5 whose survivor is dead sees its body for 6 s, then a teammate's game.
+                spectate::Target who[8];
+                int n = 0;
+                for (int b = 0; b < bots.count() && b < 8; ++b) {
+                    const bool dead = bots.body(b).life == player::Life::Dead;
+                    spec_dead_for[b] = dead ? spec_dead_for[b] + dt : 0.f;
+                    if (!bots.shown(b)) continue;
+                    who[n].id = b;
+                    who[n].dead = dead;
+                    who[n++].dead_for = spec_dead_for[b];
+                }
+                const float look[2] = {pl.yaw, pl.pitch};
+                const spectate::View was = spec.view();
+                const int was_of = spec.target();
+                spec.update(pl.life == player::Life::Dead, look, spec_in, who, n, dt);
+                const int b = spec.target();
+                if (spec.view() != was || b != was_of) {
+                    static const char* const kViews[] = {"over", "the own body", "from behind", "through the eyes"};
+                    LOGI("spectating: %s %s", kViews[static_cast<int>(spec.view())], b >= 0 ? bots.name(b) : "");
+                }
+                bots.unseen = spec.view() == spectate::View::Eyes ? b : -1;
+                if (spec.view() == spectate::View::None || intro.active() || outro_camera >= 0) {
+                    spec_from[0] = cam.pos.x, spec_from[1] = cam.pos.y, spec_from[2] = cam.pos.z;
+                } else {
+                    const player::Player& p = b >= 0 ? bots.body(b) : pl;
+                    const char* name = b >= 0 ? bots.name(b) : survivor_name.c_str();
+                    spec_of = spectate::Subject();
+                    memcpy(spec_of.feet, p.mv.pos, sizeof spec_of.feet);
+                    spec_of.hull = move::hull_height(p.mv, p.mp);
+                    spec_of.eye = b >= 0 ? player::eye_height(p) : spectate::kDeadEye;
+                    spec_of.yaw = pl.yaw;
+                    spec_of.pitch = pl.pitch;
+                    if (b >= 0) {
+                        float f[3];
+                        bots.forward(b, f);
+                        spec_of.yaw = atan2f(f[1], f[0]) * 180.f / 3.14159265f;
+                        spec_of.pitch = -asinf(fmaxf(-1.f, fminf(1.f, f[2]))) * 180.f / 3.14159265f;
+                        spec_of.roll = player::view_roll(p);
+                    }
+                    spec_of.tall = strcasecmp(name, "Coach") == 0 || strcasecmp(name, "Biker") == 0;
+                    float at[3], ang[3];
+                    spec.camera(spec_of, collision, spec_from, dt, at, ang);
+                    cam.pos = {at[0], at[1], at[2]};
+                    cam.yaw_deg = ang[0];
+                    cam.pitch_deg = ang[1];
+                    cam.roll_deg = ang[2];
+                    memcpy(spec_from, at, sizeof spec_from);
+                }
+                // [Bin] client.dll 0x10066c20: through the eyes, the watched one's viewmodel.
+                const items::Kind* k = spec.view() == spectate::View::Eyes && shaders_ok ? bots.weapon(b) : nullptr;
+                if (k) {
+                    const bool dual = k->slot == items::kSecondary && bots.inventory(b).slot(items::kSecondary).state.dual;
+                    const Hands with = hands(k, dual, bots.name(b));
+                    if (k != vm_kind || dual != vm_dual || with.arms != vm_arms) {
+                        vm.init(kDataDir, with.view.c_str(), with.arms.c_str(), render::TexFilter::Bilinear);
+                        vm_kind = k;
+                        vm_dual = dual;
+                        vm_arms = with.arms;
+                        vm.set_idle("ACT_VM_IDLE");
+                        if (!vm.play("ACT_VM_DEPLOY") && !vm.play("ACT_VM_DRAW")) vm.play("ACT_VM_IDLE");
+                    }
+                    vm_borrowed = true;
+                    if (b != vm_of) vm_shots = bots.shots_of(b);
+                    if (vm_shots != bots.shots_of(b)) vm.play("ACT_VM_PRIMARYATTACK");
+                    vm_shots = bots.shots_of(b);
+                    vm_of = b;
+                } else {
+                    vm_of = -1;
+                    if (vm_borrowed && pl.life != player::Life::Dead) {  // back: the own weapon again
+                        vm_borrowed = false;
+                        equip();
+                    }
+                }
+            }
+            if (!intro.active() && outro_camera < 0 && spec.view() == spectate::View::None) {
                 outside_view.update(outside_why, outside_why == outside::Why::Use || outside_why == outside::Why::UseButton ? outside_other : nullptr, dt);
                 if (outside_view.dist > 0.f) {
                     cam.yaw_deg = pl.yaw;
@@ -8299,7 +8391,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 // ([Obs] the game shows all four in its opening), until the last third of the
                 // move into the eyes ([Ours] 1 s of the 1.5 s), where it would fill the view.
                 const bool intro_body = intro.active() && (!intro.moving || intro.move_t < 1.f);
-                if (third_person || intro_body) bots.pose_self(pl, inv, self_hold, dt);
+                if (third_person || intro_body || spec.view() != spectate::View::None) bots.pose_self(pl, inv, self_hold, dt);
                 else {
                     bots.hide_self();
                     bots.step_self(pl, inv, dt);  // v0.65.0 the footsteps
@@ -8454,7 +8546,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         const float eye[3] = {cam.pos.x, cam.pos.y, cam.pos.z};
         // v0.51.1 the flashlight; v0.51.2 placed as client.dll places it (game/flashlight_aim.h).
         {
-            flash.on = flashlight_on && walk && map.ok && pl.life != player::Life::Dead;
+            // v1.0.5 [Ours] who watches a teammate has the light from their eye: nobody tells whose light is on.
+            const bool theirs = spec.target() >= 0;
+            flash.on = flashlight_on && walk && map.ok && (pl.life != player::Life::Dead || theirs);
             if (flash.on && !flash.cookie) {
                 static bool tried = false;
                 if (!tried) {
@@ -8466,12 +8560,13 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             if (flash.on) {
                 // [Bin] the eye and the eye angles (no view punch).
                 rcam::Camera lc;
-                lc.yaw_deg = pl.yaw;
-                lc.pitch_deg = pl.pitch;
+                lc.yaw_deg = theirs ? spec_of.yaw : pl.yaw;
+                lc.pitch_deg = theirs ? spec_of.pitch : pl.pitch;
                 const rcam::Basis lb = rcam::basis(lc);
                 flashlight::Input fi;
-                const float eh = player::eye_height(pl);
-                const float e0[3] = {player.pos[0], player.pos[1], player.pos[2] + eh};
+                const float eh = theirs ? spec_of.eye : player::eye_height(pl);
+                const float* feet = theirs ? spec_of.feet : pl.mv.pos;
+                const float e0[3] = {feet[0], feet[1], feet[2] + eh};
                 const float lf[3] = {lb.fwd.x, lb.fwd.y, lb.fwd.z}, lr[3] = {lb.right.x, lb.right.y, lb.right.z},
                             lu[3] = {lb.up.x, lb.up.y, lb.up.z};
                 memcpy(fi.eye.pos, e0, sizeof e0);
@@ -8483,7 +8578,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 fi.on_ladder = pl.mv.ladder >= 0;
                 // [Bin] the viewmodel's "flashlight" attachment (axes: forward, left, up).
                 float ap[3], ax[3][3];
-                if (vm.active() && !third_person && vm.attachment_at("flashlight", e0, lf, lr, lu, ap, ax)) {
+                if (vm.active() && !third_person && !theirs && vm.attachment_at("flashlight", e0, lf, lr, lu, ap, ax)) {
                     fi.attachment = true;
                     memcpy(fi.att.pos, ap, sizeof ap);
                     for (int k = 0; k < 3; ++k) {
@@ -8501,7 +8596,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             }
             render::g_flashlight = gb_cfg >= 0 && !GpuBreakdown::flashlight(gb_cfg) ? nullptr  // v0.63.4
                                  : cine_light.on ? &cine_light : &flash;                       // v0.66.0 [SDK] in its place
-            chars.set_player_flashlight(flash.on);
+            chars.set_player_flashlight(flash.on && !theirs);
             fired_ago += dt;  // v0.51.2 [Bin] the player's weapon-fired timer (the Witch reads it)
             chars.set_player_fired_ago(fired_ago);
         }
@@ -9895,10 +9990,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 const char* const* names = nullptr;
                 const int n = vm.take_sounds(&names);
                 const items::Kind* vk = inv.current().kind;
-                if (!(vk && vk->cls == "weapon_pistol"))
+                if (!vm_borrowed && !(vk && vk->cls == "weapon_pistol"))
                     for (int k = 0; k < n; ++k) play_at(names[k], kSndPlayer, nullptr);
             }
-            if (walk && pl.life != player::Life::Dead && (gb_cfg < 0 || gb_cfg == GpuBreakdown::kPlusViewmodel) && !intro.active() &&
+            if (walk && (spec.view() == spectate::View::Eyes ? vm_borrowed : pl.life != player::Life::Dead) && (gb_cfg < 0 || gb_cfg == GpuBreakdown::kPlusViewmodel) && !intro.active() &&
                 outro_camera < 0 && !third_person && mounted < 0) {
                 // [Bin] cl_viewmodelfovsurvivor 51 against cl_fov 90: the same ratio of
                 // half-angle tangents as the world's projection.
@@ -10178,6 +10273,21 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         // Task 19: the survivor's health panel and weapon slot (bottom right, the game's own layout and images).
         if (walk && health_panel.ok() && (gb_cfg < 0 || gb_cfg == GpuBreakdown::kPlusHud) && !overlay_off && !intro.active() && outro_camera < 0 && transition_map.empty() && !crawl.active()) {
             render::hud_begin(kScreenW, kScreenH);
+            if (pl.life == player::Life::Dead) {
+                // v1.0.5 [Data] resource/ui/spectatorsurvivor.res: a black bar, the skull and "YOU ARE DEAD".
+                static render::HudFont title;
+                static render::HudIcon skull;
+                static int have = -1;
+                if (have < 0) {
+                    render::hud_load_font(kDataDir, "frametitle", &title);
+                    have = hud_icons.find("icon_skull", &skull) ? 1 : 0;
+                }
+                const float k = static_cast<float>(kScreenH) / 480.f;
+                render::hud_rect(0, 0, static_cast<float>(kScreenW), 75.f * k, 0x000000FFu);
+                if (have) render::hud_icon(skull, 61.f * k, 34.f * k, 24.f * k, 24.f * k, 0xFFFFFFFFu);
+                const std::string words = game_feed.text_for("#L4D_pz_spectator_title");
+                if (title.ok()) render::hud_text(title, 89.f * k, 34.f * k, 0xFFFFFFFFu, words.c_str(), false);
+            }
             health_panel.draw(pl, kScreenW, kScreenH);
             scavenge_hud.draw(ents.scavenge(), kScreenW, kScreenH);  // v0.67.0
             // v0.48: the teammates, bottom left (CHudTeamDisplay), with the names the game shows.
@@ -10268,7 +10378,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             // v0.50: the teammates' names over their heads while in sight, and the notices.
             for (int b = 0; b < bots.count(); ++b) {
                 const player::Player& bp = bots.body(b);
-                if (bp.life == player::Life::Dead) continue;
+                if (bp.life == player::Life::Dead || b == bots.unseen) continue;
                 const float head[3] = {bp.mv.pos[0], bp.mv.pos[1], bp.mv.pos[2] + player::eye_height(bp) + 14.f};  // [Obs] just over the head
                 const float eye_n[3] = {cam.pos.x, cam.pos.y, cam.pos.z}, zero_n[3] = {0, 0, 0};
                 coll::Trace tn;

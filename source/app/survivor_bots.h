@@ -202,6 +202,7 @@ public:
     // [Bin] a blow makes a survivor flinch (0x1032ab61), a Tank's does not.
     void flinch(int who);
     void set_control(int i, Control c) { if (i >= 0 && i < count_) bots_[i].control = c; }
+    uint32_t shots_of(int i) const { return i >= 0 && i < count_ ? bots_[i].fired : 0; }  // v1.0.5 so far, for who looks through its eyes
     const items::Kind* weapon(int i) { return i >= 0 && i < count_ ? gun(bots_[i]).kind : nullptr; }
     // v0.61.0 held by a special or flung: its body is not its player's to move.
     // v0.65.0 the map's way out (its end saferoom, a finale's rescue), once the bots know it.
@@ -298,6 +299,7 @@ public:
 
     // The bots' decisions, movement and animation, then their bones. Claw hits come from the crowd.
     void update(float dt, const Context& c, std::vector<Event>* events);
+    int unseen = -1;  // v1.0.5 the one whose eyes the view goes through: not drawn
     void draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats);
 
     // The player helping: the bot in reach (from `eye` along `fwd`, within `range`) in `life`, or -1.
@@ -496,6 +498,7 @@ private:
         items::Held net_held;
     };
     struct Bot : NetBody {
+        uint32_t fired = 0;  // v1.0.5
         char name[16] = {};
         // v0.63.0 the face: its flexes (faces/<model>.vface), what it is saying, its gesture.
         plat::FileData face_file;

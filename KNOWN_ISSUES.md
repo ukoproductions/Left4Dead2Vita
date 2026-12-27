@@ -104,6 +104,7 @@
   - **The message servers belong to others** (HiveMQ, EMQX, Mosquitto, Eclipse). They are free test servers without any promise: they can be slow, full or gone. The game uses all of them at once, and BitTorrent's table when none answers.
   - **Your internet address can be seen** by those servers and by the players you meet. When the public table is used, anyone can see it there for up to about an hour. The game asks before the first use after each start.
   - **Strict routers:** two players whose routers both show a different port to everybody (some mobile, company and hostel networks) can't meet. There is no relay. The lobby says when your own router is strict.
+  - **Spectating (1.0.5):** through a teammate's eyes the weapon idles and shoots, but reloads and shoves are not shown; the light is the watcher's own; the second line of the bar and the spectator menu are missing (docs/SPEC_spectator.md). Seen in Vita3K, not on a Vita.
   - **Invites (1.0.3)** go by the PSN name, through the same message servers, and need 1.0.4 on both Vitas (1.0.3 only heard them in a lobby). Tried in the simulated internet and with two copies of Vita3K, not on a Vita.
     - Nobody checks a name: somebody could call themselves like your friend, and whoever knows your name can find out whether your game is running. The question on the screen says who asks; nothing happens until you press Cross.
     - They need a message server; BitTorrent's table is not used for them. The game only knows names you typed in: the Vita's own friends list can't be read here yet.

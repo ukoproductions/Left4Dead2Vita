@@ -19,7 +19,7 @@ icon and start screen. No game files come with this program.
    and characters come on top. The log shows each step.
 7. When it finishes, copy the "l4d2vita" folder from the output folder to ux0:data\ on
    your Vita (VitaShell: FTP or USB), so that it becomes ux0:data\l4d2vita.
-8. Copy l4d2vita-1.0.4.vpk from the output folder to the Vita too, and press X on it in
+8. Copy l4d2vita-1.0.5.vpk from the output folder to the Vita too, and press X on it in
    VitaShell to install the app.
 
 The Vita also needs libshacccg.suprx in ur0:data\ (Sony's shader compiler). Many homebrew games
@@ -37,8 +37,8 @@ Notes
   install the new app.
 - "Quiet background music" adds the game's quiet pieces, about 1 GB. Untick it to save the space;
   all the other music is in "Dialogue and music".
-- Every Vita that plays together needs the same version of the app (1.0.1 to 1.0.4 play
-  together; the host should have 1.0.4, and for invites both need it).
+- Every Vita that plays together needs the same version of the app (1.0.1 to 1.0.5 play
+  together; the host should have 1.0.4 or later, and for invites both need it).
 - This is free software under the GNU GPL, version 3 or later. The text is LICENSE.txt in the download; the source is at
   https://github.com/ukoproductions/Left4Dead2Vita
 - Converting again overwrites the files in the output folder.
