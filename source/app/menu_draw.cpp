@@ -88,8 +88,10 @@ const char* character_name(const Menu& m, const Strings& s, const std::string& m
 // it, and how each is set now.
 void options_flyout(const Menu& m, Art& a, const Layout& L, float y) {
     const float fx = 100 + 180 + 20;
-    const char* const names[Menu::kOptions] = {"Frame rate", "Voice chat"};
-    const char* const now[Menu::kOptions] = {m.lock30() ? "Locked at 30" : "Up to 60", m.voice_on() ? "On" : "Off"};
+    const char* const names[Menu::kOptions] = {"Frame rate", "Voice chat", "Microphone"};
+    const char* const now[Menu::kOptions] = {m.lock30() ? "Locked at 30" : "Up to 60", m.voice_on() ? "On" : "Off",
+                                             !m.voice_on() ? "Off" : m.voice_open() ? "Always open" : "Hold to talk"};
+    const bool heard = m.lobby.state == LobbyView::State::In && m.lobby.voice_ready;  // v1.0.7 somebody is there
     if (m.option() < 0) {
         char t[96];
         snprintf(t, sizeof t, "%s: %s. %s: %s", names[0], now[0], names[1], now[1]);
@@ -98,12 +100,18 @@ void options_flyout(const Menu& m, Art& a, const Layout& L, float y) {
     }
     render::hud_rect(L.x(fx - 6), L.y(y - 4), L.x(250), L.y(Menu::kOptions * 20 + 8), kAshHigh);
     for (int i = 0; i < Menu::kOptions; ++i) {
-        row(a.main, L.x(fx), L.y(y + static_cast<float>(i) * 20), L.x(150), L.y(20), names[i], i == m.option());
+        row(a.main, L.x(fx), L.y(y + static_cast<float>(i) * 20), L.x(150), L.y(20), names[i], i == m.option(), i != Menu::kOptMicrophone || (heard && m.voice_on()));
         render::hud_text(a.medium, L.x(fx + 160), text_y(a.medium, L.y(y + static_cast<float>(i) * 20), L.y(20)), kTextYellow, now[i], true);
     }
     const char* const tip = m.option() == Menu::kOptFrameRate ? "X: up to 60 frames a second, or an even 30."
-                            : m.voice_on()                    ? "X: nobody hears you, and you hear nobody."
-                                                              : "X: hear the other players, and let them hear you.";
+                            : m.option() == Menu::kOptMicrophone
+                                ? (!m.voice_on()               ? "Voice chat is off."
+                                   : !heard                    ? "Hold the lower left corner of the screen to talk. Nobody can hear you now."
+                                   : m.lobby.voice_failed      ? "The microphone can't be opened."
+                                   : m.voice_open()            ? "X: the others hear you only while you hold the lower left corner of the screen."
+                                                               : "Hold the lower left corner of the screen to talk. X: the microphone stays open.")
+                            : m.voice_on() ? "X: nobody hears you, and you hear nobody."
+                                           : "X: hear the other players, and let them hear you.";
     render::hud_text(a.small, L.x(fx), L.y(y + Menu::kOptions * 20 + 10), kDullWhite, tip, true);
 }
 

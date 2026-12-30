@@ -3,6 +3,7 @@
 
 #include "voice_chat.h"
 
+#include <math.h>
 #include <string.h>
 
 #include <algorithm>
@@ -49,7 +50,12 @@ void VoiceChat::update(double now, mp::Multiplayer& mp, Speak speak) {
     // This player's own.
     const bool listen = speak != Speak::No && on_ && possible_;
     mic_.set(listen);
+    if (listening_ && !listen)
+        LOGI("voice chat: %u of %u blocks sent, the room %.0f, %.3f of the speakers comes back", sent_blocks_, heard_, static_cast<double>(gate_.room()),
+             static_cast<double>(gate_.echo()));
     if (listen && !listening_) {
+        LOGI("voice chat: %s", speak == Speak::Held ? "the button is held" : "the microphone is open");
+        heard_ = sent_blocks_ = 0;
         gain_ = voice::Gain();
         coder_ = voice::Coder();
         gate_.close();
@@ -62,7 +68,8 @@ void VoiceChat::update(double now, mp::Multiplayer& mp, Speak speak) {
     int n;
     while (listen && (n = mic_.take(pcm, 4)) > 0) {
         for (int i = 0; i < n; ++i) {
-            const bool speech = gate_.open(pcm[i], voice::kBlock);  // before the gain, which lifts the noise too
+            const bool speech = gate_.open(pcm[i], voice::kBlock, played_.load(), held_.load());  // before the gain, which lifts the noise too
+            ++heard_;
             gain_.apply(pcm[i], voice::kBlock);
             if (speak == Speak::Held || speech) {
                 for (int e = 0; e < earlies_; ++e) {
@@ -97,6 +104,7 @@ void VoiceChat::code(const int16_t* pcm) {
     if (!out_.count) out_.first = next_;
     coder_.code(pcm, out_.blocks[out_.count++]);
     ++next_;
+    ++sent_blocks_;
 }
 
 void VoiceChat::flush(net::Host* host, net::Client* client) {
@@ -125,11 +133,18 @@ void VoiceChat::over(float* stereo, int frames) {
             stereo[2 * i] *= g;
             stereo[2 * i + 1] *= g;
         }
-    if (top <= 0) return;
-    for (int i = 0; i < frames; ++i) {
-        stereo[2 * i] += mono[i];
-        stereo[2 * i + 1] += mono[i];
-    }
+    if (top > 0)
+        for (int i = 0; i < frames; ++i) {
+            stereo[2 * i] += mono[i];
+            stereo[2 * i + 1] += mono[i];
+        }
+    // v1.0.7 how loud this is: at once up, down to a third in a quarter of a second, for it is heard, and comes back, later.
+    if (frames <= 0) return;
+    float size = 0;
+    for (int i = 0; i < frames; ++i) size += fabsf(stereo[2 * i] + stereo[2 * i + 1]) * 0.5f;
+    size = std::min(size / static_cast<float>(frames), 32767.f);
+    played_.store(size);
+    held_.store(std::max(size, held_.load() * expf(-static_cast<float>(frames) / snd::kRate / 0.25f)));
 }
 
 }  // namespace demo

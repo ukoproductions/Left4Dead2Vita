@@ -664,6 +664,74 @@ bool read(Reader& r, RockMsg* m) {
     return done(r);
 }
 
+// v1.0.7
+bool write(Writer& w, const HoldsMsg& m) {
+    w.u32(m.time_ms);
+    w.u8(m.count);
+    for (int i = 0; i < m.count && i < kMaxPlayers; ++i) {
+        const NetHold& h = m.h[i];
+        w.u8(h.who);
+        w.u8(h.pin);
+        w.u8(h.rise);
+        w.u8(static_cast<uint8_t>((h.carried ? 1 : 0) | (h.flung ? 2 : 0) | (h.body_held ? 4 : 0)));
+        if (h.pin) {
+            w.u32(h.by);
+            w.u8(h.pound);
+            w.f32(h.since);
+        }
+        if (h.rise) {
+            w.f32(h.getup);
+            w.f32(h.rise_t);
+            w.f32(h.body_yaw);
+        }
+        w.f32(h.outside);
+        w.f32(h.stumble);
+        w.f32(h.stumble_yaw);
+    }
+    return w.ok();
+}
+bool read(Reader& r, HoldsMsg* m) {
+    auto seconds = [&](float* v) {
+        *v = r.f32();
+        if (!(*v >= 0.f && *v <= kMaxHoldTime)) r.fail();
+    };
+    auto degrees = [&](float* v) {
+        *v = r.f32();
+        if (!(fabsf(*v) <= 360.f)) r.fail();
+    };
+    m->time_ms = r.u32();
+    m->count = r.u8_max(kMaxPlayers);
+    int before = -1;
+    for (int i = 0; i < m->count && r.ok(); ++i) {
+        NetHold& h = m->h[i];
+        h = NetHold();
+        h.who = r.u8_max(kMaxPlayers - 1);
+        if (static_cast<int>(h.who) <= before) r.fail();  // each one once
+        before = h.who;
+        h.pin = r.u8_max(kMaxPin);
+        h.rise = r.u8_max(kMaxRise);
+        const uint8_t f = r.u8_max(7);
+        h.carried = (f & 1) != 0;
+        h.flung = (f & 2) != 0;
+        h.body_held = (f & 4) != 0;
+        if ((h.carried && !h.pin) || ((h.flung || h.body_held) && !h.rise)) r.fail();
+        if (h.pin) {
+            h.by = r.u32();
+            h.pound = r.u8_max(kMaxPound);
+            seconds(&h.since);
+        }
+        if (h.rise) {
+            seconds(&h.getup);
+            seconds(&h.rise_t);
+            degrees(&h.body_yaw);
+        }
+        seconds(&h.outside);
+        seconds(&h.stumble);
+        degrees(&h.stumble_yaw);
+    }
+    return done(r);
+}
+
 bool write(Writer& w, const ClosetMsg& m) {
     w.u8(static_cast<uint8_t>(m.what));
     w.str(m.who, kCharMax);

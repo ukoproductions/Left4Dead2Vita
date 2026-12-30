@@ -270,6 +270,8 @@ TEST(main_menu_opens_single_player_and_the_rest_are_coming_soon) {
     CHECK(m.voice_on() && m.update(press("x"), 0.016f) == menu::Action::VoiceChat && !m.voice_on() && m.lock30());
     CHECK(m.update(press("x"), 0.016f) == menu::Action::VoiceChat && m.voice_on());
     m.update(press("down"), 0.016f);
+    CHECK(m.option() == menu::Menu::kOptMicrophone && m.update(press("x"), 0.016f) == menu::Action::None && !m.voice_open() && m.notice() > 0);  // v1.0.7 nobody is there
+    m.update(press("down"), 0.016f);
     CHECK(m.option() == menu::Menu::kOptFrameRate);
     m.update(press("o"), 0.016f);
     CHECK(m.option() == -1 && m.screen() == menu::Screen::Main && m.focus() == menu::kRowOptions);
@@ -844,6 +846,42 @@ TEST(the_lobbys_microphone_is_opened_and_closed) {
     CHECK(!m.voice_open());
     v.voice_off = true;
     CHECK(!menu::lobby_row_works(menu::kLobbyVoice, v));
+}
+
+// v1.0.7 (a player's report: "I can hear people in the lobby but not in the game") the game begins, and the microphone stays open
+// until it is stopped in the pause menu's options, voice chat is turned off or the game is left.
+TEST(the_microphone_stays_open_in_the_game) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Lobby);
+    m.lobby.state = menu::LobbyView::State::In;
+    m.lobby.host = m.lobby.voice_ready = true;
+    m.update(press("up"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(m.voice_open());
+    m.close();  // the map is there
+    m.lobby.in_game = true;
+    CHECK(m.voice_open() && !m.active());
+    m.open(menu::Screen::Pause);
+    CHECK(m.voice_open());
+    while (m.focus() != menu::kRowPauseOptions) m.update(press("down"), 0.016f);
+    m.update(press("x"), 0.016f);
+    m.update(press("up"), 0.016f);
+    CHECK(m.option() == menu::Menu::kOptMicrophone);
+    m.update(press("x"), 0.016f);
+    CHECK(!m.voice_open() && m.ui_sound() == menu::UISound::Accept);
+    m.update(press("x"), 0.016f);
+    CHECK(m.voice_open());  // it can be opened here too: who came into a running game never saw the lobby
+    m.update(press("up"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(!m.voice_on() && !m.voice_open());
+    m.update(press("x"), 0.016f);
+    CHECK(m.voice_on() && m.voice_open());
+    m.update(press("o"), 0.016f);
+    while (m.focus() != menu::kRowExit) m.update(press("down"), 0.016f);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::ExitToMain && !m.voice_open());
+    m.open(menu::Screen::Lobby);
+    CHECK(!m.voice_open());  // the next lobby begins with it closed
 }
 
 // v1.0.0 the leader changes the lobby's settings and who may join. A guest does not, nor anybody a LAN game's access.

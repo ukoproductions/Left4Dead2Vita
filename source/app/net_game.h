@@ -141,6 +141,9 @@ public:
     // The character (0..3) of the survivor a lobby slot plays.
     // A client: the host has this Vita's survivor held (a special's pin, a Tank's throw).
     bool self_held() const { return role_ == Role::Client && self_held_; }
+    // v1.0.7 A client: while the host moves its survivor (held, thrown, getting up), where that is in the picture now: between
+    // two of the host's places, at the same moment as the infected that has it. After the player's own step, which it undoes.
+    bool place_self(player::Player* p) const;
     int character_of(int slot) const { return slot >= 0 && slot < net::kMaxPlayers ? slot_char_[slot] : -1; }
 
     // v0.62.0
@@ -276,6 +279,28 @@ private:
     bool loaded_ = false;
     bool self_held_ = false;
     Plight plight_[4];  // v0.66.0 by character
+    // v1.0.7 who is held, thrown, getting up or stumbles (net::HoldsMsg): the host tells it, a client keeps it by the host's
+    // clock and shows it with the snapshots of that moment.
+    struct HoldsAt {
+        double t = 0;
+        net::HoldsMsg m;
+    };
+    struct SelfAt {
+        double t = 0;
+        bool moved = false;  // by the host
+        float pos[3] = {}, vel[3] = {};
+        bool ducked = false, on_ground = true;
+    };
+    void host_holds(uint32_t time_ms, double now);
+    void show_holds(double show);
+    void show_self(double show);
+    void forget_holds();
+    double holds_until_ = 0;  // the host: told until then
+    netinterp::History<HoldsAt, 16> holds_;
+    netinterp::History<SelfAt, 16> selves_;
+    SelfAt self_at_;          // now; `moved` false: the player's own step counts
+    bool told_rise_[4] = {};
+    float told_stumble_[4] = {};
     bool self_placed_ = false;
     double self_back_until_ = 0;  // v1.0.6 (self_back)
     // v0.62.5 the senders' clocks (net/interp.h): the host's, here on a client; each player's on

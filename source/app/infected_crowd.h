@@ -108,6 +108,13 @@ public:
     // game brought that one's look with it (a special walked about as a common one).
     void clear_puppet_snaps() { snaps_.clear(), puppet_looks_.clear(); }
     void update_puppets(float dt, const coll::World& world, const rmath::Mat4* vp);
+    // v1.0.7 what the host says of survivor `who` (-1 the player, 0.. a bot): the infected with the number `uid` holds it, since
+    // `since` seconds (Pin::None: nobody does). Every frame before the player's step; pin_of knows it from then on.
+    void puppet_hold(int who, uint32_t uid, infected::Pin pin, float since, held::Pound pound, bool carried);
+    // ... it begins to stumble along `dir`, for `left` seconds (staggered).
+    void puppet_stumble(int who, const float dir[2], float left);
+    // How much longer survivor `who` stumbles, 0 not at all.
+    float stagger_left(int who) const { return who >= -1 && who < kMaxOthers ? fmaxf(stagger_t_[who + 1], 0.f) : 0.f; }
     std::function<void(uint32_t uid, float amount, bool headshot, const float from[3], int group, uint8_t round)> net_damage;
     std::function<void(const float eye[3], const float fwd[3])> net_shove;
     // v0.63.0 (the hints, the survivors' talk): an infected hurt by survivor `by` (-1 this Vita's,

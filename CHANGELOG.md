@@ -4450,6 +4450,40 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.0.7 — heard in the game, and held by an infected on every Vita
+
+**To use it:** run the new converter with the same output folder (it only makes the app anew) and install `l4d2vita-1.0.7.vpk`. The `l4d2vita` folder on the Vita stays as it is when it is from 1.0.6.
+
+**1.0.7 and 1.0.6 play together.** For the second repair below both the host and who joined need 1.0.7.
+
+Reported on 2026-12-30: "I can hear people in the lobby but not in the game settings showed enabled once in game. the animation for being attacked by special infected is messed up for the player getting attacked. no 3rd person and no spotlight of any sort over the player."
+
+### Voices
+
+- **The microphone opened with START VOICE CHAT stays open in the game.** It closed when the map began, and nothing said so: the log of a Vita that joined shows it opened twice in the lobby and never in the game. Who held the lower left corner of
+  the screen was heard, but nobody was told to.
+- **Options has a row "Microphone":** always open, or while you hold the corner. It works in the pause menu too, for whoever came into a running game and never saw the lobby. It is not kept: every session begins with the microphone closed.
+- **An open microphone does not send the game's own sound.** The Vita's microphone sits beside its speakers. How much of what they play comes back is learnt while it plays, and only what is well above that counts as speech. In a very loud fight,
+  holding the corner is the surer way.
+
+### Held by a special infected
+
+- **Who joined sees it as the host does:** your survivor from outside, in the game's own pose, with the light on you, while a Hunter, Smoker, Jockey or Charger has you, and while you get up again. Until now only the host knew who held whom; a joined
+  player stayed in first person and their survivor just stood there.
+- **The same for being thrown** by a Tank or a Charger, knocked flat by a rock, and stumbling.
+- **You can look around and open the menu** while held. A joined player's buttons and sticks were dead until they were free.
+- **The other survivors** lie, hang and are carried in the right poses on the Vitas that joined, and their infected with them, without jumps between two messages of the host.
+
+### Checks
+
+- **On the PC:** 81 of 81 test programs, among them the new message with 200,000 damaged copies, an open microphone beside loud speakers, and 90 seconds of talk almost without a pause.
+- **Two players in Vita3K** (c1m1): who joined was held by a Hunter, a Jockey and a Smoker, saw their survivor from outside in the right pose, with the light, and saw it get up after the Hunter. The microphone opened in the lobby stayed open in the game, the host's
+  panel showed who spoke, and the pause menu closed it. A melody stood in for the voice.
+- **One player in Vita3K:** held by all four, as before.
+- **Not seen:** a Charger holding somebody who joined (in the test he never got a clear run at them), being thrown or stumbling as a joined player, an open microphone over a change of chapter, and the last change to what tells speech from the speakers, which
+  only ran in the PC tests.
+- **Not tried on a Vita** before the release.
+
 ## 1.0.6 — voices, joining a running game, the modes' rules, and a lot less work a frame
 
 **To use it:** run the new converter with the same output folder; it does only what is new (the particle effects, the HUD's pictures and fonts, one small sound file, the game's texts, a few models). Copy the `l4d2vita` folder to

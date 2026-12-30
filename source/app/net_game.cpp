@@ -204,6 +204,7 @@ void NetGame::end() {
     use_ = item_ = -1;
     loaded_ = false;
     self_held_ = false;
+    forget_holds();  // v1.0.7
     host_clock_.reset();  // v0.62.5
     for (auto& c : slot_clock_) c.reset();
 }
@@ -516,6 +517,10 @@ void NetGame::update(double now, float dt) {
             if (w_.bots)
                 for (int i = 0; i < w_.bots->count(); ++i) w_.bots->set_net_time(i, show);
             if (w_.crowd) w_.crowd->set_puppet_time(show);
+            if (loaded_ && synced_) {  // v1.0.7
+                show_holds(show);
+                show_self(show);
+            }
         }
         log_traffic(now);
         if (now >= cmd_at_) {
@@ -1062,6 +1067,7 @@ void NetGame::host_send(double now) {
         }
         for (int s = 1; s < net::kMaxPlayers; ++s)
             if (in(s)) send_host(host_, s, net::GameMsg::Survivors, sm, false);
+        host_holds(sm.time_ms, now);
     }
 
     // The campaign's statistics.
@@ -1080,6 +1086,148 @@ void NetGame::host_send(double now) {
         }
         queue_all(net::GameMsg::Stats, st);
     }
+}
+
+// v1.0.7 [Ours] how long the host goes on saying that there is nothing any more, and after how long without a word a client
+// takes it as said.
+constexpr double kHoldsAfter = 1.0, kHoldsFor = 0.5;
+
+void NetGame::host_holds(uint32_t time_ms, double now) {
+    static_assert(static_cast<int>(held::Pin::Slam) == net::kMaxPin && static_cast<int>(held::Pound::North) == net::kMaxPound &&
+                      static_cast<int>(held::Rise::HitByRock) == net::kMaxRise, "net::NetHold's numbers");
+    if (!w_.crowd) return;
+    auto time = [](float s) { return s > 0.f ? fminf(s, net::kMaxHoldTime) : 0.f; };
+    auto angle = [](float a) { return isfinite(a) ? fmodf(a, 360.f) : 0.f; };
+    net::HoldsMsg m;
+    m.time_ms = time_ms;
+    for (int c = 0; c < 4; ++c) {  // by character, as the message wants them
+        int who = -2;
+        if (character_index(w_.self_name) == c) who = -1;
+        for (int i = 0; i < w_.bots->count() && who == -2; ++i)
+            if (character_index(w_.bots->name(i)) == c) who = i;
+        if (who == -2) continue;
+        const player::Player& p = who < 0 ? *w_.self : w_.bots->body(who);
+        if (p.life == player::Life::Dead) continue;
+        net::NetHold h;
+        h.who = static_cast<uint8_t>(c);
+        bool any = false;
+        InfectedCrowd::PinInfo pin;
+        if (w_.crowd->pin_of(who, &pin)) {
+            any = true;
+            h.pin = static_cast<uint8_t>(pin.pin);
+            h.by = w_.crowd->uid(pin.agent);
+            h.pound = static_cast<uint8_t>(pin.pound);
+            h.carried = pin.carried;
+            h.since = time(pin.since);
+        }
+        if (!player::controlled(p) && p.rise != held::Rise::None) {
+            any = true;
+            h.rise = static_cast<uint8_t>(p.rise);
+            h.flung = p.flung;
+            h.getup = time(p.getup);
+            h.rise_t = time(p.rise_t);
+            h.body_held = p.body_held;
+            h.body_yaw = angle(p.body_yaw);
+        }
+        if (p.seen_from_outside > 0) {
+            any = true;
+            h.outside = time(p.seen_from_outside);
+        }
+        float dir[2];
+        if (p.life == player::Life::Alive && w_.crowd->staggered(who, dir)) {
+            any = true;
+            h.stumble = time(w_.crowd->stagger_left(who));
+            h.stumble_yaw = angle(atan2f(dir[1], dir[0]) * 180.f / 3.14159265f);
+        }
+        if (any) m.h[m.count++] = h;
+    }
+    if (m.count) holds_until_ = now + kHoldsAfter;
+    if (now >= holds_until_) return;
+    for (int s = 1; s < net::kMaxPlayers; ++s)
+        if (in(s)) send_host(host_, s, net::GameMsg::Holds, m, false);
+}
+
+// A client, every frame once the time shown is known.
+void NetGame::show_holds(double show) {
+    if (!w_.crowd || !w_.bots || !w_.self) return;
+    int a, z;
+    float f;
+    holds_.around(show, &a, &z, &f);
+    const HoldsAt* const now = a >= 0 && holds_.at(a).t <= show && show - holds_.at(a).t < kHoldsFor ? &holds_.at(a) : nullptr;
+    const float ago = now ? static_cast<float>(show - now->t) : 0.f;
+    for (int c = 0; c < 4; ++c) {
+        int who = -2;
+        if (character_index(w_.self_name) == c) who = -1;
+        for (int i = 0; i < w_.bots->count() && who == -2; ++i)
+            if (character_index(w_.bots->name(i)) == c) who = i;
+        if (who == -2) continue;
+        net::NetHold h;
+        for (int k = 0; now && k < now->m.count; ++k)
+            if (now->m.h[k].who == c) h = now->m.h[k];
+        w_.crowd->puppet_hold(who, h.by, static_cast<infected::Pin>(h.pin), h.since + ago, static_cast<held::Pound>(h.pound), h.carried);
+        player::Player& p = who < 0 ? *w_.self : w_.bots->body(who);
+        const bool rises = h.rise && (h.flung || h.getup > ago);
+        if (rises) {
+            p.flung = h.flung;
+            p.getup = h.flung ? h.getup : h.getup - ago;
+            p.rise = static_cast<held::Rise>(h.rise);
+            p.rise_t = h.rise_t + ago;
+            p.body_held = h.body_held;
+            p.body_yaw = h.body_yaw;
+        } else if (told_rise_[c]) {
+            p.flung = p.body_held = false;
+            p.getup = 0;
+            p.rise = held::Rise::None;
+        }
+        told_rise_[c] = rises;
+        if (h.outside > ago) p.seen_from_outside = h.outside - ago;
+        // A stumble is begun once: the survivor's own clip carries it on, and ends it where the ground does.
+        const float left = h.stumble > ago ? h.stumble - ago : 0.f;
+        if (left > 0 && (told_stumble_[c] <= 0 || left > told_stumble_[c] + 0.1f)) {
+            const float r = h.stumble_yaw * 3.14159265f / 180.f, dir[2] = {cosf(r), sinf(r)};
+            w_.crowd->puppet_stumble(who, dir, left);
+        }
+        told_stumble_[c] = left;
+    }
+}
+
+void NetGame::show_self(double show) {
+    int a, z;
+    float f;
+    selves_.around(show, &a, &z, &f);
+    if (a < 0) {
+        self_at_.moved = false;
+        return;
+    }
+    const SelfAt& s = selves_.at(a);
+    const SelfAt& n = selves_.at(z);
+    self_at_ = s;
+    if (!s.moved) return;
+    if (a != z) {
+        if (n.moved)
+            for (int k = 0; k < 3; ++k) self_at_.pos[k] = s.pos[k] + (n.pos[k] - s.pos[k]) * f;
+    } else if (show > s.t) {  // a snapshot is late: on by its speed, 0.1 s at most, as the other survivors (SurvivorBots::net_at)
+        const float ahead = static_cast<float>(show - s.t < 0.1 ? show - s.t : 0.1);
+        for (int k = 0; k < 3; ++k) self_at_.pos[k] += s.vel[k] * ahead;
+    }
+}
+
+bool NetGame::place_self(player::Player* p) const {
+    if (role_ != Role::Client || !self_at_.moved || p->life == player::Life::Dead || p->hang.on) return false;
+    memcpy(p->mv.pos, self_at_.pos, sizeof p->mv.pos);
+    memcpy(p->mv.vel, self_at_.vel, sizeof p->mv.vel);
+    p->mv.ducked = self_at_.ducked;
+    p->mv.on_ground = self_at_.on_ground;
+    p->mv.ladder = -1;
+    return true;
+}
+
+void NetGame::forget_holds() {
+    holds_.clear();
+    selves_.clear();
+    self_at_ = SelfAt();
+    holds_until_ = 0;
+    for (int c = 0; c < 4; ++c) told_rise_[c] = false, told_stumble_[c] = 0;
 }
 
 // v1.0.3 who hurt each player's survivor since the last frame, told to that player alone.
@@ -1251,6 +1399,7 @@ bool NetGame::client_handle(net::GameMessage& g) {
             held_.clear();  // the last map's
             if (w_.bots) w_.bots->clear_net();  // v0.62.5 the last map's places
             if (w_.crowd) w_.crowd->clear_puppet_snaps();
+            forget_holds();  // v1.0.7
             LOGI("net game: the host %s %s", m.late ? "is on" : "loads", m.map);
             for (int k = 0; k < 4; ++k) seen_shots_[k] = shots_[k] = 0;
             skip_ = false;
@@ -1392,7 +1541,7 @@ bool NetGame::client_handle(net::GameMessage& g) {
                     // placed it on their own), and whenever the two are more than 256
                     // units apart: the host's place counts.
                     const float dx = s.pos[0] - p.mv.pos[0], dy = s.pos[1] - p.mv.pos[1], dz = s.pos[2] - p.mv.pos[2];
-                    const bool apart = dx * dx + dy * dy + dz * dz > 256.f * 256.f;
+                    const bool apart = !s.pinned && dx * dx + dy * dy + dz * dz > 256.f * 256.f;  // v1.0.7 (held: place_self)
                     if (!self_placed_ || apart) {
                         LOGI("net game: placed where the host has %s (%.0f %.0f %.0f)%s", s.character, s.pos[0], s.pos[1], s.pos[2],
                              self_placed_ ? ", too far apart" : "");
@@ -1401,7 +1550,18 @@ bool NetGame::client_handle(net::GameMessage& g) {
                         p.yaw = s.yaw;
                         self_placed_ = true;
                     }
-                    if (life != player::Life::Alive || s.pinned) {
+                    // v1.0.7 held, thrown or getting up: in its place every frame, with the infected (place_self). It
+                    // jumped from one snapshot's place to the next before.
+                    SelfAt at;
+                    at.t = snap_t;
+                    at.moved = s.pinned && life != player::Life::Dead;
+                    memcpy(at.pos, s.pos, sizeof at.pos);
+                    memcpy(at.vel, s.vel, sizeof at.vel);
+                    at.ducked = s.ducked;
+                    at.on_ground = s.on_ground;
+                    if (selves_.size() > 0 && snap_t + 1.0 < selves_.newest().t) selves_.clear();  // the host started over
+                    selves_.push(at);
+                    if (life != player::Life::Alive && !at.moved && !self_at_.moved) {
                         memcpy(p.mv.pos, s.pos, sizeof p.mv.pos);
                         memcpy(p.mv.vel, s.vel, sizeof p.mv.vel);
                     }
@@ -1432,6 +1592,14 @@ bool NetGame::client_handle(net::GameMessage& g) {
                     hear_shots(s.character, s.shots, at, n.weapon);
                 }
             }
+            break;
+        }
+        case net::GameMsg::Holds: {  // v1.0.7
+            HoldsAt h;
+            if (!decode(g, &h.m) || !loaded_ || late_) break;
+            h.t = host_clock_.unwrap(h.m.time_ms);
+            if (holds_.size() > 0 && h.t + 1.0 < holds_.newest().t) holds_.clear();  // the host started over
+            holds_.push(h);
             break;
         }
         case net::GameMsg::ItemOps: {

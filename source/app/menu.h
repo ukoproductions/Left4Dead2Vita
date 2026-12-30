@@ -347,8 +347,9 @@ public:
     int kick_item() const { return kick_item_; }
     int kick_items() const { return lobby.host ? 2 : 1; }
     const std::string& mute_name() const { return mute_name_; }
-    // v1.0.6 the lobby's microphone: open from START VOICE CHAT to STOP VOICE CHAT, or until the lobby is left.
-    bool voice_open() const { return voice_open_ && screen_ == Screen::Lobby && lobby.state == LobbyView::State::In; }
+    // v1.0.6 the microphone: open from START VOICE CHAT to STOP VOICE CHAT, or until the others are left. v1.0.7 In the game
+    // too, where the options have it (kOptMicrophone).
+    bool voice_open() const { return voice_open_ && voice_on_ && lobby.state == LobbyView::State::In; }
     void close_voice() { voice_open_ = false; }
     bool online() const { return online_; }    // may go online
     // The lobby was opened by the app (hosting, or joining a game it was asked to).
@@ -368,7 +369,9 @@ public:
     bool lock30() const { return lock30_; }
     void set_lock30(bool on) { lock30_ = on; }
     // v1.0.6 The Options rows open a flyout, as the game's do ([Data] OptionsFlyout.res); [Ours] what is in it.
-    enum Option { kOptFrameRate, kOptVoice, kOptions };
+    // v1.0.7 kOptMicrophone: open all the time, or while the button is held. It can be opened only while somebody can hear it,
+    // and is not kept: nobody's microphone is open because it was yesterday.
+    enum Option { kOptFrameRate, kOptVoice, kOptMicrophone, kOptions };
     int option() const { return option_; }  // the focused one, -1 while the flyout is closed
     bool voice_on() const { return voice_on_; }
     void set_voice_on(bool on) { voice_on_ = on; }

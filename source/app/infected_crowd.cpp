@@ -2100,8 +2100,37 @@ void InfectedCrowd::puppet_place() {
     }
 }
 
+void InfectedCrowd::puppet_hold(int who, uint32_t uid, infected::Pin pin, float since, held::Pound pound, bool carried) {
+    const int sl = who + 1;
+    if (!puppet_ || sl < 0 || sl >= kSurvivors) return;
+    const int was = surv_slot_pinned_[sl] ? by_uid(static_cast<uint32_t>(surv_slot_pinned_[sl])) : -1;
+    const int i = pin == infected::Pin::None ? -1 : by_uid(uid);  // -1 also while this Vita does not show it yet
+    if (was >= 0 && was != i) {
+        agents_[was].pin = infected::Pin::None;
+        agents_[was].victim = -2;
+    }
+    surv_slot_pinned_[sl] = i < 0 ? 0 : static_cast<int>(uid);
+    if (i < 0) return;
+    infected::Agent& a = agents_[i];
+    a.pin = pin;
+    a.pin_t = since;
+    a.pound = pound;
+    a.slam_carried = carried;
+    a.victim = static_cast<int8_t>(who);
+}
+
+void InfectedCrowd::puppet_stumble(int who, const float dir[2], float left) {
+    const int sl = who + 1;
+    if (!puppet_ || sl < 0 || sl >= kSurvivors) return;
+    stagger_dir_[sl][0] = dir[0];
+    stagger_dir_[sl][1] = dir[1];
+    stagger_t_[sl] = left;
+}
+
 void InfectedCrowd::update_puppets(float dt, const coll::World& world, const rmath::Mat4* vp) {
     clock_ += dt;  // v0.63.5
+    for (float& t : stagger_t_)
+        if (t > 0) t -= dt;  // v1.0.7
     // v0.62.5 the snapshots whose time has come, in order; then every puppet in its place.
     for (int k = 0; k < snaps_.size(); ++k) {
         PuppetSnap& sn = snaps_.at(k);

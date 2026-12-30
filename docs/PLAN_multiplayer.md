@@ -123,13 +123,23 @@ Both were behind the same router, so they met by their home addresses. Its route
 
 ## Voices (1.0.6)
 
-- **Speaking:** hold the lower left corner of the screen. In the lobby there is also START VOICE CHAT, which leaves the microphone open.
+- **Speaking:** hold the lower left corner of the screen. In the lobby there is also START VOICE CHAT, which leaves the microphone open: 1.0.7 in the game as well, until it is stopped there or in the options. (In 1.0.6 it closed when the map
+  began, and players thought that voices did not work in the game.)
+- **An open microphone (1.0.7):** a block is sent when it is well above the room's own noise, and well above what the Vita's speakers send back into it (`voice::Gate`). The share that comes back is measured second by second; of the last minute's the least
+  counts, for in that second nobody spoke, and never more than a quarter. [Ours]
 - **The sound:** 16,000 samples a second in blocks of 16 ms, 103 bytes each, 6.4 kB a second for every speaker (`source/net/voice.h`; our own coder, no library). Every block stands alone, so a lost one is a gap of 16 ms.
 - **The way:** to the host, who hands it on to the others (`kVoiceUp`, `kVoiceDown`), and not twice when lost.
 - **Limits:** a block that is not exactly as long as it must be ends the connection. Any 103 bytes give 256 samples and nothing else. More than a voice can be is thrown away.
-- **Privacy:** the microphone is open only while one speaks. Nothing is recorded or kept. The voices are **not encrypted** on their way, like the rest of the game's packets.
+- **Privacy:** the microphone is open only while the corner is held or after the player opened it. Nothing is recorded or kept, and the choice to open it is not remembered. The voices are **not encrypted** on their way, like the rest of the game's packets.
 - **Muting:** each player in the lobby's list; all voices in the options.
-- **Not tried:** the microphone of a real Vita. In Vita3K a melody took its place.
+- **Tried:** real microphones in a lobby (1.0.6, by word and by a log). In the game only a melody in Vita3K.
+
+## Who is held (1.0.7)
+
+- **The host tells it** with each snapshot while there is something to tell, and for a second after that (`GameMsg::Holds`): for each survivor which infected holds it and how, or that it is thrown, lies there, gets up or stumbles, and since when.
+- **A joined Vita shows it with the infected of the same moment** (`NetGame::show_holds`), so that a Jockey and the one he rides move as one. Its own survivor stands where the host has it between two snapshots (`place_self`), and the same code as on the
+  host then sets the view from outside, the light and the pose.
+- **It is not needed for the rules:** what a hold does to somebody is the host's to work out. A lost message is made good by the next one, 1.0.6 passes over it, and without one for half a second nobody is held.
 
 ## The second way: the public table (1.0.0)
 

@@ -308,7 +308,7 @@ float Line::take(float* out, int frames, float volume) {
     return top / 32768.f;
 }
 
-bool Gate::open(const int16_t* s, int n) {
+bool Gate::open(const int16_t* s, int n, float played, float held) {
     int64_t total = 0;
     for (int i = 0; i < n; ++i) total += s[i];
     const int mean = static_cast<int>(total / n);  // a microphone's zero is not always 0
@@ -317,7 +317,21 @@ bool Gate::open(const int16_t* s, int n) {
     const float now = static_cast<float>(size) / static_cast<float>(n);
     // The room: at once down to what is quieter, up by a tenth a second, so the pauses between words keep it where it is.
     room_ = room_ < 0 || now < room_ ? now : room_ * 1.0015f + 0.01f;
-    const float need = room_ * kAbove > kLeast ? room_ * kAbove : kLeast;
+    float need = room_ * kAbove > kLeast ? room_ * kAbove : kLeast;
+    mic_sum_ += now;
+    played_sum_ += played;
+    if (++blocks_ == kSecond) {
+        if (played_sum_ > kPlays * kSecond) {
+            const float back = mic_sum_ - room_ * kSecond;
+            shares_[share_n_++ % kSeconds] = back > 0 ? back / played_sum_ : 0.f;
+            echo_ = kMostEcho;
+            for (int i = 0; i < kSeconds && i < share_n_; ++i)
+                if (shares_[i] < echo_) echo_ = shares_[i];
+        }
+        mic_sum_ = played_sum_ = 0;
+        blocks_ = 0;
+    }
+    if (held > kPlays && echo_ * held * kOver > need) need = echo_ * held * kOver;
     loud_ = now > need ? loud_ + 1 : 0;
     if (loud_ >= kSure) left_ = kHold;
     else if (left_ > 0) --left_;

@@ -19,7 +19,7 @@
   its own renderer (see the 3D skybox entry under Converter).
 
 ## Vita viewer
-- **What has run on a Vita:** 1.0.0, by the logs of several players (No Mercy, The Parish and others, one player). 1.0.2 was tried on a Vita before its release, and works (by word, without a log). What this list says about 1.0.1, 1.0.2 and **1.0.6** comes from the code, the PC tests and Vita3K: **nothing of 1.0.6 was seen on a Vita before its release**, its speed was only measured on a PC, and the microphone was never tried.
+- **What has run on a Vita:** 1.0.0, by the logs of several players (No Mercy, The Parish and others, one player). 1.0.2 was tried on a Vita before its release, and works (by word, without a log). What this list says about 1.0.1, 1.0.2 and **1.0.6** comes from the code, the PC tests and Vita3K: **nothing of 1.0.6 was seen on a Vita before its release**, and its speed was only measured on a PC. Since then a log from a Vita (2026-12-30, overclocked, c1m1 as a joined player, no bots or infected to think for) shows 45 to 61 frames a second in most places and 27 to 31 in the heaviest, and its player heard others in the lobby. **1.0.7** ran in Vita3K only.
 - **1.0.1: what isn't there yet of the things it repaired:**
   - The Smoker's tongue is not wrapped round the body of the one he holds (the game has a model of its own for that), and its bends round corners are simpler.
   - The fairground's two songs (`Gallery.Music`, `WAM.Music`) are silent: they are MP3 files, which the converter doesn't read.
@@ -48,7 +48,7 @@
   - **Bodies, cabinets, radios and fuel barrels** are placed since 0.66.0. A body's skin number is not used, bullets don't push bodies, a moving platform leaves them behind, and four bodies of c7m2 are missing.
   - **The screen effects and the red light** are done (0.66.0). Item outlines are drawn under the effect; in the game they come after it. Not drawn, because of their cost (about 2 to 4 ms of GPU a frame [Est]): the game's constant colour correction, bloom and per-area post-processing. The small lights on the survivors and the Spitter's glow are missing. The first time the effect shows, the picture stops for a moment (0.4 s in Vita3K).
   - **Ledges:** no blood under a survivor who lies down. Bots take no way that drops more than 200 units (0.66.3), but one that walks straight to somebody can still step off an edge and hang there.
-  - **Breaking things:** the list is in docs/SPEC_breakables.md, section 9. Above all: brush breakables other than glass and wood break without a sound or pieces, and props that burn do not burn on. A joined player's survivor does not stumble in a blast on their own Vita.
+  - **Breaking things:** the list is in docs/SPEC_breakables.md, section 9. Above all: brush breakables other than glass and wood break without a sound or pieces, and props that burn do not burn on. A joined player's survivor stumbles in a blast on their own Vita since 1.0.7 (the host needs it too); not seen in play.
   - **Huts' walls and bots:** in c3m3 47 of the 84 walls stand across a way in the nav mesh, as they do in the game. Since 0.66.3 a bot looks at a wall it can break and shoves it, and is put on farther when it stays stuck. Not seen in play.
   - **Bots:** no mounted guns, no looking into the places infected may come from (the maps carry which area sees which since 0.66.0, but the bots do not use it yet), no step aside for a clear shot, no throwing, no flashlights, no answers to being shoved or called by a human. They don't give pills to a player who joined. At the edge of its range a bot changes between staying close and catching up several times: the game tests the same distance for both.
   - **Bots standing still (0.66.3):** the main cause is fixed: terrain was stored as thin wedges whose edges caught everybody who walked over them. Bots now find and walk their way by the game's rules. In a PC test over 18 maps 1055 of 1080 random ways arrive (913 before), with 193 stops in all, about 6 s each. What is left follows the game's own rules: its nav mesh leads through some invisible walls for players and along cars higher than a jump. The game then puts the bot on a little farther, and so do we.
@@ -93,12 +93,13 @@
   - The Spitter's spit and acid reach the Vitas that joined since 0.66.2, tested on the PC only. A molotov's flames spread on each Vita by themselves and can lie a little differently; the host's hurt.
   - A melee swing isn't shown to the others (only gunfire plays the firing gesture).
   - **The marks for hits** (1.0.3) of a player who joined come from the host, so the host's Vita needs 1.0.3 as well.
-  - A survivor held by a special stands in its ordinary pose on the Vitas that joined; only the host shows the hold.
+  - **Being held by a special** (1.0.7) is shown to who joined only when the host has 1.0.7 as well.
   - The ad hoc link has not been seen working between two Vitas. Its set-up calls (sceNetAdhocInit, then sceNetAdhocctlInit with our title id) are [Est].
   - Ad hoc and Wi-Fi may not work at the same time on the Vita: switching the found games list between LAN and Public changes the socket, not the Vita's network mode.
   - **Joining a running game** (1.0.6): who comes does not hear a long piece of the map's music that already plays, nor see the flames of a molotov that already burns.
-  - **Voice chat** (1.0.6): seen in Vita3K with a melody in place of a voice. **The microphone has never been tried on a real Vita.** The voices are not encrypted, like the rest of the game's packets.
-  - **Versions before 1.0.6 can't play along:** 1.0.6 plays only with itself.
+  - **Voice chat** (1.0.6): real microphones were heard in a lobby. In the game an open microphone was only heard in Vita3K, with a melody in place of a voice. How well it tells speech from the sound of the Vita's own speakers (1.0.7) was only tried
+    with made-up sound: in loud fights it may cut words or send some of the game; holding the corner sends everything. The voices are not encrypted, like the rest of the game's packets.
+  - **Versions before 1.0.6 can't play along:** 1.0.7 and 1.0.6 play with each other only.
   - Some words are ours, not the game's: "Join by address...", the keyboard's title, "Ready", "Friends join with:", "Game in progress", "Joining..." (Public) and the start-game notice.
 - **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. The way through the message servers was tried in a simulated internet, with two copies of Vita3K that met
   through the real servers and played together, and on a Vita: a log of 1.0.3 (2026-12-26) shows three players who came to a public lobby that way and a game with one of them, about 100 ms away. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)

@@ -120,16 +120,33 @@ private:
 
 // The lobby's open microphone: is somebody speaking? [Bin] engine.dll 0x1004376e passes over whatever stays under voice_threshold
 // (2000), which each player sets for their own microphone. [Ours] Nobody can set the Vita's, so the room's own noise is followed
-// (it falls at once and rises slowly) and speech is what is far above it.
+// (it falls at once and rises slowly) and speech is what is far above it. Whoever already talks when it opens is heard from
+// their first breath on: until then the voice is all there is to call the room.
+// v1.0.7 The Vita's microphone sits beside its speakers, and in the game those are never silent: without more, every shot and
+// every friend's voice would go back to the friends. How much of what is played comes back is learnt while it plays (nothing
+// with headphones on), and speech has to be well above that too: second by second how loud the microphone was against the
+// speakers, and of the last minute's the least, for in that second nobody spoke. (Not block by block: what is played comes
+// back later, so at the start of every shot there is nothing yet. And a whole minute, never above what is taken for
+// granted at first: whoever talks on and on must not be taken for the speakers.) [Ours]
 class Gate {
 public:
-    bool open(const int16_t* s, int n);  // one block; true while somebody speaks, and for a moment after
+    // One block; true while somebody speaks, and for a moment after. How loud the speakers are (the samples' mean size,
+    // 0..32767): `played` now, `held` the most of the last moment, going down slowly.
+    bool open(const int16_t* s, int n, float played = 0, float held = 0);
     void close() { *this = Gate(); }
+    float room() const { return room_; }  // for the log
+    float echo() const { return echo_; }
 
 private:
     static constexpr float kAbove = 4.f, kLeast = 90.f;  // times the noise's loudness (the samples' mean size), and no less than
     static constexpr int kSure = 2, kHold = 40;          // blocks: 32 ms of it to open, 0.64 s of silence to close
+    static constexpr float kPlays = 60.f, kOver = 2.5f;  // [Ours] quieter than that is not played; times what comes back of it
     float room_ = -1;
+    static constexpr int kSecond = 62, kSeconds = 60;    // blocks; and how many seconds are remembered
+    static constexpr float kMostEcho = 0.25f;            // [Ours] more than expected
+    float echo_ = kMostEcho;                             // the share that comes back
+    float mic_sum_ = 0, played_sum_ = 0, shares_[kSeconds] = {};
+    int blocks_ = 0, share_n_ = 0;
     int loud_ = 0, left_ = 0;
 };
 

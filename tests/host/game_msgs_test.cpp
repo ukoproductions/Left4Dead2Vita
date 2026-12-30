@@ -366,6 +366,16 @@ TEST(fuzz) {
             for (int k = 0; k < 3; ++k) CHECK(fabsf(stone.pos[k]) <= kMaxCoord && fabsf(stone.vel[k]) <= 4096.f && fabsf(stone.ang[k]) <= 360.f);
             for (float v : stone.turn) CHECK(fabsf(v) <= 360.f);
         }
+        HoldsMsg hold;
+        if (decode(buf, n, &hold)) {
+            CHECK(hold.count <= kMaxPlayers);
+            for (int k = 0; k < hold.count; ++k) {
+                const NetHold& h = hold.h[k];
+                CHECK(h.who < kMaxPlayers && (k == 0 || h.who > hold.h[k - 1].who) && h.pin <= kMaxPin && h.pound <= kMaxPound && h.rise <= kMaxRise);
+                for (float v : {h.since, h.getup, h.rise_t, h.outside, h.stumble}) CHECK(v >= 0.f && v <= kMaxHoldTime);
+                CHECK(fabsf(h.body_yaw) <= 360.f && fabsf(h.stumble_yaw) <= 360.f);
+            }
+        }
         ClosetMsg closet;
         if (decode(buf, n, &closet)) {
             CHECK(closet.what < ClosetWhat::kCount && closet.who[0] && strlen(closet.who) <= kCharMax && strlen(closet.by) <= kCharMax);
@@ -599,6 +609,70 @@ TEST(who_waits_in_a_closet) {  // v1.0.6
     CHECK(!bad([](ClosetMsg& x) { x.by[0] = 0; }));  // nobody freed them: an event began
     CHECK(bad([](ClosetMsg& x) { x.who[0] = 0; }) && bad([](ClosetMsg& x) { x.what = ClosetWhat::kCount; }));
     CHECK(bad([](ClosetMsg& x) { x.pos[1] = NAN; }) && bad([](ClosetMsg& x) { x.yaw = 400.f; }) && bad([](ClosetMsg& x) { x.pos[2] = 1e6f; }));
+}
+
+TEST(who_is_held_and_who_gets_up) {  // v1.0.7
+    uint8_t buf[kMaxMessage];
+    HoldsMsg m, o;
+    m.time_ms = 123456;
+    CHECK(strict(m));  // nobody any more
+    CHECK_EQ(encode(m, buf, sizeof buf), static_cast<size_t>(5));
+    m.count = 3;
+    m.h[0].who = 0, m.h[0].pin = 1, m.h[0].by = 77, m.h[0].since = 2.5f;                         // under a Hunter
+    m.h[1].who = 1, m.h[1].rise = 4, m.h[1].getup = 1.25f, m.h[1].rise_t = 0.5f, m.h[1].body_held = true, m.h[1].body_yaw = -90.f, m.h[1].outside = 2.f;
+    m.h[2].who = 3, m.h[2].stumble = 1.4f, m.h[2].stumble_yaw = 180.f;
+    CHECK(strict(m));
+    const size_t n = encode(m, buf, sizeof buf);
+    CHECK(decode(buf, n, &o) && o.time_ms == 123456 && o.count == 3);
+    CHECK(o.h[0].who == 0 && o.h[0].pin == 1 && o.h[0].by == 77 && o.h[0].since == 2.5f && !o.h[0].rise);
+    CHECK(o.h[1].who == 1 && !o.h[1].pin && o.h[1].rise == 4 && o.h[1].getup == 1.25f && o.h[1].rise_t == 0.5f && o.h[1].body_held && o.h[1].body_yaw == -90.f && o.h[1].outside == 2.f);
+    CHECK(o.h[2].who == 3 && o.h[2].stumble == 1.4f && o.h[2].stumble_yaw == 180.f && !o.h[2].flung);
+    auto bad = [&](auto spoil) {
+        HoldsMsg x = m;
+        spoil(x);
+        const size_t k = encode(x, buf, sizeof buf);
+        return !decode(buf, k, &o);
+    };
+    CHECK(!bad([](HoldsMsg& x) { x.h[0].pin = kMaxPin; }) && bad([](HoldsMsg& x) { x.h[0].pin = kMaxPin + 1; }));
+    CHECK(bad([](HoldsMsg& x) { x.h[0].pound = kMaxPound + 1; }) && bad([](HoldsMsg& x) { x.h[1].rise = kMaxRise + 1; }));
+    CHECK(bad([](HoldsMsg& x) { x.h[1].who = 0; }) && bad([](HoldsMsg& x) { x.h[2].who = 4; }));     // one twice; nobody
+    CHECK(bad([](HoldsMsg& x) { x.h[2].flung = true; }) && bad([](HoldsMsg& x) { x.h[2].carried = true; }));
+    CHECK(bad([](HoldsMsg& x) { x.h[0].since = -1.f; }) && bad([](HoldsMsg& x) { x.h[1].getup = NAN; }) && bad([](HoldsMsg& x) { x.h[2].stumble = INFINITY; }));
+    CHECK(bad([](HoldsMsg& x) { x.h[1].body_yaw = 361.f; }) && bad([](HoldsMsg& x) { x.h[2].stumble_yaw = NAN; }));
+}
+
+// v1.0.7 a good message with one to three bytes changed or its end cut off: what is still read keeps to every bound, for the numbers
+// choose animations and survivors on the Vita that reads them.
+TEST(fuzz_of_who_is_held) {
+    uint8_t good[kMaxMessage], buf[kMaxMessage];
+    HoldsMsg m;
+    m.time_ms = 5000;
+    m.count = 4;
+    for (int i = 0; i < 4; ++i) m.h[i].who = static_cast<uint8_t>(i);
+    m.h[0].pin = 6, m.h[0].by = 9, m.h[0].pound = 1, m.h[0].carried = true, m.h[0].since = 3.f;
+    m.h[1].rise = 2, m.h[1].flung = true, m.h[1].getup = 2.f, m.h[1].rise_t = 0.1f, m.h[1].body_held = true, m.h[1].body_yaw = 45.f;
+    m.h[2].stumble = 1.f, m.h[2].stumble_yaw = -170.f;
+    m.h[3].outside = 1.5f;
+    const size_t n = encode(m, good, sizeof good);
+    CHECK(n > 0);
+    int read = 0;
+    for (int round = 0; round < 200000; ++round) {
+        memcpy(buf, good, n);
+        const int changes = 1 + static_cast<int>(next() % 3);
+        for (int k = 0; k < changes; ++k) buf[next() % n] = static_cast<uint8_t>(next());
+        HoldsMsg o;
+        if (!decode(buf, next() % 4 ? n : next() % n, &o)) continue;
+        ++read;
+        CHECK(o.count >= 0 && o.count <= 4);
+        for (int i = 0; i < o.count; ++i) {
+            const NetHold& h = o.h[i];
+            CHECK(h.who < 4 && (!i || h.who > o.h[i - 1].who));
+            CHECK(h.pin <= kMaxPin && h.pound <= kMaxPound && h.rise <= kMaxRise);
+            for (const float t : {h.since, h.getup, h.rise_t, h.outside, h.stumble}) CHECK(t >= 0.f && t <= kMaxHoldTime);
+            CHECK(fabsf(h.body_yaw) <= 360.f && fabsf(h.stumble_yaw) <= 360.f);
+        }
+    }
+    CHECK(read > 1000);  // the changes do reach the numbers
 }
 
 TEST(a_rock_and_where_it_burst) {  // v1.0.6

@@ -70,6 +70,7 @@ struct Play {  // v0.65.0
     // long enough, and the director looks for a rescue closet. "put=a:<units>,<at s>": the player so far before the closet
     // where somebody waits.
     // v1.0.6 "put=q:<word>,<at s>": a word of "keys" (chapter, lose, mob, ...); the round then goes on in the next chapter.
+    // v1.0.7 "put=e:<model>,<at s>": as x, before the survivor of who joined; the bots are put beside this player.
     // v1.0.6 "put=m,<at s>": that frame's effects drawn the old way and the new, and compared (main.cpp BeforeAfterCapture).
     struct Put { char what = 0; char name[40] = {}; float at = 0; } puts[12];
     int put_count = 0;

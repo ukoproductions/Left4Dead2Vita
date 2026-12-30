@@ -323,6 +323,62 @@ TEST(an_open_microphone_sends_only_speech) {
     CHECK(!g.open(s, voice::kBlock));
 }
 
+// v1.0.7 In the game the speakers are never silent, and the microphone sits beside them: what they play is not sent back, a
+// voice above it is; with headphones on nothing comes back, and a quiet voice is enough.
+TEST(an_open_microphone_does_not_send_the_game) {
+    for (const float back : {0.02f, 0.1f, 0.2f, 0.f}) {
+        voice::Gate g;
+        uint32_t r = 5;
+        auto noise = [&]() { return static_cast<float>((r = r * 1664525u + 1013904223u) >> 16) / 32768.f - 1.f; };
+        // Shots: loud at once, gone in a third of a second, two to five a second; behind them a level that goes up and down.
+        float shot = 0, held = 0, ring[8] = {};
+        int at = 0, next = 0, said = 0, echoed = 0, cut = 0;
+        double t = 0;
+        for (int b = 0; b < 62 * 60; ++b) {
+            if (--next <= 0) shot = 9000.f, next = 12 + static_cast<int>(static_cast<float>(r >> 24) * 0.08f);
+            const float level = shot + 700.f + 500.f * static_cast<float>(sin(b * 0.02));
+            shot *= 0.82f;
+            held = level * 0.5f > held * 0.938f ? level * 0.5f : held * 0.938f;  // as VoiceChat::over, the mean of noise is half its size
+            ring[at++ & 7] = level;
+            const float heard = ring[(at + 3) & 7] * back;  // 64 ms later
+            const bool speaks = b > 62 * 20 && b % 310 < 124;  // from second 20 on: two seconds of every five
+            const float voice = speaks ? (back > 0.f ? 6000.f * back + 700.f : 350.f) : 0.f;
+            int16_t s[voice::kBlock];
+            for (int i = 0; i < voice::kBlock; ++i, t += 1.0 / voice::kRate)
+                s[i] = static_cast<int16_t>(20.f * noise() + heard * noise() + voice * static_cast<float>(sin(6.2831853 * 210. * t) + 0.5 * sin(6.2831853 * 900. * t)));
+            const bool open = g.open(s, voice::kBlock, level * 0.5f, held);
+            if (speaks && b % 310 >= 6) ++said, cut += !open;
+            if (!speaks && b % 310 >= 170 && b > 62) echoed += open;
+        }
+        CHECK(said > 800 && cut * 20 < said);  // all but a little of what is said
+        CHECK(echoed < 62);                    // and in a minute less than a second of the game
+        CHECK(g.echo() > back * 0.4f && g.echo() < back * 1.5f + 0.01f);
+    }
+}
+
+// v1.0.7 somebody tells a long story from the first second on, with no more than short breaths in between, while the game plays. The
+// guard must not learn that the voice is what the speakers send back.
+TEST(a_long_story_is_not_cut) {
+    for (const float back : {0.f, 0.05f, 0.15f}) {
+        voice::Gate g;
+        uint32_t r = 9;
+        auto noise = [&]() { return static_cast<float>((r = r * 1664525u + 1013904223u) >> 16) / 32768.f - 1.f; };
+        int cut = 0, said = 0;
+        double t = 0;
+        for (int b = 0; b < 62 * 90; ++b) {
+            const float level = 1500.f + 700.f * static_cast<float>(sin(b * 0.05));  // the game: music and a fight
+            const bool breath = b % 186 >= 168;                                      // 0.3 s in every 3
+            const float voice = breath ? 0.f : 2600.f + 1200.f * static_cast<float>(sin(b * 0.35));  // syllables
+            int16_t s[voice::kBlock];
+            for (int i = 0; i < voice::kBlock; ++i, t += 1.0 / voice::kRate)
+                s[i] = static_cast<int16_t>(20.f * noise() + level * back * noise() + voice * static_cast<float>(sin(6.2831853 * 180. * t) + 0.5 * sin(6.2831853 * 760. * t)));
+            const bool open = g.open(s, voice::kBlock, level * 0.5f, 1100.f);
+            if (!breath && b >= 186) ++said, cut += !open;  // from the first breath on (Gate)
+        }
+        CHECK(said > 4500 && cut < 10);
+    }
+}
+
 TEST(other_sounds_make_room_for_a_voice) {
     Ducker d;
     for (int i = 0; i < 30; ++i) d.step(0.5f, 1.f / 60);

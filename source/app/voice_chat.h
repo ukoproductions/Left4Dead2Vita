@@ -6,12 +6,15 @@
 // [Data] The PC game has "Push to Talk" and, in the lobby, a button START VOICE CHAT / STOP VOICE CHAT (gamelobby.res
 // BtnVoiceButton); the 360 leaves it to its headset. Here both are the PC's:
 // - in the lobby that button, or holding the lower left corner of the screen;
-// - in the game holding the lower left corner of the screen (a short touch still makes the survivor speak).
+// - in the game holding the lower left corner of the screen (a short touch still makes the survivor speak), or the microphone
+//   that was opened in the lobby: v1.0.7 it stays open until it is stopped, there or in the options (menu.h voice_open). Until
+//   1.0.6 it closed without a word when the map began, and nobody heard anybody.
 // [Data] Who speaks has the symbol "V" of the game's icon font in their panel (health_panel.h) and by their name in the lobby.
 // Every player can be muted there ("Mute Player"), and voice chat can be turned off in the options.
 //
 // Nothing is recorded unless the player asks for it, and nothing is kept: the microphone is closed at any other time, while a
-// map loads, and when nobody is there who could hear it. How a voice travels is in net/voice.h.
+// map loads, and when nobody is there who could hear it. An open one sends only while somebody speaks (voice::Gate). How a
+// voice travels is in net/voice.h.
 #pragma once
 
 #include <stdint.h>
@@ -35,7 +38,7 @@ public:
     bool on() const { return on_; }
     enum class Speak {
         No,
-        Open,  // the lobby's START VOICE CHAT: sent while somebody speaks
+        Open,  // START VOICE CHAT: sent while somebody speaks
         Held,  // the button is held: all of it
     };
     // Every frame, after the network was read.
@@ -71,11 +74,13 @@ private:
     voice::Packet out_;
     uint16_t next_ = 0;
     bool listening_ = false;
+    unsigned heard_ = 0, sent_blocks_ = 0;  // for the log: since the microphone was opened
     double sent_ = -1;
 
     plat::Mutex m_;  // lines_: the main thread puts in what came, the sound's takes it out
     voice::Line lines_[net::kMaxPlayers];
     std::atomic<bool> any_{false}, own_{false};
+    std::atomic<float> played_{0.f}, held_{0.f};  // v1.0.7 how loud the speakers are, and the most of the last moment (voice::Gate)
     voice::Ducker duck_;  // the sound's thread only
 };
 

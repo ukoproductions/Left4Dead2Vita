@@ -53,6 +53,7 @@ enum class GameMsg : uint8_t {
     Closet,            // v1.0.6 reliable: who waits in a rescue closet, calls from it or is free (older versions pass over it)
     Past,              // v1.0.6 reliable, only to who came in while the map was on: what it has been through
     Carry,             // v1.0.6 reliable, both ways: what a survivor carries
+    Holds,             // v1.0.7 unreliable: who is held, thrown, getting up or stumbling (older versions pass over it)
     kLast
 };
 
@@ -137,6 +138,32 @@ struct SurvivorsMsg {
     uint32_t time_ms = 0;  // v0.62.5 as CmdMsg::time_ms
     uint8_t count = 0;
     NetSurvivor s[kMaxPlayers];
+};
+
+// v1.0.7 what has a survivor in its hands, or keeps it from doing anything, on every Vita: until 1.0.6 only the host knew, and
+// whoever joined saw themselves standing there. With each snapshot while there is something to tell, and for a second
+// after that with nothing in it; a message that is lost is made good by the next one.
+constexpr uint8_t kMaxPin = 7, kMaxPound = 2, kMaxRise = 7;  // the last of held::Pin, Pound and Rise
+constexpr float kMaxHoldTime = 3600.f;                       // seconds, [Ours]
+struct NetHold {
+    uint8_t who = 0;                          // the survivor, by character 0..3
+    uint8_t pin = 0;                          // held::Pin, 0 nothing holds it; the rest of this line only with one:
+    uint32_t by = 0;                          // the infected that does
+    uint8_t pound = 0;                        // held::Pound
+    bool carried = false;                     // slammed by the Charger that had carried it
+    float since = 0;                          // for how long
+    uint8_t rise = 0;                         // held::Rise, thrown or getting up:
+    bool flung = false;                       // still in the air
+    float getup = 0, rise_t = 0;              // how much longer it lies there; for how long this has gone on
+    bool body_held = false;                   // its body lies along `body_yaw`
+    float body_yaw = 0;
+    float outside = 0;                        // the view stays outside for this much longer
+    float stumble = 0, stumble_yaw = 0;       // it stumbles for this much longer, that way (degrees)
+};
+struct HoldsMsg {
+    uint32_t time_ms = 0;  // as SurvivorsMsg::time_ms
+    uint8_t count = 0;     // by rising `who`
+    NetHold h[kMaxPlayers];
 };
 
 struct NetInfected {
@@ -423,6 +450,7 @@ bool write(Writer& w, const MusicMsg& m);
 bool write(Writer& w, const SpitMsg& m);
 bool write(Writer& w, const HurtMsg& m);
 bool write(Writer& w, const RockMsg& m);
+bool write(Writer& w, const HoldsMsg& m);
 bool write(Writer& w, const ClosetMsg& m);
 bool write(Writer& w, const PastMsg& m);
 bool write(Writer& w, const CarryMsg& m);
@@ -453,6 +481,7 @@ bool read(Reader& r, MusicMsg* m);
 bool read(Reader& r, SpitMsg* m);
 bool read(Reader& r, HurtMsg* m);
 bool read(Reader& r, RockMsg* m);
+bool read(Reader& r, HoldsMsg* m);
 bool read(Reader& r, ClosetMsg* m);
 bool read(Reader& r, PastMsg* m);
 bool read(Reader& r, CarryMsg* m);

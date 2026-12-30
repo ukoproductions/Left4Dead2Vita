@@ -389,7 +389,7 @@ void Menu::open(Screen s) {
     player_ = -1;
     kick_open_ = false;
     option_ = -1;
-    voice_open_ = false;
+    if (s == Screen::Main || s == Screen::Solo || s == Screen::Browse) voice_open_ = false;  // away from the others
     edit_ = false;
     if (s == Screen::Lobby) ready_ = false;
     if (s == Screen::Main) said_no_ = false;
@@ -536,6 +536,9 @@ Action Menu::options(const Input& in, int vert) {
     } else if (in.confirm && option_ == kOptFrameRate) {
         lock30_ = !lock30_;
         return Action::FrameRate;
+    } else if (in.confirm && option_ == kOptMicrophone) {  // v1.0.7
+        if (lobby_row_works(kLobbyVoice, lobby) && lobby.state == LobbyView::State::In) voice_open_ = !voice_open_;
+        else notice_ = 2.f;
     } else if (in.confirm) {
         voice_on_ = !voice_on_;
         return Action::VoiceChat;

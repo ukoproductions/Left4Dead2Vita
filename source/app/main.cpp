@@ -481,7 +481,7 @@ struct ModeRules {
     }
 };
 
-constexpr const char* kVersion = "1.0.6 (voices, joining running games, the modes' rules)";
+constexpr const char* kVersion = "1.0.7 (the microphone in the game, being held on every Vita)";
 // The build both ends of a multiplayer game must share: "a.b.c" as a*10000 + b*100 + c. v1.0.2 The first version that this one
 // plays together with. To be raised with every change of the game's rules or of what its Vitas tell each other; a new way
 // to find each other is none (that has numbers of its own: net::kProtocolVersion, net/meet.h), nor is a word that older
@@ -6721,12 +6721,16 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 LOGI("play: the special placed last %s", chars.damage_uid(p_newest, 1e6f, false, eye, 0) ? "is shot" : "is not there");
             }
             int own = w == 'k' ? static_cast<int>(special::Class::Charger) : w == 's' ? static_cast<int>(special::Class::Spitter) : 0;
-            for (int c = 1; c < special::kClassCount && (w == 'x' || w == 'y'); ++c)  // v1.0.1
+            for (int c = 1; c < special::kClassCount && (w == 'x' || w == 'y' || w == 'e'); ++c)  // v1.0.1
                 if (!strcasecmp(put->name, special::model_name(static_cast<special::Class>(c)))) own = c;
+            const float* near = pl.mv.pos;
+            for (int b = bots.count(); b-- > 0 && w == 'e';)  // v1.0.7 "e:<model>": for who joined; the bots come to this player
+                if (bots.control(b) == SurvivorBots::Control::Remote) near = bots.body(b).mv.pos, chars.spare(b, 0.f), chars.spare(-1, 20.f);
+                else move::spawn(bots.body(b).mv, pl.mv.pos, collision, bots.body(b).mp), chars.spare(b, 20.f);
             if (own > 0) {  // from where it has a clear run
                 for (int k = 0; k < 48; ++k) {  // (v1.0.6 in a narrow place from nearer)
                     const float yr = (pl.yaw + 22.5f * static_cast<float>(k % 16)) * 3.14159265f / 180.f, far = 450.f - 125.f * static_cast<float>(k / 16), zero[3] = {0, 0, 0};
-                    const float mid[3] = {pl.mv.pos[0], pl.mv.pos[1], pl.mv.pos[2] + 36.f}, to[3] = {mid[0] + cosf(yr) * far, mid[1] + sinf(yr) * far, mid[2]};
+                    const float mid[3] = {near[0], near[1], near[2] + 36.f}, to[3] = {mid[0] + cosf(yr) * far, mid[1] + sinf(yr) * far, mid[2]};
                     const float lo[3] = {-20, -20, -12}, hi[3] = {20, 20, 20}, low[3] = {to[0], to[1], to[2] - 100.f};
                     coll::Trace t, f;
                     collision.trace(mid, to, lo, hi, vmapfmt::MASK_PLAYERSOLID, &t);
@@ -7005,6 +7009,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             const bool held = (in.held & btn::kSpeak) && !(in.held & SCE_CTRL_SELECT) && mp_now - speak_since >= kSpeakAfter;
             const bool game = s_net.active() && map.ok;
             s_voice.set_on(ui.voice_on());
+            // v1.0.7 the microphone opened in the lobby stays open in the game, and the options can open it there.
             s_voice.update(mp_now, s_mp, (lobby || game) && held ? Speak::Held : ui.voice_open() ? Speak::Open : Speak::No);
             if (!s_voice.possible()) ui.close_voice();  // nobody is there: whoever comes next is not listened in on
             ui.lobby.voice_ready = s_voice.possible();
@@ -7197,7 +7202,9 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
         }
         if (map.ok && (!transition_map.empty() || crawl.active())) in = plat::InputState();
         // v0.61.0 held on the host (a special's pin, a throw): it moves this survivor.
-        if (map.ok && s_net.self_held()) in = plat::InputState();
+        // v1.0.7 But who looks around while a Hunter is on them, or opens the menu, may: once this Vita knows what has them, the
+        // same rules hold them as on the host (below). A host from before 1.0.7 does not say it.
+        if (map.ok && s_net.self_held() && !chars.pin_of(-1, nullptr) && player::controlled(pl)) in = plat::InputState();
         // v0.51.6 [Bin] engine.dll's main menu music: "*#music/l4d2/l4d2_c%d_pc.mp3", where %d is
         // the menu background's number, 1..5 (the -background option, else a number taken from
         // the clock, mod 5, plus 1; chosen once). [Ours] it plays the same track's .wav (the
@@ -7975,7 +7982,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
             demo::InfectedCrowd::PinInfo held;
             const bool held_now = walk && chars.pin_of(-1, &held);
             if (held_now && held.pin == infected::Pin::Ride) held.speed = player::ridden_speed(pl, held.least);
-            if (walk && bots_ok) bots.let_go(pl, held_now ? &held : nullptr);
+            if (walk && bots_ok && !s_net.client()) bots.let_go(pl, held_now ? &held : nullptr);  // v1.0.7 (a client hears it from the host)
             // v0.65.0 hanging from an edge: the hands are busy as they are when held.
             const bool hung_before = pl.hang.on;
             const bool pinned_now = held_now || hung_before;
@@ -8177,9 +8184,10 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 if (!tr.start_solid) memcpy(pl.mv.pos, tr.end, sizeof tr.end);
                 pl.mv.vel[0] = pl.mv.vel[1] = 0;
             }
+            const bool host_moves = walk && s_net.place_self(&pl);  // v1.0.7
             // [Data] game_sounds_player.txt Player.JumpLand on landing; [SDK, from memory] only
             // from a fall of at least PLAYER_MIN_BOUNCE_SPEED (200 units/s).
-            if (walk && !ground_before && pl.mv.on_ground && -vel_before[2] >= 200.f) {
+            if (walk && !host_moves && !ground_before && pl.mv.on_ground && -vel_before[2] >= 200.f) {
                 const float feet[3] = {pl.mv.pos[0], pl.mv.pos[1], pl.mv.pos[2]};
                 play_at("Player.JumpLand", -1, feet);
             }
@@ -10579,7 +10587,7 @@ static int special_died[special::kClassCount] = {};  // v0.50: specials killed s
                 }
                 float feet[3];
                 memcpy(feet, pl.mv.pos, sizeof feet);
-                if (chars.push_out(feet, pl.mp.hull_maxs[0], move::hull_height(pl.mv, pl.mp))) {
+                if (!s_net.place_self(&pl) && chars.push_out(feet, pl.mp.hull_maxs[0], move::hull_height(pl.mv, pl.mp))) {
                     // Only as far as the world lets the hull go.
                     coll::Trace tr;
                     float hmax[3] = {pl.mp.hull_maxs[0], pl.mp.hull_maxs[1], move::hull_height(pl.mv, pl.mp)};

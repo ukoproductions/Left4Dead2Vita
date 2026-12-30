@@ -1962,7 +1962,14 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
             hang_as_told(b.p, n.hanging, n.pos, n.yaw);  // v0.65.0
             b.p.hang.falling = n.life == player::Life::Alive && !n.on_ground && n.health <= 1.f && n.temp_health <= 0.f;
             set_net_lifted(i, n.helped);
-            b.held_as = Hold();
+            // v1.0.7 in the hands of a special, thrown, getting up or stumbling, as on the host (NetGame::show_holds): until
+            // now it stood there in its ordinary pose.
+            demo::InfectedCrowd::PinInfo held;
+            const bool pinned = b.p.life != player::Life::Dead && c.crowd && c.crowd->pin_of(i, &held);
+            hold_of(b.p, pinned ? &held : nullptr, &b.held_as);
+            float push[2], sv[2];
+            const bool stumbles = !b.held_as.act[0] && !b.p.hang.on && b.p.life == player::Life::Alive && c.crowd && c.crowd->staggered(i, push);
+            stumble(i, b.p, gun(b).kind, stumbles ? push : nullptr, dt, sv, &b.held_as);
             continue;
         }
         think(i, dt, c, events);
