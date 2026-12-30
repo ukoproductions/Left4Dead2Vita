@@ -75,6 +75,7 @@ struct Player {
     bool witch_always_kills = false;
     float mob_hit_wait = 0;  // v0.56.0: seconds before a common's hit can hurt again (mob_hit_allowed)
     bool sawing = false;     // v0.66.1: a chainsaw cuts in its hands
+    bool scoped = false;     // v1.0.6: the view is narrowed by a scope (game/zoom.h): it walks
     bool bot = false;        // v0.66.1: nobody plays it (acid does half to it)
     bool keeps_pace = false;  // v0.66.1 [Bin] a bot in a gauntlet: commons do not slow it
     // v0.66.1 [Bin] 0x1030b070: what commons took from it in the last tune::kCommonWindow seconds, a second.
@@ -110,6 +111,9 @@ struct Player {
     float falls_free = 0;
     bool falls_free_once = false;
     int incap_count = 0;           // times incapacitated since the last health kit
+    // v1.0.6 [Bin] m_bIsOnThirdStrike: helped up for the last time (0x1031fd06), or a mode's script says so. It stays until
+    // a kit, a defibrillator or a new life.
+    bool third = false;
     float slowed = 1.f;            // v0.65.0 how much of its speed a hit left it (1: all)
     float adrenaline = 0;          // v0.65.0 seconds of it left
     bool fading = false;           // v0.65.0 [Bin] m_isGoingToDie: only temporary health holds it up, until a kit
@@ -193,8 +197,13 @@ void avoid_teammates(const Player& p, bool self_bot, const Mate* mates, int n, c
 float total_health(const Player& p);           // permanent + temporary (alive)
 bool limping(const Player& p);
 bool last_life(const Player& p);               // "black and white": the next incap kills
+// v1.0.6 [Bin] its heart is heard (0x1031fd46), by it alone: on the last life, hanging from an edge too.
+bool heart_beats(const Player& p);
 float eye_height(const Player& p);
 float current_max_speed(const Player& p);
+float run_speed(const Player& p);  // v1.0.6 the same, however they stand and whatever a hit left of it
+constexpr float kWalkSpeed = 85.f;  // [Bin] client.dll 0x10269e80: survivor_limp_walk_speed, survivor_fumes_walk_speed and the plain one
+float standing(const Player& p);   // v1.0.6 the eye's height between ducked (0) and upright (1)
 // v0.65.0 [Bin] 0x102c9a30: with a Jockey on its back, by its health but at least `least` of its
 // speed; or what water leaves it.
 float ridden_speed(const Player& p, float least);
@@ -221,6 +230,9 @@ void defibrillate(Player& p);
 // slate; pain pills or adrenaline ([Bin] pain_pills_health_value 50, adrenaline_health_buffer 25,
 // never past 100 in all; adrenaline's 15 s).
 void use_kit(Player& p);
+// v1.0.6 (mutation.h) all health becomes temporary, and 1 besides; `amount` more temporary health, as far as there is room.
+void fade(Player& p);
+void soothe(Player& p, float amount);
 void use_pills(Player& p, bool adrenaline);
 // v0.65.0 the hold taken by another Vita's survivor, or shown on a client: hanging from here on.
 void start_hanging(Player& p, const ledge::Hold& hold);

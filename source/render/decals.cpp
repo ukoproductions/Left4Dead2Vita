@@ -271,6 +271,15 @@ void Decals::add(int g, const float p[3], const float n[3], float roll, uint32_t
         d.uv[c][0] = poly[c][3];
         d.uv[c][1] = poly[c][4];
     }
+    for (int i = 0; i < 3; ++i) {
+        d.mid[i] = 0;
+        for (int c = 0; c < nv; ++c) d.mid[i] += d.pos[c][i] / static_cast<float>(nv);
+    }
+    d.radius = 0;
+    for (int c = 0; c < nv; ++c) {
+        const float x = d.pos[c][0] - d.mid[0], y = d.pos[c][1] - d.mid[1], z = d.pos[c][2] - d.mid[2];
+        d.radius = fmaxf(d.radius, sqrtf(x * x + y * y + z * z));
+    }
     // The light facing out of the surface (alpha decals; mod2x ones take the surface's own).
     float cube[6][3];
     const float lp[3] = {p[0] + n[0] * 4.f, p[1] + n[1] * 4.f, p[2] + n[2] * 4.f};
@@ -286,6 +295,17 @@ void Decals::add(int g, const float p[3], const float n[3], float roll, uint32_t
 void Decals::draw(const DecalView& v) {
     if (!ready_ || count_ == 0) return;
     constexpr int kFloats = 3 + 2 + 4;
+    // v1.0.6 Only those in the picture, and their corners written straight to where they go: with some hundred of them
+    // on the walls, building them all, each corner number by number, took 1.3 ms of a frame on the Vita.
+    const rmath::Frustum view = rmath::frustum_from(v.view_proj);
+    seen_.clear();
+    for (int i = 0; i < count_; ++i) {
+        const Decal& d = decals_[i];
+        bool in = true;
+        for (const rmath::Plane& p : view.p) in = in && p.a * d.mid[0] + p.b * d.mid[1] + p.c * d.mid[2] + p.d >= -(d.radius + 1.f);
+        if (in) seen_.push_back(static_cast<uint16_t>(i));
+    }
+    if (seen_.empty()) return;
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -299,30 +319,31 @@ void Decals::draw(const DecalView& v) {
     for (size_t sh = 0; sh < sheets_.size(); ++sh) {
         const Sheet& s = sheets_[sh];
         if (!s.tex) continue;
-        verts_.clear();
-        idx_.clear();
-        int n = 0;
-        for (int i = 0; i < count_; ++i) {
+        size_t corners = 0, tris = 0;
+        for (const uint16_t i : seen_)
+            if (decals_[i].sheet == static_cast<int>(sh)) corners += static_cast<size_t>(decals_[i].corners), tris += static_cast<size_t>(decals_[i].corners) - 2;
+        if (!tris) continue;
+        verts_.resize(corners * kFloats);
+        idx_.resize(tris * 3);
+        float* o = verts_.data();
+        uint16_t* x = idx_.data();
+        uint32_t b0 = 0;
+        for (const uint16_t i : seen_) {
             const Decal& d = decals_[i];
             if (d.sheet != static_cast<int>(sh)) continue;
-            const uint16_t b0 = static_cast<uint16_t>(verts_.size() / kFloats);
-            for (int c = 0; c < d.corners; ++c) {
-                verts_.insert(verts_.end(), d.pos[c], d.pos[c] + 3);
-                verts_.push_back(d.uv[c][0]);
-                verts_.push_back(d.uv[c][1]);
-                verts_.push_back(d.rgb[0] * g_scene);  // v0.66.0 (the mod2x sheets do not read it)
-                verts_.push_back(d.rgb[1] * g_scene);
-                verts_.push_back(d.rgb[2] * g_scene);
-                verts_.push_back(1.f);
+            const float r = d.rgb[0] * g_scene, g = d.rgb[1] * g_scene, b = d.rgb[2] * g_scene;  // v0.66.0 (the mod2x sheets do not read it)
+            for (int c = 0; c < d.corners; ++c, o += kFloats) {
+                o[0] = d.pos[c][0], o[1] = d.pos[c][1], o[2] = d.pos[c][2];
+                o[3] = d.uv[c][0], o[4] = d.uv[c][1];
+                o[5] = r, o[6] = g, o[7] = b, o[8] = 1.f;
             }
-            for (int c = 1; c + 1 < d.corners; ++c) {
-                idx_.push_back(b0);
-                idx_.push_back(static_cast<uint16_t>(b0 + c));
-                idx_.push_back(static_cast<uint16_t>(b0 + c + 1));
+            for (uint32_t c = 1; c + 1 < static_cast<uint32_t>(d.corners); ++c, x += 3) {
+                x[0] = static_cast<uint16_t>(b0);
+                x[1] = static_cast<uint16_t>(b0 + c);
+                x[2] = static_cast<uint16_t>(b0 + c + 1);
             }
-            n += d.corners - 2;
+            b0 += static_cast<uint32_t>(d.corners);
         }
-        if (!n) continue;
         // v1.0.1 An odd number of triangles is an odd number of 16-bit indices: vitaGL copies them into the
         // frame's pool as they are ([vitaGL source] vgl_reserve_data_pool aligns nothing), and all the frame
         // draws from its own arrays after them (particles, the HUD) then began two bytes off a multiple of

@@ -1012,4 +1012,53 @@ TEST(the_quick_turn_is_half_a_turn) {
     }
 }
 
+// v1.0.6 the last life ([Bin] +0x2e6c): it begins when somebody is helped up with the count reached, its heart is heard until a
+// kit ends it, and going down then is the end.
+TEST(the_last_life) {
+    Roof r;
+    player::Player p;
+    const float at[3] = {0, 0, 0};
+    player::spawn(p, at, 0.f, r.f.world);
+    CHECK(!player::last_life(p) && !player::heart_beats(p));
+    dmg::Info hit;
+    hit.amount = 200.f;
+    for (int n = 1; n <= 2; ++n) {
+        player::take_damage(p, hit);
+        CHECK(p.life == player::Life::Incapacitated);
+        CHECK(!player::heart_beats(p));
+        player::revive(p, &r.f.world, nullptr);
+        p.safe_for = 0;  // the moment in which nothing hurts who was just helped up
+        CHECK(p.life == player::Life::Alive);
+        CHECK_EQ(p.incap_count, n);
+        CHECK_EQ(player::last_life(p), n == 2);
+        CHECK_EQ(player::heart_beats(p), n == 2);
+    }
+    player::Player q = p;
+    player::take_damage(q, hit);
+    CHECK(q.life == player::Life::Dead);
+    CHECK(!player::heart_beats(q));
+    player::use_kit(p);
+    CHECK(!player::last_life(p) && !player::heart_beats(p));
+    CHECK_EQ(p.incap_count, 0);
+    player::take_damage(p, hit);
+    CHECK(p.life == player::Life::Incapacitated);
+}
+
+// v1.0.6 [Data] cm_TempHealthOnly ([Bin] 0x1031d100): all their health is of the kind that fades.
+TEST(only_health_that_fades) {
+    Roof r;
+    player::Player p;
+    const float at[3] = {0, 0, 0};
+    player::spawn(p, at, 0.f, r.f.world);
+    player::fade(p);
+    CHECK_NEAR(p.health, 1.f, 1e-3f);
+    CHECK_NEAR(p.temp_health, 100.f, 1e-3f);
+    CHECK(p.fading);
+    p.temp_health = 30.f;
+    player::soothe(p, 10.f);
+    CHECK_NEAR(p.temp_health, 40.f, 1e-3f);
+    player::soothe(p, 500.f);
+    CHECK_NEAR(p.health + p.temp_health, 100.f, 1e-3f);
+}
+
 TEST_MAIN()

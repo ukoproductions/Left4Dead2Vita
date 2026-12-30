@@ -1,15 +1,16 @@
 // Copyright (C) 2026 UKO_Productions
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// L4D2VitaConverter: the converter window for Windows. It runs the converter tools that sit
-// beside it (mapconv, sndconv, pcfconv, chrconv, hudconv, gamefile, appconv) over the user's own Left 4
-// Dead 2 install and writes the folder to copy to ux0:data/ on the Vita:
+// L4D2VitaConverter: the converter window for Windows. It runs the converter tools (mapconv, sndconv,
+// pcfconv, chrconv, hudconv, gamefile, appconv; v1.0.6 all inside this program, tools.h) over the user's own
+// Left 4 Dead 2 install and writes the folder to copy to ux0:data/ on the Vita:
 //
 //   <output>/l4d2vita/maps, textures, sound, particles, characters, weapons, fonts, scripts, ...
 //
 // The game folder and the output folder can be typed, picked with Browse, or dragged onto the
 // window (or onto the program's icon). The game folder is found through Steam when it can be.
-// Win32 only, no other libraries.
+// Win32 only, no other libraries. Nothing is sent or fetched over the network, nothing is written outside the
+// output folder, and the registry is only read, for the place of Steam.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -22,11 +23,18 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #include <atomic>
 #include <cwctype>
+#include <exception>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "gamefs.h"
+#include "tools.h"
 
 namespace {
 
@@ -143,17 +151,50 @@ std::wstring quote(const std::wstring& a) {
     return q + L"\"";
 }
 
+// Text as the tools take it (their arguments and file names are plain chars).
+std::string narrow(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+// "--tool NAME ...": this program is a tool now, not a window. What goes wrong is written to the log, not put into a
+// message box nobody expects.
+int run_tool(const wchar_t* name, int argc, LPWSTR* argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    _set_error_mode(_OUT_TO_STDERR);
+    for (const Tool& t : kTools) {
+        if (wcscmp(t.name, name) != 0) continue;
+        std::vector<std::string> text = {narrow(name)};
+        for (int i = 0; i < argc; ++i) text.push_back(narrow(argv[i]));
+        std::vector<char*> args;
+        for (std::string& a : text) args.push_back(&a[0]);
+        args.push_back(nullptr);
+        try {
+            const int code = t.run(static_cast<int>(text.size()), args.data());
+            fflush(stdout);
+            return code;
+        } catch (const std::exception& e) {
+            fflush(stdout);
+            fprintf(stderr, "error: %s\n", e.what());
+            return 4;
+        }
+    }
+    return 1;
+}
+
 // Runs one converter, passing its output to the log line by line. Returns its exit code (-1:
 // could not start, -2: cancelled).
 int run(const std::wstring& tool, const std::vector<std::wstring>& args) {
-    const std::wstring exe = g_exe_dir + L"\\" + tool + L".exe";
-    if (!file_exists(exe)) {
-        post_log(L"error: " + exe + L" is missing. Keep the converter programs in the same folder as this one.");
-        return -1;
-    }
-    std::wstring cmd = quote(exe);
-    for (const std::wstring& a : args) cmd += L" " + quote(a);
-    post_log(L"> " + tool + (cmd.size() > exe.size() + 2 ? cmd.substr(quote(exe).size()) : L""));
+    wchar_t self[MAX_PATH * 4];
+    GetModuleFileNameW(nullptr, self, MAX_PATH * 4);
+    const std::wstring exe = self;
+    std::wstring rest;
+    for (const std::wstring& a : args) rest += L" " + quote(a);
+    const std::wstring cmd = quote(exe) + L" --tool " + tool + rest;
+    post_log(L"> " + tool + rest);
 
     SECURITY_ATTRIBUTES sa = {sizeof sa, nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
@@ -168,7 +209,7 @@ int run(const std::wstring& tool, const std::vector<std::wstring>& args) {
     PROCESS_INFORMATION pi = {};
     std::vector<wchar_t> line(cmd.begin(), cmd.end());
     line.push_back(0);
-    const BOOL ok = CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+    const BOOL ok = CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, BELOW_NORMAL_PRIORITY_CLASS,
                                    nullptr, g_exe_dir.c_str(), &si, &pi);
     CloseHandle(wr);
     if (!ok) {
@@ -220,15 +261,15 @@ struct Job {
 // step was run with (the tool's output version and its arguments). A step whose record matches
 // is skipped. When a tool's output changes in a new version, its version here changes too, so
 // those steps run again.
-constexpr const wchar_t* kAppVersion = L"1.0.5";  // of the app this converter comes with (source/app/main.cpp)
+constexpr const wchar_t* kAppVersion = L"1.0.6";  // of the app this converter comes with (source/app/main.cpp)
 
 const wchar_t* tool_version(const std::wstring& tool) {
     if (tool == L"mapconv") return L"mapconv 0.66.4";
     if (tool == L"sndconv") return L"sndconv 0.63.0";
     if (tool == L"chrconv") return L"chrconv 0.63.0";
-    if (tool == L"pcfconv") return L"pcfconv 1.0.1";
-    if (tool == L"hudconv") return L"hudconv 1.0.0";
-    if (tool == L"appconv") return L"appconv 1.0.5";
+    if (tool == L"pcfconv") return L"pcfconv 1.0.6";
+    if (tool == L"hudconv") return L"hudconv 1.0.6";
+    if (tool == L"appconv") return L"appconv 1.0.6";
     return L"gamefile 0.53.1";
 }
 
@@ -307,7 +348,7 @@ void convert(Job job) {
                             .quick((L"Map " + m).c_str(), L"mapconv fog 1.0.0"));
     steps.push_back({L"Sounds, music and voices", L"sndconv", snd});
     steps.push_back(Step{L"Footsteps", L"sndconv", {L"--footsteps-only", L"--game-dir", G, L"-o", O}}
-                        .quick(L"Sounds, music and voices", L"sndconv footsteps, falls and the M60 1.0.1"));
+                        .quick(L"Sounds, music and voices", L"sndconv footsteps, falls, the M60 and the storm's gusts 1.0.6"));
     // v0.66.0 what the survivors and the maps' own scenes say, the voices the banks made before it lack
     // (the pilot, the boatman, the soldiers), and how the pieces of music follow each other.
     std::vector<std::wstring> dlg = {L"--dialogue-only", L"--game-dir", G, L"-o", O};
@@ -333,10 +374,12 @@ void convert(Job job) {
                                               L"models/infected/smoker_l4d1.mdl", L"models/infected/boomer_l4d1.mdl"}});
     // v0.66.2 the lump the Spitter spits. Its own short step, so the infected are not made again with it.
     // v1.0.1 and what a Boomer leaves when he bursts, of which it is one.
-    steps.push_back({L"The Spitter's spit and what a Boomer leaves", L"chrconv", {L"--game", G, L"--out", O, L"--variants", L"1",
+    steps.push_back({L"The Spitter's spit, what a Boomer leaves and a Tank throws", L"chrconv", {L"--game", G, L"--out", O, L"--variants", L"1",
                      L"models/infected/limbs/exploded_boomer.mdl", L"models/infected/limbs/exploded_boomer_head.mdl", L"models/infected/limbs/exploded_boomer_rarm.mdl",
-                     L"models/infected/limbs/exploded_boomer_steak1.mdl", L"models/infected/limbs/exploded_boomer_steak2.mdl", L"models/infected/limbs/exploded_boomer_steak3.mdl"}});
-    steps.back().ver = L"chrconv the Boomer's pieces 1.0.1";
+                     L"models/infected/limbs/exploded_boomer_steak1.mdl", L"models/infected/limbs/exploded_boomer_steak2.mdl", L"models/infected/limbs/exploded_boomer_steak3.mdl",
+                     L"models/props_foliage/tree_trunk.mdl",  // v1.0.6 what a Tank throws in the green
+                     L"models/infected/boomette.mdl", L"models/infected/limbs/exploded_boomette.mdl"}});  // ... and the Boomer that is a woman
+    steps.back().ver = L"chrconv the Boomer's pieces and the Tank's trunk 1.0.6";
     // v0.45: the survivors' models and animations, for the bots.
     // v0.65.0 with all their animations (hanging from ledges, ...): its own version, so that the
     // infected and the weapons are not made again with it.
@@ -350,7 +393,7 @@ void convert(Job job) {
     steps.push_back({L"Weapons and items in the world", L"chrconv", world});
     steps.push_back({L"HUD fonts and icons", L"hudconv", {L"--game-dir", G, L"-o", O}});
     steps.push_back({L"Game text and scripts", L"gamefile",
-                     {L"--game-dir", G, L"-o", O, L"--vscripts", L"scripts/instructor_lessons.txt", L"resource/left4dead2_english.txt", L"scripts/population.txt",
+                     {L"--game-dir", G, L"-o", O, L"--vscripts", L"--map-notes", L"scripts/instructor_lessons.txt", L"resource/left4dead2_english.txt", L"scripts/population.txt",
                       L"scripts/weapon_pistol.txt", L"scripts/damagecutout.txt", L"scripts/damagecutout_l4d1.txt",
                       L"scripts/damagecutout_female.txt", L"scripts/damagecutout_female_l4d1.txt", L"scripts/damagecutout_ceda.txt",
                       L"scripts/damagecutout_laughriot.txt"}});
@@ -415,7 +458,7 @@ void convert(Job job) {
     PostMessageW(g_wnd, kMsgDone, failed || g_cancel ? 0 : 1, static_cast<LPARAM>(steps.size()));
 }
 
-// The install's maps (mapconv --list-maps).
+// The install's maps.
 void fill_maps() {
     ListView_DeleteAllItems(g_maps);
     const std::wstring root = game_root(get_text(g_game));
@@ -423,40 +466,15 @@ void fill_maps() {
         SetWindowTextW(g_status, L"Pick the Left 4 Dead 2 folder (the one holding left4dead2.exe).");
         return;
     }
-    const std::wstring exe = g_exe_dir + L"\\mapconv.exe";
-    std::wstring cmd = quote(exe) + L" --list-maps --game-dir " + quote(root);
-    SECURITY_ATTRIBUTES sa = {sizeof sa, nullptr, TRUE};
-    HANDLE rd = nullptr, wr = nullptr;
-    if (!file_exists(exe) || !CreatePipe(&rd, &wr, &sa, 0)) {
-        SetWindowTextW(g_status, L"mapconv.exe is missing next to this program.");
-        return;
+    std::vector<std::string> names;
+    try {
+        gamefs::GameFS fs;
+        std::string err;
+        if (fs.mount_gameinfo(narrow(root), "left4dead2", &err)) names = fs.map_names();
+    } catch (const std::exception&) {  // (a folder whose name the tools can't take)
     }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si = {};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wr;
-    si.hStdError = wr;
-    PROCESS_INFORMATION pi = {};
-    std::vector<wchar_t> line(cmd.begin(), cmd.end());
-    line.push_back(0);
-    const BOOL ok = CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_exe_dir.c_str(), &si, &pi);
-    CloseHandle(wr);
-    std::string text;
-    if (ok) {
-        char buf[4096];
-        DWORD got = 0;
-        while (ReadFile(rd, buf, sizeof buf, &got, nullptr) && got) text.append(buf, got);
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-    CloseHandle(rd);
     int row = 0;
-    size_t start = 0;
-    for (size_t nl; (nl = text.find('\n', start)) != std::string::npos; start = nl + 1) {
-        std::string n = text.substr(start, nl - start);
-        if (!n.empty() && n.back() == '\r') n.pop_back();
+    for (const std::string& n : names) {
         if (n.empty() || n.find(' ') != std::string::npos) continue;
         std::wstring w(n.begin(), n.end());
         LVITEMW it = {};
@@ -724,6 +742,9 @@ LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 3 && wcscmp(argv[1], L"--tool") == 0) return run_tool(argv[2], argc - 3, argv + 3);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
@@ -755,8 +776,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     const std::wstring steam = find_steam_install();
     if (!steam.empty()) SetWindowTextW(g_game, steam.c_str());
     SetWindowTextW(g_out, (g_exe_dir + L"\\output").c_str());
-    int argc = 0;
-    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+    if (argv) {
         for (int i = 1; i < argc; ++i) take_folder(argv[i]);
         LocalFree(argv);
     }

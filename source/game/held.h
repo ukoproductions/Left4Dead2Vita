@@ -50,7 +50,7 @@ inline void draw_in(Pin pin, float since, const float at[3], float dt, float pos
 }
 
 // What keeps a survivor from doing anything once nobody holds it (or not yet).
-enum class Rise : uint8_t { None, TankThrown, ChargerThrown, SlammedWall, SlammedGround, FromPounce, FromPound };
+enum class Rise : uint8_t { None, TankThrown, ChargerThrown, SlammedWall, SlammedGround, FromPounce, FromPound, HitByRock };
 
 // Its clip: `flying` thrown and still in the air, `t` seconds since that (or the landing) began.
 inline const char* clip(Rise r, bool flying, float t) {
@@ -62,6 +62,7 @@ inline const char* clip(Rise r, bool flying, float t) {
         case Rise::SlammedGround: return "ACT_TERROR_SLAMMED_GROUND";
         case Rise::FromPounce: return "ACT_TERROR_POUNCED_TO_STAND";
         case Rise::FromPound: return "ACT_TERROR_CHARGERHIT_LAND_SLOW";
+        case Rise::HitByRock: return "ACT_TERROR_TANKROCK_TO_STAND";  // v1.0.6 [Bin] 0x10316fd0: knocked flat where it stands
         default:
             return !flying ? "ACT_TERROR_TANKPUNCH_LAND" : t < kHit ? "ACT_TERROR_HIT_BY_TANKPUNCH" : "ACT_TERROR_IDLE_FALL_FROM_TANKPUNCH";
     }

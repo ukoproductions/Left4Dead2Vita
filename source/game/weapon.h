@@ -50,6 +50,7 @@ struct Script {
     bool wound_ammo = false;
     bool sniper_ammo = false;      // AMMO_TYPE_HUNTINGRIFLE / AMMO_TYPE_SNIPERRIFLE
     bool magnum = false;           // v1.0.1 AMMO_TYPE_PISTOL_MAGNUM
+    bool heavy_ammo = false;       // v1.0.6 AMMO_TYPE_M60 / AMMO_TYPE_MINIGUN (both mounted guns): 0x1000000 in their damage type
     // v0.56.1 [Bin] AMMO_TYPE_SHOTGUN / AMMO_TYPE_AUTOSHOTGUN: their damage type (0xa0000002)
     // carries DMG_BUCKSHOT (0x20000000), which gets tune::shotgun_bonus on the infected.
     bool buckshot_ammo = false;
@@ -68,6 +69,22 @@ constexpr float kBurstInterval = 0.35f;  // [Bin]
 // survivor_incapacitated_reload_multiplier (0x103ef9ad), and survivor_incapacitated_accuracy_penalty 0.4 x 10 degrees of spread more,
 // but not for the Magnum (0x103e90b7).
 constexpr float kDownCycle = 0.3f, kDownReload = 1.25f, kDownSpread = 4.f;
+
+// v1.0.6 [Bin] server.dll 0x103e8f30: how far off a shot may go (degrees, each way, up and down as well as to the sides).
+// With every step of the game's clock the spread closes "SpreadDecay" of its distance to what the survivor's stance asks for:
+// the stance's own, and from there towards "MaxMovementSpread" by their speed on the ground (out of 220, x 0.75, crouched
+// x 0.5); in the air all the way. A laser sight leaves 0.4 of it, and a view narrowed by a scope asks for none at all.
+constexpr float kClock = 30.f;           // steps a second
+constexpr float kLaserSpread = 0.4f;     // [Bin] upgrade_laser_sight_spread_factor
+constexpr float kDraggedSpread = 1.33f;  // [Bin] tongue_victim_accuracy_penalty 0.133 x 10
+struct Stance {
+    float speed = 0;        // units a second
+    bool on_ground = true;  // (nor on a ladder)
+    bool ducked = false, down = false;
+    bool dragged = false;   // by a Smoker's tongue
+    bool laser = false;
+    float view = 1.f;       // the view's angle by the usual one (game/zoom.h)
+};
 
 struct ShoveTuning {
     float interval = 0.7f;
@@ -88,7 +105,9 @@ struct Input {
     bool reload = false;        // pressed
     bool ducking = false, in_air = false;
     bool down = false;          // v1.0.1 incapacitated
-    float speed = 0;            // horizontal, units/s
+    bool dragged = false;       // v1.0.6 by a Smoker's tongue
+    float speed = 0;            // units/s
+    float view = 1.f;           // v1.0.6 Stance::view
 };
 
 struct Events {
@@ -105,7 +124,7 @@ struct State {
     bool dual = false;          // v0.44: two pistols, twice the clip
     int upgrade = 0;            // v0.44: upgrade pack ammo: 1 incendiary, 2 explosive
     int upgrade_left = 0;       // rounds of it left
-    bool laser = false;         // v0.62.8: a laser sight ([Bin] upgrade_laser_sight_spread_factor 0.4)
+    bool laser = false;         // v0.62.8: a laser sight
     float next_attack = 0;      // time the gun can fire again
     float next_shove = 0;
     float reload_done = -1;     // >= 0 while reloading
@@ -128,6 +147,11 @@ struct State {
 void deploy(State* s, const Script& w, Events* ev);
 void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, float dt, Events* ev);
 bool reloading(const State& s);
+// v1.0.6 the spread: what the stance asks for, a while of it, and what a shot (0x103e7160) and a shove (0x103e70a0) add.
+float wanted_spread(const Script& w, const Stance& s);
+void settle_spread(float* spread, const Script& w, const Stance& s, float dt);
+void widen_by_shot(float* spread, const Script& w, const Stance& s);
+void widen_by_shove(float* spread, const Script& w);
 int clip_cap(const State& s, const Script& w);  // clip_size, doubled for dual pistols
 
 // [SDK] (CS rule kept by the game's scripts) damage after `distance` units.

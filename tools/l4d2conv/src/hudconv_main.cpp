@@ -174,7 +174,9 @@ int main(int argc, char** argv) {
                               // v0.48: the teammates' panels (resource/ui/hud/teammatepanel.res BackgroundImage).
                               "vgui/hud/healthbar_bg_1",
                               // v0.67.0: the counter's gas can (icon_gas_can) is on the second sheet.
-                              "vgui/hud/iconsheet2"}) {
+                              "vgui/hud/iconsheet2",
+                              // v1.0.6 a quarter of the glass of a rifle's scope (its material's $refracttinttexture)
+                              "vgui/hud/scope_sniper_ul"}) {
         std::vector<uint8_t> vb, ob;
         vtf::Texture t;
         if (!fs.read(std::string("materials/") + sheet + ".vtf", vb) || !vtf::parse(vb, t, &err) || !vmapw::build_vtex(t, 0, ob, &err)) {
@@ -265,6 +267,7 @@ int main(int argc, char** argv) {
             // Random portrait ([Data] gamelobby.res, survivorlistitem.res, dropdowncoopcharacters.res).
             "vgui/menu_backgroud_top", "vgui/menu_backgroud_bottom", "vgui/icon_button_settings", "vgui/icon_button_character",
             "vgui/icon_button_friends", "vgui/icon_button_permissions", "vgui/icon_ready_yes", "vgui/icon_ready_no",
+            "vgui/icon_button_voice",  // v1.0.6 [Data] gamelobby.res IconButtonVoice
             "vgui/select_random"};
         // v0.51.3: [Data] a loading poster's material -> its $basetexture ("LoadingScreen_Campaign1"
         // -> vgui/loadingscreen_campaign1), converted with the menu's images.
@@ -376,6 +379,8 @@ int main(int argc, char** argv) {
                         if (v.size() > 4 && v.compare(v.size() - 4, 4, ".mdl") == 0) v.resize(v.size() - 4);
                         var += (var.empty() ? "" : ",") + std::string(cls) + "=" + v;
                     }
+                    // v1.0.6 [Data] a mission whose Boomers may be women has no "no_female_boomers".
+                    if (std::atoi(std::string(m->get("no_female_boomers")).c_str()) == 0) var += (var.empty() ? "" : ",") + std::string("Boomette=boomette");
                     return var;
                 };
                 std::string other;
@@ -398,15 +403,7 @@ int main(int argc, char** argv) {
                     const std::string ci(ch->get("Image"));
                     // v0.51.1: [Data] the chapter's special infected models ("TankVariant",
                     // "WitchVariant", ... "models/infected/hulk_l4d1.mdl"), as "Tank=hulk_l4d1,...".
-                    std::string var;
-                    for (const char* cls : {"Tank", "Witch", "Hunter", "Smoker", "Boomer", "Spitter", "Jockey", "Charger"}) {
-                        std::string v = lower(std::string(ch->get((std::string(cls) + "Variant").c_str())));
-                        if (v.empty()) continue;
-                        const size_t sl = v.find_last_of("/\\");
-                        if (sl != std::string::npos) v = v.substr(sl + 1);
-                        if (v.size() > 4 && v.compare(v.size() - 4, 4, ".mdl") == 0) v.resize(v.size() - 4);
-                        var += (var.empty() ? "" : ",") + std::string(cls) + "=" + v;
-                    }
+                    const std::string var = variants(ch);
                     list += "chapter\t" + lower(std::string(ch->get("Map"))) + "\t" + std::string(ch->get("DisplayName")) + "\t" + ci +
                             (var.empty() ? "" : "\t" + var) + "\n";
                     if (!ci.empty()) images.push_back("vgui/" + lower(ci));
@@ -530,6 +527,7 @@ int main(int argc, char** argv) {
     const Want wants[] = {{"InstructorTitle", "instructortitle", "Trade Gothic Bold", 18.f},
                           {"HUDHealth", "hudhealth", "Trade Gothic Bold", 18.f},
                           {"L4D_Icons", "l4d_icons", "ToolBox", 16.f},
+                          {"L4D_Icons_large", "l4d_icons_large", "ToolBox", 24.f},  // v1.0.6 voice_self, one's own voice
                           {"HudAmmo", "hudammo", "Trade Gothic Bold", 18.f},
                           // The menu's fonts, from resource/l4d360uischeme.res ($X360 sizes: the
                           // Vita, like the 360, is driven with a pad; not high definition as above).

@@ -50,6 +50,7 @@ struct Particle {
     int32_t osc_op;             //   values the hash gives each step), for op osc_op; -1 none
     float fade_in;              // Alpha Fade In Random: this particle's fade-in time
     int32_t seq;
+    int32_t seq2;               // v1.0.6 field 13: the second sequence ($dualsequence)
     float life0;                // v0.66.2 the lifetime it was made with
     float glow[4];              // field 22 (and 23): its outline's colour and alpha
     bool flip;                  // Rotation Yaw Flip Random: seen from behind, so mirrored
@@ -119,6 +120,8 @@ public:
     // (1: all of it), water counting as ground when `water`.
     using TraceFn = float (*)(void* ctx, const float a[3], const float b[3], bool water);
     void set_world(TraceFn fn, void* ctx) { trace_ = fn, trace_ctx_ = ctx; }
+    // v1.0.6 does an effect of this name go on until it is told to stop (a fire, a leak), or end by itself?
+    bool endless(const char* name) const;
 
 private:
     void add(int sys, int effect, float delay, const ControlPoint* cps, int count, bool view_model, uint32_t parent);
@@ -154,7 +157,9 @@ const vpcf::Op* screen_rotate_op(const vpcf::View& v, const vpcf::System& s);
 // The sheet frame of particle `p` for material `m` drawn by renderer op `r` (nullptr: no
 // animation): out uv (u0 v0 u1 v1) and the next frame's uv2; returns how far toward the next
 // frame to blend (0 unless the material has $blendframes).
-float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4]);
+float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4], int which[2] = nullptr);
+// v1.0.6 The same for its second sequence, at the renderer's second rate, with the material's zoom done.
+float frame_uv_second(const vpcf::View& v, const vpcf::Material& m, float zoom, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4]);
 
 // [Bin] client.dll 0x103c1200: how visible a sprite or trail renderer's control point is, as
 // scales of its particles' alpha and radius (vpcf::VisParam). The renderer multiplies them in

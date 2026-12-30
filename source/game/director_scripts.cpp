@@ -27,6 +27,8 @@ const char* key_name(Key k) {
         "ZombieDontClear", "WanderingZombieDensityModifier", "PreferredSpecialDirection", "DisallowThreatType",
         "GetSpecialSlotCountdownTime",  // [Bin] the game reads it by this name
         "cm_BaseSpecialLimit",
+        "NoMobSpawns", "ShouldAllowSpecialsWithTank", "ZombieTankHealth",
+        "cm_AggressiveSpecials", "cm_SpecialsRetreatToCover",
     };
     return k < kKeyCount ? kNames[k] : "?";
 }

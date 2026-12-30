@@ -22,6 +22,7 @@
 #include "connection.h"
 #include "protocol.h"
 #include "socket.h"
+#include "voice.h"
 
 namespace net {
 
@@ -41,6 +42,43 @@ struct GameMessage {
 constexpr size_t kMaxGameInbox = 512;  // [Ours] waiting messages; past this the sender floods
 constexpr double kGameTimeout = 60.0;  // [Ours] in a game: a map can take this long to load
 constexpr double kStillHere = 1.0;     // v0.67.0 [Ours] how often one that is loading sends a sign of life
+
+// v1.0.6 the voice messages that wait to be heard, and how many a speaker may send. What is too much goes, the oldest first: a
+// voice that has waited is of no use to anybody.
+class VoiceBox {
+public:
+    void put(const voice::Packet& p) {
+        if (n_ == kMost) first_ = (first_ + 1) % kMost, --n_;
+        mail_[(first_ + n_++) % kMost] = p;
+    }
+    bool take(voice::Packet* out) {
+        if (!n_) return false;
+        *out = mail_[first_];
+        first_ = (first_ + 1) % kMost;
+        --n_;
+        return true;
+    }
+
+private:
+    static constexpr int kMost = 24;  // [Ours] of up to four blocks: more than a second of one voice
+    voice::Packet mail_[kMost];
+    int first_ = 0, n_ = 0;
+};
+class VoiceShare {
+public:
+    bool allows(int blocks, double now) {
+        if (t_ >= 0) left_ += (now - t_) * kASecond;
+        if (left_ > kAtOnce) left_ = kAtOnce;
+        t_ = now;
+        if (left_ < blocks) return false;
+        left_ -= blocks;
+        return true;
+    }
+
+private:
+    static constexpr double kASecond = 80, kAtOnce = 40;  // [Ours] a voice is 62.5 blocks a second
+    double left_ = kAtOnce, t_ = -1;
+};
 
 struct HostConfig {
     uint32_t build = 0;                 // must match the clients' exactly
@@ -76,6 +114,12 @@ public:
     Info info() const;  // v1.0.1 what the lists show of it
     void lobby_changed() { lobby_dirty_ = true; }
     void start_game(const Start& start);
+    // v1.0.6 somebody may come in while the game is on: Event::Joined, then the lobby says which survivor they asked for
+    // (kCharacterCount - 1: any). The game gives them one, in lobby(), and start_for tells them, and only them, to begin.
+    void let_in(bool on) { let_in_ = on; }
+    // ... the lobby is for `n` players now (another mode was chosen); who is in it stays.
+    void set_most(int n);
+    void start_for(int slot, const Start& start);
     // v0.67.0 whoever was kicked stays out of this lobby ([Ours] told by the address, whatever the port).
     void kick(int slot, double now);
     // v1.0.3 a private lobby shows itself to those `f` knows: who was invited (net/meet.h).
@@ -89,6 +133,11 @@ public:
         if (slot > 0 && slot < kMaxPlayers && peers_[slot].used) send_now(slot, now);
     }
     bool poll_game(GameMessage* out);
+    // v1.0.6 voices: the host's own to everybody who hears them, and the next one that has come (Packet::speaker says whose
+    // it is). The clients' go on to the other clients by themselves.
+    void send_voice(voice::Packet p);
+    bool poll_voice(voice::Packet* out) { return voices_.take(out); }
+    bool hears(int slot) const { return connected(slot) && peers_[slot].hears; }
     bool connected(int slot) const { return slot > 0 && slot < kMaxPlayers && peers_[slot].used; }
     size_t reliable_queued(int slot) const { return connected(slot) ? peers_[slot].conn.reliable_queued() : 0; }
     float rtt(int slot) const { return connected(slot) ? peers_[slot].conn.rtt() : 0.f; }  // v0.62.1
@@ -103,7 +152,10 @@ private:
         uint32_t nonce = 0;
         Connection conn;
         double next_send = 0;
+        bool hears = false;  // v1.0.6 it has said that it understands voices
+        VoiceShare share;
     };
+    void on_voice(int slot, const Message& m, double now);
     void on_oob(const Address& from, Reader& r, Oob type, double now);
     bool survivor_free(int slot, int character) const;
     bool kicked(const Address& a) const;
@@ -131,12 +183,14 @@ private:
     Bucket buckets_[32];
     std::vector<Address> kicked_;
     std::function<bool(const Address&)> expects_;
+    bool let_in_ = false;  // v1.0.6
     uint64_t salt_state_ = 0;
     uint32_t dropped_ = 0, rate_limited_ = 0;
     std::vector<GameMessage> inbox_;  // v0.61.0
     size_t inbox_read_ = 0;
     double timeout_ = kTimeout;
     double sign_at_ = 0;  // v0.67.0 the next sign of life
+    VoiceBox voices_;
 };
 
 struct ClientConfig {
@@ -144,6 +198,7 @@ struct ClientConfig {
     char name[kNameMax + 1] = {};
     uint8_t character = 4;
     uint32_t nonce = 0;  // random per attempt
+    bool voices = true;  // v1.0.6 it wants to hear the others; false: as versions before 1.0.6, it is sent none
 };
 
 class Client {
@@ -174,6 +229,11 @@ public:
     bool send_game(uint8_t type, const uint8_t* body, size_t n, bool reliable);
     void flush(double now);
     bool poll_game(GameMessage* out);
+    // v1.0.6 voices (see Host); the host is from before 1.0.6 while it does not hear them.
+    void send_voice(voice::Packet p);
+    bool poll_voice(voice::Packet* out) { return voices_.take(out); }
+    bool heard() const { return state_ == State::Connected && heard_; }
+    void want_voices();  // ... after all, if ClientConfig::voices said no
     size_t reliable_queued() const { return conn_.reliable_queued(); }
     void set_timeout(double t) { timeout_ = t; }
 
@@ -199,6 +259,8 @@ private:
     size_t inbox_read_ = 0;
     double timeout_ = kTimeout;
     double sign_at_ = 0;  // v0.67.0
+    VoiceBox voices_;
+    bool heard_ = false;  // the host understands voices
 };
 
 // Finds games: on the local link by asking everybody there, elsewhere (v0.67.0) by asking the addresses it is given

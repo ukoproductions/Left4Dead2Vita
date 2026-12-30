@@ -273,7 +273,12 @@ float total_health(const Player& p) { return p.life == Life::Alive ? p.health + 
 
 bool limping(const Player& p) { return p.life == Life::Alive && total_health(p) < p.tune.limp_health; }
 
-bool last_life(const Player& p) { return p.life == Life::Alive && p.incap_count >= p.tune.max_incapacitated_count; }
+// (Where nobody may go down at all, in Death's Door, the script alone says who is on the last life.)
+static bool on_last(const Player& p) { return p.third || (p.incap_count > 0 && p.incap_count >= p.tune.max_incapacitated_count); }
+
+bool last_life(const Player& p) { return p.life == Life::Alive && on_last(p); }
+
+bool heart_beats(const Player& p) { return (p.life == Life::Alive || p.hang.on) && on_last(p); }
 
 float eye_height(const Player& p) {
     if (p.hang.on) return p.tune.ledge_eye_height;
@@ -327,15 +332,23 @@ float stair_view_offset(Player& p, float frametime) {
     return 0.f;
 }
 
+float run_speed(const Player& p) {
+    // v0.65.0 [Bin] (0x102c9a30) the first of these that holds
+    if (p.adrenaline > 0) return p.tune.adrenaline_speed;
+    if (p.fading && p.temp_health <= 0 && p.health <= 1.f) return p.tune.fading_speed;
+    if (p.in_water) return p.tune.water_speed;
+    return limping(p) ? p.tune.limp_speed : p.tune.speed;
+}
+
+float standing(const Player& p) {
+    const float up = p.mp.eye_height, down = p.mp.duck_eye_height;
+    return up != down ? (eye_height(p) - down) / (up - down) : 1.f;
+}
+
 float current_max_speed(const Player& p) {
     if (p.life != Life::Alive) return 0.f;
-    // v0.65.0 [Bin] (0x102c9a30) the first of these that holds; crouched survivor_crouch_speed
-    // (0x102d5404); and what the last hit left of it, on the ground (0x10238f80).
-    float s = limping(p) ? p.tune.limp_speed : p.tune.speed;
-    if (p.adrenaline > 0) s = p.tune.adrenaline_speed;
-    else if (p.fading && p.temp_health <= 0 && p.health <= 1.f) s = p.tune.fading_speed;
-    else if (p.in_water) s = p.tune.water_speed;
-    if (p.mv.ducked || p.mv.duck_amount > 0) s = p.tune.crouch_speed;
+    // Crouched survivor_crouch_speed (0x102d5404); and what the last hit left of it, on the ground (0x10238f80).
+    const float s = p.mv.ducked || p.mv.duck_amount > 0 ? p.tune.crouch_speed : p.scoped ? fminf(run_speed(p), kWalkSpeed) : run_speed(p);
     return p.mv.on_ground ? s * p.slowed : s;
 }
 
@@ -668,7 +681,18 @@ void use_kit(Player& p) {
     p.health = floorf(p.health + (p.tune.max_health - p.health) * p.tune.first_aid_heal_percent);
     p.temp_health = 0;
     p.incap_count = 0;
+    p.third = false;
     p.fading = false;
+}
+
+void fade(Player& p) {
+    p.temp_health = p.health;
+    p.health = 1.f;
+    p.fading = true;
+}
+
+void soothe(Player& p, float amount) {
+    p.temp_health = fmaxf(0.f, fminf(p.temp_health + amount, p.tune.max_health - p.health));
 }
 
 void use_pills(Player& p, bool adrenaline) {
@@ -683,6 +707,7 @@ void defibrillate(Player& p) {
     p.temp_health = 0;
     p.incap_health = 0;
     p.incap_count = 0;
+    p.third = false;
     p.fading = false;
     p.hang = Hang();
 }

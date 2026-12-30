@@ -84,6 +84,7 @@ private:
         float pos[kMaxCorners][3];
         float uv[kMaxCorners][2];
         float rgb[3];
+        float mid[3], radius;  // v1.0.6 a ball round it
     };
     struct Prog {
         unsigned id = 0;
@@ -99,6 +100,7 @@ private:
     vsurffmt::View surf_;  // v0.65.0 the footsteps' surfaces too
     Decal decals_[kMax];
     int count_ = 0, next_ = 0;
+    std::vector<uint16_t> seen_;  // v1.0.6 those in the picture
     std::vector<float> verts_;
     std::vector<uint16_t> idx_;
 };

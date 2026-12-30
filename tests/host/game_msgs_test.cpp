@@ -194,7 +194,135 @@ TEST(inputs_map_spawn) {
     CHECK(strict(it));
     ReadyMsg r;
     strcpy(r.map, "c1m1_hotel");
+    r.round = 513;
+    r.caught_up = true;
     CHECK(strict(r));
+    uint8_t buf[kMaxMessage];
+    size_t n = encode(r, buf, sizeof buf);
+    ReadyMsg r2;
+    CHECK(decode(buf, n, &r2) && r2.round == 513 && r2.caught_up);
+    m.round = 65535;
+    m.late = m.brought = true;
+    CHECK(strict(m));
+    n = encode(m, buf, sizeof buf);
+    MapMsg m2;
+    CHECK(decode(buf, n, &m2) && m2.round == 65535 && m2.late && m2.next_chapter && m2.brought);
+}
+
+// v1.0.6 what the map has been through, for one who comes in late.
+TEST(the_past_of_a_map) {
+    uint8_t body[kMaxMessage], buf[kMaxMessage + 1];
+    InputsMsg in;
+    in.count = 1;
+    in.in[0].entity = 300;
+    strcpy(in.in[0].input, "Open");
+    const size_t small = encode(in, body, sizeof body);
+    PastMsg p;
+    p.now = 95000;
+    p.step = PastStep::Answer;
+    CHECK(strict(PastMsg()));  // nothing has happened yet: also one
+    int put = 0;
+    PastEntry e;
+    e.body = body;
+    e.size = small;
+    for (e.ms = 0; past_add(&p, e); e.ms += 500) ++put;
+    CHECK_EQ(put, static_cast<int>(kPastRoom / (kPastHead + small)));
+    CHECK(p.size + kPastHead + small > kPastRoom);
+    // A full one still fits one message, and comes out as it went in.
+    const size_t n = encode(p, buf, kMaxMessage);
+    PastMsg q;
+    CHECK(n && decode(buf, n, &q) && q.size == p.size && q.now == 95000 && q.step == PastStep::Answer);
+    size_t at = 0;
+    int got = 0;
+    PastEntry o;
+    while (past_next(q.data, q.size, &at, &o)) {
+        InputsMsg back;
+        CHECK(o.ms == static_cast<uint32_t>(got) * 500 && o.what == GameMsg::Inputs && o.size == small);
+        CHECK(decode(o.body, o.size, &back) && back.count == 1 && back.in[0].entity == 300 && !strcmp(back.in[0].input, "Open"));
+        ++got;
+    }
+    CHECK(got == put && at == q.size);
+    // Cut anywhere but between two entries it is refused, and with a byte too many.
+    for (size_t k = 0; k < n; ++k) CHECK(decode(buf, k, &q) == (k >= 5 && (k - 5) % (kPastHead + small) == 0));
+    buf[n] = 0;
+    CHECK(!decode(buf, n + 1, &q));
+    // The largest there is fits alone; one byte more does not.
+    PastMsg one;
+    one.now = 1;
+    e.ms = 1;
+    e.size = kPastRoom - kPastHead;
+    CHECK(past_add(&one, e) && one.size == kPastRoom && encode(one, buf, kMaxMessage) == kMaxMessage);
+    PastMsg none;
+    ++e.size;
+    CHECK(!past_add(&none, e) && none.size == 0);
+    // Not: another kind of message, an empty one, one after the end or before the one in front of it, a clock from nowhere.
+    for (int bad = 0; bad < 6; ++bad) {
+        PastMsg b;
+        b.now = 1000;
+        PastEntry x;
+        x.body = body;
+        x.size = small;
+        x.ms = 400;
+        CHECK(past_add(&b, x));
+        x.ms = bad == 1 ? 1001 : bad == 2 ? 399 : 400;
+        x.what = bad == 0 ? GameMsg::Map : bad == 5 ? GameMsg::EntSpawn : GameMsg::Inputs;
+        CHECK(past_add(&b, x));
+        if (bad == 3) b.now = kMaxMapTime + 1;
+        if (bad == 4) {
+            b.data[5] = b.data[6] = 0;  // the first one's size
+        }
+        const size_t len = encode(b, buf, kMaxMessage);
+        CHECK(len && decode(buf, len, &q) == (bad == 5));
+    }
+}
+
+// v1.0.6 what a survivor carries.
+TEST(what_a_survivor_carries) {
+    CarryMsg m;
+    strcpy(m.who, "Mechanic");
+    m.active = 1;
+    m.count = 3;
+    m.item[0].index = 0;
+    strcpy(m.item[0].cls, "weapon_rifle_ak47");
+    m.item[0].clip = 31, m.item[0].reserve = 120, m.item[0].upgrade = 1, m.item[0].upgrade_left = 12;
+    m.item[0].flags = NetItem::kLaser;
+    m.item[1].index = 1;
+    strcpy(m.item[1].cls, "fireaxe");
+    m.item[1].clip = -1;
+    m.item[2].index = kNetSlots;
+    strcpy(m.item[2].cls, "weapon_smg");
+    m.item[2].reserve = 400;
+    CHECK(strict(m));
+    uint8_t buf[kMaxMessage];
+    size_t n = encode(m, buf, sizeof buf);
+    CarryMsg o;
+    CHECK(decode(buf, n, &o) && !strcmp(o.who, "Mechanic") && o.active == 1 && o.count == 3);
+    CHECK(!strcmp(o.item[0].cls, "weapon_rifle_ak47") && o.item[0].clip == 31 && o.item[0].reserve == 120 && o.item[0].upgrade_left == 12 && o.item[0].flags == NetItem::kLaser);
+    CHECK(o.item[1].index == 1 && o.item[1].clip == -1 && o.item[2].index == kNetSlots && o.item[2].reserve == 400);
+    CarryMsg nothing;
+    strcpy(nothing.who, "Coach");
+    CHECK(strict(nothing));
+    CarryMsg full;
+    strcpy(full.who, "Gambler");
+    full.count = kNetSlots + 1;
+    for (int i = 0; i <= kNetSlots; ++i) {
+        full.item[i].index = static_cast<uint16_t>(i);
+        memset(full.item[i].cls, 'x', kClsMax);
+    }
+    CHECK(strict(full));
+    for (int bad = 0; bad < 8; ++bad) {
+        CarryMsg b = m;
+        if (bad == 0) b.item[1].index = 0;  // two in one slot
+        if (bad == 1) b.item[1].index = kNetSlots + 1;
+        if (bad == 2) b.item[1].cls[0] = 0;
+        if (bad == 3) b.item[1].flags = NetItem::kFlying;
+        if (bad == 4) b.item[1].reserve = 2001;
+        if (bad == 5) b.item[1].entity = -2;
+        if (bad == 6) b.active = kNetSlots;
+        if (bad == 7) b.who[0] = 0;
+        n = encode(b, buf, sizeof buf);
+        CHECK(n && !decode(buf, n, &o));
+    }
 }
 
 // Random bodies: whatever decodes stays inside the fixed limits.
@@ -232,6 +360,25 @@ TEST(fuzz) {
         if (decode(buf, n, &mu)) CHECK(static_cast<int>(mu.cue) < static_cast<int>(Cue::kCount));
         HurtMsg hurt;
         if (decode(buf, n, &hurt)) CHECK(hurt.amount >= 1 && hurt.amount <= 100 && hurt.kind <= 3 && (hurt.kind != 3 || hurt.id <= 3));
+        RockMsg stone;
+        if (decode(buf, n, &stone)) {
+            CHECK(stone.kind <= 1 && stone.age >= 0.f && stone.age <= kMaxRockAge);
+            for (int k = 0; k < 3; ++k) CHECK(fabsf(stone.pos[k]) <= kMaxCoord && fabsf(stone.vel[k]) <= 4096.f && fabsf(stone.ang[k]) <= 360.f);
+            for (float v : stone.turn) CHECK(fabsf(v) <= 360.f);
+        }
+        ClosetMsg closet;
+        if (decode(buf, n, &closet)) {
+            CHECK(closet.what < ClosetWhat::kCount && closet.who[0] && strlen(closet.who) <= kCharMax && strlen(closet.by) <= kCharMax);
+            for (int k = 0; k < 3; ++k) CHECK(fabsf(closet.pos[k]) <= kMaxCoord);
+            CHECK(fabsf(closet.yaw) <= 360.f);
+        }
+        CarryMsg carry;
+        if (decode(buf, n, &carry)) {
+            CHECK(carry.who[0] && carry.active < kNetSlots && carry.count <= kNetSlots + 1);
+            for (int k = 0; k < carry.count; ++k) CHECK(carry.item[k].index <= kNetSlots && carry.item[k].cls[0]);
+        }
+        PastMsg past;
+        if (decode(buf, n, &past)) CHECK(past.size <= kPastRoom && past.now <= kMaxMapTime);
         SpitMsg blob;
         if (decode(buf, n, &blob)) {
             CHECK(blob.count <= kNetMaxPieces && blob.age >= 0.f && blob.age <= kMaxSpitAge);
@@ -241,6 +388,70 @@ TEST(fuzz) {
     }
 }
 
+// v1.0.6 good ones with a few bytes changed come further than noise does: what is read stays inside its limits.
+TEST(fuzz_of_what_nearly_fits) {
+    uint8_t body[kMaxMessage], good[2][kMaxMessage], buf[kMaxMessage];
+    size_t n[2];
+    InputsMsg in;
+    in.count = 2;
+    strcpy(in.in[0].input, "Unlock");
+    strcpy(in.in[1].input, "Open");
+    strcpy(in.in[1].param, "1");
+    PastEntry e;
+    e.body = body;
+    e.size = encode(in, body, sizeof body);
+    PastMsg p;
+    p.now = 60000;
+    for (int i = 0; i < 12; ++i) {
+        e.ms = static_cast<uint32_t>(i) * 1000;
+        CHECK(past_add(&p, e));
+    }
+    n[0] = encode(p, good[0], kMaxMessage);
+    CarryMsg c;
+    strcpy(c.who, "Producer");
+    c.count = 5;
+    for (int i = 0; i < 5; ++i) {
+        c.item[i].index = static_cast<uint16_t>(i);
+        strcpy(c.item[i].cls, "weapon_pain_pills");
+    }
+    n[1] = encode(c, good[1], kMaxMessage);
+    int read_past = 0, read_carry = 0, entries = 0;
+    for (int round = 0; round < 100000; ++round) {
+        const int which = round & 1;
+        memcpy(buf, good[which], n[which]);
+        const int changes = 1 + static_cast<int>(next() % 3);
+        for (int k = 0; k < changes; ++k) buf[next() % n[which]] = static_cast<uint8_t>(next());
+        const size_t len = next() % 4 ? n[which] : next() % n[which];
+        PastMsg past;
+        if (decode(buf, len, &past)) {
+            ++read_past;
+            size_t at = 0;
+            uint32_t before = 0;
+            PastEntry x;
+            while (past_next(past.data, past.size, &at, &x)) {
+                CHECK(x.body >= past.data && x.body + x.size <= past.data + past.size && x.ms >= before && x.ms <= past.now);
+                before = x.ms;
+                InputsMsg inside;
+                if (x.what == GameMsg::Inputs && decode(x.body, x.size, &inside)) CHECK(inside.count <= kNetMaxInputs);
+                EntSpawnMsg made;
+                if (x.what == GameMsg::EntSpawn && decode(x.body, x.size, &made)) CHECK(made.count <= kNetMaxKeys);
+                ++entries;
+            }
+            CHECK(at == past.size);
+        }
+        CarryMsg carry;
+        if (decode(buf, len, &carry)) {
+            ++read_carry;
+            unsigned there = 0;
+            for (int k = 0; k < carry.count; ++k) {
+                CHECK(carry.item[k].index <= kNetSlots && !(there & (1u << carry.item[k].index)) && strlen(carry.item[k].cls) <= kClsMax);
+                there |= 1u << carry.item[k].index;
+            }
+        }
+    }
+    CHECK(read_past > 1000 && read_carry > 1000 && entries > 10000);
+}
+
 TEST(v062_messages) {
     ItemOpsMsg ops;
     ops.count = 2;
@@ -248,10 +459,35 @@ TEST(v062_messages) {
     strcpy(ops.op[0].cls, "weapon_pipe_bomb");
     ops.op[0].flags = NetItem::kFlying | NetItem::kLive;
     ops.op[0].vec[0] = 600.f;
+    ops.op[1].op = ItemOp::Turn;
+    ops.op[1].index = 41;
+    strcpy(ops.op[1].cls, "weapon_first_aid_kit");
+    CHECK(strict(ops));
+    ops.op[1] = NetItem();
     ops.op[1].op = ItemOp::Gone;
     ops.op[1].index = 40;
     CHECK(strict(ops));
     uint8_t buf[kMaxMessage];
+    {   // v1.0.6 what the last chapter left: its spawnflags travel in `entity`, and it neither flies nor burns.
+        ItemOpsMsg left;
+        left.count = 1;
+        left.op[0].op = ItemOp::Add;
+        left.op[0].flags = NetItem::kLeft;
+        left.op[0].entity = 10;
+        left.op[0].count = 5;
+        left.op[0].vec[1] = -270.f;
+        CHECK(strict(left));
+        ItemOpsMsg got;
+        for (int bad = 0; bad < 4; ++bad) {
+            ItemOpsMsg b = left;
+            if (bad == 0) b.op[0].entity = -1;
+            if (bad == 1) b.op[0].entity = 16;
+            if (bad == 2) b.op[0].flags |= NetItem::kFlying;
+            if (bad == 3) b.op[0].op = ItemOp::Count;
+            const size_t len = encode(b, buf, sizeof buf);
+            CHECK(len && !decode(buf, len, &got));
+        }
+    }
     // A client's operation in the host's list is refused, and the other way round.
     ops.op[1].op = ItemOp::Take;
     size_t n = encode(ops, buf, sizeof buf);
@@ -337,6 +573,59 @@ TEST(who_hurt_a_player) {  // v1.0.3
     };
     CHECK(bad(0, 2, 1) && bad(101, 2, 1) && bad(5, 4, 0) && bad(5, 3, 4) && bad(5, 1, 7) && bad(5, 0, 7));
     CHECK(!bad(100, 3, 3) && !bad(1, 0, 0) && !bad(1, 1, 0));
+}
+
+TEST(who_waits_in_a_closet) {  // v1.0.6
+    uint8_t buf[kMaxMessage];
+    ClosetMsg m, o;
+    strcpy(m.who, "Producer");
+    strcpy(m.by, "Coach");
+    m.pos[0] = -1200.f, m.yaw = 270.f, m.entity = 812;
+    for (ClosetWhat w : {ClosetWhat::Waits, ClosetWhat::Calls, ClosetWhat::Free, ClosetWhat::Abandoned}) {
+        m.what = w;
+        CHECK(strict(m));
+        const size_t n = encode(m, buf, sizeof buf);
+        CHECK(decode(buf, n, &o) && o.what == w && !strcmp(o.who, "Producer"));
+        CHECK(!strcmp(o.by, w == ClosetWhat::Free ? "Coach" : ""));  // only a rescue has somebody who did it
+        if (w != ClosetWhat::Abandoned) CHECK(o.pos[0] == -1200.f && o.yaw == 270.f && o.entity == 812);
+    }
+    auto bad = [&](auto spoil) {
+        ClosetMsg x = m;
+        x.what = ClosetWhat::Free;
+        spoil(x);
+        const size_t k = encode(x, buf, sizeof buf);
+        return !decode(buf, k, &o);
+    };
+    CHECK(!bad([](ClosetMsg& x) { x.by[0] = 0; }));  // nobody freed them: an event began
+    CHECK(bad([](ClosetMsg& x) { x.who[0] = 0; }) && bad([](ClosetMsg& x) { x.what = ClosetWhat::kCount; }));
+    CHECK(bad([](ClosetMsg& x) { x.pos[1] = NAN; }) && bad([](ClosetMsg& x) { x.yaw = 400.f; }) && bad([](ClosetMsg& x) { x.pos[2] = 1e6f; }));
+}
+
+TEST(a_rock_and_where_it_burst) {  // v1.0.6
+    uint8_t buf[kMaxMessage];
+    RockMsg m, o;
+    m.id = 9, m.by = 4, m.kind = 1;
+    m.age = 0.5f;
+    m.pos[2] = 120.f, m.vel[0] = -800.f;
+    m.ang[1] = -179.f, m.turn[0] = 60.f, m.turn[1] = -120.f;
+    CHECK(strict(m));
+    size_t n = encode(m, buf, sizeof buf);
+    CHECK(decode(buf, n, &o) && !o.burst && o.id == 9 && o.by == 4 && o.kind == 1 && o.age == 0.5f && o.pos[2] == 120.f && o.vel[0] == -800.f);
+    CHECK(o.ang[1] == -179.f && o.turn[0] == 60.f && o.turn[1] == -120.f);
+    auto bad = [&](auto spoil) {
+        RockMsg x = m;
+        spoil(x);
+        const size_t k = encode(x, buf, sizeof buf);
+        return !decode(buf, k, &o);
+    };
+    CHECK(bad([](RockMsg& x) { x.kind = 2; }) && bad([](RockMsg& x) { x.age = -1.f; }) && bad([](RockMsg& x) { x.age = 21.f; }));
+    CHECK(bad([](RockMsg& x) { x.vel[1] = 5000.f; }) && bad([](RockMsg& x) { x.ang[2] = NAN; }) && bad([](RockMsg& x) { x.turn[1] = 361.f; }));
+    CHECK(bad([](RockMsg& x) { x.pos[0] = INFINITY; }));
+    m.burst = true;
+    CHECK(strict(m));
+    n = encode(m, buf, sizeof buf);
+    CHECK_EQ(n, static_cast<size_t>(17));
+    CHECK(decode(buf, n, &o) && o.burst && o.id == 9 && o.pos[2] == 120.f);
 }
 
 TEST(a_spit_and_its_pool) {  // v0.66.2

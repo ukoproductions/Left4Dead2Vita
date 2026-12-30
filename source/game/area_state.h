@@ -97,8 +97,8 @@ struct Team {
 };
 
 // Is the point, which is in nav area `area`, seen by a survivor? `look`: only what is in its view
-// counts; otherwise it need only be in the open.
-bool seen(const navm::NavMesh& nav, const Team& t, const Host& h, const float p[3], int area, bool look);
+// counts; otherwise it need only be in the open. `most`: only from less far away than that (0: from anywhere).
+bool seen(const navm::NavMesh& nav, const Team& t, const Host& h, const float p[3], int area, bool look, float most = 0);
 // [Bin] 0x1028f7b0: any of five points of a box standing at `p`, as wide as it shows to the survivor:
 // its middle, and both sides at the bottom and at the top. Which way it looks does not count.
 bool box_seen(const navm::NavMesh& nav, const Team& t, const Host& h, const float p[3], float width, float height, int area);
@@ -113,6 +113,8 @@ public:
     bool potentially_visible(int a) const;                    // to any survivor
     uint8_t seen_by(int a) const { return static_cast<size_t>(a) < visible_.size() ? visible_[static_cast<size_t>(a)] : 0xFFu; }  // v0.66.3 a bit for each
     bool completely_visible(int a) const { return complete_[static_cast<size_t>(a)] != 0; }
+    uint8_t whole_by(int a) const { return static_cast<size_t>(a) < complete_.size() ? complete_[static_cast<size_t>(a)] : 0; }  // v1.0.6 a bit for each
+    bool lists() const { return sights_ != nullptr; }         // v1.0.6 the map has its sight lists
     bool active(int a) const { return active_[static_cast<size_t>(a)] != 0; }   // in somebody's set
     const std::vector<int>& active_set(int slot) const { return set_[slot]; }
     // Areas that have entered a survivor's set and were in nobody's before; the reader empties it.

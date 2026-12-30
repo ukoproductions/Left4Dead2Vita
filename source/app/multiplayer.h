@@ -11,6 +11,7 @@
 
 #include <stdint.h>
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,8 @@ public:
     // one of those is left with the game's own message. Without a list every map counts as there.
     void add_map(const char* name) { maps_.push_back(name); }
     bool has_map(const char* name) const;
+    // v1.0.6 [Data] gamemodes.txt "maxplayers": how many can play a mode together (0: not known).
+    void set_most(std::function<int(const char* mode)> f) { most_ = std::move(f); }
 
     // v1.0.3 invites by PSN name (net/meet.h). The host's lobby screen shows how they fare (m->friends).
     // Every frame while !active(): waits to be invited, if the player `agreed` to go online. `playing`: a map is on.
@@ -70,12 +73,25 @@ public:
     bool start_game(double now, net::Start* out, int* host_character);
     // A client: the host's start, once, with this player's survivor.
     bool take_start(net::Start* out, int* character);
-    // In a game: the network alone (the menu is not shown).
-    void update_game(double now);
+    // v1.0.6 While a game is on people come and go. The host and everybody else: who, since the last call, one at a time.
+    struct Guest {
+        int slot = 0;
+        bool came = false;  // else they left
+        std::string name;
+    };
+    bool take_guest(Guest* out);
+    // The host: the survivor for whoever came into `slot`, and they are told to begin. The one they had in this game, if a
+    // bot has it since ([Bin] server.dll 0x1032b1a0); else the one they asked for; else the first that is left, before
+    // the dead ([Ours]). `there`, `alive`: the four, by character. -1: none is left, or they are gone already.
+    int seat(int slot, const bool there[4], const bool alive[4]);
+    // ... a round of `map` begins: the lists say so. Then its finale does, and nobody comes in any more (net::LobbyState).
+    void now_on(const char* map);
+    void finale();
     // v0.67.0 while a map loads and nothing else runs: a sign of life, once a second (net::Host::still_here).
     void still_here(double now);
     // v0.62.8 the PSN name of the player playing survivor `character` (0..3), "" = a bot.
     const char* name_of(int character);
+    int slot_of(int character);  // v1.0.6 whose survivor that is: their place in the lobby, -1 nobody's
     int players();  // in the lobby / game, the host included
 
 private:
@@ -84,6 +100,9 @@ private:
     enum class Pending { None, Browse, Host };
     bool open_socket(int access, bool hosting);
     bool start_host(double now);
+    int most(const std::string& mode) const;
+    void begin_play(const net::Lobby& l);  // v1.0.6
+    void end_play();
     // v0.67.0 the internet, over the socket that is open (net/online.h).
     void go_online(net::Online::Role role, double now);
     void leave_online();
@@ -161,7 +180,20 @@ private:
     bool by_invite_ = false;  // wanted_ is where this player was invited to
     double named_at_ = 0, online_since_ = 0;  // the servers' names were looked up last; go_online
     bool have_start_ = false;  // v0.61.0 a client: the host's start, kept for take_start
-    net::Start start_;
+    net::Start start_;         // v1.0.6 (the host: its own, for who comes later)
+    // v1.0.6
+    std::function<int(const char*)> most_;
+    bool playing_ = false;     // the game is on
+    double online_at_ = 0;     // ... and the internet's lists are looked after ten times a second
+    std::string names_[net::kMaxPlayers];  // who is in it, by slot
+    int plays_[net::kMaxPlayers] = {-1, -1, -1, -1};  // the host: the survivor of each
+    std::vector<Guest> guests_;
+    struct Had {
+        std::string name;
+        int character;
+    };
+    std::vector<Had> had_;     // the host: who had which survivor in this game, the last one last
+    void note_had(const std::string& name, int character);
 };
 
 }  // namespace mp

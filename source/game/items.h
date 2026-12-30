@@ -38,6 +38,7 @@ struct Kind {
     std::string melee;        // "fireaxe" for a melee weapon, else ""
     // v0.62.8 its name on the network: a melee weapon's own (every one's class is weapon_melee).
     const std::string& wire() const { return melee.empty() ? cls : melee; }
+    std::string model;        // v1.0.6 "playermodel", the whole path (what a trigger's filter asks for)
     std::string print;        // "printname"
     int slot = kPrimary;
     std::string type;         // "WeaponType" (rifle, shotgun, pistol, melee, carried_prop, ...)
@@ -60,6 +61,7 @@ struct Kind {
     // in the script's order.
     struct Swing {
         std::string activity;
+        std::string body, body_still;  // v1.0.6 "player_activity", "player_activity_idle": the survivor's own clip, walking and standing
         float duration = 0, start = 0, end = 0;
     };
     std::vector<Swing> swings;
@@ -88,6 +90,11 @@ struct Kind {
     const char* fire_act(bool dual, bool left) const;
     // ACT_RELOAD_...; a shotgun's come as _START, _LOOP and _END.
     const char* reload_act(bool dual) const;
+    // v1.0.6 [Bin] 0x103e0640 an M60 with an empty belt is no use to anybody: whoever holds it throws it away, and it is gone
+    // kSpentFor seconds later.
+    bool spent(const weapon::State& s) const { return s.clip == 0 && cls == "weapon_rifle_m60"; }
+    static constexpr float kSpentFor = 2.f;
+    bool blade() const { return !melee.empty() || cls == "weapon_chainsaw"; }  // v1.0.6 [Bin] the weapon types 0xa and 0xb
     bool gun_like() const { return slot == kPrimary || (slot == kSecondary && melee.empty() && cls != "weapon_chainsaw"); }
 };
 
@@ -106,6 +113,13 @@ public:
     // The weapons a weapon_spawn's "weapon_selection" may hand out (a weapon class works too).
     std::vector<const Kind*> selection(const std::string& group) const;
     std::vector<const Kind*> melee_all() const;
+    // v1.0.6 as the scripts name them: with or without "weapon_", or a melee weapon's own name ("katana").
+    const Kind* named(const std::string& name) const;
+    // v1.0.6 what every survivor comes to life with this round ([Bin] 0x102fb010): what the mode's script names
+    // (mutation.h, Things::first), else a pistol; in the modes based on Survival or Scavenge (`rich`) a second one, a first
+    // aid kit and pills besides.
+    std::vector<std::string> first;
+    bool rich = false;
     // The carried prop whose world model is `model` ("models/w_models/weapons/w_cola.mdl"), or null.
     const Kind* carryable_by_model(const std::string& model) const;
 
@@ -121,10 +135,12 @@ struct Held {
     bool glows = false;
     int spawner = -1;  // v0.67.0 the weapon_scavenge_item_spawn a gas can came from: it makes another once this one is destroyed
 };
+// One of these as it is made: a full clip, and all the ammunition there can be for it.
+Held fresh(const Kind* k);
 
 class Inventory {
 public:
-    // A new round: one pistol ([Obs] every survivor starts with one).
+    // A new round: one pistol ([Obs] every survivor starts with one), or what the round has for it (Catalog::first).
     void reset(const Catalog& cat);
     Held& slot(int s) { return slots_[s]; }
     const Held& slot(int s) const { return slots_[s]; }
@@ -160,6 +176,27 @@ public:
     // True if what is in hand changed.
     bool get_up();
     bool down() const { return down_; }
+    // v1.0.6 They die. [Bin] server.dll 0x10336120, 0x103009a0: everything falls (*fall, in the slots' order) but the
+    // second weapon. (What they had just thrown or swallowed is not theirs any more: consume() first.) A defibrillator brings them back with that one, or
+    // with one pistol, and nothing else (0x1031f580). What the first weapon was, and how much there was for it, is kept
+    // for rescued().
+    void die(const Catalog& cat, std::vector<Held>* fall);
+    // v1.0.6 Out of a rescue closet. [Bin] 0x10311130 (survivor_respawn_with_guns 1): one pistol, and for the first weapon
+    // they died with: the submachine gun for a rifle or a sniper's rifle of the second tier, the pump shotgun for a
+    // shotgun of it or the grenade launcher, both full; else the same again, loaded, with as much for it as was left.
+    // `bare` (the campaign's first chapter, Versus, Scavenge): only the pistol.
+    void rescued(const Catalog& cat, bool bare);
+    // v1.0.6 all that is theirs, for whoever goes on with it ([Bin] server.dll 0x10325f80, 0x1031b8d0: a player who takes a
+    // bot's place, a bot that takes a player's). As they have it on their feet: for one who is down the hidden weapon, not the
+    // lent pistol; go_down() comes again by itself.
+    struct Whole {
+        Held slot[kSlots];
+        int active = kSecondary;
+        const Kind* had = nullptr;  // die(): the first weapon, and its rounds
+        int had_rounds = 0;
+    };
+    Whole whole() const;
+    void set_whole(const Whole& w);
 
 private:
     bool loaded(int s) const;  // something to use is in slot `s`: not an empty gun
@@ -168,6 +205,8 @@ private:
     int last_weapon_ = kSecondary;  // the last one that is not a carried prop
     Held hidden_;                   // v1.0.1 the sidearm that is away while a pistol is lent
     bool down_ = false;
+    const Kind* had_ = nullptr;     // v1.0.6 the first weapon they died with, and its rounds
+    int had_rounds_ = 0;
 };
 
 }  // namespace items

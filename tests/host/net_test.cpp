@@ -659,6 +659,124 @@ TEST(a_flush_sends_every_snapshot_of_the_frame) {
     CHECK_EQ(got_rel, 30);
 }
 
+// v1.0.6 a game that is already on: whoever comes is turned away, or let in and given a survivor; the others keep theirs.
+TEST(somebody_comes_into_a_running_game) {
+    Hub hub;
+    MemSocket hs(&hub, kHostIp, net::kDefaultPort), as(&hub, 0xC0A80010u, 50000), bs(&hub, 0xC0A80011u, 50000), cs(&hub, 0xC0A80012u, 50000), ds(&hub, 0xC0A80013u, 50000);
+    net::Host host;
+    CHECK(host.start(&hs, host_config(), 0));
+    net::Client a, b, c, d;
+    CHECK(a.connect(&as, host_addr(), client_config("Rochelle", 1), 0));
+    auto all = [&](double now) {
+        host.update(now);
+        a.update(now);
+        b.update(now);
+        c.update(now);
+        d.update(now);
+    };
+    run(hub, 1.0, all);
+    net::Host::Event e;
+    while (host.poll_event(&e)) {
+    }
+    host.lobby().players[0].character = 0;
+    host.lobby().players[a.slot()].character = 1;
+    net::Start st;
+    strcpy(st.mode, "coop");
+    strcpy(st.map, "c1m1_hotel");
+    st.difficulty = 2;
+    host.start_game(st);
+    run(hub, 1.0, all);
+    net::Start got;
+    CHECK(a.take_start(&got));
+    // Not allowed: turned away, and nobody notices.
+    CHECK(b.connect(&bs, host_addr(), client_config("Ellis", 2), hub.now));
+    run(hub, 1.0, all);
+    CHECK(b.state() == net::Client::State::Rejected && b.reject_reason() == net::RejectReason::InGame);
+    CHECK(!host.poll_event(&e) && host.lobby().count() == 2);
+    // Allowed: it asks for the one Rochelle plays (client_config's wish), so the lobby says "any"; the game gives Coach.
+    host.let_in(true);
+    CHECK(b.connect(&bs, host_addr(), client_config("Ellis", 3), hub.now));
+    run(hub, 1.0, all);
+    CHECK(b.state() == net::Client::State::Connected);
+    CHECK(host.poll_event(&e) && e.type == net::Host::Event::Joined && e.slot == b.slot());
+    CHECK(!host.poll_event(&e));  // what it says about itself afterwards changes nothing
+    CHECK_EQ(static_cast<int>(host.lobby().players[b.slot()].character), net::kCharacterCount - 1);
+    CHECK(!b.take_start(&got));  // it waits to be told
+    host.lobby().players[b.slot()].character = 2;
+    host.lobby_changed();
+    strcpy(st.map, "c1m2_streets");
+    host.start_for(b.slot(), st);
+    host.start_for(0, st);  // no such guest: nothing happens
+    host.start_for(3, st);
+    host.start_for(9, st);
+    run(hub, 1.0, all);
+    CHECK(b.take_start(&got) && !strcmp(got.map, "c1m2_streets") && got.difficulty == 2);
+    CHECK_EQ(static_cast<int>(b.lobby().players[b.slot()].character), 2);
+    CHECK(b.lobby().state == net::LobbyState::InGame);
+    CHECK(!a.take_start(&got));  // the other one is not started again, and knows the newcomer
+    CHECK(a.lobby().count() == 3 && !strcmp(a.lobby().players[b.slot()].name, "Ellis") && a.lobby().players[a.slot()].character == 1);
+    // The game's messages go both ways, as for everybody.
+    const uint8_t word[3] = {7, 8, 9};
+    CHECK(host.send_game(b.slot(), net::kGameFirst + 20, word, 3, true) && b.send_game(net::kGameFirst + 5, word, 3, true));
+    run(hub, 0.5, all);
+    net::GameMessage g;
+    CHECK(b.poll_game(&g) && g.type == net::kGameFirst + 20 && g.body.size() == 3);
+    CHECK(host.poll_game(&g) && g.slot == b.slot() && g.type == net::kGameFirst + 5);
+    // Four are enough; when one leaves there is room again.
+    CHECK(c.connect(&cs, host_addr(), client_config("Coach", 4), hub.now));
+    run(hub, 1.0, all);
+    CHECK(d.connect(&ds, host_addr(), client_config("Fifth", 5), hub.now));
+    run(hub, 1.0, all);
+    CHECK(c.state() == net::Client::State::Connected && d.state() == net::Client::State::Rejected && d.reject_reason() == net::RejectReason::Full);
+    a.disconnect(hub.now);
+    run(hub, 1.0, all);
+    CHECK_EQ(host.lobby().count(), 3);
+    CHECK(d.connect(&ds, host_addr(), client_config("Fifth", 6), hub.now));
+    run(hub, 1.0, all);
+    CHECK(d.state() == net::Client::State::Connected && host.lobby().count() == 4);
+    // From the finale's start nobody comes in, whatever room there is; the others go on, and the lists say why.
+    d.disconnect(hub.now);
+    host.lobby().state = net::LobbyState::Finale;
+    host.lobby_changed();
+    run(hub, 1.0, all);
+    CHECK(host.info().state == net::LobbyState::Finale && b.lobby().state == net::LobbyState::Finale && host.lobby().count() == 3);
+    CHECK(d.connect(&ds, host_addr(), client_config("Fifth", 7), hub.now));
+    run(hub, 1.0, all);
+    CHECK(d.state() == net::Client::State::Rejected && d.reject_reason() == net::RejectReason::Finale);
+    CHECK(b.state() == net::Client::State::Connected);
+}
+
+// v1.0.6 a mode for one player: the lobby is full with its leader; one for two, chosen while three are in it, keeps them.
+TEST(a_lobby_has_room_for_as_many_as_its_mode) {
+    Hub hub;
+    MemSocket hs(&hub, kHostIp, net::kDefaultPort), as(&hub, 0xC0A80010u, 50000), bs(&hub, 0xC0A80011u, 50000), cs(&hub, 0xC0A80012u, 50000);
+    net::Host host;
+    CHECK(host.start(&hs, host_config(), 0));
+    net::Client a, b, c;
+    auto all = [&](double now) {
+        host.update(now);
+        a.update(now);
+        b.update(now);
+        c.update(now);
+    };
+    host.set_most(1);
+    CHECK(host.info().max_players == 1 && host.info().players == 1);
+    CHECK(a.connect(&as, host_addr(), client_config("Rochelle", 1), 0));
+    run(hub, 1.0, all);
+    CHECK(a.state() == net::Client::State::Rejected && a.reject_reason() == net::RejectReason::Full);
+    host.set_most(4);
+    CHECK(a.connect(&as, host_addr(), client_config("Rochelle", 2), hub.now) && b.connect(&bs, host_addr(), client_config("Ellis", 3), hub.now));
+    run(hub, 1.0, all);
+    CHECK_EQ(host.lobby().count(), 3);
+    host.set_most(2);
+    CHECK(host.info().max_players == 3 && host.lobby().count() == 3);
+    CHECK(c.connect(&cs, host_addr(), client_config("Coach", 4), hub.now));
+    run(hub, 1.0, all);
+    CHECK(c.state() == net::Client::State::Rejected && c.reject_reason() == net::RejectReason::Full);
+    host.set_most(99);
+    CHECK_EQ(static_cast<int>(host.info().max_players), net::kMaxPlayers);
+}
+
 // v0.67.0 a program that loads a map cannot update(): it sends a sign of life instead (net::Host::still_here), over a
 // network that loses the packet with the start of the game.
 TEST(a_long_load_loses_nobody) {
@@ -858,6 +976,84 @@ TEST(the_browser_keeps_to_its_network) {
 // Random packets, and valid packets with random damage, into the host and a client: nothing
 // crashes (AddressSanitizer and UBSan watch), the lobby stays valid, and connected players
 // stay connected unless their own packets were broken.
+// v1.0.6 a voice reaches everybody who understands voices, under the speaker's own place, and nobody else.
+TEST(voices_go_to_those_who_hear_them) {
+    Hub hub;
+    hub.jitter = 0.01;
+    MemSocket hs(&hub, kHostIp, net::kDefaultPort), s1(&hub, 0xC0A80011u, 50000), s2(&hub, 0xC0A80012u, 50000), s3(&hub, 0xC0A80013u, 50000);
+    net::Host host;
+    host.start(&hs, host_config(), 0);
+    net::Client a, b, old;
+    a.connect(&s1, host_addr(), client_config("A", 1), 0);
+    b.connect(&s2, host_addr(), client_config("B", 2), 0);
+    net::ClientConfig oc = client_config("Old", 3);
+    oc.voices = false;  // as a version before 1.0.6
+    old.connect(&s3, host_addr(), oc, 0);
+    voice::Packet p;
+    p.what = voice::Packet::Speech;
+    p.count = 2;
+    memset(p.blocks, 0, sizeof p.blocks);
+    a.send_voice(p);  // not joined yet: goes nowhere
+    auto all = [&](double now) { host.update(now), a.update(now), b.update(now), old.update(now); };
+    run(hub, 1.0, all);
+    CHECK(a.heard() && b.heard() && !old.heard());
+    CHECK(host.hears(a.slot()) && host.hears(b.slot()) && !host.hears(old.slot()));
+    p.speaker = 3;  // it can say what it likes
+    p.first = 700;
+    p.blocks[1][5] = 77;
+    a.send_voice(p);
+    old.send_voice(p);  // its host has not said that it hears it
+    run(hub, 0.2, all);
+    voice::Packet q;
+    CHECK(host.poll_voice(&q) && q.speaker == a.slot() && q.first == 700 && q.count == 2 && q.blocks[1][5] == 77);
+    CHECK(!host.poll_voice(&q));
+    CHECK(b.poll_voice(&q) && q.speaker == a.slot() && q.first == 700 && q.blocks[1][5] == 77);
+    CHECK(!a.poll_voice(&q) && !old.poll_voice(&q));
+    p.first = 9;
+    host.send_voice(p);
+    run(hub, 0.2, all);
+    CHECK(a.poll_voice(&q) && q.speaker == 0 && q.first == 9);
+    CHECK(b.poll_voice(&q) && q.speaker == 0);
+    CHECK(!old.poll_voice(&q));
+    net::GameMessage g;
+    CHECK(!host.poll_game(&g) && !a.poll_game(&g) && !b.poll_game(&g) && !old.poll_game(&g));  // the game sees none of it
+    // Later it wants to hear them after all.
+    old.want_voices();
+    run(hub, 0.2, all);
+    host.send_voice(p);
+    run(hub, 0.2, all);
+    CHECK(old.heard() && old.poll_voice(&q) && q.speaker == 0);
+    while (a.poll_voice(&q) || b.poll_voice(&q)) {}
+    // A second of speech over a bad network, all three at once and the host: what is not lost is heard.
+    hub.loss = 0.05f;
+    int got[4] = {};
+    double next = hub.now;
+    run(hub, 1.0, [&](double now) {
+        all(now);
+        for (; next <= now; next += 0.032) {
+            p.first = static_cast<uint16_t>(p.first + 2);
+            host.send_voice(p), a.send_voice(p), b.send_voice(p), old.send_voice(p);
+        }
+        while (host.poll_voice(&q)) got[0] += q.count;
+        while (a.poll_voice(&q)) got[1] += q.count;
+        while (b.poll_voice(&q)) got[2] += q.count;
+        while (old.poll_voice(&q)) got[3] += q.count;
+    });
+    std::printf("  a second of four voices, 5%% lost: %d %d %d %d blocks of 186 heard\n", got[0], got[1], got[2], got[3]);
+    for (int g4 : got) CHECK(g4 > 150 && g4 <= 192);
+    // Far too much at once: passed over, and nobody loses the connection.
+    hub.loss = 0;
+    const uint32_t before = host.rate_limited();
+    run(hub, 1.0, [&](double now) {
+        all(now);
+        p.count = 4;
+        for (int i = 0; i < 20; ++i) a.send_voice(p);
+        while (host.poll_voice(&q) || b.poll_voice(&q)) {}
+    });
+    CHECK(host.rate_limited() > before + 20);
+    CHECK(a.state() == net::Client::State::Connected && b.state() == net::Client::State::Connected);
+}
+
 TEST(fuzzed_packets_are_dropped_safely) {
     Hub hub;
     MemSocket hs(&hub, kHostIp, net::kDefaultPort), cs(&hub, 0xC0A80040u, 50000);
@@ -871,6 +1067,12 @@ TEST(fuzzed_packets_are_dropped_safely) {
         for (const auto& f : hub.flight) (f.to == host_addr() ? to_host : to_client).push_back(f.data);
         host.update(now);
         c.update(now);
+        voice::Packet v;  // v1.0.6
+        v.what = voice::Packet::Speech;
+        v.count = 1;
+        memset(v.blocks, 0x5a, sizeof v.blocks);
+        c.send_voice(v);
+        host.send_voice(v);
     });
     CHECK(c.state() == net::Client::State::Connected);
     Rng rng{2024};

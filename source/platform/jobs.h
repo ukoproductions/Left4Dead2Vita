@@ -54,9 +54,20 @@ public:
 
     void parallel_for(int n, Fn fn, void* ctx);
 
+    // v1.0.6 The same without the caller: the workers begin, the caller goes on with something else (it issues
+    // draw calls, which only it can), and finish() helps with what is left and waits for the rest. One such batch at
+    // a time: start() and parallel_for() finish the one before. What the items use is not to be touched in between.
+    // Without a worker finish() does it all.
+    void start(int n, Fn fn, void* ctx);
+    void finish();
+    bool started() const { return waiting_ >= 0; }
+
 private:
     static int entry(SceSize args, void* argp);
     void run(int worker);
+    int wake(int n, Fn fn, void* ctx, int most);  // how many workers were woken
+    void count(int n);
+    int waiting_ = -1;  // start(): the workers it woke, until finish()
 
     SceUID thread_[kMaxWorkers - 1] = {-1, -1, -1};
     SceUID start_[kMaxWorkers - 1] = {-1, -1, -1};

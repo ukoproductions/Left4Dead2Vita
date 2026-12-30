@@ -45,13 +45,7 @@ public:
         if (*p_ == '"') {
             ++p_;
             while (p_ < end_ && *p_ != '"') {
-                if (*p_ == '\\' && p_ + 1 < end_) {
-                    const char c = p_[1];
-                    tok += c == 'n' ? '\n' : c == 't' ? '\t' : c;
-                    p_ += 2;
-                    continue;
-                }
-                tok += *p_++;
+                tok += *p_++;  // [SDK] KeyValues has no escapes unless asked: a backslash is one (v1.0.6: "ambient\rain.wav")
             }
             if (p_ < end_) ++p_;
             return 's';

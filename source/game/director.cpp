@@ -71,7 +71,7 @@ void Director::start(int difficulty, uint32_t seed) {
     sv_ = Survival();  // v0.57.1 (survival_mode_ stays: the app sets it per round)
     sv_started_now_ = false;
     flow_ = reached_ = -1;
-    in_combat_ = one_in_arena_ = all_in_arena_ = biled_ = false;
+    in_combat_ = one_in_arena_ = all_in_arena_ = all_in_finale_ = biled_ = false;
     speed_avg_ = 0;
     living_ = 0;
     left_ = all_left_ = false;
@@ -175,6 +175,23 @@ float Director::special_timer() const {
     return m;
 }
 
+// v1.0.6 [Bin] (0x10264ba0) A survival round always lets them come. Otherwise not in the calm after a peak, nor while a Tank
+// is after the survivors: unless they have left it behind, are fleeing at a gauntlet's end, or a script allows it. Nor while
+// all of them stand in an arena whose event has not begun, nor all in the finale's area before the finale.
+bool Director::specials_allowed() const {
+    if (survival_mode_) return sv_.on;
+    const bool behind = tanks_awake_ > 0 && tank_bypassed();
+    const bool fleeing = event_ == Event::Gauntlet && state_ == FinaleStage::GauntletEscape;
+    if (!behind && !fleeing && option(kShouldAllowSpecialsWithTank, 0) == 0) {
+        if (phase_ == Phase::PeakFade || phase_ == Phase::Relax) return false;
+        if (tanks_awake_ > 0) return false;
+    }
+    if (!arena_done_ && all_in_arena_ && panic_.stage == PanicStage::Done && state_ != FinaleStage::CustomScripted &&
+        event_ != Event::Gauntlet)
+        return false;
+    return !(all_in_finale_ && event_ == Event::None);
+}
+
 void Director::step_specials(float dt, const Events& ev, Orders* o) {
     const float respawn = special_respawn(), countdown = option(kSpecialSlotCountdown, respawn);
     int alive = 0, died = 0, dominators = 0;
@@ -220,6 +237,7 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
             class_t_[c] = lo + (hi - lo) * static_cast<float>(special_rng_ >> 8) / 16777216.f;
         }
     }
+    if (!specials_allowed()) return;
     if (alive >= max) return;
     int free_slot = -1;
     for (int i = 0; i < slots && free_slot < 0; ++i)
@@ -362,6 +380,7 @@ Orders Director::update(float dt, const Events& ev, int living_commons) {
     in_combat_ = ev.in_combat;
     one_in_arena_ = ev.one_in_arena;
     all_in_arena_ = ev.all_in_arena;
+    all_in_finale_ = ev.all_in_finale;
     biled_ = ev.biled;
     living_ = living_commons;
     // [Ours] "averaged survivor speed": about the last second.
@@ -542,6 +561,8 @@ void Director::step_mobs() {
     if (survival_mode_) return;  // its own hordes only
     if (event_ == Event::None && (phase_ == Phase::Relax || phase_ == Phase::PeakFade)) return;
     if (event_ != Event::None && step_event()) return;
+    // v1.0.6 (0x1026cd00) A mode may have none that come by the clock.
+    if (option(kNoMobSpawns, 0) != 0 || tune.no_mobs) return;
     if (!mobs_allowed() || phase_ != Phase::BuildUp || mob_timer_ > 0) return;
     // With a Tank after them and not left behind, the mob is only put off.
     if (tanks_awake_ <= 0 || tank_bypassed() || option(kShouldAllowMobsWithTank, 0) != 0) spawn_mob(mob_size());

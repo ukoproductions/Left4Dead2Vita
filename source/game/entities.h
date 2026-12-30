@@ -34,10 +34,13 @@ namespace ent {
 
 constexpr int kPlayerEntity = -2;  // the survivor, where an entity index is expected
 // v0.66.0 the others there: a teammate by its number in the app (TalkFeed's ids), an infected by its uid.
-constexpr int kMateEntity = -1000, kInfectedEntity = -100000;
+constexpr int kMateEntity = -1000, kLooseEntity = -50000, kInfectedEntity = -100000;
 inline int mate_entity(int i) { return kMateEntity - i; }
+inline int loose_entity(int i) { return kLooseEntity - i; }  // v1.0.6 (Loose)
 inline int infected_entity(uint32_t uid) { return kInfectedEntity - static_cast<int>(uid & 0xFFFFFFu); }
-inline bool is_mate(int e) { return e <= kMateEntity && e > kInfectedEntity; }
+inline bool is_mate(int e) { return e <= kMateEntity && e > kLooseEntity; }
+inline int mate_index(int e) { return kMateEntity - e; }  // v1.0.6 of is_mate()
+inline bool is_loose(int e) { return e <= kLooseEntity && e > kInfectedEntity; }
 inline bool is_infected(int e) { return e <= kInfectedEntity; }
 
 // A piece of text: into the map's entity lump (which must outlive the System) or into the
@@ -119,6 +122,18 @@ struct Body {
     float eye[3] = {0, 0, 0}, fwd[3] = {1, 0, 0};
     float health = 100;
     bool adrenaline = false, human = false, holding = false;
+    bool gnome = false;              // v1.0.6 has it in the hands (System::set_rescue)
+};
+
+// v1.0.6 a thing a survivor carried and let go: a physics object to the game, which the map's triggers may
+// wait for (c1m2 puts a new cola out when one lands on the shop's roof; c14m1 and c14m2 bring a can back that
+// fell where nobody gets it).
+struct Loose {
+    int id = kLooseEntity;                                   // loose_entity
+    float at[3] = {0, 0, 0};
+    float mins[3] = {-4, -4, 0}, maxs[3] = {4, 4, 8};        // round `at`
+    const char* model = "";                                  // "models/w_models/weapons/w_cola.mdl"
+    const char* classname = "prop_physics";
 };
 
 // What the entities need to know about the survivor this tick.
@@ -139,6 +154,8 @@ struct PlayerView {
     // Everybody else who lives: the team, then the infected. Owned by the app for the tick.
     const Body* others = nullptr;
     int other_count = 0;
+    const Loose* loose = nullptr;  // v1.0.6
+    int loose_count = 0;
     const char* model = "";        // v0.66.0 the survivor's own model
     const char* weapon = "";       // v0.62.9 the class of the weapon in hand
     // v0.66.0 the entity USE would act on now (the app looks among items and entities at once,
@@ -167,6 +184,13 @@ struct Effects {
         bool laser = false;
     };
     std::vector<Other> others;
+    // v1.0.6 what a trigger_hurt did to things that lie about (Loose::id).
+    struct Hit {
+        int id = 0;
+        float damage = 0;
+        uint32_t damage_type = 0;
+    };
+    std::vector<Hit> loose_hurt;
     // v0.66.0 what a trigger_playermovement or trigger_auto_crouch makes of whoever is inside.
     enum Hold : uint8_t { kDuck = 1, kWalk = 2, kNoJump = 4, kAutoDuck = 8 };  // v0.66.3 the last: move::Input::auto_duck
     uint8_t hold = 0;
@@ -430,10 +454,11 @@ public:
     // v0.52 [Bin] a bot whose path runs into a door (CBotDoorEnumerator, "Look at door to open
     // it"): the brush model `model` a trace hit, if it is a closed, unlocked rotating door,
     // is opened away from `from` as the player's use would. True if it was.
-    bool bot_open_door(int model, const float from[3]);
+    // `who`: who opens it (an activator; -1 nobody in particular).
+    bool bot_open_door(int model, const float from[3], int who = -1);
     // v0.65.0 [Bin] SurvivorBehavior::OnContact: a bot presses use on the door it ran into, locked
     // or not.
-    void bot_use_door(int model, const float from[3]);
+    void bot_use_door(int model, const float from[3], int who = -1);
     // v0.65.0 what the rules of hanging from ledges ask (game/ledge.h). [Bin] nobody holds on to a
     // door (func_door*, prop_door*) nor to a prop_dynamic*; [Data] four maps have triggers that
     // send "!activator DisableLedgeHang" to whoever is inside.
@@ -485,6 +510,9 @@ public:
     // v0.66.0 [Bin] CPropHealthCabinet (server.dll 0x102c1740): shut until a survivor uses it, then
     // open for good. What is in it: Pickups::fill_cabinet.
     std::vector<int> cabinets() const;
+    // v1.0.6 [Bin] 0x102c18fb: in the saferoom a chapter begins in it stands open, without a sound, and what was in it is
+    // what the last chapter left (handover.h).
+    void cabinet_used(int e);
     bool cabinet_open(int e) const { return e >= 0 && static_cast<size_t>(e) < ents_.size() && ents_[static_cast<size_t>(e)].opened; }
     int model_of(int e) const { return e >= 0 && static_cast<size_t>(e) < ents_.size() ? ents_[static_cast<size_t>(e)].model : -1; }  // v0.63.0 its brush model, -1 none
     float door_angle(int e) const;           // rotating doors: degrees from closed
@@ -494,6 +522,8 @@ public:
     bool is_class(int e, const char* cls) const;
     // v0.62.8 whether an open saferoom door stands within `range` of `p`.
     bool open_checkpoint_door_near(const float p[3], float range) const;
+    // v1.0.6 the brush model of the nearest shut prop_door* whose origin is within `range`; -1 none.
+    int shut_door_near(const float p[3], float range) const;
     // v0.65.0 the nearest open saferoom door within `range` of `p` and where it stands, or -1.
     int open_checkpoint_door(const float p[3], float range, float at[3]) const;
     // v0.65.0 a prop door whose doorway lies in this rectangle, at about the height `z` (a nav area:
@@ -531,6 +561,7 @@ public:
     // v0.66.0 kDmgBarrel: a fuel barrel's blast. `from`: where who shot it stands, if a survivor did.
     static constexpr uint32_t kDmgBarrel = 1u << 31;
     bool damage(int e, float amount, uint32_t type = 0, const float* from = nullptr);
+    bool damage_by_tank(int e, float amount, uint32_t type, const float* from);  // v1.0.6 its rock (obst::Only)
     // v0.66.0 whose damage it is from here on (an activator; -1 nobody's): the player's unless told.
     void set_attacker(int who) { attacker_ = who; }
     // v0.66.0 [Bin] CFuelBarrelProp (server.dll 0x102c00b0): only bullets, blasts and fire hurt it, and no
@@ -579,10 +610,25 @@ public:
     // they face, 6 floats each; infected do not come from behind one. True if they changed since the
     // last call.
     bool take_zombie_borders(std::vector<float>* out);
-    // v0.66.0 where the info_survivor_rescues stand (3 floats each).
-    void rescue_spots(std::vector<float>* out) const;
-    // v0.66.0 does a prop_door_rotating, as the map has it, reach into this box?
-    bool door_within(const float lo[3], const float hi[3]) const;
+    // v0.66.0 the map's info_survivor_rescues.
+    struct RescueSpot {
+        int entity;
+        float pos[3], yaw;
+    };
+    void rescue_spots(std::vector<RescueSpot>* out) const;
+    // v0.66.0 the first prop door that reaches into this box as the map has it, shut; -1 none.
+    int prop_door(const float lo[3], const float hi[3]) const;
+    // v1.0.6 the doors of the rescue closets (game/rescue.h; [Bin] server.dll 0x101a2410, 0x101aaf10). Nothing can hurt one
+    // until somebody opens it or a finale starts; from then on it is a door like any other. Who opened one is told once.
+    enum class Leaf : uint8_t { Gone, Shut, Open };  // Open: anything but shut and still
+    Leaf leaf(int door) const;
+    void set_rescue_door(int door);
+    void end_rescue_doors();
+    struct RescueOpened {
+        int door, who;  // who: as the activators
+    };
+    std::vector<RescueOpened>& rescue_opened() { return rescue_opened_; }  // the app empties it
+    void shut_door(int door);  // the input Close
     // v0.66.0 the middles of the level changes that lead out of the map (3 floats each).
     void level_changes(std::vector<float>* middles) const;
     // The next live entity of a class after `after`; -1 none.
@@ -724,6 +770,14 @@ public:
     // The end of the chapter: the map an info_changelevel names, once the player stands in its
     // volume with the saferoom door beside it closed; "" otherwise. Reported once.
     std::string take_level_change() { std::string m; m.swap(level_change_); return m; }
+    // v1.0.6 (handover.h) the landmark the level change to `map` names ("": none), and where one stands.
+    // v1.0.6 (mutation.h) `gnome`: no chapter ends and no rescue leaves unless a survivor there has the gnome in the hands;
+    // `first`: the rescue leaves with the first one in it. `at`: the middle of the nav area where it is boarded (null: none).
+    // Call once a round, before the first update().
+    void set_rescue(bool gnome, bool first, const float* at);
+    bool take_gnome_wanted() { const bool w = gnome_wanted_; gnome_wanted_ = false; return w; }  // a chapter would have ended
+    std::string landmark_to(const char* map) const;
+    bool landmark(const char* name, float out[3]) const;
 
 private:
     enum class Cls : uint8_t {
@@ -843,6 +897,8 @@ private:
         uint32_t first_stage = 0, stage_count = 0;
         int stage = 0;
         bool unbreakable = false;
+        bool rescue = false;                   // v1.0.6 a rescue closet's door that nobody has opened yet
+        obst::Only only = obst::Only::Anyone;  // v1.0.6 who can do it any harm
         float max_health = 0;
         float health = 0;                // task 19: breakable props (prop_data health), 0 = not
         // trigger_finale.
@@ -877,6 +933,7 @@ private:
     void send_lift(int e, float z);  // v0.67.0 its origin to that height
 
     void start_move(int e, float to_frac);
+    void take_along(int car, float by, const PlayerView& pv, Effects* fx);  // v1.0.6
     void step_movers(float dt, const PlayerView& pv, Effects* fx);
     // v0.67.0 A door about to move to (angle, frac): whoever is in the way goes along with it, or holds it up (true: it
     // does not move this time; what it does about it is done here).
@@ -959,6 +1016,8 @@ private:
         const float *eye = nullptr, *fwd = nullptr;
         float health = 0;
         bool adrenaline = false, human = false;
+        const char* classname = nullptr;  // v1.0.6 a thing's (Loose)
+        bool gnome = false;               // ... in a survivor's hands
     };
     bool passes_filter(int filter, const Toucher& t, int depth = 0) const;
     bool lets_touch(const Entity& en, const Toucher& t) const;
@@ -1019,11 +1078,15 @@ private:
     std::string level_change_;
     bool blocked_said_ = false;  // v0.50.1: "infected inside" logged once
     float changelevel_think_ = 0;  // v0.60.0: time to the next ChangelevelThink
+    bool needs_gnome_ = false, gnome_wanted_ = false, gnome_in_ = false;  // v1.0.6
+    int rescue_trigger_ = -1;
     // v0.61.0 multiplayer (see set_record / set_follower).
     void record(int e, const char* input, const std::string& param) {
         if (record_ && e >= 0) recorded_.push_back({e, input, param});
     }
     void use_on(int e, const float feet[3], int activator);
+    int opener_ = -1;                          // v1.0.6 who opens a door just now
+    std::vector<RescueOpened> rescue_opened_;
     void open_cabinet(int e);  // v0.66.0
     bool record_ = false, follower_ = false, net_applying_ = false;
     std::vector<NetDamage> follower_damage_;
@@ -1179,6 +1242,8 @@ private:
     std::vector<SceneCommand> scene_cmds_;
     std::vector<WorldCommand> world_cmds_;
     int attacker_ = kPlayerEntity;
+    obst::By by_ = obst::By::Survivor;  // v1.0.6 whose blow damage() is dealing out (blow())
+    void set_only(int e);
     coll::World* world_ = nullptr;
     float time_ = 0;
     bool started_ = false;

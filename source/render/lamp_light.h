@@ -46,7 +46,7 @@ public:
     void seen(const uint32_t* chunks, uint32_t chunk_count, const uint32_t* props, uint32_t prop_count, const uint32_t* more, uint32_t more_count);
 
     // What the lamps add to a model's light cube at `p` ([Bin] engine.dll's light cache: the lamp's falloff and
-    // cone, and nothing of the world more than 8 units before it).
+    // cone, and nothing of the world more than 8 units before it). Any thread (not while set() runs).
     void light_at(const float p[3], const coll::World& world, float cube[6][3]);
 
     struct Stats {
@@ -97,12 +97,10 @@ private:
     std::vector<uint32_t> work_;  // patches, and props from kPropItem on
     uint32_t work_colors_ = 0;
     static constexpr uint32_t kPropItem = 0x80000000u;
-    // Whether a lamp sees a place: the world stands still, so by lamp and cell, remembered.
-    struct Sight {
-        uint32_t key = 0;
-        bool sees = false;
-    };
-    std::vector<Sight> sight_;
+    // Whether a lamp sees a place: the world stands still, so by lamp and cell, remembered. v1.0.6 One word each, 31
+    // bits of the key and the answer, read and written whole: the workers ask too, and if two of them work out the
+    // same one they write the same.
+    std::vector<uint32_t> sight_;
     Stats stats_;
 };
 

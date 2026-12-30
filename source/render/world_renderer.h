@@ -156,6 +156,8 @@ public:
     // Far clip distance in use (the map's farz when far_clip is on), or `fallback`.
     float far_z(float fallback) const { return tweaks_.far_clip && fog_.far_z > 0 ? fog_.far_z : fallback; }
     const vmapfmt::Fog& fog() const { return fog_; }
+    const vmapfmt::Fog& map_fog() const { return map_fog_; }  // v1.0.6 as the map has it, and what stands for it
+    void set_fog(const vmapfmt::Fog& f) { fog_ = f; }
 
     // 0.55.10: where draw()'s CPU time goes, by part, summed since the last take_parts. Kept
     // apart for frames that start with the GPU busy (most) and with it idle (the perf report's
@@ -317,6 +319,7 @@ private:
     static void blend(Blend& now, Blend want);
     void plain_look(MatInfo& m, bool known);
     static bool is_mod2x(const char* name);  // v0.66.6
+    static bool only_for_infected(const char* name);  // v1.0.6
     void load_looks(const vlampfmt::View& v, const vmapfmt::VmapHeader& h);
     std::vector<vlampfmt::Look> moving_;  // those set_time has work with
     float exposure_ = 0.f;
@@ -417,7 +420,7 @@ private:
     MatInfo* mats_ = nullptr;
     uint32_t material_count_ = 0;
     bool any_translucent_ = false;
-    vmapfmt::Fog fog_{};
+    vmapfmt::Fog fog_{}, map_fog_{};
     uint32_t lit_draws_ = 0;
     // Visibility (task 16b-2): copies of the map's tree, leaves, PVS and chunk clusters, and a
     // view over them for the vmap_reader queries.

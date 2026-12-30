@@ -166,6 +166,71 @@ int main() {
           "a player event handler registers");
     h.fire_event("revive_success", "{ userid = 1, subject = 2 }");
     check(said("rev Coach Nick 40 true 3"), "player handles from user ids");
+    // v1.0.6 what a mutation's script changes of a player.
+    static std::string set;
+    set.clear();
+    h.player_set = [](int uid, const char* what, float v) {
+        char b[64];
+        std::snprintf(b, sizeof b, "%d.%s=%g ", uid, what, static_cast<double>(v));
+        set += b;
+    };
+    check(h.run_code("local p = GetPlayerFromUserID(2); p.SetHealth(24); p.SetHealthBuffer(26); p.SetReviveCount(0); "
+                     "NetProps.SetPropInt(p, \"m_isGoingToDie\", 1); NetProps.SetPropInt(p, \"m_nothing\", 1); "
+                     "printl(\"props \" + NetProps.GetPropInt(p, \"m_iHealth\") + \" \" + IsPlayerABot(p) + \" \" + p.GetMaxHealth());"),
+          "a player's fields");
+    check(set == "2.health=24 2.temp=26 2.revived=0 2.fading=1 " && said("props 40 true 100"), "they reach the game");
+    // v1.0.6 no event is compiled for nobody; the survivors are found once they are in; the functions of a mode's options.
+    check(h.hears("round_start") && !h.hears("player_hurt"), "which events a script waits for");
+    check(h.run_code("local n = 0; for (local p; p = Entities.FindByClassname(p, \"player\");) ++n; ::__players_in <- true; "
+                     "local m = 0; for (local p; p = Entities.FindByClassname(p, \"player\");) ++m; "
+                     "GetPlayerFromUserID(2).GetScriptScope().own <- 5; printl(\"players \" + n + \" \" + (m > 0) + \" \" + GetPlayerFromUserID(2).GetScriptScope().own);"),
+          "a script counts the players");
+    check(said("players 0 true 5"), "none before they are in");
+    h.reset_director_scopes();
+    check(h.run_code("::DirectorScript.GetDirectorOptions <- function() { return ::ChallengeScript.DirectorOptions; }\n"
+                     "::ChallengeScript.DirectorOptions <- { function AllowWeaponSpawn(c) { return c != \"weapon_smg\"; } "
+                     "function GetDefaultItem(i) { return i < 1 ? \"katana\" : 0; } function AllowFallenSurvivorItem(c) { return false; } }\n"
+                     "local up = { function ConvertZombieClass(z) { return 5; } }; ::ChallengeScript.DirectorOptions.setdelegate(up);"),
+          "a mode's functions");
+    using Answer = vscript::Host::Answer;
+    float n = -1;
+    std::string w;
+    check(h.ask("AllowWeaponSpawn", "weapon_smg", 0, &n, &w) == Answer::None, "nobody asks a mode that is not a scripted one");
+    check(h.ask("AllowFallenSurvivorItem", "weapon_molotov", 0, &n, &w) == Answer::Number && n == 0, "but for what a fallen survivor has");
+    h.run_code("::__scripted_mode <- true;");
+    n = -1;
+    check(h.ask("AllowWeaponSpawn", "weapon_smg", 0, &n, &w) == Answer::Number && n == 0, "no submachine gun");
+    check(h.ask("AllowWeaponSpawn", "weapon_rifle", 0, &n, &w) == Answer::Number && n == 1, "but rifles");
+    check(h.ask("GetDefaultItem", nullptr, 0, &n, &w) == Answer::Text && w == "katana", "what everybody starts with");
+    check(h.ask("GetDefaultItem", nullptr, 1, &n, &w) == Answer::Number && n == 0, "and nothing else");
+    check(h.ask("ConvertZombieClass", nullptr, 1, &n, &w) == Answer::Number && n == 5, "a function of the table behind it");
+    check(h.ask("ShouldAvoidItem", "ammo", 0, &n, &w) == Answer::None, "a function it does not have");
+    // v1.0.6 a mode's own functions hear the events, each once, though every script of the director's has them collected again.
+    h.read_file = [](const char* name, std::string* out) {
+        const std::string f = name;
+        if (f == "scriptedmode.nut") *out = "function ScriptMode_Init(mode, map) { ClearGameEventCallbacks(); return IncludeScript(mode, ::ChallengeScript); }";
+        else if (f == "some_mode.nut") *out = "hits <- 0;\nfunction OnGameEvent_player_hurt(p) { ++hits; printl(\"hurt \" + p.userid + \" \" + hits); }";
+        else if (f == "some_base.nut") *out = "x <- 1;";
+        else if (f == "some_local.nut") *out = "function OnGameEvent_player_hurt(p) { printl(\"local too\"); }";
+        else return false;
+        return true;
+    };
+    h.reset_director_scopes();
+    h.begin_mode("some_mode", "here");
+    check(said("scriptedmode: some_mode is a scripted mode"), "a mode's script begins");
+    h.run_file_into("some_base", "DirectorScript");
+    h.fire_event("player_hurt", "{ userid = 3 }");
+    check(said("hurt 3 1") && !said("hurt 3 2"), "its function hears an event once");
+    h.run_file_into("some_local", "LocalScript");
+    h.fire_event("player_hurt", "{ userid = 4 }");
+    check(said("local too") && said("hurt 4 2"), "a script that was begun hears it too");
+    lines.clear();
+    h.clear_table("LocalScript");
+    h.fire_event("player_hurt", "{ userid = 5 }");
+    check(!said("local too") && said("hurt 5 3"), "and no more once it has ended");
+    h.reset_director_scopes();
+    h.begin_mode("no_such_mode", "here");
+    check(said("scriptedmode: no_such_mode is not a scripted mode") && !h.hears("player_hurt"), "a mode without a script");
     std::printf("%d failed\n", failed);
     return failed ? 1 : 0;
 }

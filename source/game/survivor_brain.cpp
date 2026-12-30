@@ -109,10 +109,13 @@ bool more_dangerous(const Ranked& a, const Ranked& b) {
     return a.dist < b.dist;
 }
 
-float danger_range(const Foe& f, bool reloading, int near, const Tuning& tu) {
+float danger_range(const Foe& f, bool reloading, int near, const Tuning& tu, float dist, bool seen) {
     switch (f.cls) {
         case special::Class::None: return reloading || near >= tu.common_danger_crowd ? tu.common_danger_range : 0.f;
-        case special::Class::Boomer: return f.ready && !f.busy ? 500.f : 200.f * 1.1f;  // z_exploding_outer_radius
+        case special::Class::Boomer:  // v1.0.6 [Bin] 0x1038ec9b
+            if (!seen) return 450.f;
+            if (!f.ready || f.busy) return 200.f * 1.1f;  // z_exploding_outer_radius
+            return f.fragile || dist >= 100.f ? 500.f : 0.f;  // so close that a shove does better
         case special::Class::Tank: return 450.f;
         case special::Class::Witch: return 300.f;
         default: return f.busy ? 0.f : 125.f;
@@ -130,9 +133,9 @@ float steady_time(float range) {
     return 0.3f + (range - 500.f) * 0.7f / 2500.f;
 }
 
-float aim_height(const Foe& f, int pose) {
+float aim_height(const Foe& f, int pose, bool eyes) {
     switch (f.cls) {
-        case special::Class::None: return pose == 0 ? 0.6f : pose == 1 ? 0.5f : 0.25f;
+        case special::Class::None: return pose == 0 ? (eyes ? 0.85f : 0.6f) : pose == 1 ? 0.5f : 0.25f;
         case special::Class::Witch: return 0.25f;
         case special::Class::Hunter:
         case special::Class::Jockey: return f.holds == kNobody ? 0.25f : 0.85f;
@@ -144,7 +147,7 @@ bool want_shove(const Foe& f, bool timer_up, bool reloading, float roll) {
     const bool holding = f.holds != kNobody;
     switch (f.cls) {
         case special::Class::None: return timer_up || reloading;
-        case special::Class::Boomer: return !f.busy;
+        case special::Class::Boomer: return !f.fragile;  // v1.0.6 [Bin] 0x103b6275
         case special::Class::Smoker:
         case special::Class::Spitter: return true;
         case special::Class::Hunter: return !holding || roll <= 25.f;
@@ -153,16 +156,17 @@ bool want_shove(const Foe& f, bool timer_up, bool reloading, float roll) {
     }
 }
 
-Hand best_gun(GunType primary, bool primary_has_ammo, bool has_pistol, bool holding_primary, bool reloading, bool threat,
-              special::Class cls, float dist) {
-    if (!primary_has_ammo) return has_pistol ? Hand::Pistol : Hand::Keep;
+Hand best_gun(GunType primary, bool primary_has_ammo, bool has_second, bool holding_primary, bool reloading, bool threat,
+              special::Class cls, float dist, bool blade, bool event) {
+    if (!primary_has_ammo) return has_second ? Hand::Pistol : Hand::Keep;
     if (threat && primary != GunType::Other) {
         if (cls == special::Class::Tank || cls == special::Class::Witch) return Hand::Primary;
+        const bool pistol = has_second && !blade, cuts = has_second && blade && !event && dist < 180.f;
         if (primary == GunType::Shotgun) {
-            if (dist > 750.f && has_pistol) return Hand::Pistol;
+            if ((dist > 750.f && pistol) || cuts) return Hand::Pistol;
             return dist < 500.f ? Hand::Primary : Hand::Keep;
         }
-        if (dist < 300.f && has_pistol) return Hand::Pistol;
+        if ((dist < 300.f && pistol) || cuts) return Hand::Pistol;
         return dist > 500.f ? Hand::Primary : Hand::Keep;
     }
     return holding_primary || reloading ? Hand::Keep : Hand::Primary;

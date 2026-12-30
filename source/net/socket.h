@@ -43,6 +43,9 @@ public:
     virtual ~Socket() {}
     // One datagram (at most kMaxPacket bytes). False if it could not be sent now.
     virtual bool send(const Address& to, const uint8_t* data, size_t n) = 0;
+    // v1.0.6 like send, but the packet is given up after a few routers: this home's own opens for what `to` sends, and
+    // `to` never gets it. False: can't be done here.
+    virtual bool send_short(const Address&, const uint8_t*, size_t) { return false; }
     // The next waiting datagram, without blocking: its size, or -1 when none waits. Longer
     // datagrams than `cap` are dropped.
     virtual int recv(Address* from, uint8_t* buf, size_t cap) = 0;

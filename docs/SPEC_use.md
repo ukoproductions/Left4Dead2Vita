@@ -87,6 +87,15 @@ long as USE is held, looking over while holding it starts the lift.
 - [Data] `weapon_scavenge_item_spawn` has `glowstate` 3 on 20 maps; the 19 of Dead Center's finale and 16 of
   The Passing's start with 0, and The Passing's finale switches them on.
 
+### The survivors' outlines (1.0.6; client 0x10257da0 how strongly, 0x10257960 which colour; `source/game/survivor_glow.h`)
+
+- **Behind something:** a survivor out of sight is outlined through walls. In sight the outline fades out within half a second, out of
+  sight it comes back as fast. Up to 500 units away there is none in sight, from 1500 on it is always there.
+- **Who is down, held or hangs from a ledge,** and who waits in a rescue closet, is outlined all the time.
+- **Colours:** blue (0.3 0.4 1.0); orange (1 0.4 0) when hurt or in bile.
+- **Not** for oneself, for the dead, and in Realism (`sv_disable_glow_survivors`).
+- **[Ours]** a ring two pixels wide; the original's has a soft edge as well.
+
 ## 3. What the hints are told
 
 The event "use_target" goes out when the thing **within reach** changes (targetid 0 when there is none), and

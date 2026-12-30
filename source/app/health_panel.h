@@ -25,7 +25,7 @@ public:
     // v0.46: the survivor the player is ([Data] talker name: "Gambler", "NamVet", ...): the
     // panel's portrait becomes materials/vgui/s_panel_<name> and its _incap.
     void set_survivor(const char* who);
-    void draw(const player::Player& p, int screen_w, int screen_h) const;
+    void draw(const player::Player& p, int screen_w, int screen_h, bool speaks = false) const;
     // HudWeaponSelection: v0.44: a slot per carried weapon and item, each with its own icon
     // ([Data] the weapon scripts' TextureData), the one in hand outlined, the clip count (and the
     // reserve, if `reserve` >= 0) in the gun in hand's box.
@@ -48,6 +48,7 @@ public:
         const char* throwable = nullptr;
         const char* kit = nullptr;
         const char* pills = nullptr;
+        bool speaks = false;  // v1.0.6 its player's voice is heard ([Data] "Voice", voice_icon "voice_player")
     };
     void draw_teammate(int slot, const Mate& m, int screen_w, int screen_h);
     // v1.0.1 what the panels will show, loaded while the map is: a survivor's portraits, a weapon's icon.
@@ -86,7 +87,7 @@ private:
     bool slot_ok_[3] = {};
     render::HudFont ammo_;
     unsigned bg_ = 0, bar_[4] = {}, head_ = 0, head_incap_ = 0, dead_ = 0;  // bar: green, orange, red, white
-    render::HudFont number_, icon_;
+    render::HudFont number_, icon_, icon_large_;  // [Data] HUDHealth, L4D_Icons, L4D_Icons_large
 };
 
 }  // namespace demo

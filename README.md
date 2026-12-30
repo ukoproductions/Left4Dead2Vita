@@ -8,7 +8,7 @@ It is built with VitaSDK and vitaGL, in its own code, and reads the data of your
 - the common infected and all eight special infected, weapons, items, hints, speech, sound and music;
 - the other modes start as well; in Versus and Scavenge the infected stay computer-controlled.
 
-`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 1.0.0 and 1.0.2 have run on real Vitas; much of the game was only looked at closely on a PC, in the Vita3K emulator.
+`CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 1.0.0 to 1.0.5 have run on real Vitas; much of the game was only looked at closely on a PC, in the Vita3K emulator.
 In Vita3K, choose the Vulkan renderer: with OpenGL it crashes and draws stray triangles.
 
 Nothing of the game's is included, and nothing of it must ever be committed: no maps, models, sounds or pictures. The converter reads them from
@@ -18,14 +18,14 @@ This is a fan project. It is not made, supported or endorsed by Valve. Left 4 De
 
 ## Installing
 
-1. Download `Left4Dead2Vita-1.0.5.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it. Unzip `L4D2VitaConverter.zip` in it as well.
-2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.5.vpk`.
+1. Download `Left4Dead2Vita-1.0.6.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it.
+2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.6.vpk`.
 3. Copy the folder to `ux0:data/` on the Vita. Copy the `.vpk` over too and install it with VitaShell (press Cross on it).
 4. The Vita needs `libshacccg.suprx` in `ur0:data/`, Sony's shader compiler (see below). Many homebrew games need it, so it may be there already.
 
 ## Converting your game (Windows)
 
-`L4D2VitaConverter.zip` holds `L4D2VitaConverter.exe` and the converter tools it runs. Unzip it and run the program:
+`L4D2VitaConverter.exe` is one program that needs no installation. It is not signed, so Windows may ask before it runs it; how to build it yourself is below. Run it:
 
 1. The **Left 4 Dead 2 folder** is found through Steam when it can be. Otherwise click Browse,
    or drag the folder that holds `left4dead2.exe` onto the window or onto the program's icon.
@@ -43,7 +43,7 @@ The same steps from WSL or Linux are the tools in `build/host` (see Host tools b
 
 ## Playing together
 
-Every player needs the same version (1.0.1 to 1.0.5 play together; the host should have 1.0.4 or later, and for invites both need it), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
+Every player needs the same version (1.0.6 plays only with 1.0.6), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
 
 - **Find a lobby:** Campaign (or another mode) > **Play Online** lists every open lobby, whatever its mode, with its campaign, its players and the ping. Pick one and press Cross to join. **Play With Friends** lists the ones of that
   mode only. Left and right switch between public and LAN games. **Join by address** takes a host's address.
@@ -54,6 +54,10 @@ Every player needs the same version (1.0.1 to 1.0.5 play together; the host shou
 - **Quick Match** joins the best game of that mode it finds, or opens one for others to find.
 - **In the lobby** the leader starts the game. **Edit Game Settings** changes the campaign, chapter and difficulty. **Permissions** makes the lobby private (on nobody's list; for those you invite) or public again. To send a
   player away, the leader presses right, chooses them and presses Cross twice.
+
+- **Join a running game** the same ways: the lists show running games too ("In Game"). You take over a bot, with its health and things. Once the finale has started nobody can join any more. To invite somebody into your running game, press START and choose Invite Friends.
+- **Talk to each other:** hold the lower left corner of the screen and speak, in the lobby and in the game. In the lobby START VOICE CHAT keeps the microphone open until you stop it. Whoever speaks has a symbol in their panel. To mute somebody, press right in the
+  lobby's list and choose Mute Player; Options turns all voices off. The microphone is open only while you speak, and nothing is recorded or kept. The voices are not encrypted on their way.
 
 There is no server of ours behind this. The Vitas find each other through free public message servers (HiveMQ, EMQX, Mosquitto, Eclipse), then talk to each other directly. **Those servers and the players you meet
 can see your internet address.** When none of the servers answers, BitTorrent's public address table is used instead: there anyone can see the address, for up to about an hour. The game asks before the first use; "No,
@@ -118,8 +122,8 @@ build/host/vmapinfo assets/converted/maps/c1m1_rooftop.vmap --materials
 CMake variable `L4D2_GAME_DIR`; override it with `--game-dir` or `$L4D2_GAME_DIR`.
 
 To build the Windows converter, build the Vita app first (below), install `g++-mingw-w64-x86-64-posix` and run
-`tools/package_converter.sh`. It cross-builds into `build/win` and writes `dist/L4D2VitaConverter.zip`, with the app
-(without pictures) in it.
+`tools/package_converter.sh`. It cross-builds into `build/win` and writes `dist/L4D2VitaConverter.zip`: one program with all the
+tools in it, and the app (without pictures) beside it.
 
 `vmfinfo` and `vmf2obj` still read Hammer `.vmf` sources (for example a mod's own), and
 `vmf2obj` renders PNG previews.
@@ -165,8 +169,8 @@ The layout is the game's own for the Xbox 360 controller (`cfg/360controller.cfg
 | D-pad left / right / down | the same | Throwable / first aid / pills |
 | Rear touchpad, upper left | LB | Crouch; touch it again to stand up |
 | Rear touchpad, upper right | RB | Turn around |
-| Screen, lower left corner | Left stick pressed | Speak about what you look at (not in yet) |
-| Screen, lower right corner | Right stick pressed | Zoom of the scoped rifles (not in yet) |
+| Screen, lower left corner | Left stick pressed | Touch: speak about what you look at. Hold: talk to the other players |
+| Screen, lower right corner | Right stick pressed | Zoom of the scoped rifles |
 | START | START | Pause menu |
 | SELECT | BACK | Scores (not in yet) |
 

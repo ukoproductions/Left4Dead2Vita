@@ -93,6 +93,8 @@ bool SurvivorBots::init() {
 }
 
 void SurvivorBots::clear() {
+    settle();
+    for (Waiting& w : waiting_) w.on = false;
     for (int i = 0; i < kMax; ++i) {
         Bot& b = bots_[i];
         drop_face(b);
@@ -115,30 +117,56 @@ int SurvivorBots::carry(Carried* out, int max) const {
     for (int i = 0; i < count_ && n < max; ++i) {
         const Bot& b = bots_[i];
         if (!b.ok) continue;
-        Carried& c = out[n++];
-        snprintf(c.name, sizeof c.name, "%s", b.name);
-        c.inv = b.inv;
-        c.inv.slot(items::kCarried) = items::Held();  // a carried prop stays behind
-        c.health = b.p.health;
-        c.incap_count = b.p.incap_count;
-        c.alive = b.p.life == player::Life::Alive;
+        carry(b.name, b.p, b.inv, &out[n++]);
     }
     return n;
 }
 
+void SurvivorBots::carry(const char* name, const player::Player& p, const items::Inventory& inv, Carried* out) {
+    Carried c;
+    snprintf(c.name, sizeof c.name, "%s", name);
+    c.inv = inv;  // (what is in the hands leaves them: main.cpp's hand_on)
+    c.inv.slot(items::kCarried) = items::Held();
+    c.inv.get_up();
+    for (int s = 0; s < items::kSlots; ++s) c.inv.slot(s).spawner = -1;  // an entity of the old map
+    c.health = p.health;
+    c.temp_health = p.temp_health;
+    c.incap_count = p.incap_count;
+    c.third = p.third;
+    c.alive = p.life != player::Life::Dead;
+    c.down = p.life == player::Life::Incapacitated;
+    c.ducked = p.mv.ducked;
+    memcpy(c.pos, p.mv.pos, sizeof c.pos);
+    c.yaw = p.yaw;
+    c.pitch = p.pitch;
+    *out = c;
+}
+
+void SurvivorBots::give(const Carried& c, player::Player* p, items::Inventory* inv) {
+    if (!c.alive) {
+        p->health = handover::kRespawnHealth;
+        return;
+    }
+    *inv = c.inv;
+    if (!inv->slot(inv->active()).kind) {
+        items::Held none;
+        inv->select(items::kSecondary, &none);
+    }
+    p->health = c.health;
+    p->temp_health = c.temp_health;
+    p->incap_count = c.incap_count;
+    p->third = c.third;
+    if (!c.down) return;
+    p->life = player::Life::Incapacitated;
+    player::revive(*p);
+}
+
 void SurvivorBots::restore(const Carried* in, int n) {
     for (int k = 0; k < n; ++k) {
-        if (!in[k].alive) continue;  // [Ours] a bot down or dead at the end starts afresh
         for (int i = 0; i < count_; ++i) {
             Bot& b = bots_[i];
             if (strcmp(b.name, in[k].name) != 0) continue;
-            b.inv = in[k].inv;
-            if (!b.inv.slot(b.inv.active()).kind) {
-                items::Held none;
-                b.inv.select(items::kSecondary, &none);
-            }
-            b.p.health = in[k].health;
-            b.p.incap_count = in[k].incap_count;
+            give(in[k], &b.p, &b.inv);
             b.reload_left = -1;
         }
     }
@@ -149,6 +177,7 @@ int SurvivorBots::gun_model(const items::Kind* k) {
     for (int g = 0; g < gun_count_; ++g)
         if (strcmp(guns_[g].name, k->world.c_str()) == 0) return guns_[g].ok ? g : -1;
     if (gun_count_ == kMaxGuns) return -1;
+    settle();
     render::CharacterModel& m = guns_[gun_count_++];
     if (!m.load(data_dir_, k->world.c_str(), filter_, "pickups")) {
         snprintf(m.name, sizeof m.name, "%s", k->world.c_str());
@@ -165,11 +194,13 @@ int SurvivorBots::gun_model(const items::Kind* k) {
 
 int SurvivorBots::spawn(int n, const char* const* models, const char* const* names, const float (*feet)[3], const float* yaw,
                         const coll::World& w, const char* data_dir, render::TexFilter filter, const items::Catalog& cat) {
+    settle();
     cat_ = &cat;
     data_dir_ = data_dir;
     goal_nav_ = nullptr;  // v0.48: a new map: find its end saferoom again
     goal_area_ = exit_area_ = -1;
     filter_ = filter;
+    for (Waiting& x : waiting_) x.on = false;  // v1.0.6 a new round: nobody waits in a closet
     // The same team as last round (the same map or chapter): the models stay loaded and the
     // bots are only placed again.
     bool same = count_ == n;
@@ -252,6 +283,7 @@ bool SurvivorBots::load_body(Bot& b, const char* model) {
         return false;
     }
     load_face(b, model);
+    b.model.make_shell(1.f);  // v1.0.6
     b.model.drop_mesh();
     return true;
 }
@@ -288,15 +320,18 @@ void SurvivorBots::drop_face(Bot& b) {
 }
 
 void SurvivorBots::act_scene(int i, const face::Scene& scene, int actor, float at) {
+    settle();
     Bot& b = bots_[i < 0 ? kSelf : i];
     if (i < kMax && b.ok && b.face.ok()) b.face.play(scene, actor, at);
 }
 
 void SurvivorBots::stop_scene(int i) {
+    settle();
     if (i < kMax) bots_[i < 0 ? kSelf : i].face.stop();
 }
 
 void SurvivorBots::update_faces(float dt) {
+    settle();
     for (Bot& b : bots_) {
         if (!b.ok || !b.face.ok()) continue;
         // [Ours] the dead do not blink.
@@ -313,6 +348,7 @@ void SurvivorBots::update_faces(float dt) {
 }
 
 bool SurvivorBots::load_self(const char* model) {
+    settle();
     Bot& b = bots_[kSelf];
     self_shown_ = false;
     if (b.ok) b.face.stop();
@@ -331,6 +367,7 @@ bool SurvivorBots::load_self(const char* model) {
 }
 
 void SurvivorBots::pose_self(const player::Player& p, const items::Inventory& inv, const Hold& hold, float dt) {
+    settle();
     Bot& b = bots_[kSelf];
     if (!b.ok) return;
     b.p = p;
@@ -391,6 +428,8 @@ player::Result SurvivorBots::take_knock(player::Player& p, const demo::InfectedC
     if (p.life == player::Life::Alive && !p.hang.on) {
         if (k.kind == K::Thrown) {
             player::hurl(p, k.dir, k.force, held::Rise::ChargerThrown, act_length("ACT_TERROR_CHARGERHIT_LAND_SLOW"), w);
+        } else if (k.kind == K::Rock) {  // v1.0.6
+            player::lie(p, held::Rise::HitByRock, act_length(held::clip(held::Rise::HitByRock, false, 0)));
         } else {
             const held::Rise how = k.wall ? held::Rise::SlammedWall : held::Rise::SlammedGround;
             player::lie(p, how, act_length(held::clip(how, false, 0)));
@@ -448,9 +487,14 @@ void SurvivorBots::place(Bot& b, const float feet[3], float yaw, const coll::Wor
     if (g.kind && g.state.clip < 0) g.state.clip = weapon::clip_cap(g.state, g.kind->gun);
     b.aim_yaw = yaw;
     b.aim_pitch = 0;
+    idle(b, yaw);
+}
+
+void SurvivorBots::idle(Bot& b, float yaw) {
     b.reload_left = -1;
     b.spread = 0;
     b.next_shot = b.next_shove = 0;
+    b.strike_at = b.sawed = 0;  // v1.0.6
     b.target = -1;
     forget(b, yaw);  // v0.65.0
     b.help_who = -2;
@@ -466,7 +510,7 @@ void SurvivorBots::place(Bot& b, const float feet[3], float yaw, const coll::Wor
     b.station = -1;
     b.station_next = 0;
     b.unseen_far_for = 0;
-    b.was = player::Life::Alive;
+    b.was = b.p.life;
     b.act[0] = 0;
     b.held_as = Hold();
     b.forget_net();  // v1.0.4
@@ -505,7 +549,7 @@ net::BodyAction SurvivorBots::action(int i) const {
     if (b.control != Control::Brain) return b.has_net ? b.net.action : net::BodyAction::None;
     if (b.help_who != -2 && b.help_for > 0) return net::BodyAction::Revive;
     if (b.heal_left >= 0) return b.heal_who == -3 ? net::BodyAction::HealSelf : net::BodyAction::HealFriend;
-    return net::BodyAction::None;
+    return b.p.sawing ? net::BodyAction::Saw : net::BodyAction::None;
 }
 
 const char* SurvivorBots::action_activity(net::BodyAction a) {  // [Data] anim_*.mdl
@@ -522,6 +566,7 @@ const char* SurvivorBots::action_activity(net::BodyAction a) {  // [Data] anim_*
 }
 
 bool SurvivorBots::laser_from(int i, float pos[3], float fwd[3]) const {
+    settle();
     if (i < -1 || i >= count_) return false;
     const Bot& b = bots_[i < 0 ? kSelf : i];
     if (!b.ok || !b.laser_ok || b.hide_gun || (i < 0 ? !self_shown_ : !b.shown)) return false;
@@ -533,6 +578,7 @@ bool SurvivorBots::laser_from(int i, float pos[3], float fwd[3]) const {
 }
 
 bool SurvivorBots::back_of(int i, const float feet[3], float pos[3]) const {
+    settle();
     if (i < -1 || i >= count_) return false;
     const Bot& b = bots_[i < 0 ? kSelf : i];
     if (!b.ok || !b.back_ok || (i < 0 ? !self_shown_ : !b.shown)) return false;
@@ -555,6 +601,7 @@ items::Held& SurvivorBots::gun(Bot& b) {
 
 void SurvivorBots::play_shot(int i) {
     if (i < 0 || i >= count_ || !bots_[i].ok) return;
+    settle();
     Bot& b = bots_[i];
     const items::Held& g = gun(b);
     if (!g.kind || b.p.life == player::Life::Dead) return;
@@ -568,6 +615,13 @@ anim::SeqRef SurvivorBots::find_act(Bot& b, const char* act) { return anim::sele
 
 // v0.65.0 a pair of pistols fires them in turn.
 const char* SurvivorBots::fire_act(Bot& b, const items::Held& g) {
+    if (g.kind->cls == "weapon_chainsaw") return "ACT_SHOOT_CHAINSAW";
+    if (!g.kind->swings.empty()) {  // v1.0.6 its swings in turn, from the first again after [Bin] melee_combo_reset_time 1.2 s
+        b.combo = clock_ - b.swung_at <= 1.2f ? b.combo + 1 : 0;
+        b.swung_at = clock_;
+        const items::Kind::Swing& s = g.kind->swings[b.combo % g.kind->swings.size()];
+        return (hypotf(b.p.mv.vel[0], b.p.mv.vel[1]) < 0.5f && !s.body_still.empty() ? s.body_still : s.body).c_str();
+    }
     b.left_gun = g.state.dual && !b.left_gun;
     return g.kind->fire_act(g.state.dual, b.left_gun);
 }
@@ -629,6 +683,9 @@ constexpr float kWalkSpeed = 85.f;   // [Bin] a constant in CTerrorPlayer's walk
 // ---- v0.66.3 the way over the nav mesh (game/bot_path, game/bot_feet; docs/SPEC_survivor_bots.md section 12) ----
 
 // What stands in a way, what a way costs, and what of that is the map's own.
+// v1.0.6 bot i as the map's entities know it (who opened a door); -1 the four of The Passing, who are nobody there.
+static int entity_of(int i, const SurvivorBots::Context& c) { return c.stationed ? -1 : ent::mate_entity(i); }
+
 void SurvivorBots::ways_of_the_map(const Context& c) {
     way_world_.solid = c.world;
     way_world_.nav = c.nav;
@@ -739,7 +796,7 @@ void SurvivorBots::walk_thought(int i, const Context& c, float dt) {
             const float a1[3] = {feet[0] + dx * reach, feet[1] + dy * reach, a0[2]};
             coll::Trace tr;
             c.world->trace(a0, a1, lo, hi, vmapfmt::MASK_PLAYERSOLID, &tr);
-            if (tr.fraction < 1.f && tr.model >= 0) c.ents->bot_open_door(tr.model, feet);
+            if (tr.fraction < 1.f && tr.model >= 0) c.ents->bot_open_door(tr.model, feet, entity_of(i, c));
         }
     }
     look_ahead(b, c);
@@ -820,6 +877,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
     p.witch_always_kills = c.witch_always_kills;  // v0.56.0
     p.bot = brain;  // v0.66.1
     p.keeps_pace = brain && c.gauntlet;
+    if (!brain) p.sawing = b.has_net && b.net.action == net::BodyAction::Saw;  // v1.0.6
     // Claw hits from the crowd ([Bin] the same damage as on the player).
     {
         float from[32][3];
@@ -833,7 +891,8 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             const bool down = p.life == player::Life::Incapacitated;
             // v0.51: the Tank's punch and the Witch's slashes ([Bin] as on the player).
             if (cls[h] == special::Class::Tank) {
-                d.amount = demo::InfectedCrowd::tank_damage(static_cast<int>(p.difficulty));
+                d.amount = down ? demo::InfectedCrowd::tank_damage_down(static_cast<int>(p.difficulty))  // v1.0.6
+                                : demo::InfectedCrowd::tank_damage(static_cast<int>(p.difficulty));
                 // v0.51.1 [Bin] a standing survivor is thrown (z_tank_throw_force).
                 if (p.life == player::Life::Alive)
                     player::fling(p, from[h], c.crowd->tuning().sp.tank_throw_force, act_length("ACT_TERROR_TANKPUNCH_LAND"), *c.world);
@@ -844,7 +903,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
             }
             else {
                 if (!player::mob_hit_allowed(p)) continue;  // v0.56.0 [Bin] z_throttle_hit_interval
-                d.amount = tune::common_claw_damage(p.difficulty, down);
+                d.amount = tune::common_claw_damage(p.difficulty, down, c.claw);
                 d.common = true;
             }
             d.type = dmg::kSlash | dmg::kClub;
@@ -1103,7 +1162,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
         if (m.head.subject() != (kInTheWay | static_cast<uint32_t>(b.reply_model))) b.reply = Reply::None;  // something else has its eyes
         else if (m.head.on_target()) {
             if (b.reply == Reply::Shove) b.order.shove = true;
-            else if (c.ents) c.ents->bot_use_door(b.reply_model, p.mv.pos);
+            else if (c.ents) c.ents->bot_use_door(b.reply_model, p.mv.pos, entity_of(i, c));
             b.reply = Reply::None;
         }
     }
@@ -1116,6 +1175,7 @@ void SurvivorBots::think(int i, float dt, const Context& c, std::vector<Event>* 
     if (b.order.shove && up && clock_ >= b.next_shove) {
         b.next_shove = clock_ + shove_.interval;
         b.next_shot = fmaxf(b.next_shot, clock_ + shove_.duration);
+        if (b.inv.current().kind) weapon::widen_by_shove(&b.spread, b.inv.current().kind->gun);  // v1.0.6
         const float yr = b.aim_yaw * kDeg;
         const float fwd[3] = {cosf(yr), sinf(yr), 0};
         if (c.crowd) {
@@ -1165,7 +1225,7 @@ void SurvivorBots::ran_into(Bot& b, const Context& c) {
     if (!c.ents->obstacle(mv.touched, obst::By::Survivor, &o)) return;
     const bool door = o.is_door();
     if (door && o.locked) {
-        if (clock_ >= b.use_next) c.ents->bot_use_door(mv.touched, mv.pos);
+        if (clock_ >= b.use_next) c.ents->bot_use_door(mv.touched, mv.pos, entity_of(static_cast<int>(&b - bots_), c));
         b.use_next = clock_ + 1.f;  // [Ours] the button is held, not pressed every frame
         return;
     }
@@ -1185,10 +1245,25 @@ void SurvivorBots::work_gun(int i, float dt, const Context& c, std::vector<Event
     const player::Player& p = b.p;
     const bool down = p.life == player::Life::Incapacitated;
     items::Held& g = down ? b.inv.slot(items::kSecondary) : gun(b);
+    b.p.sawing = false;
     if (!g.kind) return;
+    if (g.kind->blade()) return swing(i, dt, c, g, ev);  // v1.0.6
+    b.strike_at = 0;
     const weapon::Script& gs = g.kind->gun;
     const int cap = weapon::clip_cap(g.state, gs);
     if (g.state.clip < 0) g.state.clip = cap;
+    if (c.endless_ammo && &g == &b.inv.slot(items::kPrimary)) g.state.reserve = -2;  // v1.0.6
+    if (g.kind->spent(g.state)) {  // v1.0.6 [Bin] 0x103e0640
+        Event e;
+        e.type = Event::Spent;
+        e.bot = i;
+        e.kind = g.kind;
+        eye(i, e.pos);
+        ev->push_back(e);
+        b.reload_left = -1;
+        g = items::Held();
+        return;
+    }
     if (b.reload_left >= 0 && (b.reload_left -= dt * (down ? 1.f / weapon::kDownReload : 1.f)) < 0) {
         char act[48];
         if (b.shells == 0) {  // a magazine
@@ -1215,9 +1290,13 @@ void SurvivorBots::work_gun(int i, float dt, const Context& c, std::vector<Event
         }
     }
     if (b.shells == 2 && b.trigger_down && g.state.clip > 0) b.shells_stop = true;  // [SDK] fire ends it after this shell
-    const bool moving = (p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1]) > 100.f;
-    const float rest = !p.mv.on_ground ? gs.min_in_air : moving ? gs.max_movement : p.mv.ducked ? gs.min_ducking : gs.min_standing;
-    b.spread = fmaxf(b.spread - gs.spread_decay * dt, rest);
+    // v1.0.6 the same rule as the player's (game/weapon.h)
+    b.stance.speed = sqrtf(p.mv.vel[0] * p.mv.vel[0] + p.mv.vel[1] * p.mv.vel[1] + p.mv.vel[2] * p.mv.vel[2]);
+    b.stance.on_ground = p.mv.on_ground;
+    b.stance.ducked = p.mv.ducked;
+    b.stance.down = p.life == player::Life::Incapacitated;
+    b.stance.laser = g.state.laser;
+    weapon::settle_spread(&b.spread, gs, b.stance, dt);
     if (g.state.clip <= 0 || b.reload_left >= 0) b.burst_left = 0;
     // v0.50.1 [Bin] a burst gun: a pull starts a burst, whose other shots follow by themselves.
     const bool pulled = b.trigger_down && !(gs.semi_auto && b.press_spent);
@@ -1239,6 +1318,66 @@ void SurvivorBots::work_gun(int i, float dt, const Context& c, std::vector<Event
     // for a second; any other gun once not for five, and free of anything pressing.
     const float idle = clock_ - team_[i + 1].combat.fired_at;
     if (g.state.clip <= 0 || (g.kind->type == "shotgun" && idle > 1.f) || (idle > 5.f && free_to_help(i))) start_reload(i, g, ev);
+}
+
+// v1.0.6 A melee weapon or a chainsaw, with the player's own numbers (app/main.cpp): [Data] a swing every "refire_delay",
+// which strikes at its "starttime"; a chainsaw cuts ten times a second for as long as the button is down and burns a unit of
+// its fuel each second, and is gone with the last.
+void SurvivorBots::swing(int i, float dt, const Context& c, items::Held& g, std::vector<Event>* ev) {
+    Bot& b = bots_[i];
+    const items::Kind& k = *g.kind;
+    const bool able = b.p.life == player::Life::Alive && !b.order.busy && !b.hide_gun && c.crowd;
+    float from[3];
+    eye(i, from);
+    auto strike = [&](float range, float cone, float damage) {
+        const float yr = b.aim_yaw * kDeg, pr = b.aim_pitch * kDeg;
+        const float fwd[3] = {cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), -sinf(pr)};
+        int hits = 0;
+        c.crowd->set_attacker(c.stationed ? -2 : i);
+        c.crowd->melee(from, fwd, range, cone, damage, 4, &hits);
+        c.crowd->set_attacker(-2);
+        if (c.ents) c.ents->damage_breakables_near(from, fwd, range, cone, k.damage > 0 ? k.damage : 50.f, ent::System::kDmgMelee);
+        return hits > 0;
+    };
+    auto say_it = [&](Event::Type type, const char* sound) {
+        Event e;
+        e.type = type;
+        e.bot = i;
+        e.kind = g.kind;
+        e.sound = sound;
+        memcpy(e.pos, from, sizeof e.pos);
+        ev->push_back(e);
+    };
+    if (k.cls == "weapon_chainsaw") {
+        b.p.sawing = able && b.trigger_down && clock_ >= b.next_shot;
+        if (!b.p.sawing) return;
+        team_[i + 1].combat.fired_at = clock_;
+        if (clock_ >= b.strike_at) {
+            b.strike_at = clock_ + 0.1f;
+            if (strike(50.f, cosf(30.f * kDeg), 100.f)) say_it(Event::Sound, "Chainsaw.Gore");
+        }
+        if (c.endless_fuel || (b.sawed += dt) < 1.f) return;
+        b.sawed -= 1.f;
+        if (--g.state.clip > 0) return;
+        say_it(Event::Sound, "Chainsaw.Die");
+        b.p.sawing = false;
+        g = items::Held();
+        items::Held none;
+        if (cat_) b.inv.take(cat_->find("weapon_pistol"), &none);
+        return;
+    }
+    if (b.strike_at > 0 && clock_ >= b.strike_at) {
+        b.strike_at = 0;
+        const std::string& s = able && strike(70.f, shove_.cone_cos, -1.f) && !k.snd_hit.empty() ? k.snd_hit : k.snd_miss;
+        if (able && !s.empty()) say_it(Event::Sound, s.c_str());
+    }
+    if (!able || !b.trigger_down || clock_ < b.next_shot) return;
+    b.next_shot = clock_ + k.refire;
+    team_[i + 1].combat.fired_at = clock_;
+    ++b.fired;
+    b.anim.play_gesture(find_act(b, fire_act(b, g)));
+    b.strike_at = clock_ + (k.swings.empty() ? 0.f : k.swings[b.combo % k.swings.size()].start) + 0.001f;
+    say_it(Event::Swing, nullptr);
 }
 
 void SurvivorBots::start_reload(int i, items::Held& g, std::vector<Event>* ev) {
@@ -1266,28 +1405,20 @@ void SurvivorBots::start_reload(int i, items::Held& g, std::vector<Event>* ev) {
 void SurvivorBots::fire(int i, const Context& c, items::Held& g, std::vector<Event>* ev) {
     Bot& b = bots_[i];
     const player::Player& p = b.p;
-    const bool down = p.life == player::Life::Incapacitated;
     const weapon::Script& gs = g.kind->gun;
     const infected::Tuning& it = c.crowd->tuning();
     float from[3];
     eye(i, from);
     const float yr = b.aim_yaw * kDeg, pr = b.aim_pitch * kDeg;
-    const float fwd[3] = {cosf(pr) * cosf(yr), cosf(pr) * sinf(yr), -sinf(pr)};
     --g.state.clip;
     team_[i + 1].combat.fired_at = clock_;  // v0.65.0
-    const float rgt[3] = {sinf(yr), -cosf(yr), 0};
-    const float upv[3] = {sinf(pr) * cosf(yr), sinf(pr) * sinf(yr), cosf(pr)};
-    const float sp = (b.spread + (down && !gs.magnum ? weapon::kDownSpread : 0.f)) * (g.state.laser ? 0.4f : 1.f) * kDeg;  // v0.65.0 [Bin] upgrade_laser_sight_spread_factor 0.4
     const int pellets = gs.bullets > 0 ? gs.bullets : 1;
-    // Each pellet: its own direction in the spread cone, then whichever living infected
-    // it meets first ([SDK] a uniform cone of the current spread).
+    // Each pellet: its own direction in the spread, then whichever living infected it meets first.
     for (int pl = 0; pl < pellets; ++pl) {
         if (!c.stationed) c.crowd->note_shot(i);  // v0.60.0 accuracy
-        const float ang = frand(&b.rng) * 6.2831853f, r = sp * sqrtf(frand(&b.rng));
-        float dir[3];
-        for (int k = 0; k < 3; ++k) dir[k] = fwd[k] + rgt[k] * tanf(r) * cosf(ang) + upv[k] * tanf(r) * sinf(ang);
-        const float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-        for (int k = 0; k < 3; ++k) dir[k] /= dl;
+        // v1.0.6 [Bin] 0x103e985f, as the player's: pitch and yaw each anywhere within the spread
+        const float dy = (frand(&b.rng) * 2.f - 1.f) * b.spread * kDeg, dp = (frand(&b.rng) * 2.f - 1.f) * b.spread * kDeg;
+        const float dir[3] = {cosf(pr + dp) * cosf(yr + dy), cosf(pr + dp) * sinf(yr + dy), -sinf(pr + dp)};
         int hit = -1;
         float ht = gs.range;
         for (int k = 0; k < c.crowd->count(); ++k) {
@@ -1334,16 +1465,17 @@ void SurvivorBots::fire(int i, const Context& c, items::Held& g, std::vector<Eve
         float bonus = 1.f;  // v0.56.1 [Bin] tune::shotgun_bonus
         if (gs.buckshot_ammo && (o.cls == special::Class::None || (o.cls == special::Class::Witch && c.witch_shotgun_bonus)))
             bonus = tune::shotgun_bonus(dist3(o.pos, p.mv.pos));
-        const float dmg = weapon::damage_at(gs, ht) * bonus *
+        const float hurt = weapon::damage_at(gs, ht) * bonus *
                           infected::bullet_factor(o.cls, head ? 1 : 2, gs.buckshot_ammo,  // v0.62.9
                                                   tune::non_head_damage_factor(p.difficulty, c.next_difficulty_damage, c.non_head_multiplier));
+        const float dmg = c.crowd->round_takes(hit, hurt, head, gs, c.realism);  // v1.0.6
         c.crowd->set_attacker(c.stationed ? -2 : i);  // v0.57.1 the stationed team: no feed line
         c.crowd->set_round(gs.buckshot_ammo ? demo::InfectedCrowd::kBuckshot : 0);  // v0.66.1 theirs shoves too
         c.crowd->damage(hit, dmg, head, from, head ? 1 : 2);
         c.crowd->set_round(0);
         c.crowd->set_attacker(-2);
     }
-    b.spread = fminf(b.spread + gs.spread_per_shot, gs.max_spread);
+    weapon::widen_by_shot(&b.spread, gs, b.stance);
     Event e;
     e.type = Event::Shot;
     e.bot = i;
@@ -1429,7 +1561,11 @@ void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events, boo
         read_ahead(b, g.kind, g.state.dual);  // v1.0.1
         if (b.control == Control::Brain && i != kSelf) reload_len(g.kind, g.state.dual);  // read now, not in a fight
     }
-    const net::BodyAction doing = action(i);  // v0.62.8 (the other players' too)
+    net::BodyAction doing = action(i);  // v0.62.8 (the other players' too)
+    if (doing == net::BodyAction::Saw) {  // v1.0.6 over what the body does ([Ours] again and again while it cuts)
+        doing = net::BodyAction::None;
+        if (!b.anim.gesture_active()) b.anim.play_gesture(find_act(b, "ACT_SHOOT_CHAINSAW"));
+    }
     const bool ladder = up && p.mv.ladder >= 0;
     // [Bin] the jump's clip lasts a second at the most; coming down after more than 0.2 s, a landing.
     const bool air = up && !p.mv.on_ground && !ladder;
@@ -1525,7 +1661,7 @@ void SurvivorBots::advance_anim(int i, float dt, std::vector<Event>* events, boo
         memcpy(in.vel, p.mv.vel, sizeof in.vel);
         in.top_speed = !p.mv.ducked && base == S::Walk ? kWalkSpeed : player::current_max_speed(p);
         in.down = down;
-        in.square = ladder || doing != net::BodyAction::None || (!kd.melee.empty() && b.anim.gesture_active());
+        in.square = ladder || doing != net::BodyAction::None || (kd.blade() && b.anim.gesture_active());
         in.now = clock_;
         in.dt = dt;
         b.body.update(in);
@@ -1569,6 +1705,7 @@ void SurvivorBots::pose_bot(int i, int worker) {
     anim::Pose& pose = wpose_[worker];
     anim::PoseScratch& scratch = wscratch_[worker];
     const float* m = b.world_m;
+    light_body(b.model, m, b.body.feet, b.cube);
     b.anim.pose(&pose, &scratch);
     anim::skin_matrices(b.model.view, pose, m, b.skin, &scratch);
     if (b.back_body != b.model.view.header) {  // v1.0.1
@@ -1745,6 +1882,7 @@ void SurvivorBots::phase(int k) {
 }
 
 double SurvivorBots::take_pose_work_ms() {
+    settle();
     double t = 0;
     for (double& w : pose_work_ms_) {
         t += w;
@@ -1761,6 +1899,7 @@ void SurvivorBots::take_phase_ms(double out[kPhaseCount]) {
 }
 
 void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events) {
+    settle();
     clock_ += dt;
     if (!c.world || !c.human) return;
     phase(kPhasePre);  // v0.54.2
@@ -1830,6 +1969,7 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
     }
     // v0.54.4: each bot's animation advanced here, then all of them posed at once on the job
     // workers (each bot's pose touches only that bot): the same results as one after another.
+    // v1.0.6 And without waiting for it: see settle().
     // v0.62.6 how the other players' survivors moved on screen (NetMotion).
     for (int i = 0; i < count_; ++i) {
         Bot& b = bots_[i];
@@ -1880,14 +2020,24 @@ void SurvivorBots::update(float dt, const Context& c, std::vector<Event>* events
             advance_anim(i, dt, events);
             posing_[n++] = i;
         }
+    int all = n;
+    for (int k = 0; k <= kMax; ++k)  // v1.0.6
+        if (waiting_[k].on && bots_[k].ok) {
+            advance_waiting(k, dt);
+            posing_[all++] = kMax + 1 + k;
+        }
     phase(kPhasePose);
-    const bool parallel = jobs_ && n > 1;
-    if (parallel) jobs_->parallel_for(n, pose_job, this);
-    else
-        for (int k = 0; k < n; ++k) pose_bot(posing_[k], 0);
+    const bool parallel = jobs_ && all > 0;
+    if (parallel) {
+        jobs_->start(all, pose_job, this);
+        posing_now_ = true;
+    } else {
+        for (int k = 0; k < all; ++k) pose_job(this, k, 0);
+    }
     phase(kPhaseCount);
     if (parallel && pose_check_left_ > 0) {  // v0.54.4: the workers' poses against this thread's
         --pose_check_left_;
+        settle();
         const double keep = pose_work_ms_[0];
         static float skin[render::kMaxSkinBones * 12], gun[render::kMaxSkinBones * 12];
         for (int k = 0; k < n; ++k) {
@@ -2062,10 +2212,7 @@ int SurvivorBots::down_in_use(const float eye[3], const float fwd[3], int self, 
         if (l >= 96.f || l < 1.f) continue;  // [Bin] player_incap_use_radius
         const float dot = (d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) / l;
         if (dot <= cos_best) continue;
-        const float zero[3] = {0, 0, 0};
-        coll::Trace t;
-        w.trace(at, eye, zero, zero, vmapfmt::MASK_SOLID, &t);
-        if (t.start_solid || t.fraction < 1.f) continue;
+        if (!w.clear(at, eye, vmapfmt::MASK_SOLID, true)) continue;
         cos_best = dot;
         best = id;
     }
@@ -2073,6 +2220,7 @@ int SurvivorBots::down_in_use(const float eye[3], const float fwd[3], int self, 
 }
 
 void SurvivorBots::flinch(int who) {
+    settle();
     Bot& b = bots_[who < 0 ? kSelf : who];
     if (!b.ok || b.p.life == player::Life::Dead) return;
     // [Bin] not again before the last one is half done.
@@ -2095,6 +2243,7 @@ void SurvivorBots::forward(int i, float out[3]) const {
 }
 
 void SurvivorBots::place(int i, const float feet[3], float yaw, bool hide_gun, const coll::World& w) {
+    settle();
     if (i < 0 || i >= count_ || !bots_[i].ok) return;
     Bot& b = bots_[i];
     player::spawn(b.p, feet, yaw, w);
@@ -2107,12 +2256,118 @@ void SurvivorBots::place(int i, const float feet[3], float yaw, bool hide_gun, c
 
 void SurvivorBots::pose_job(void* self, int index, int worker) {
     SurvivorBots* sb = static_cast<SurvivorBots*>(self);
-    sb->pose_bot(sb->posing_[index], worker);
+    const int i = sb->posing_[index];
+    if (i <= kMax) sb->pose_bot(i, worker);
+    else sb->pose_waiting(i - kMax - 1, worker);
+}
+
+// ---- v1.0.6 waiting in a rescue closet ----
+
+void SurvivorBots::wait_at(int who, const float feet[3], float yaw) {
+    settle();
+    const int k = who < 0 ? kSelf : who;
+    if (k > kMax || (who >= 0 && who >= count_)) return;
+    Bot& b = bots_[k];
+    Waiting& w = waiting_[k];
+    memcpy(w.feet, feet, sizeof w.feet);
+    w.yaw = yaw;
+    if (w.on || !b.ok) return;
+    w.on = true;
+    w.anim.reset(&b.rig);
+    const char* act = "ACT_CALL_FOR_RESCUE";
+    for (int i = 0; i < b.lib_count; ++i) b.libs[i].want(&act, 1);  // read before the first frame that shows it
+}
+
+void SurvivorBots::wait_over(int who) {
+    settle();
+    const int k = who < 0 ? kSelf : who;
+    if (k <= kMax) waiting_[k].on = false;
+}
+
+bool SurvivorBots::waits(int who, float feet[3], float* yaw) const {
+    const int k = who < 0 ? kSelf : who;
+    if (k > kMax || !waiting_[k].on) return false;
+    if (feet) memcpy(feet, waiting_[k].feet, sizeof waiting_[k].feet);
+    if (yaw) *yaw = waiting_[k].yaw;
+    return true;
+}
+
+void SurvivorBots::advance_waiting(int k, float dt) {
+    Bot& b = bots_[k];
+    Waiting& w = waiting_[k];
+    if (!w.anim.current().valid() || w.anim.finished()) w.anim.play(find_act(b, "ACT_CALL_FOR_RESCUE"));
+    w.anim.advance(dt, nullptr);
+    model_matrix(w.feet, w.yaw, w.world_m);
+}
+
+void SurvivorBots::pose_waiting(int k, int worker) {
+    Waiting& w = waiting_[k];
+    const render::CharacterModel& m = bots_[k].model;
+    light_body(m, w.world_m, w.yaw, w.cube);
+    w.anim.pose(&wpose_[worker], &wscratch_[worker]);
+    anim::skin_matrices(m.view, wpose_[worker], w.world_m, w.skin, &wscratch_[worker]);
+}
+
+void SurvivorBots::lose(int i, std::vector<items::Held>* fall) {
+    if (i >= 0 && i < count_ && cat_) bots_[i].inv.die(*cat_, fall);
+}
+
+void SurvivorBots::rescued(int i, const float feet[3], float yaw, bool bare, const coll::World& w) {
+    settle();
+    if (i < 0 || i >= count_ || !bots_[i].ok || !cat_) return;
+    Bot& b = bots_[i];
+    const items::Inventory had = b.inv;
+    const Control by = b.control;
+    const bool witch = b.p.witch_always_kills;
+    place(b, feet, yaw, w);
+    b.p.witch_always_kills = witch;
+    b.control = by;
+    b.inv = had;
+    b.inv.rescued(*cat_, bare);
+    put_by_host(b);
+}
+
+void SurvivorBots::changes_hands(int i) {
+    settle();
+    if (i < 0 || i >= count_ || !bots_[i].ok) return;
+    Bot& b = bots_[i];
+    if (b.control == Control::Brain) finish(i, "a player takes over");
+    b.p.sawing = false;
+    b.aim_yaw = b.p.yaw;
+    b.aim_pitch = b.p.pitch;
+    idle(b, b.p.yaw);
+}
+
+void SurvivorBots::set_things(int i, const items::Inventory::Whole& w) {
+    if (i >= 0 && i < count_ && bots_[i].ok) bots_[i].inv.set_whole(w);
+}
+
+bool SurvivorBots::put_down(int i, items::Held* out) {
+    if (i < 0 || i >= count_) return false;
+    items::Inventory& inv = bots_[i].inv;
+    items::Held& arms = inv.slot(items::kCarried);
+    if (!arms.kind) return false;
+    *out = arms;
+    items::Held same;
+    if (!inv.select(items::kPrimary, &same)) inv.select(items::kSecondary, &same);
+    arms = items::Held();
+    return true;
+}
+
+bool SurvivorBots::drawn_waiting(int who, Drawn* out) const {
+    const int k = who < 0 ? kSelf : who;
+    if (k > kMax || !waiting_[k].on || !bots_[k].ok) return false;
+    settle();
+    *out = Drawn();
+    out->body = &bots_[k].model;
+    out->skin = waiting_[k].skin;
+    return true;
 }
 
 // v0.66.4 [Data] each survivor's model says where the game takes its light (studiohdr illumposition), and that
 // it wants the raised ambient light (special::light_point). It was the body's middle.
-void SurvivorBots::light_body(const Bot& b, const float feet[3]) {
+void SurvivorBots::light_body(const render::CharacterModel& m, const float world[12], float yaw, float cube[6][3]) {
+    const float feet[3] = {world[3], world[7], world[11]};
     struct Point {
         const char* model;
         float at[3];
@@ -2124,32 +2379,61 @@ void SurvivorBots::light_body(const Bot& b, const float feet[3]) {
     const float middle[3] = {feet[0], feet[1], feet[2] + 36.f};
     float at[3] = {feet[0], feet[1], feet[2] + 36.f};
     for (const Point& p : kPoints) {
-        if (strncmp(b.model.name, p.model, strlen(p.model)) != 0) continue;
-        const float a = b.body.feet * kDeg, s = sinf(a), c = cosf(a);
+        if (strncmp(m.name, p.model, strlen(p.model)) != 0) continue;
+        const float a = yaw * kDeg, s = sinf(a), c = cosf(a);
         at[0] = feet[0] + p.at[0] * c - p.at[1] * s;
         at[1] = feet[1] + p.at[0] * s + p.at[1] * c;
         at[2] = feet[2] + p.at[2];
     }
-    renderer_.light_at(at, true, middle);
+    render::CharacterRenderer::light_cube(at, true, middle, cube);
+}
+
+bool SurvivorBots::drawn(int i, Drawn* out) const {
+    if (i >= 0 ? !shown(i) || i == unseen : !self_shown_) return false;
+    settle();
+    const int k = i < 0 ? kSelf : i;
+    const Bot& b = bots_[k];
+    if (!b.ok) return false;
+    out->body = &b.model;
+    out->skin = b.skin;
+    const bool gun = drawn_gun_[k] >= 0 && !b.hide_gun;
+    out->gun = gun ? &guns_[drawn_gun_[k]] : nullptr;
+    out->gun_skin = gun ? b.gun_skin : nullptr;
+    return true;
+}
+
+// v1.0.6 [SDK] who is out of the view, or in no leaf that can be seen from the camera, is not drawn (as the infected: a box
+// of 60 units each way round the middle, which holds one who lies, hangs or is thrown about too).
+bool SurvivorBots::in_picture(const rmath::Mat4& vp, const float feet[3]) const {
+    const float c[3] = {feet[0], feet[1], feet[2] + 36.f}, r = 60.f;
+    if (!rmath::sphere_in_view(vp, c, r)) return false;
+    const float mn[3] = {c[0] - r, c[1] - r, c[2] - r}, mx[3] = {c[0] + r, c[1] + r, c[2] + r};
+    return !in_pvs_ || in_pvs_(pvs_ctx_, mn, mx);
 }
 
 void SurvivorBots::draw(const rmath::Mat4& vp, const float fog[3], const float fog_color[3], render::CharacterDrawStats* stats) {
     if (!renderer_.ready() || (count_ == 0 && !self_shown_)) return;
+    settle();
     renderer_.begin(vp, fog, fog_color);
     for (int i = 0; i < count_; ++i) {
-        if (!bots_[i].ok || !bots_[i].shown || i == unseen) continue;
-        const float* bp = bots_[i].p.mv.pos;
-        light_body(bots_[i], bp);
+        if (!bots_[i].ok || !bots_[i].shown || i == unseen || !in_picture(vp, bots_[i].p.mv.pos)) continue;
+        renderer_.set_light(bots_[i].cube);
         bots_[i].model.upload_face();
         renderer_.draw(bots_[i].model, bots_[i].skin, 0, stats);
         if (drawn_gun_[i] >= 0 && !bots_[i].hide_gun) renderer_.draw(guns_[drawn_gun_[i]], bots_[i].gun_skin, 0, stats);
     }
     if (self_shown_ && bots_[kSelf].ok) {  // v0.51.1 the player's own survivor (third person)
-        const float* bp = bots_[kSelf].p.mv.pos;
-        light_body(bots_[kSelf], bp);
+        renderer_.set_light(bots_[kSelf].cube);
         bots_[kSelf].model.upload_face();
         renderer_.draw(bots_[kSelf].model, bots_[kSelf].skin, 0, stats);
         if (drawn_gun_[kSelf] >= 0) renderer_.draw(guns_[drawn_gun_[kSelf]], bots_[kSelf].gun_skin, 0, stats);
+    }
+    for (int k = 0; k <= kMax; ++k) {  // v1.0.6
+        const Waiting& w = waiting_[k];
+        if (!w.on || !bots_[k].ok || !in_picture(vp, w.feet)) continue;
+        renderer_.set_light(w.cube);
+        bots_[k].model.upload_face();
+        renderer_.draw(bots_[k].model, w.skin, 0, stats);
     }
     renderer_.end();
 }

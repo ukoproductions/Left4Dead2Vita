@@ -64,7 +64,8 @@ sbot::Foe foe_of(const infected::Agent& a) {
     f.mood = infected::is_calm(a.state) ? F::Calm : a.state == infected::State::React ? F::Alert : F::Angry;
     if (a.cls == C::Witch) f.mood = a.startled ? F::Angry : a.anger > 0 ? F::Alert : F::Calm;
     f.ready = a.cooldown <= 0 || a.phase == P::Windup || a.phase == P::Fly;
-    f.busy = a.state == infected::State::Shoved || (a.cls == C::Boomer && a.phase != P::None);
+    f.busy = a.state == infected::State::Shoved;
+    f.fragile = infected::almost_shoved_dead(a);  // v1.0.6
     f.lunging = a.cls == C::Hunter && (a.phase == P::Windup || a.phase == P::Fly);
     f.throwing = a.phase == P::Throw;
     f.holds = a.pin != infected::Pin::None ? a.victim : sbot::kNobody;
@@ -75,7 +76,7 @@ sbot::Foe foe_of(const infected::Agent& a) {
 void aim_point(const demo::InfectedCrowd& crowd, const infected::Agent& a, float at[3]) {
     const int pose = a.cls != special::Class::None ? 0 : a.state == infected::State::Lie ? 2 : a.state == infected::State::Sit ? 1 : 0;
     at[0] = a.pos[0], at[1] = a.pos[1];
-    at[2] = a.pos[2] + (crowd.tuning().hull_height + 8.f) * sbot::aim_height(foe_of(a), pose);
+    at[2] = a.pos[2] + (crowd.tuning().hull_height + 8.f) * sbot::aim_height(foe_of(a), pose, crowd.headshots_only());
 }
 
 sbot::GunType gun_type(const items::Kind* k) {
@@ -86,15 +87,13 @@ sbot::GunType gun_type(const items::Kind* k) {
 }  // namespace
 
 const char* SurvivorBots::act_name(Act a) {
-    static const char* const k[] = {"nothing", "helping", "healing a friend", "giving pills", "healing itself", "ambushing a Boomer", "collecting", "leaving a fire", "leaving spit"};
+    static const char* const k[] = {"nothing", "helping", "healing a friend", "giving pills", "healing itself", "ambushing a Boomer", "collecting", "leaving a fire", "leaving spit",
+                                   "freeing a friend"};
     return k[static_cast<int>(a)];
 }
 
 bool SurvivorBots::clear_line(const Context& c, const float from[3], const float to[3]) const {
-    const float zero[3] = {0, 0, 0};
-    coll::Trace t;
-    c.world->trace(from, to, zero, zero, kMaskLos, &t);
-    return !t.start_solid && t.fraction >= 1.f;
+    return c.world->clear(from, to, kMaskLos, true);
 }
 
 const player::Player& SurvivorBots::who_is(int id, const Context& c) const { return id < 0 ? *c.human : bots_[id].p; }
@@ -128,6 +127,16 @@ void SurvivorBots::watch_team(const Context& c, float dt) {
     if (c.crowd) c.crowd->specials_alive(alive);
     sit_.tanks = alive[static_cast<int>(special::Class::Tank)];
     sit_.witches = alive[static_cast<int>(special::Class::Witch)];
+    // v1.0.6 what the mode has them take, and how many melee weapons the team has.
+    mode_.saws = c.saws;
+    mode_.fades = c.fades;
+    mode_.blades = c.blades;
+    mode_.words = c.words;
+    blades_ = c.human_inv && c.human_inv->slot(items::kSecondary).kind && !c.human_inv->slot(items::kSecondary).kind->melee.empty();
+    for (int k = 0; k < count_; ++k) {
+        const items::Kind* held = bots_[k].control == Control::Brain ? bots_[k].inv.slot(items::kSecondary).kind : bots_[k].net_held.kind;
+        blades_ += bots_[k].ok && held && !held->melee.empty();
+    }
     for (int s = 0; s <= kMax; ++s) {
         Survivor& t = team_[s];
         const int id = s - 1;
@@ -556,12 +565,17 @@ void SurvivorBots::finish(int i, const char* why) {
 // What the bot wants of the things lying about ([Bin] the test its scavenging makes).
 bool SurvivorBots::wants(const Bot& b, const items::Kind* kd, bool ammo) const {
     const items::Held& pr = b.inv.slot(items::kPrimary);
+    if (mode_.words && (ammo || kd) && mode_.words->avoids(ammo ? "ammo" : kd->cls)) return false;  // v1.0.6
     if (ammo) {
         const int most = pr.kind ? items::ammo_max(pr.kind->ammo) : -1;
         return most > 0 && static_cast<float>(pr.state.reserve) <= 0.8f * static_cast<float>(most);
     }
-    // sb_max_team_melee_weapons 0: no melee weapons.
-    if (!kd || !kd->melee.empty() || kd->type == "melee" || kd->type == "chainsaw" || kd->type == "carried_prop") return false;
+    if (!kd || kd->type == "carried_prop") return false;
+    // v1.0.6 [Bin] 0x103a4a7c, 0x103a4ba9: a melee weapon while the team has fewer than sb_max_team_melee_weapons (0: none); a
+    // chainsaw only in Chainsaw Massacre. (0x103a4e00) A pistol does not take a melee weapon's place unless there are too many.
+    const items::Kind* side = b.inv.slot(items::kSecondary).kind;
+    if (kd->blade()) return !(side && side->blade()) && (kd->melee.empty() ? mode_.saws : blades_ < mode_.blades);
+    if (kd->slot == items::kSecondary && side && !side->melee.empty() && blades_ <= mode_.blades) return false;
     if (kd->cls == "weapon_first_aid_kit") return !b.inv.slot(items::kKit).kind || b.inv.slot(items::kKit).kind->cls != kd->cls;
     if (kd->cls == "weapon_pain_pills" || kd->cls == "weapon_adrenaline") return !b.inv.slot(items::kPills).kind;
     const items::Held& se = b.inv.slot(items::kSecondary);
@@ -738,6 +752,7 @@ void SurvivorBots::decide(int i, const Context& c, std::vector<Event>* ev, bool 
             default: break;
         }
         if (n) o = sbot::rescue_friend(mate, n, h);
+        if (o.what == sbot::Save::None && to_closet(i, c, ev)) return;  // v1.0.6
         if (o.what == sbot::Save::None && collects) scavenge(i, c);
     }
     if (o.what == sbot::Save::None) return;
@@ -756,11 +771,13 @@ void SurvivorBots::take_pills(int i, std::vector<Event>* ev) {
     Bot& b = bots_[i];
     items::Held& pills = b.inv.slot(items::kPills);
     if (!pills.kind) return;
-    // [Bin] pain_pills_health_value 50 temporary, up to 100 in all; adrenaline 25.
-    b.p.temp_health = fminf(b.p.temp_health + (pills.kind->cls == "weapon_adrenaline" ? 25.f : 50.f), 100.f - b.p.health);
-    pills = items::Held();
+    const bool adrenaline = pills.kind->cls == "weapon_adrenaline";
+    player::use_pills(b.p, adrenaline);
+    if (mode_.fades && !adrenaline) b.p.incap_count = 0;  // v1.0.6 [Bin] 0x103dd83d
     Event e;
     e.type = Event::Pills;
+    e.kind = pills.kind;
+    pills = items::Held();
     e.bot = i;
     memcpy(e.pos, b.p.mv.pos, 12);
     ev->push_back(e);
@@ -980,10 +997,7 @@ void SurvivorBots::act_heal(int i, float dt, const Context& c, std::vector<Event
         b.heal_who = self ? -3 : who;
     }
     if ((b.heal_left -= dt) >= 0) return;
-    // [Bin] first_aid_heal_percent 0.8 of what is missing; clears black and white.
-    q.health += (q.tune.max_health - q.health) * 0.8f;
-    q.temp_health = 0;
-    q.incap_count = 0;
+    player::use_kit(q);
     b.inv.slot(items::kKit) = items::Held();
     Event e;
     e.type = Event::Healed;
@@ -1058,13 +1072,63 @@ void SurvivorBots::act_fetch(int i, float dt, const Context& c, std::vector<Even
     finish(i, nullptr);
 }
 
+// ---- v1.0.6 a friend in a rescue closet ----
+
+bool SurvivorBots::gets_to(int s, const Context::Trapped& t, const Context& c) {
+    if (t.area < 0 || team_[s].area < 0 || !c.nav || !c.nav->ok()) return false;
+    return c.nav->reachable(team_[s].area, t.area, t.at, cost_of(s > 0 ? s - 1 : 0), navm::NavMesh::kSurvivors);
+}
+
+// [Bin] 0x1039bb09: of the survivors who can get there the one nearest to the place, as the crow flies, goes.
+bool SurvivorBots::to_closet(int i, const Context& c, std::vector<Event>* ev) {
+    for (int k = 0; k < c.trapped_count; ++k) {
+        const Context::Trapped& t = c.trapped[k];
+        bool no_way[kMax + 1] = {};
+        int first = -1;
+        while (true) {
+            first = -1;
+            float near = 0;
+            for (int s = 0; s <= count_; ++s) {
+                if (!team_[s].here || no_way[s]) continue;
+                const float d = dist3(team_[s].feet, t.at);
+                if (first < 0 || d < near) near = d, first = s;
+            }
+            if (first < 0 || gets_to(first, t, c)) break;
+            no_way[first] = true;
+        }
+        if (first != i + 1) continue;
+        begin(i, Act::Closet, t.who, nullptr);
+        bots_[i].mind.way_check = clock_ + between(&bots_[i].rng, 1.f, 2.f);
+        say(i, "SurvivorBotMoveToRescueFriendFromCloset", ev);
+        ev->back().subject = t.who;
+        return true;
+    }
+    return false;
+}
+
+// [Bin] SurvivorRescueBarricadedFriend (0x103ad1f0, 0x103ad270, 0x103b2750): it walks to the place until the friend is
+// free, and opens the doors on its way as any. Not with a danger close by, nor when the way is gone.
+void SurvivorBots::act_closet(int i, const Context& c, Order* o) {
+    Mind& m = bots_[i].mind;
+    const Context::Trapped* t = nullptr;
+    for (int k = 0; k < c.trapped_count; ++k)
+        if (c.trapped[k].who == m.who) t = &c.trapped[k];
+    if (!t) return finish(i, "no longer needed");
+    if (m.primary >= 0 && m.known[m.primary].now) return finish(i, "a danger close by");
+    if (clock_ >= m.way_check) {
+        m.way_check = clock_ + between(&bots_[i].rng, 1.f, 2.f);
+        if (!gets_to(i + 1, *t, c)) return finish(i, "out of reach");
+    }
+    o->go_to(t->at, 0, t->area);
+}
+
 // [Bin] SurvivorAmbushBoomer: up to a Boomer close by that is not vomiting, and a shove.
 void SurvivorBots::act_ambush(int i, const Context& c, Order* o) {
     Mind& m = bots_[i].mind;
     const Known* r = m.find(m.prey);
     if (!r || r->index < 0) return finish(i, "the Boomer is gone");
     const infected::Agent& a = c.crowd->agent(r->index);
-    if (foe_of(a).busy || r->dist > 240.f || clock_ - m.act_at > 5.f) return finish(i, "no longer an ambush");
+    if (foe_of(a).busy || foe_of(a).fragile || r->dist > 240.f || clock_ - m.act_at > 5.f) return finish(i, "no longer an ambush");
     const float at[3] = {a.pos[0], a.pos[1], a.pos[2] + kHalfHeight};
     if (!use_at(i, at, 75.f, o, whom_infected(r->uid))) return;
     o->shove = true;
@@ -1166,7 +1230,7 @@ void SurvivorBots::aim(int i, const Context& c) {
     Bot& b = bots_[i];
     Mind& m = b.mind;
     if (m.target < 0 || !c.crowd || b.p.mv.ladder >= 0) return;
-    if (team_[i + 1].biled && !c.stationed && c.crowd->tuning().sp.bile_time - c.crowd->bile_left(i) < 5.f) return;  // blind (below)
+    if (team_[i + 1].biled && !c.stationed && c.crowd->tuning().sp.bile_time - c.crowd->bile_left(i) < c.blind) return;  // blind (below)
     const Known& t = m.known[m.target];
     float at[3];
     aim_point(*c.crowd, c.crowd->agent(t.index), at);
@@ -1180,7 +1244,7 @@ void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order*
     const bool down = me.down;
     if (b.p.mv.ladder >= 0) return;
     // [Bin] sb_vomit_blind_time: for 5 s after a Boomer's bile it cannot see: it shoves about it.
-    if (me.biled && !c.stationed && c.crowd && c.crowd->tuning().sp.bile_time - c.crowd->bile_left(i) < 5.f) {
+    if (me.biled && !c.stationed && c.crowd && c.crowd->tuning().sp.bile_time - c.crowd->bile_left(i) < c.blind) {
         if (clock_ >= m.shove_free) {
             m.shove_free = clock_ + between(&b.rng, 0.5f, 1.f);
             o->shove = !down;
@@ -1200,8 +1264,9 @@ void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order*
     // The gun in hand.
     const items::Held& pr = b.inv.slot(items::kPrimary);
     const bool ammo = pr.kind && pr.kind->gun_like() && (pr.state.clip != 0 || pr.state.reserve != 0);
-    const sbot::Hand hand = sbot::best_gun(gun_type(pr.kind), ammo, b.inv.slot(items::kSecondary).kind != nullptr, !m.pistol, b.reload_left >= 0,
-                                           a != nullptr, a ? a->cls : special::Class::None, t ? t->dist : 0.f);
+    const items::Kind* side = b.inv.slot(items::kSecondary).kind;
+    const sbot::Hand hand = sbot::best_gun(gun_type(pr.kind), ammo, side != nullptr, !m.pistol, b.reload_left >= 0,
+                                           a != nullptr, a ? a->cls : special::Class::None, t ? t->dist : 0.f, side && side->blade(), c.event);
     const bool pistol = hand == sbot::Hand::Pistol || (hand == sbot::Hand::Keep && m.pistol);
     if (pistol != m.pistol && !down) {
         m.pistol = pistol;
@@ -1213,9 +1278,12 @@ void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order*
     if (!a) return;
     const uint32_t uid = t->uid;
     if (o->busy || c.hold) return;
+    const bool blade = !down && gun(b).kind && gun(b).kind->blade();
+    // v1.0.6 [Bin] 0x103b5ebb: ... its legs take it there (SurvivorLegsApproach) for as long as it has someone to fight.
+    if (blade && c.approach && m.act == Act::None && b.leaving != 1 && b.closing < 0) o->go_to(a->pos, whom_infected(uid));
     if (!m.worth && !o->trigger) return;
     // [Bin] a Boomer close by that is neither vomiting nor reeling is ambushed.
-    if (a->cls == special::Class::Boomer && !f.busy && t->dist < 160.f && m.act == Act::None && !down) {
+    if (a->cls == special::Class::Boomer && !f.busy && !f.fragile && t->dist < 160.f && m.act == Act::None && !down && !blade) {
         begin(i, Act::Ambush, sbot::kNobody, nullptr);
         m.prey = uid;
     }
@@ -1226,7 +1294,8 @@ void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order*
     if (!down && in_view && hull <= sbot::kShoveRange && fabsf(a->pos[2] - me.feet[2]) < 72.f && clock_ >= m.roll_next) {
         m.roll_next = clock_ + 0.1f;  // [Ours] the chance is drawn ten times a second at any frame rate
         if (sbot::want_shove(f, clock_ >= m.shove_free, b.reload_left >= 0, frand(&b.rng) * 100.f)) {
-            o->shove = true;
+            if (blade && a->cls != special::Class::Boomer) o->trigger = true;  // v1.0.6 [Bin] 0x103b6341 a blow with it instead
+            else o->shove = true;
             m.head.look(at, sbot::Head::Critical, 0.5f, clock_, uid);
             m.shove_free = clock_ + between(&b.rng, 1.f, 2.f);
             if (clock_ - me.combat.hurt_at < 1.f && m.enemies > 3 && m.near > 3 && clock_ >= m.cry_next) {
@@ -1243,6 +1312,7 @@ void SurvivorBots::fight(int i, const Context& c, std::vector<Event>* ev, Order*
             const infected::Agent& w = c.crowd->agent(k);
             if (w.cls == special::Class::Witch && infected::alive(&w) && !w.startled && dist3(w.pos, me.feet) < 96.f) return;
         }
+    if (blade && range > sbot::kBladeReach) return;  // v1.0.6
     const bool point_blank = range < 150.f && in_view;
     if (!point_blank) {
         if (!m.head.on_target() || m.head.steady_for(clock_) < sbot::steady_time(range)) return;
@@ -1483,7 +1553,7 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
     s.in_combat = me.fighting(clock_);
     s.free = free_to_help(i);
     // [Bin] SurvivorIntention::ShouldHurry (0x1039e370).
-    s.hurries = c.escaping || sit_.tanks > 0 || c.panic || near_exit_ || clock_ < me.rescuer_until;
+    s.hurries = c.escaping || sit_.tanks > 0 || c.panic || near_exit_ || clock_ < me.rescuer_until || c.hurry;
     s.fired_ago = clock_ - me.combat.fired_at;
     s.flow = me.flow;
     s.platform = me.platform;
@@ -1575,7 +1645,10 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
         s.threat_dangerous = r.now;
         s.threat_common = f.cls == special::Class::None;
         s.threat_calm_witch = f.cls == special::Class::Witch && f.mood != sbot::Foe::Angry;
-        s.danger_range = sbot::danger_range(f, b.reload_left >= 0, m.near, tune_);
+        float ahead[3];
+        m.head.forward(ahead);
+        const float mid[3] = {r.pos[0], r.pos[1], r.pos[2] + kHalfHeight};
+        s.danger_range = sbot::danger_range(f, b.reload_left >= 0, m.near, tune_, r.dist, r.clear && dot_to(me.eye, ahead, mid) > cosf(sbot::kFieldOfView * 0.5f * kDeg));
     }
     if (c.pipe_bomb) {
         s.bomb = true;
@@ -1775,6 +1848,7 @@ void SurvivorBots::decide_all(int i, float dt, const Context& c, std::vector<Eve
             case Act::GivePills: act_give(i, c, ev, &o); break;
             case Act::Ambush: act_ambush(i, c, &o); break;
             case Act::Fetch: act_fetch(i, dt, c, ev, &o), o.stuck = Order::GiveUp; break;
+            case Act::Closet: act_closet(i, c, &o), o.stuck = Order::GiveUp; break;
             default: break;
         }
         if (m.act == Act::None && !waiting && !close_door(i, c, ev, &o)) {

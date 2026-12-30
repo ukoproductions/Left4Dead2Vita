@@ -18,5 +18,10 @@ void shader_cache_open(const char* data_dir);
 unsigned compile_shader(unsigned stage, const char* text, const char* what);
 // Writes the file again if a shader was compiled since the last call; does nothing otherwise.
 void shader_cache_save();
+#ifdef L4D2VITA_ONLINE_TEST
+// v1.0.6 test programs: compiles every <data_dir>/lab/NN.cg there is (a pixel program each, NN from 01) and writes the
+// machine code beside it, to see what the compiler makes of a text.
+void shader_lab(const char* data_dir);
+#endif
 
 }  // namespace render

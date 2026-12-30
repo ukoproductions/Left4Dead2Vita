@@ -42,10 +42,20 @@ struct Obstacle {
 // Who strikes. Burst: a NextBot (a common, the Witch) running through something thin. RunInto: a
 // player (a survivor, a special) doing so.
 // StuckOn: a common that cannot get past an open door; Use: it opens a func_door.
-enum class Striker : uint8_t { Common, Claw, Tank, Witch, Charge, Pounce, Burst, RunInto, StuckOn, Use };
+// Dash: v1.0.6 RunInto by a special (one of the infected, but no claw).
+enum class Striker : uint8_t { Common, Claw, Tank, Witch, Charge, Pounce, Burst, RunInto, StuckOn, Use, Dash };
 
-// Who asks what a thing is: [Data] some may only be broken by a Tank, or by the infected.
+// Who asks what a thing is: [Data] some may only be broken by a Tank, or by the infected. Tank: its claw and its rock.
 enum class By : uint8_t { Survivor, Infected, Tank };
+
+// v1.0.6 Who can do a thing any harm. [Data] "breakabletype" 1, or a func_breakable with "zombie" in its name: only the
+// infected (of the commons only those that are roused, [SDK] IBody::IsArousal); 2, or a func_breakable called "hulk" or
+// "tank": only a Tank's claw and its rock. [Bin] server.dll 0x100de9c0 and 0x100dd1e0 (func_breakable), 0x101a64c0 and
+// 0x101a6a30 (props). Before, anybody's shots broke them.
+enum class Only : uint8_t { Anyone, Infected, Tank };
+inline bool may_break(Only only, By by) {
+    return only == Only::Anyone || by == By::Tank || (only == Only::Infected && by == By::Infected);
+}
 
 // [Bin] the damage of a blow: PunchVictim and the claws (z_door_pound_damage 60, a claw five times
 // that, a Tank twenty; z_breakable_damage 4, a Tank 999.9), the Witch's slash (1000 to a door, 100

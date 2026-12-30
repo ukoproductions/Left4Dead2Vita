@@ -14,6 +14,7 @@
 
 #include "../anim/animator.h"
 #include "../anim/pose.h"
+#include "../game/view_motion.h"
 #include "../render/character_renderer.h"
 #include "../render/mat4.h"
 
@@ -52,6 +53,8 @@ public:
     }
     // Advances the animation; a finished one-shot falls back to ACT_VM_IDLE.
     void update(float dt);
+    // v1.0.6 how whoever holds it walks and looks (game/view_motion.h); once a frame, before update().
+    void carry(float dt, const float vel[2], float yaw_deg, float pitch_deg, float run, float walk, float standing);
     // v0.50: an action is playing (not just the idle).
     bool busy() const;
     // Duration in seconds of the sequence tagged `activity` (0 if none).
@@ -95,6 +98,7 @@ private:
     static void unload(Gun* g);
     render::CharacterRenderer renderer_;
     anim::Animator anim_;
+    viewmotion::Carry carry_;
     float gun_skin_[render::kMaxSkinBones * 12] = {};
     float arms_skin_[render::kMaxSkinBones * 12] = {};
     float gun_world_[render::kMaxSkinBones * 12] = {};

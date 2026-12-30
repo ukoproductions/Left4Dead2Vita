@@ -286,7 +286,7 @@ TEST(rooftop_spawn_lands_and_walks_without_falling_through) {
     const vmapfmt::VmapHeader& h = *tw.view.header;
     move::Params p;
     move::State s;
-    const float feet[3] = {h.spawn_origin[0], h.spawn_origin[1], h.spawn_origin[2] - p.eye_height};
+    const float feet[3] = {h.spawn_origin[0], h.spawn_origin[1], h.spawn_origin[2] - vmapfmt::kStartAboveFeet};
     move::spawn(s, feet, tw.world, p);
     move::Input in;
     for (int i = 0; i < 60; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
@@ -320,7 +320,7 @@ TEST(highway_terrain_walk_stays_on_displacements) {
     const vmapfmt::VmapHeader& h = *tw.view.header;
     move::Params p;
     move::State s;
-    const float feet[3] = {h.spawn_origin[0], h.spawn_origin[1], h.spawn_origin[2] - p.eye_height + 8.f};
+    const float feet[3] = {h.spawn_origin[0], h.spawn_origin[1], h.spawn_origin[2] - vmapfmt::kStartAboveFeet + 8.f};
     move::spawn(s, feet, tw.world, p);
     move::Input in;
     for (int i = 0; i < 60; ++i) move::update(s, in, 1.f / 60.f, tw.world, p);
@@ -404,6 +404,73 @@ TEST(line_traces_match_the_full_scan) {
     std::printf("  20000 lines, %d hit something, %d differ\n", hits, differ);
     CHECK(hits > 2000);
     CHECK_EQ(differ, 0);
+}
+
+// v1.0.6: boxes of every size, standing still, going a few units or far (the flashlight's beam), in places the last sweep
+// was at and in others, with models moved, hidden and passed through: every field is what the full scan gives.
+TEST(box_traces_match_the_full_scan) {
+    if (!have_game()) { std::printf("  SKIP: no game install\n"); return; }
+    vmf::Bounds b;
+    b.lo = {8700, 5800, -1500};
+    b.hi = {12700, 9900, 1000};
+    TestWorld tw;
+    vmapw::Stats st;
+    CHECK(build_real("c2m1_highway.bsp", b, tw, &st));
+    const vmapfmt::VmapView& v = tw.view;
+    const uint32_t nb = v.header->coll_brushes.count;
+    uint32_t r = 4321;
+    auto u = [&]() {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        return static_cast<float>(r >> 8) / 16777216.f;
+    };
+    const float bmn[3] = {9900, 7000, -1500}, bmx[3] = {10100, 7300, 1000};
+    tw.world.add_box(bmn, bmx, vmapfmt::CONTENTS_SOLID, true);
+    for (uint32_t m = 0; m < tw.world.model_count(); m += 3) {
+        const float up[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 24};
+        tw.world.set_model(m, up, true);
+    }
+    for (uint32_t m = 1; m < tw.world.model_count(); m += 5) tw.world.set_hidden(m, true);
+    const uint32_t masks[4] = {vmapfmt::MASK_PLAYERSOLID, vmapfmt::MASK_SOLID, vmapfmt::MASK_NPCSOLID, vmapfmt::MASK_SHOT};
+    int differ[3] = {0, 0, 0}, hits[3] = {0, 0, 0}, solid = 0;
+    float s[3] = {0, 0, 0};
+    for (int i = 0; i < 30000; ++i) {
+        if (i % 6 == 0) {  // a new place; the five after it are near
+            const vmapfmt::CollisionBrush& br = v.coll_brushes[static_cast<uint32_t>(u() * static_cast<float>(nb - 1))];
+            for (int a = 0; a < 3; ++a) s[a] = br.bounds_min[a] + u() * (br.bounds_max[a] - br.bounds_min[a]);
+            if (i % 4) s[2] = br.bounds_max[2] + (i % 12 == 0 ? 0.03f : 30.f * u());
+        } else {
+            for (int a = 0; a < 3; ++a) s[a] += 16.f * (u() - 0.5f);
+        }
+        const int kind = i % 13 == 0 ? 2 : i % 3 == 0 ? 0 : 1;  // still, near, far
+        const float len = kind == 0 ? 0.f : kind == 1 ? 90.f * u() * u() : 1500.f * u(), th = 6.2831853f * u(), ph = (u() - 0.5f) * (i % 4 ? 0.8f : 3.1f);
+        float e[3] = {s[0] + len * cosf(th) * cosf(ph), s[1] + len * sinf(th) * cosf(ph), s[2] + len * sinf(ph)};
+        if (i % 7 == 0) e[0] = s[0], e[1] = s[1];
+        const float half = i % 5 == 0 ? 1.5f : i % 5 == 1 ? 40.f * u() : 16.f, tall = i % 5 == 0 ? 1.5f : 71.f;
+        const float mn[3] = {-half, -half, i % 5 == 0 ? -1.5f : 0.f}, mx[3] = {half, half, tall};
+        const int passes[2] = {2, 4};
+        tw.world.skip(passes, i % 9 == 0 ? 2 : 0);
+        coll::Trace fast, full;
+        tw.world.set_reference_broadphase(false);
+        tw.world.trace(s, e, mn, mx, masks[i % 4], &fast);
+        tw.world.set_reference_broadphase(true);
+        tw.world.trace(s, e, mn, mx, masks[i % 4], &full);
+        hits[kind] += full.fraction < 1.f;
+        solid += full.all_solid;
+        if (memcmp(&fast.fraction, &full.fraction, sizeof fast.fraction) || memcmp(fast.end, full.end, sizeof fast.end) ||
+            memcmp(fast.normal, full.normal, sizeof fast.normal) || fast.contents != full.contents || fast.brush != full.brush ||
+            fast.model != full.model || fast.plane != full.plane || fast.start_solid != full.start_solid || fast.all_solid != full.all_solid)
+            ++differ[kind];
+    }
+    tw.world.skip(nullptr, 0);
+    tw.world.set_reference_broadphase(false);
+    std::printf("  30000 boxes: still %d in something, %d differ; near %d hit, %d differ; far %d hit, %d differ; %d all solid\n", hits[0], differ[0], hits[1],
+                differ[1], hits[2], differ[2], solid);
+    CHECK(hits[0] > 1000);
+    CHECK(hits[1] > 2000);
+    CHECK(hits[2] > 500);
+    CHECK_EQ(differ[0] + differ[1] + differ[2], 0);
 }
 
 // v0.66.6: the lines of a falling piece go against what gather() found round it. Everything that counts for the
@@ -659,13 +726,13 @@ TEST(saferoom_checkpoint_doorway_is_passable) {
     CHECK(!through(-2045));
 }
 
-// Crouching ([SDK] timings and ducked hull): a 48-unit gap under a ceiling stops a standing
+// Crouching ([SDK] timings, [Bin] the hulls, 71 and 55 tall): a 60-unit gap under a ceiling stops a standing
 // survivor and lets a crouched one through; under it, letting go of crouch keeps the survivor
 // ducked until there is room to stand.
 TEST(crouch_passes_under_a_low_ceiling) {
     std::string v = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
     v += box(2, -1024, -1024, -64, 1024, 1024, 0);
-    v += box(3, 100, -1024, 48, 300, 1024, 128);  // ceiling 48 above the floor
+    v += box(3, 100, -1024, 60, 300, 1024, 140);  // ceiling 60 above the floor
     v += "}\n";
     TestWorld tw;
     CHECK(build_world(v, tw));
@@ -710,7 +777,7 @@ TEST(crouch_passes_under_a_low_ceiling) {
     j.duck = true;
     move::update(a, j, 1.f / 60.f, tw.world, p);
     CHECK(a.ducked);
-    CHECK(a.pos[2] > 200.f + 30.f);
+    CHECK(a.pos[2] > 200.f + 15.f);  // 71 - 55
 }
 
 // Ladders: c2m1's func_simpleladder volumes with a level normal. Walking into one looking up

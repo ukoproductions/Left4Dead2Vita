@@ -157,8 +157,8 @@ void Soundscapes::collect(const kvt::Node& def, float vol, const Emitter& em, Po
             for (const kvt::Node& c : r.kids) {
                 if (!c.block && strcasecmp(c.key.c_str(), "wave") == 0) rd.waves.push_back(bare(c.value));
                 if (c.block && strcasecmp(c.key.c_str(), "rndwave") == 0)
-                    for (const kvt::Node& w : c.kids)
-                        if (strcasecmp(w.key.c_str(), "wave") == 0) rd.waves.push_back(bare(w.value));
+                    for (const kvt::Node& w : c.kids)  // [SDK] every value in it, whatever its key (two waves in a line: the second)
+                        if (!w.block && !w.value.empty()) rd.waves.push_back(bare(w.value));
             }
             if (rd.waves.empty()) continue;
             range(get(r, "time") ? *get(r, "time") : std::string(), 5.f, rd.time);

@@ -53,6 +53,7 @@ struct Scene {
     int body_n = 0;
     const float (*near)[3] = nullptr;   // the feet of the others close by
     int near_n = 0;
+    bool calm = false;                  // v1.0.6 it wanders about: breaks nothing that only the infected break
 };
 
 // What the clip that plays does with the body.

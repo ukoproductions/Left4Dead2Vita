@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "sprite_shape.h"
 #include "vmap_format.h"  // Section, kNone
 
 namespace vpcf {
@@ -23,7 +24,8 @@ constexpr uint32_t kNone = vmapfmt::kNone;
 constexpr char kMagic[4] = {'V', 'P', 'C', 'F'};
 // 5 (0.55.11): the renderers' visibility inputs. 6 (0.66.2): forces and constraints, the parent's
 // particles, the ground, sharp-edged and refracting materials (MaterialLook), initial particles.
-constexpr uint32_t kVersion = 6;
+// 7 (1.0.6): the second row of pictures, the fog and $ignorez of a material (MaterialMore), the shapes.
+constexpr uint32_t kVersion = 7;
 constexpr int kMaxControlPoints = 64;  // [SDK] (0.66.2; 16 before): a spreading fire has one a flame
 constexpr int kMaxParams = 24;
 
@@ -31,7 +33,8 @@ struct Header {
     char magic[4];
     uint32_t version;
     uint32_t file_size;
-    uint32_t looks;     // v0.66.2 (6) file offset of a MaterialLook per material, 0: none
+    uint32_t looks;     // v0.66.2 (6) file offset of a MaterialLook per material, 0: none; v1.0.6 (7) a
+                        // MaterialMore per material straight after them
     Section strings;    // bytes
     Section systems;    // System
     Section children;   // Child
@@ -111,6 +114,8 @@ enum VisParam {
 };
 // v0.66.2 render_animated_sprites, after them: "orientation control point" (-1: the world).
 constexpr int kOrientCp = kVisFirst + VIS_COUNT;
+// v1.0.6 and "second sequence animation rate" (0). [Bin] client.dll 0x103c5060
+constexpr int kRate2 = kOrientCp + 1;
 
 struct Op {
     uint16_t kind;             // Kind
@@ -154,6 +159,16 @@ struct MaterialLook {
     float    refract;          // $refractamount
     uint32_t tall;             // v1.0.1 LOOK_CABLE: the whole texture's height, which a rope repeats it by
 };
+// v1.0.6 (version 7) [Bin] spritecard_ps20b, spritecard_vs20, stdshader_dx9.dll 0x10033a53.
+struct MaterialMore {
+    uint32_t dual;             // $dualsequence: 0, or 1 + $sequence_blend_mode; 2: the colour from the
+                               // particle's second sequence, the alpha from its first
+    float    zoom;             // $zoomanimateseq2: the second sequence grows by this much a frame (1: not)
+    float    fog;              // $vertexfogamount: how much of the fog its alpha loses (0: none)
+    uint32_t noz;              // $ignorez: drawn whatever is before it
+    uint16_t size[2];          // the texture's width and height as converted (0: not known)
+    uint32_t grey;             // the texture has no colour
+};
 struct Sequence {
     uint32_t frame_first, frame_count;
     uint32_t clamp;            // hold the last frame instead of looping
@@ -171,6 +186,11 @@ struct View {
     const Op* ops = nullptr;
     const Material* materials = nullptr;
     const MaterialLook* looks = nullptr;  // null: every material a plain card
+    const MaterialMore* more = nullptr;   // null: a file from before version 7
+    // v1.0.6 what of a picture there is to see (sprite_shape.h), and null with it: one for each of `frames`,
+    // then one for each material's whole texture; and one solid for each material (only the goo's has one).
+    const sprite::Shape* shapes = nullptr;
+    const sprite::Solid* solids = nullptr;
     const Sequence* sequences = nullptr;
     const Frame* frames = nullptr;
     const char* strings = nullptr;
@@ -180,6 +200,7 @@ struct View {
     bool has_visibility() const { return header && header->version >= 5; }
     // v0.66.2 The parameters version 6 added are there (else they are 0, whatever their default).
     bool v6() const { return header && header->version >= 6; }
+    bool v7() const { return header && header->version >= 7; }
     // System by name, or -1.
     int find(const char* name) const {
         for (uint32_t i = 0; header && i < header->systems.count; ++i)
@@ -216,8 +237,8 @@ inline bool parse(const void* data, size_t size, View* v, const char** err) {
     if (size < sizeof(Header)) return (*err = "vpcf: too small", false);
     const Header* h = reinterpret_cast<const Header*>(b);
     if (memcmp(h->magic, kMagic, 4) != 0) return (*err = "vpcf: bad magic", false);
-    // Versions 4 and 5 are the same file without the newer parameters (has_visibility, v6). [Ours]
-    if (h->version != kVersion && h->version != 5 && h->version != 4) return (*err = "vpcf: unsupported version (reconvert with pcfconv)", false);
+    // Versions 4 to 6 are the same file without the newer parameters (has_visibility, v6, v7). [Ours]
+    if (h->version < 4 || h->version > kVersion) return (*err = "vpcf: unsupported version (reconvert with pcfconv)", false);
     if (h->file_size != size) return (*err = "vpcf: size mismatch", false);
     const char* sp = nullptr;
     if (!detail::sec(b, size, h->strings, &sp) || !detail::sec(b, size, h->systems, &v->systems) ||
@@ -231,6 +252,18 @@ inline bool parse(const void* data, size_t size, View* v, const char** err) {
         if (h->looks % 4 || !detail::sec(b, size, ls, &v->looks)) return (*err = "vpcf: section out of range", false);
         for (uint32_t i = 0; i < h->materials.count; ++i)
             if (v->looks[i].look > LOOK_CABLE || v->looks[i].noise >= h->strings.count) return (*err = "vpcf: bad material", false);
+        if (h->version >= 7) {
+            const uint64_t at = h->looks + static_cast<uint64_t>(h->materials.count) * sizeof(MaterialLook);
+            const Section ms{static_cast<uint32_t>(at), h->materials.count};
+            if (at > size || !detail::sec(b, size, ms, &v->more)) return (*err = "vpcf: section out of range", false);
+            if (h->materials.count) {
+                const uint64_t shapes = at + static_cast<uint64_t>(h->materials.count) * sizeof(MaterialMore), n = static_cast<uint64_t>(h->frames.count) + h->materials.count;
+                const uint64_t solids = shapes + n * sizeof(sprite::Shape);
+                if (solids > size || !detail::sec(b, size, Section{static_cast<uint32_t>(shapes), static_cast<uint32_t>(n)}, &v->shapes) ||
+                    !detail::sec(b, size, Section{static_cast<uint32_t>(solids), h->materials.count}, &v->solids))
+                    return (*err = "vpcf: section out of range", false);
+            }
+        }
     }
     v->header = h;
     v->strings = sp;

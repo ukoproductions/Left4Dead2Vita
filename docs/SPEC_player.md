@@ -157,7 +157,27 @@ source/app/player_view.*  camera from Player: eye, view punch (claw kick), damag
 | Hanging from ledges | 0.65.0: `game/ledge.*`, `docs/SPEC_ledges.md` |
 
 The screen effects of being down, in bile, on a tongue and on the last life came with 0.66.0
-(`source/game/screen_effect.h`). Still open: a sniper rifle's zoom, and swimming.
+(`source/game/screen_effect.h`). Still open: swimming.
+
+### The scope (1.0.6) **[Bin]** (`source/game/zoom.h`)
+
+- **The rifles:** the hunting rifle and the military sniper narrow the usual 90 degrees to 30, the Scout and the AWP to 40, the SG552 to 55, within 0.3 s and
+  back within 0.1 s (server.dll 0x103e9320, 0x103e7990).
+- **Not** in the air, held, down or while reloading; any of these ends it, and so do a shove, a stagger and another weapon.
+- **While it lasts** nobody walks faster than 85, the view turns as much slower as it is narrower, and there are no hands and no crosshair. The SG552 has no
+  glass and keeps its hands.
+
+### Where the shots go (1.0.6) **[Bin]** (server.dll 0x103e8f30; `source/game/weapon.cpp`, `Stance`)
+
+- **At rest** the weapon file's own number counts, by standing, crouching and jumping. Moving adds up to three quarters of what is left to
+  `MaxMovementSpread` at 220 units a second, half when crouched, all of it in the air.
+- **More:** 4 degrees when down (not with the Magnum), 1.33 when a tongue pulls. **Less:** 0.4 of it with a laser sight, and less by the scope's angle.
+- **Every shot** adds `SpreadPerShot` up to `MaxSpread`; it dies down by `SpreadDecay`.
+
+### The eye and the hands (1.0.6) **[Bin]** (`source/game/view_motion.h`)
+
+- The eye is 62 above the feet, 44 when crouched, and 55 is the height of whoever crouches.
+- Walking swings the weapon and the eye a little; the weapon lags behind a turn (client.dll 0x10288190, 0x10253a50).
 
 ## 5. The marks for hits (1.0.3)
 

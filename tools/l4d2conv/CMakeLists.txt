@@ -21,6 +21,12 @@ set(L4D2_GAME_DIR "/mnt/g/SteamLibrary/steamapps/common/Left 4 Dead 2" CACHE PAT
     "Default Left 4 Dead 2 install root (folder containing left4dead2/gameinfo.txt)")
 
 get_filename_component(L4D2VITA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+# Where the tools write without -o. What people download names no folder of the PC it was built on.
+set(L4D2CONV_OUT_DIR "${L4D2VITA_ROOT}/assets/converted")
+if(WIN32)
+  set(L4D2_GAME_DIR "")
+  set(L4D2CONV_OUT_DIR "converted")
+endif()
 
 add_library(l4d2conv_core STATIC
   src/kv.cpp
@@ -38,6 +44,7 @@ add_library(l4d2conv_core STATIC
   src/phy.cpp
   src/dmx.cpp
   src/pcf_convert.cpp
+  ${L4D2VITA_ROOT}/source/shared/sprite_shape.cpp
   src/sound_convert.cpp
   src/scenes.cpp
   src/faces.cpp
@@ -77,7 +84,7 @@ target_include_directories(chrconv PRIVATE ${L4D2VITA_ROOT}/source/game)
 target_link_libraries(chrconv PRIVATE l4d2conv_core)
 target_compile_options(chrconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(chrconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
-  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2CONV_OUT_DIR}")
 
 # v0.52: the script VM (Squirrel 3, third_party/squirrel3); mapconv runs the map fixes (v0.53.6).
 file(GLOB SQUIRREL_SOURCES ${L4D2VITA_ROOT}/third_party/squirrel3/squirrel/*.cpp ${L4D2VITA_ROOT}/third_party/squirrel3/sqstdlib/*.cpp)
@@ -91,21 +98,21 @@ target_include_directories(mapconv PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_RO
 target_link_libraries(mapconv PRIVATE l4d2conv_core squirrel3)
 target_compile_options(mapconv PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(mapconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
-  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2CONV_OUT_DIR}")
 
 # Task 24b: game files copied byte for byte (instructor lessons, English text).
 add_executable(gamefile src/gamefile_main.cpp)
 target_link_libraries(gamefile PRIVATE l4d2conv_core)
 target_compile_options(gamefile PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(gamefile PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
-  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2CONV_OUT_DIR}")
 
 # Task 24b: HUD assets (instructor icons and font) from the user's install.
 add_executable(hudconv src/hudconv_main.cpp)
 target_link_libraries(hudconv PRIVATE l4d2conv_core)
 target_compile_options(hudconv PRIVATE -Wall -Wextra)
 target_compile_definitions(hudconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
-  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2CONV_OUT_DIR}")
 
 # v1.0.0 the app's package (VPK), with pictures from the user's install.
 add_executable(appconv src/appconv_main.cpp src/packing.cpp)
@@ -118,14 +125,14 @@ add_executable(pcfconv src/pcfconv_main.cpp)
 target_link_libraries(pcfconv PRIVATE l4d2conv_core)
 target_compile_options(pcfconv PRIVATE -Wall -Wextra)
 target_compile_definitions(pcfconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
-  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2CONV_OUT_DIR}")
 
 # Task 26: sounds.
 add_executable(sndconv src/sndconv_main.cpp)
 target_link_libraries(sndconv PRIVATE l4d2conv_core)
 target_compile_options(sndconv PRIVATE -Wall -Wextra)
 target_compile_definitions(sndconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
-  L4D2CONV_DEFAULT_OUT_DIR="${L4D2VITA_ROOT}/assets/converted")
+  L4D2CONV_DEFAULT_OUT_DIR="${L4D2CONV_OUT_DIR}")
 
 # Task 16a: the one command users run over their install (docs/SPEC_filesystem.md).
 add_executable(l4d2vita-convert src/convert_main.cpp)
@@ -139,12 +146,36 @@ target_compile_options(vmf2obj PRIVATE -Wall -Wextra -Wpedantic)
 
 # The converter window (Windows only): runs the tools above, which sit beside it.
 if(WIN32)
+  # v1.0.6 one program: the window with all the tools in it (tools/converter_gui/tools.h). The same sources as the tools'
+  # own programs above, each main() under the tool's name.
   enable_language(RC)
-  add_executable(L4D2VitaConverter WIN32 ${L4D2VITA_ROOT}/tools/converter_gui/converter_gui.cpp
-                 ${L4D2VITA_ROOT}/tools/converter_gui/converter_gui.rc)
-  target_compile_options(L4D2VitaConverter PRIVATE -Wall -Wextra)
+  set(GUI ${L4D2VITA_ROOT}/tools/converter_gui)
+  file(STRINGS ${GUI}/converter_gui.cpp CONVERTER_VERSION REGEX "kAppVersion = L\"")
+  string(REGEX REPLACE ".*L\"([0-9.]+)\".*" "\\1" CONVERTER_VERSION "${CONVERTER_VERSION}")
+  string(REPLACE "." ";" CONVERTER_PARTS "${CONVERTER_VERSION}")
+  list(GET CONVERTER_PARTS 0 CONVERTER_MAJOR)
+  list(GET CONVERTER_PARTS 1 CONVERTER_MINOR)
+  list(GET CONVERTER_PARTS 2 CONVERTER_PATCH)
+  configure_file(${GUI}/converter_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/gui/converter_version.h @ONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GUI}/converter_gui.cpp)
+  set(TOOL_OBJECTS)
+  foreach(t mapconv sndconv pcfconv chrconv hudconv gamefile appconv)
+    get_target_property(tool_sources ${t} SOURCES)
+    get_target_property(tool_includes ${t} INCLUDE_DIRECTORIES)
+    get_target_property(tool_definitions ${t} COMPILE_DEFINITIONS)
+    add_library(${t}_in_window OBJECT ${tool_sources})
+    target_include_directories(${t}_in_window PRIVATE src ${L4D2VITA_ROOT}/source/shared ${L4D2VITA_ROOT}/third_party/squirrel3/include)
+    if(tool_includes)
+      target_include_directories(${t}_in_window PRIVATE ${tool_includes})
+    endif()
+    target_compile_definitions(${t}_in_window PRIVATE main=${t}_main ${tool_definitions})
+    list(APPEND TOOL_OBJECTS $<TARGET_OBJECTS:${t}_in_window>)
+  endforeach()
+  add_executable(L4D2VitaConverter WIN32 ${GUI}/converter_gui.cpp ${GUI}/converter_gui.rc ${TOOL_OBJECTS})
+  target_include_directories(L4D2VitaConverter PRIVATE ${GUI} ${CMAKE_CURRENT_BINARY_DIR}/gui)
+  target_compile_options(L4D2VitaConverter PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
   target_link_options(L4D2VitaConverter PRIVATE -municode)
-  target_link_libraries(L4D2VitaConverter PRIVATE comctl32 shell32 ole32 uuid advapi32)
+  target_link_libraries(L4D2VitaConverter PRIVATE l4d2conv_core squirrel3 comctl32 shell32 ole32 uuid advapi32)
 endif()
 
 # --- tests ---
@@ -198,6 +229,12 @@ if(L4D2CONV_TESTS)
   target_include_directories(shader_store_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/shared)
   target_compile_options(shader_store_test PRIVATE -Wall -Wextra)
   add_test(NAME shader_store_test COMMAND shader_store_test)
+  # v1.0.6 what of an effect's pictures there is to see (source/shared/sprite_shape.h).
+  add_executable(sprite_shape_test ${TEST_DIR}/sprite_shape_test.cpp)
+  target_include_directories(sprite_shape_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(sprite_shape_test PRIVATE l4d2conv_core)
+  target_compile_options(sprite_shape_test PRIVATE -Wall -Wextra)
+  add_test(NAME sprite_shape_test COMMAND sprite_shape_test)
 
   # v0.66.0 the light on a held or hanging survivor (source/game/cinematic_light.h).
   add_executable(cinematic_light_test ${TEST_DIR}/cinematic_light_test.cpp)
@@ -349,9 +386,9 @@ if(L4D2CONV_TESTS)
 
   # v1.0.1 the infected's animations read before they are needed.
   add_executable(read_ahead_test ${TEST_DIR}/read_ahead_test.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp
-    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
+    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/rock.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp
-    ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
+    ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp ${L4D2VITA_ROOT}/source/game/lurk.cpp)
   target_include_directories(read_ahead_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(read_ahead_test PRIVATE l4d2conv_core Threads::Threads)
   target_compile_options(read_ahead_test PRIVATE -Wall -Wextra)
@@ -359,9 +396,9 @@ if(L4D2CONV_TESTS)
   add_test(NAME read_ahead_test COMMAND read_ahead_test)
 
   add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp
-    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
+    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/rock.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp
-    ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
+    ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp ${L4D2VITA_ROOT}/source/game/lurk.cpp)
   target_include_directories(infected_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
   find_package(Threads REQUIRED)
   target_link_libraries(infected_test PRIVATE l4d2conv_core Threads::Threads)
@@ -466,13 +503,19 @@ if(L4D2CONV_TESTS)
   add_test(NAME menu_test COMMAND menu_test)
 
   # 0.59.0: our multiplayer protocol, with the sanitizers on (its decoders face the network).
-  add_executable(net_test ${TEST_DIR}/net_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp)
+  add_executable(net_test ${TEST_DIR}/net_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/voice.cpp)
   target_include_directories(net_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
   target_compile_options(net_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
   target_link_options(net_test PRIVATE -fsanitize=address,undefined)
   add_test(NAME net_test COMMAND net_test)
 
   # 1.0.1: what goes through the public message servers is sealed.
+  # v1.0.6 voice chat: the coder, the messages and the buffer that evens out late packets.
+  add_executable(voice_test ${TEST_DIR}/voice_test.cpp ${L4D2VITA_ROOT}/source/net/voice.cpp)
+  target_include_directories(voice_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
+  target_compile_options(voice_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(voice_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME voice_test COMMAND voice_test)
   add_executable(seal_test ${TEST_DIR}/seal_test.cpp ${L4D2VITA_ROOT}/source/net/seal.cpp)
   target_include_directories(seal_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
   target_compile_options(seal_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
@@ -480,7 +523,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME seal_test COMMAND seal_test)
 
   # 0.67.0: online games: the DHT's client, and hosts and seekers behind home routers. 1.0.1: and the message servers.
-  add_executable(online_test ${TEST_DIR}/online_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/dht.cpp ${L4D2VITA_ROOT}/source/net/online.cpp ${L4D2VITA_ROOT}/source/net/meet.cpp ${L4D2VITA_ROOT}/source/net/quick.cpp ${L4D2VITA_ROOT}/source/net/mqtt.cpp ${L4D2VITA_ROOT}/source/net/seal.cpp)
+  add_executable(online_test ${TEST_DIR}/online_test.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp ${L4D2VITA_ROOT}/source/net/connection.cpp ${L4D2VITA_ROOT}/source/net/session.cpp ${L4D2VITA_ROOT}/source/net/voice.cpp ${L4D2VITA_ROOT}/source/net/dht.cpp ${L4D2VITA_ROOT}/source/net/online.cpp ${L4D2VITA_ROOT}/source/net/meet.cpp ${L4D2VITA_ROOT}/source/net/quick.cpp ${L4D2VITA_ROOT}/source/net/mqtt.cpp ${L4D2VITA_ROOT}/source/net/seal.cpp)
   target_include_directories(online_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
   target_compile_options(online_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
   target_link_options(online_test PRIVATE -fsanitize=address,undefined)
@@ -512,7 +555,25 @@ if(L4D2CONV_TESTS)
   target_compile_options(mob_areas_test PRIVATE -Wall -Wextra)
   add_test(NAME mob_areas_test COMMAND mob_areas_test)
 
+  # v1.0.6 the special infected between their attacks (game/lurk.h)
+  add_executable(lurk_test ${TEST_DIR}/lurk_test.cpp ${L4D2VITA_ROOT}/source/game/lurk.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp)
+  target_include_directories(lurk_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(lurk_test PRIVATE l4d2conv_core)
+  target_compile_options(lurk_test PRIVATE -Wall -Wextra)
+  add_test(NAME lurk_test COMMAND lurk_test)
+
   # v0.66.0 the way along a map (game/navmesh.h: goal, flow, route, attribute volumes)
+  add_executable(handover_test ${TEST_DIR}/handover_test.cpp ${L4D2VITA_ROOT}/source/game/handover.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
+  target_include_directories(handover_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(handover_test PRIVATE l4d2conv_core)
+  target_compile_options(handover_test PRIVATE -Wall -Wextra)
+  add_test(NAME handover_test COMMAND handover_test)
+  add_executable(pill_change_test ${TEST_DIR}/pill_change_test.cpp ${L4D2VITA_ROOT}/source/game/pill_change.cpp ${L4D2VITA_ROOT}/source/game/mutation.cpp
+                                  ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
+  target_include_directories(pill_change_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(pill_change_test PRIVATE l4d2conv_core)
+  target_compile_options(pill_change_test PRIVATE -Wall -Wextra)
+  add_test(NAME pill_change_test COMMAND pill_change_test)
   add_executable(nav_flow_test ${TEST_DIR}/nav_flow_test.cpp ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp)
   target_include_directories(nav_flow_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
   target_link_libraries(nav_flow_test PRIVATE l4d2conv_core)
@@ -564,6 +625,40 @@ if(L4D2CONV_TESTS)
   target_compile_options(spectator_test PRIVATE -Wall -Wextra)
   add_test(NAME spectator_test COMMAND spectator_test)
 
+  # v1.0.6: what walking does to the eye and to the weapon in the hands.
+  add_executable(view_motion_test ${TEST_DIR}/view_motion_test.cpp)
+  target_include_directories(view_motion_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_compile_options(view_motion_test PRIVATE -Wall -Wextra)
+  add_test(NAME view_motion_test COMMAND view_motion_test)
+  # v1.0.6: what is carried: where it is taken, how it flies and lies.
+  add_executable(vchr_shell_test ${TEST_DIR}/vchr_shell_test.cpp)
+  target_include_directories(vchr_shell_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/shared)
+  target_compile_options(vchr_shell_test PRIVATE -Wall -Wextra)
+  add_test(NAME vchr_shell_test COMMAND vchr_shell_test)
+
+  add_executable(survivor_glow_test ${TEST_DIR}/survivor_glow_test.cpp)
+  target_include_directories(survivor_glow_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_compile_options(survivor_glow_test PRIVATE -Wall -Wextra)
+  add_test(NAME survivor_glow_test COMMAND survivor_glow_test)
+
+  add_executable(carry_test ${TEST_DIR}/carry_test.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(carry_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(carry_test PRIVATE l4d2conv_core)
+  target_compile_options(carry_test PRIVATE -Wall -Wextra)
+  add_test(NAME carry_test COMMAND carry_test)
+  # v1.0.6: the Tank's rock.
+  add_executable(rock_test ${TEST_DIR}/rock_test.cpp ${L4D2VITA_ROOT}/source/game/rock.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(rock_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(rock_test PRIVATE l4d2conv_core)
+  target_compile_options(rock_test PRIVATE -Wall -Wextra)
+  add_test(NAME rock_test COMMAND rock_test)
+  # v1.0.6: how the dead come back: the rescue closets.
+  add_executable(rescue_test ${TEST_DIR}/rescue_test.cpp ${L4D2VITA_ROOT}/source/game/rescue.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp
+    ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(rescue_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_link_libraries(rescue_test PRIVATE l4d2conv_core)
+  target_compile_options(rescue_test PRIVATE -Wall -Wextra)
+  add_test(NAME rescue_test COMMAND rescue_test)
   # v0.66.2: the Spitter's spit in the air, and its acid on a map's floor.
   add_executable(spit_test ${TEST_DIR}/spit_test.cpp ${L4D2VITA_ROOT}/source/game/spit.cpp ${L4D2VITA_ROOT}/source/game/inferno.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
@@ -579,7 +674,8 @@ if(L4D2CONV_TESTS)
   target_compile_options(survivor_bot_test PRIVATE -Wall -Wextra)
   add_test(NAME survivor_bot_test COMMAND survivor_bot_test)
   # v0.43: the response system on the game's own talker files.
-  add_executable(talker_test ${TEST_DIR}/talker_test.cpp ${L4D2VITA_ROOT}/source/game/talker.cpp ${L4D2VITA_ROOT}/source/game/expresser.cpp)
+  add_executable(talker_test ${TEST_DIR}/talker_test.cpp ${L4D2VITA_ROOT}/source/game/talker.cpp ${L4D2VITA_ROOT}/source/game/expresser.cpp
+                 ${L4D2VITA_ROOT}/source/game/map_notes.cpp)
   target_include_directories(talker_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(talker_test PRIVATE l4d2conv_core)
   target_compile_options(talker_test PRIVATE -Wall -Wextra)

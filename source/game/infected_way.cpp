@@ -5,6 +5,8 @@
 
 #include <math.h>
 
+#include "area_state.h"
+
 namespace iway {
 
 // v0.67.0 the same rules as `cost` has.
@@ -56,6 +58,21 @@ float Cost::cost(int from, int to, const navm::NavMesh::LadderLink* ladder, floa
     const float size = 0.5f * ((r.x1 - r.x0) + (r.y1 - r.y0));
     if (crowd && crowd[to] && size >= 1.f) c += static_cast<float>(crowd[to]) * 50000.f / size;
     return c;
+}
+
+float Away::cost(int from, int to, const navm::NavMesh::LadderLink* ladder, float up) const {
+    const uint32_t attr = nav->mesh_attr(to);
+    if (attr & (navm::kMeshTankOnly | navm::kMeshMobOnly)) return -1.f;  // [Bin] 0x103f8850, IsAreaTraversable
+    if (ladder) return ladder->length * (to == ladder->top ? 20.f : 3.f);
+    if ((attr & navm::kMeshCrouch) || up > climb) return -1.f;
+    float a[3], b[3];
+    nav->middle(from, a);
+    nav->middle(to, b);
+    float times = up > 18.f ? 20.f : 1.f;  // [SDK] GetStepHeight
+    // [Ours] what they might see for what they do (the game: ten times for the one, five for the other).
+    if (areas && areas->potentially_visible(to)) times *= 5.f;
+    if (attr & navm::kMeshBreakableWall) times *= 10.f;
+    return (sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])) + fabsf(up)) * times;
 }
 
 }  // namespace iway

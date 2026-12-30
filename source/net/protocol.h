@@ -49,7 +49,7 @@ enum class Oob : uint8_t {
     Knock,               // v0.67.0 host -> somebody looking for a game: opens the host's router for their Query
 };
 
-enum class RejectReason : uint8_t { None, Version, Full, InGame, BadChallenge, Shutdown, Kicked, kCount };
+enum class RejectReason : uint8_t { None, Version, Full, InGame, BadChallenge, Shutdown, Kicked, Finale, kCount };
 enum class DisconnectReason : uint8_t { None, Left, TimedOut, Kicked, HostQuit, Protocol, kCount };
 
 // Messages on a connection.
@@ -63,6 +63,10 @@ enum class Msg : uint8_t {
 // v0.61.0 the game's own messages (net/game_msgs.h) use types kGameFirst..kGameLast; the
 // session hands them on untouched, and the game's decoders check them.
 constexpr uint8_t kGameFirst = 16, kGameLast = 63;
+// v1.0.6 voices (net/voice.h), in the lobby and in the game: to the host, and from it. The session keeps them apart from the
+// game's. The numbers are the last of the game's, which older versions pass over; and since those would keep every message
+// that comes while they are in the lobby, voices go only to who has said that it understands them.
+constexpr uint8_t kVoiceUp = 62, kVoiceDown = 63;
 
 // Requests that cause a reply are padded to at least the reply's size, so nobody can use a
 // host to send someone else more than they sent ([Ours] anti-amplification).
@@ -95,7 +99,9 @@ struct Reject {
 struct Query {
     uint16_t protocol = kProtocolVersion;
 };
-enum class LobbyState : uint8_t { Lobby, InGame, kCount };
+// v1.0.6 Finale: [Bin] matchmaking.dll 0x100036a0, gameui.dll 0x1004676a: nobody joins a game from "finale_start" on, until the
+// round starts again or another map has loaded.
+enum class LobbyState : uint8_t { Lobby, InGame, Finale, kCount };
 struct Info {
     uint16_t protocol = kProtocolVersion;
     uint32_t build = 0;

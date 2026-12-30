@@ -181,8 +181,8 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
                 else drop(s, DisconnectReason::Left, now, false);
             }
             if (slot < 0) {
-                if (lobby_.state == LobbyState::InGame) {
-                    rj.reason = RejectReason::InGame;  // [Ours] joining a game in progress comes later
+                if (lobby_.state != LobbyState::Lobby && (!let_in_ || lobby_.state == LobbyState::Finale)) {
+                    rj.reason = lobby_.state == LobbyState::Finale ? RejectReason::Finale : RejectReason::InGame;
                     reply(from, out, write_oob(out, sizeof out, rj));
                     return;
                 }
@@ -271,6 +271,7 @@ void Host::on_connected(const Address& from, Reader& r, double now) {
                     end = DisconnectReason::Protocol;
                     return;
                 }
+                if (lobby_.state != LobbyState::Lobby) return;  // v1.0.6 who came in late says this too: the game has given them theirs
                 LobbyPlayer& lp = lobby_.players[slot];
                 copy_str(lp.name, sizeof lp.name, pi.name);
                 if (survivor_free(slot, pi.character)) lp.character = pi.character;  // else keeps its own
@@ -287,6 +288,10 @@ void Host::on_connected(const Address& from, Reader& r, double now) {
                 return;
             }
             default:
+                if (m.type == kVoiceUp) {
+                    on_voice(slot, m, now);
+                    return;
+                }
                 // v0.61.0 the game's messages, kept for the game to read and check.
                 if (m.type >= kGameFirst && m.type <= kGameLast) {
                     if (inbox_.size() - inbox_read_ >= kMaxGameInbox) {
@@ -307,6 +312,41 @@ void Host::on_connected(const Address& from, Reader& r, double now) {
     });
     if (!ok) ++dropped_;
     if (end != DisconnectReason::None) drop(slot, end, now, tell);
+}
+
+// v1.0.6 a client's voice: to be heard here, and on to the others.
+void Host::on_voice(int slot, const Message& m, double now) {
+    voice::Packet p;
+    if (!voice::read(m.body, m.size, &p)) {
+        ++dropped_;
+        return;
+    }
+    if (p.what == voice::Packet::Hello) {
+        if (peers_[slot].hears) return;
+        peers_[slot].hears = true;
+        uint8_t b[1];
+        const size_t n = voice::write(p, b, sizeof b);
+        peers_[slot].conn.send_reliable(kVoiceDown, b, n);
+        return;
+    }
+    if (!peers_[slot].share.allows(p.count, now)) {
+        ++rate_limited_;
+        return;
+    }
+    p.speaker = static_cast<uint8_t>(slot);  // whatever it said
+    voices_.put(p);
+    uint8_t b[voice::kMostBody];
+    const size_t n = voice::write(p, b, sizeof b);
+    for (int s = 1; s < kMaxPlayers; ++s)
+        if (s != slot && hears(s)) peers_[s].conn.send_unreliable(kVoiceDown, b, n);
+}
+
+void Host::send_voice(voice::Packet p) {
+    p.speaker = 0;
+    uint8_t b[voice::kMostBody];
+    const size_t n = voice::write(p, b, sizeof b);
+    for (int s = 1; n && s < kMaxPlayers; ++s)
+        if (hears(s)) peers_[s].conn.send_unreliable(kVoiceDown, b, n);
 }
 
 bool Host::send_game(int slot, uint8_t type, const uint8_t* body, size_t n, bool reliable) {
@@ -384,6 +424,21 @@ void Host::start_game(const Start& start) {
     lobby_dirty_ = false;
     n = body_of(start, body, sizeof body);
     if (n) send_reliable_all(Msg::Start, body, n);
+}
+
+void Host::set_most(int n) {
+    for (int s = 0; s < kMaxPlayers; ++s)
+        if (lobby_.players[s].present && n <= s) n = s + 1;
+    cfg_.max_players = static_cast<uint8_t>(n < 1 ? 1 : n > kMaxPlayers ? kMaxPlayers : n);
+}
+
+void Host::start_for(int slot, const Start& start) {
+    if (!connected(slot)) return;
+    uint8_t lobby[kMaxMessage], begin[kMaxMessage];
+    const size_t n = body_of(lobby_, lobby, sizeof lobby), k = body_of(start, begin, sizeof begin);
+    Connection& c = peers_[slot].conn;
+    if (!n || !k || !c.send_reliable(static_cast<uint8_t>(Msg::Lobby), lobby, n) || !c.send_reliable(static_cast<uint8_t>(Msg::Start), begin, k))
+        drop(slot, DisconnectReason::TimedOut, 0, false);
 }
 
 void Host::kick(int slot, double now) {
@@ -515,6 +570,10 @@ void Client::on_packet(const Address& from, const uint8_t* p, size_t n, double n
             copy_str(pi.name, sizeof pi.name, cfg_.name);
             pi.character = cfg_.character;
             set_info(pi);
+            if (cfg_.voices) {
+                cfg_.voices = false;
+                want_voices();
+            }
         } else if (type == Oob::Reject && (state_ == State::Requesting || state_ == State::Challenged)) {
             Reject m;
             if (!read(r, &m) || m.nonce != cfg_.nonce) return;
@@ -556,6 +615,13 @@ void Client::on_packet(const Address& from, const uint8_t* p, size_t n, double n
                 return;
             }
             default:
+                if (m.type == kVoiceDown) {  // v1.0.6
+                    voice::Packet p;
+                    if (!voice::read(m.body, m.size, &p)) return;
+                    if (p.what == voice::Packet::Hello) heard_ = true;
+                    else if (p.speaker != slot_) voices_.put(p);
+                    return;
+                }
                 // v0.61.0 the game's messages, kept for the game to read and check.
                 if (m.type >= kGameFirst && m.type <= kGameLast) {
                     if (inbox_.size() - inbox_read_ >= kMaxGameInbox) {
@@ -630,6 +696,21 @@ void Client::flush(double now) {
     }
     conn_.drop_unsent();
     next_send_ = now + kSendInterval;
+}
+
+void Client::want_voices() {
+    if (state_ != State::Connected || cfg_.voices) return;
+    cfg_.voices = true;
+    uint8_t b[1];
+    conn_.send_reliable(kVoiceUp, b, voice::write(voice::Packet(), b, sizeof b));
+}
+
+void Client::send_voice(voice::Packet p) {
+    if (!heard()) return;
+    p.speaker = 0;
+    uint8_t b[voice::kMostBody];
+    const size_t n = voice::write(p, b, sizeof b);
+    if (n) conn_.send_unreliable(kVoiceUp, b, n);
 }
 
 bool Client::poll_game(GameMessage* out) {

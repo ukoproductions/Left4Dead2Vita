@@ -63,6 +63,9 @@ struct Fog {
     uint32_t enabled;  // 0: no fog (colour and distances unused; far_z still applies)
 };
 
+// The converter writes the map's start this far above the feet (VmapHeader::spawn_origin).
+constexpr float kStartAboveFeet = 64.f;
+
 struct VmapHeader {
     char     magic[4];        // "VMAP"
     uint32_t version;         // kVmapVersion
@@ -70,7 +73,7 @@ struct VmapHeader {
     uint32_t flags;           // VmapFlags (0 before v0.66.0)
     float    bounds_min[3];   // render geometry bounds
     float    bounds_max[3];
-    float    spawn_origin[3]; // suggested camera start (eye position)
+    float    spawn_origin[3]; // suggested camera start: the feet + kStartAboveFeet
     float    spawn_yaw_deg;   // Source yaw: 0 = +X, 90 = +Y
     Section  vertices;        // Vertex[]
     Section  indices;         // uint16_t[] (chunk-relative, see Chunk::first_vertex)

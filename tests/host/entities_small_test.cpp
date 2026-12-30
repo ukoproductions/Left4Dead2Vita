@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "bot_path.h"
 #include "box_map.h"
 #include "collision.h"
 #include "entities.h"
@@ -1477,6 +1478,197 @@ TEST(the_gas_cans_are_counted) {
     st.s.post("progress_display", "TurnOff", "", 0);
     st.tick();
     CHECK(!st.s.scavenge().on);
+}
+
+// v1.0.6 the map's triggers notice what a survivor let go: those that ask for things (spawnflags 8 or 64), and
+// only what their filter lets through (c1m2: a cola on the shop's roof brings a new one; c14m2: a can in the sea).
+TEST(triggers_notice_what_was_let_go) {
+    Stage st;
+    const float a0[3] = {100, -50, 0}, a1[3] = {200, 50, 60}, b0[3] = {-200, -50, 0}, b1[3] = {-100, 50, 60}, c0[3] = {-50, 100, 0}, c1[3] = {50, 200, 60};
+    st.map.entity(kv({"classname", "filter_activator_model", "targetname", "cola_filter", "model", "models/w_models/weapons/w_cola.mdl", "negated",
+                      "Allow entities that match criteria"}));
+    st.map.entity(kv({"classname", "trigger_multiple", "spawnflags", "8", "wait", "1", "filtername", "cola_filter"}) + say("OnTrigger", "roof"), a0, a1, true);
+    st.map.entity(kv({"classname", "trigger_hurt", "spawnflags", "8", "damage", "10000", "damagecap", "10000", "damagetype", "0"}), b0, b1, true);
+    st.map.entity(kv({"classname", "trigger_multiple", "spawnflags", "1", "wait", "1"}) + say("OnTrigger", "walk"), c0, c1, true);
+    CHECK(st.start());
+    ent::Loose l[2];
+    l[0].id = ent::loose_entity(3), l[1].id = ent::loose_entity(4);
+    l[0].model = "models/props_junk/gascan001a.mdl", l[1].model = "models/w_models/weapons/w_cola.mdl";
+    st.pv.loose = l;
+    st.pv.loose_count = 2;
+    int hurt = 0, hurt_id = 0;
+    float damage = 0;
+    auto run = [&](float seconds) {
+        for (float t = 0; t < seconds - 0.001f; t += kDt) {
+            st.tick();
+            for (const ent::Effects::Hit& h : st.fx.loose_hurt) ++hurt, hurt_id = h.id, damage = h.damage;
+        }
+    };
+    run(0.3f);
+    CHECK(is(st.take(), ""));
+    l[0].at[0] = 150;  // a can on the roof: not what its filter asks for
+    run(0.3f);
+    CHECK(is(st.take(), ""));
+    l[1].at[0] = 150;  // the cola
+    run(0.3f);
+    CHECK(is(st.take(), "roof"));
+    l[1].at[0] = 0, l[1].at[1] = 150;  // where only players count
+    run(1.2f);
+    CHECK(is(st.take(), ""));
+    CHECK_EQ(hurt, 0);
+    l[0].at[0] = -150;  // the can in the sea
+    run(0.1f);
+    std::printf("  hurt %d times: item %d, %.0f\n", hurt, ent::kLooseEntity - hurt_id, damage);
+    CHECK(hurt >= 1 && hurt_id == l[0].id && damage >= 20.f);
+}
+
+// v1.0.6 (mutation.h) the rescue that waits for the gnome, or leaves with the first one in it.
+TEST(a_rescue_by_the_rules_of_a_mutation) {
+    const float b0[3] = {100, -50, 0}, b1[3] = {200, 50, 60}, c0[3] = {-200, -50, 0}, c1[3] = {-100, 50, 60}, area[3] = {150, 0, -40};
+    for (int rule = 0; rule < 3; ++rule) {  // the usual one, the gnome's, the first one's
+        Stage st;
+        st.map.entity(kv({"classname", "trigger_multiple", "spawnflags", "1", "wait", "1", "entireteam", "2"}) + say("OnEntireTeamStartTouch", "elsewhere"), c0, c1, true);
+        st.map.entity(kv({"classname", "trigger_multiple", "spawnflags", "1", "wait", "1", "entireteam", "2"}) + say("OnEntireTeamStartTouch", "away"), b0, b1, true);
+        CHECK(st.start());
+        st.s.set_rescue(rule == 1, rule == 2, area);
+        ent::Body mate;
+        mate.id = ent::mate_entity(0);
+        mate.feet[0] = -500;
+        st.others = {mate};
+        st.at(-500, 300, 0);
+        st.tick(0.3f);
+        st.others[0].feet[0] = 150;  // one is in
+        st.tick(0.3f);
+        CHECK(is(st.take(), rule == 2 ? "away" : ""));
+        st.at(150, 20, 0);  // both are
+        st.tick(0.3f);
+        CHECK(is(st.take(), rule == 0 ? "away" : rule == 1 ? "" : "away"));  // (the output was not made for once only)
+        st.pv.weapon = "weapon_gnome";  // they take it in the hands, standing there
+        st.tick(0.3f);
+        CHECK(is(st.take(), rule == 1 ? "away" : ""));
+        st.pv.weapon = "weapon_pistol", st.others[0].gnome = true;  // the other one has it now
+        st.tick(0.3f);
+        CHECK(is(st.take(), ""));
+        st.at(-150, 0, 0), st.others[0].feet[0] = -150;  // another trigger goes by nobody's rule
+        st.tick(0.3f);
+        CHECK(is(st.take(), "elsewhere"));
+    }
+}
+
+// v1.0.6 who may break what (obstacle.h, Only): a wall for the infected, one for a Tank, by their keys and by their names.
+// v1.0.6 [Bin] a rescue closet's door: whole until somebody opens it, and a door like any other from then on.
+TEST(a_rescue_door_waits_for_a_hand) {
+    using Leaf = ent::System::Leaf;
+    Stage t;
+    const float leaf_lo[3] = {-2, -28, 0}, leaf_hi[3] = {2, 28, 100};
+    t.map.entity(kv({"classname", "prop_door_rotating", "targetname", "closet", "origin", "0 -28 50", "distance", "90", "speed", "200", "health", "100"}),
+                 leaf_lo, leaf_hi);
+    t.map.entity(kv({"classname", "info_survivor_rescue", "origin", "100 0 1", "angles", "0 270 0"}));
+    CHECK(t.start());
+    t.tick();
+    const int d = t.s.find("closet");
+    CHECK(d >= 0 && t.s.leaf(d) == Leaf::Shut && t.s.leaf(-1) == Leaf::Gone);
+    std::vector<ent::System::RescueSpot> spots;
+    t.s.rescue_spots(&spots);
+    CHECK(spots.size() == 1 && spots[0].pos[0] == 100.f && spots[0].yaw == 270.f);
+    const float lo[3] = {0, -100, 0}, hi[3] = {200, 100, 71}, far_lo[3] = {10, -100, 0};
+    CHECK(t.s.prop_door(lo, hi) == d && t.s.prop_door(far_lo, hi) == -1);
+
+    // An ordinary one breaks; this one does not.
+    t.s.set_rescue_door(d);
+    CHECK(!t.s.damage(d, 500.f, ent::System::kDmgClub) && !t.s.damage(d, 500.f, ent::System::kDmgBlast) && t.s.leaf(d) == Leaf::Shut);
+    CHECK(t.s.rescue_opened().empty());
+    const float from[3] = {-60, 0, 0};
+    CHECK(t.s.bot_open_door(t.s.model_of(d), from, ent::mate_entity(1)));
+    CHECK(t.s.rescue_opened().size() == 1 && t.s.rescue_opened()[0].door == d && t.s.rescue_opened()[0].who == ent::mate_entity(1));
+    CHECK(t.s.leaf(d) == Leaf::Open);
+    t.s.rescue_opened().clear();
+    t.tick(2);
+    CHECK(t.s.leaf(d) == Leaf::Open && std::fabs(t.s.door_angle(d)) > 80.f);
+    t.s.shut_door(d);
+    t.tick(2);
+    CHECK(t.s.leaf(d) == Leaf::Shut);
+    // Shut again it is no rescue door any more.
+    CHECK(t.s.use_entity(d, from, ent::kPlayerEntity) && t.s.rescue_opened().empty());
+    t.tick(2);
+    t.s.shut_door(d);
+    t.tick(2);
+
+    // The player's own hand; and a finale makes them ordinary.
+    t.s.set_rescue_door(d);
+    CHECK(t.s.use_entity(d, from, ent::kPlayerEntity));
+    CHECK(t.s.rescue_opened().size() == 1 && t.s.rescue_opened()[0].who == ent::kPlayerEntity);
+    t.tick(2);
+    t.s.shut_door(d);
+    t.tick(2);
+    t.s.set_rescue_door(d);
+    t.s.end_rescue_doors();
+}
+
+TEST(only_the_infected_break_their_walls) {
+    using ent::System;
+    struct Wall { const char* name; const char* type; const char* health; obst::Only only; };
+    const Wall walls[] = {{"plain", "0", "1", obst::Only::Anyone}, {"infected", "1", "1", obst::Only::Infected}, {"tanks", "2", "1", obst::Only::Tank},
+                          {"zombie_breakwall01", "0", "1", obst::Only::Infected}, {"tank", "0", "1", obst::Only::Tank}, {"thick", "1", "50", obst::Only::Infected}};
+    constexpr int kN = sizeof walls / sizeof walls[0];
+    // Each on a map of its own: 0 a shot, a machete, fire and a grenade; 1 a survivor running into it; 2 a common's blow;
+    // 3 a common running through; 4 a special's claw; 5 a special running through; 6 a Tank's claw; 7 a Tank's rock;
+    // 8 a joined player's damage; 9 the map's own Break.
+    static const char* const kHow[] = {"survivor", "runs into", "common", "bursts", "claw", "dash", "tank", "rock", "joined", "Break"};
+    bool went[kN][10];
+    for (int w = 0; w < kN; ++w)
+        for (int how = 0; how < 10; ++how) {
+            Stage st;
+            const float lo[3] = {-50, 100, 0}, hi[3] = {50, 110, 100};
+            st.map.entity(kv({"classname", "func_breakable", "targetname", walls[w].name, "breakabletype", walls[w].type, "health", walls[w].health}), lo, hi);
+            CHECK(st.start());
+            int model = -1, e = -1;
+            for (int m = 0; m < 8 && e < 0; ++m)
+                if ((e = st.s.model_entity(m)) >= 0) model = m;
+            CHECK(e >= 0);
+            const float at[3] = {0, 90, 40};
+            const char* sound = "";
+            obst::Obstacle o;
+            CHECK_EQ(st.s.obstacle(model, obst::By::Survivor, &o), walls[w].only == obst::Only::Anyone);
+            CHECK_EQ(st.s.obstacle(model, obst::By::Infected, &o), walls[w].only != obst::Only::Tank);
+            CHECK(st.s.obstacle(model, obst::By::Tank, &o) && o.kind == obst::Kind::Smashable);
+            bpath::Thing t;
+            st.s.way_thing(model, &t);
+            CHECK_EQ(t.breaks, walls[w].only == obst::Only::Anyone);  // a bot does not try
+            CHECK_EQ(t.guarded, walls[w].only != obst::Only::Anyone);
+            CHECK_EQ(t.thin, walls[w].only != obst::Only::Tank && walls[w].health[1] == 0);
+            const int blows = 20;  // (z_breakable_damage 4 against 50)
+            for (int k = 0; k < blows; ++k) switch (how) {
+                case 0:
+                    st.s.damage(e, 100, System::kDmgBullet, at);
+                    st.s.damage(e, 100, System::kDmgMelee);
+                    st.s.damage(e, 100, System::kDmgBurn);
+                    st.s.damage(e, 100, System::kDmgBlast | System::kDmgBlastSurface);
+                    break;
+                case 1: st.s.run_into(model, 220, 220, nullptr); break;
+                case 2: st.s.blow(model, obst::Striker::Common, at, &sound); break;
+                case 3: st.s.blow(model, obst::Striker::Burst, at, &sound); break;
+                case 4: st.s.blow(model, obst::Striker::Claw, at, &sound); break;
+                case 5: st.s.blow(model, obst::Striker::Dash, at, &sound); break;
+                case 6: st.s.blow(model, obst::Striker::Tank, at, &sound); break;
+                case 7: st.s.damage_by_tank(e, 999.9f, System::kDmgClub, at); break;
+                case 8: st.s.damage(e, 100, System::kDmgAny); break;
+                case 9: if (!k) st.s.post(walls[w].name, "Break", "", 0); break;
+            }
+            st.tick(0.1f);
+            went[w][how] = !st.s.obstacle(model, obst::By::Tank, &o);
+            // Nothing is left over from whoever struck last.
+            if (!went[w][how] && walls[w].only != obst::Only::Anyone) CHECK(!st.s.damage(e, 1000, System::kDmgBullet, at));
+        }
+    for (int w = 0; w < kN; ++w) {
+        std::printf("  %-20s", walls[w].name);
+        for (int how = 0; how < 10; ++how) std::printf(" %s:%s", kHow[how], went[w][how] ? "yes" : "no");
+        std::printf("\n");
+        const bool any = walls[w].only == obst::Only::Anyone, inf = walls[w].only != obst::Only::Tank, thin = walls[w].health[1] == 0;
+        CHECK(went[w][0] == any && went[w][1] == any && went[w][8] == any);
+        CHECK(went[w][2] == inf && went[w][4] == inf && went[w][3] == (inf && thin) && went[w][5] == (inf && thin));
+        CHECK(went[w][6] && went[w][7] && went[w][9]);
+    }
 }
 
 TEST_MAIN()

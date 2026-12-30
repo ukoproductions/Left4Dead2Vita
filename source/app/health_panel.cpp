@@ -30,6 +30,7 @@ bool HealthPanel::load(const char* data_dir, render::HudIcons* icons) {
     dead_ = tex("vgui/hud/overlay_dead");
     render::hud_load_font(data_dir, "hudhealth", &number_);
     render::hud_load_font(data_dir, "l4d_icons", &icon_);
+    if (!render::hud_load_font(data_dir, "l4d_icons_large", &icon_large_)) icon_large_ = icon_;  // v1.0.6; not in files converted before
     render::hud_load_font(data_dir, "hudammo", &ammo_);
     pistol_icon_ = tex("vgui/hud/icon_pistol");
     // [Data] scripts/mod_textures.txt: the item slots' icons (vgui/hud/iconsheet).
@@ -92,6 +93,10 @@ void HealthPanel::draw_teammate(int slot, const Mate& m, int screen_w, int scree
     const Head* h = head_of(m.who);
     const bool incap = p.life == player::Life::Incapacitated;
     char num[16];
+    // v1.0.6 [Data] "Voice", over the rest (zpos 3): the letter V of L4D_Icons while the player speaks.
+    auto voice = [&](float x, float y) {
+        if (m.speaks && icon_.ok()) render::hud_text(icon_, ox + x * k, oy + y * k, 0xFFFFFFFFu, "V", false);
+    };
     if (incap) {
         // teammatepanel_incap.res: the incapacitated portrait as the background (xpos -2, ypos 2,
         // 160 x 80), the bar at 11 42 (121 x 12), the name at 11 56, the status at 108 18.
@@ -101,6 +106,7 @@ void HealthPanel::draw_teammate(int slot, const Mate& m, int screen_w, int scree
         snprintf(num, sizeof num, "%d", static_cast<int>(ceilf(p.incap_health)));
         label(108, 18, 12, num);
         label(11, 56, 12, m.name);
+        voice(21, 0);
         return;
     }
     // teammatepanel.res: BackgroundImage -3 9 (143 x 70), drawColor 80 76 82 255; Head 3 16
@@ -125,9 +131,10 @@ void HealthPanel::draw_teammate(int slot, const Mate& m, int screen_w, int scree
     for (int i = 0; i < 3; ++i)
         if (const render::HudIcon* ic = small_icon(held[i])) render::hud_icon(*ic, ox + ix[i] * k, oy + 23 * k, 14 * k, 14 * k, 0xFFFFFFFFu);
     if (p.life == player::Life::Dead) img(dead_, 0, 16, 256, 128);
+    voice(26, 3);
 }
 
-void HealthPanel::draw(const player::Player& p, int screen_w, int screen_h) const {
+void HealthPanel::draw(const player::Player& p, int screen_w, int screen_h, bool speaks) const {
     if (!ok()) return;
     const float k = static_cast<float>(screen_h) / 480.f;
     // [Data] CHudLocalPlayerDisplay: xpos r160, ypos r91 (from the right and bottom edges, in
@@ -150,6 +157,10 @@ void HealthPanel::draw(const player::Player& p, int screen_w, int screen_h) cons
         if (frac + t > 1) t = 1 - frac;
         if (t > 0) render::hud_image(bar_[3], ox + (x + w * frac) * k, oy + y * k, w * t * k, h * k, frac, 0, frac + t, 1, 0xFFFFFFFFu);
     };
+    // v1.0.6 [Data] "Voice", over the rest (zpos 3): the letter V of L4D_Icons_large while this player's microphone sends.
+    auto voice = [&](float x, float y) {
+        if (speaks && icon_large_.ok()) render::hud_text(icon_large_, ox + x * k, oy + y * k, 0xFFFFFFFFu, "V", false);
+    };
     char num[16];
     if (p.life == player::Life::Incapacitated) {
         // localplayerpanel_incap.res: the incapacitated portrait as the background, a thinner bar.
@@ -158,6 +169,7 @@ void HealthPanel::draw(const player::Player& p, int screen_w, int screen_h) cons
         label(icon_, 12, 60, 26, ",");
         snprintf(num, sizeof num, "%d", static_cast<int>(ceilf(p.incap_health)));
         label(number_, 23, 60, 26, num);
+        voice(30, 0);
         return;
     }
     // localplayerpanel.res. [Data] BackgroundImage drawColor 80 76 82 255.
@@ -170,6 +182,7 @@ void HealthPanel::draw(const player::Player& p, int screen_w, int screen_h) cons
     snprintf(num, sizeof num, "%d", p.life == player::Life::Dead ? 0 : static_cast<int>(ceilf(total)));
     label(number_, 56, 32, 26, num);
     if (p.life == player::Life::Dead) img(dead_, 20, 28, 256, 128);
+    voice(28, 12);
 }
 
 const render::HudIcon* HealthPanel::small_icon(const char* name) {

@@ -251,6 +251,25 @@ bool ViewModel::is_idle(const char* activity) const {
     return strcmp(activity, idle_) == 0 || strcmp(activity, "ACT_VM_IDLE") == 0;
 }
 
+void ViewModel::carry(float dt, const float vel[2], float yaw_deg, float pitch_deg, float run, float walk, float standing) {
+    if (!ok_) return;
+    auto range = [&](const char* name, float* lo, float* hi) {
+        for (int l = 0; l < gun_->rig.lib_count; ++l) {
+            const vchrfmt::VanmView& v = *gun_->rig.lib[l];
+            for (uint32_t p = 0; p < v.header->pose_params.count; ++p)
+                if (strcmp(v.str(v.pose_params[p].name), name) == 0) {
+                    *lo = v.pose_params[p].start;
+                    *hi = v.pose_params[p].end;
+                    return true;
+                }
+        }
+        return false;
+    };
+    float lo, hi;
+    if (range("move_x", &lo, &hi)) anim_.set_param("move_x", carry_.step_move(dt, vel, yaw_deg, run, walk, lo, hi));
+    if (range("ver_aims", &lo, &hi)) anim_.set_param("ver_aims", carry_.step_aim(dt, pitch_deg, standing, lo, hi));
+}
+
 void ViewModel::update(float dt) {
     if (!ok_) return;
     sink_.n = 0;

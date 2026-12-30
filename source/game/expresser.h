@@ -57,6 +57,8 @@ public:
     bool speak(int id, const std::string& concept, const Facts& extra, int prio = 1);
     // [Bin] an event everyone saw, `issuer` in the middle of it (QueueSpeak, "any"): the best answer.
     void any(const std::string& concept, const Facts& extra, int issuer, float delay = 0);
+    // v1.0.6 [Bin] the same queue for one speaker (0x1031f6bb: "RevivedByDefibrillatorDelayed" a second later).
+    void after(int id, const std::string& concept, const Facts& extra, float delay);
     void update(double now);
     void clear();
     bool speaking(int id) const;

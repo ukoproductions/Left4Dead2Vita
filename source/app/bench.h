@@ -18,7 +18,7 @@
 //
 //   keys <at s> <button>[:<s>] ...                  v0.67.0 the pad, by the clock from the first menu on: up down left
 //          right cross circle square triangle l r start select; fwd back stepl stepr (left stick), turnl turnr
-//          lookup lookdown (right stick); shot (a picture). "+<s>": after the one before. Ends the program after the last.
+//          lookup lookdown (right stick); shot (a picture); put=<what>[:<name>] (as in "play"). "+<s>": after the one before. Ends the program after the last.
 //
 // Every view is measured under every config (views are grouped by map in file order), then the
 // rounds are played.
@@ -66,12 +66,18 @@ struct Play {  // v0.65.0
     // "put=y:...": and the two of them are looked at from the side from then on.
     // "put=i:<weapon class>,<at s>": that into the player's hands. "put=n,<at s>": the nearest mounted gun, fired for 3 s.
     // "put=j:<button>,<at s>": that button pressed (named as in "keys"). "put=z,<at s>": the special placed last dies of a shot.
+    // v1.0.6 "put=v:<who>,<at s>": that survivor is dead (0 the player, 1.. a bot). "put=w,<at s>": the dead have been dead for
+    // long enough, and the director looks for a rescue closet. "put=a:<units>,<at s>": the player so far before the closet
+    // where somebody waits.
+    // v1.0.6 "put=q:<word>,<at s>": a word of "keys" (chapter, lose, mob, ...); the round then goes on in the next chapter.
+    // v1.0.6 "put=m,<at s>": that frame's effects drawn the old way and the new, and compared (main.cpp BeforeAfterCapture).
     struct Put { char what = 0; char name[40] = {}; float at = 0; } puts[12];
     int put_count = 0;
     // v0.67.0 "eye=<at s>,<x>,<y>,<z>,<yaw>,<pitch>": what is drawn is seen from there from then on; with ",<entity>" that
     // far from it. "hud=1": the pictures show the screen's own display.
     bool hud = false;
     bool alone = false;  // v1.0.1 "alone=1": no bots
+    char mode[24] = {};  // v1.0.6 "mode=<name>": that game mode (mutation3, community5, ...)
     struct Eye { float at = 0, pos[3] = {0, 0, 0}, yaw = 0, pitch = 0; char entity[40] = {}; } eyes[6];  // entity: from where that one is
     int eye_count = 0;
     // v0.67.0 "do=<at s>,<entity>,<input>": that input to the entity of that name.
@@ -88,6 +94,7 @@ struct Play {  // v0.65.0
 struct Key {  // v0.67.0
     float at = 0, seconds = 0.15f;
     char what[12] = {};
+    char put[24] = {};  // v1.0.6 "put=<what>[:<name>]": as in "play", here "<what>:<name>"
 };
 
 struct Script {

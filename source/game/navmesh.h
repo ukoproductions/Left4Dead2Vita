@@ -149,6 +149,13 @@ public:
     // v0.67.0 is there a way at all: what `search` answers, without going over the mesh for it.
     bool reachable(int start, int goal, const float goal_at[3], const Toll& toll, int team) const;
     bool search(int start, int goal, const float goal_at[3], const Toll& toll, int team, std::vector<Step>* out) const;
+    // v1.0.6 the cheapest ways from one area to several others at once ([SDK] NavAreaBuildPath with a maxPathLength).
+    struct Way {
+        float length = -1;    // from middle to middle; below 0: none, or one longer than `limit`
+        float so_far = 0;     // ... of it as far as the area before the last
+        int before = -1;      // that area; -1: it begins there
+    };
+    void ways_from(int start, const Toll& toll, int team, float limit, const std::vector<int>& goals, std::vector<Way>* out) const;
     // v0.66.3 [SDK] CNavArea::IsEdge: no neighbour on that side that also leads back.
     bool edge(int a, uint32_t dir) const;
     // v0.66.6 [Bin] 0x102e3650: a narrow lane: it leads on only to two opposite sides, and is less than 52.5

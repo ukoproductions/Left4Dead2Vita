@@ -35,6 +35,7 @@ bool parse_script(const char* text, size_t size, Script* out) {
             out->wound_ammo = false;
             for (const char* w : kWound) out->wound_ammo = out->wound_ammo || !strcasecmp(k.value.c_str(), w);
             out->magnum = !strcasecmp(k.value.c_str(), kWound[0]);
+            out->heavy_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_M60") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_MINIGUN");
             out->sniper_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_HUNTINGRIFLE") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_SNIPERRIFLE");
             out->buckshot_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_SHOTGUN") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_AUTOSHOTGUN");
         }
@@ -94,7 +95,7 @@ void deploy(State* s, const Script& w, Events* ev) {
     s->burst_left = 0;  // [Bin] putting the gun away ends a burst
     s->next_attack = s->now + w.deploy;
     s->next_shove = s->now + w.deploy;
-    s->spread = w.min_standing;
+    s->spread = 0;  // v1.0.6 [Bin] 0x103e7eb1
     ev->anim = Anim::Deploy;
 }
 
@@ -109,21 +110,41 @@ float damage_at(const Script& w, float distance) {
     return w.damage * f;
 }
 
+float wanted_spread(const Script& w, const Stance& s) {
+    if (s.view < 1.f) return 0.f;  // [Bin] the angles' quotient is a whole number there
+    const float still = !s.on_ground ? w.min_in_air : s.ducked && !s.down ? w.min_ducking : w.min_standing;
+    const float moving = !s.on_ground ? 1.f : fminf(s.speed, 220.f) * (s.ducked ? 0.5f : 0.75f) / 220.f;
+    float to = still + (w.max_movement - still) * moving;
+    if (s.down && !w.magnum) to += kDownSpread;
+    if (s.dragged) to += kDraggedSpread;
+    return s.laser ? to * kLaserSpread : to;
+}
+
+void settle_spread(float* spread, const Script& w, const Stance& s, float dt) {
+    const float to = wanted_spread(w, s);
+    // The game does it once a step; the same after any other length of time.
+    const float left = powf(fmaxf(1.f - w.spread_decay / kClock, 0.f), dt * kClock);
+    *spread = fmaxf(0.f, fminf(to + (*spread - to) * left, 90.f));
+}
+
+void widen_by_shot(float* spread, const Script& w, const Stance& s) {
+    *spread = fminf(*spread + w.spread_per_shot * s.view * (s.laser ? kLaserSpread : 1.f), w.max_spread);
+}
+
+void widen_by_shove(float* spread, const Script& w) { *spread = fminf(*spread + w.min_in_air, w.max_spread); }
+
 void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, float dt, Events* ev) {
     *ev = Events();
     s->now += dt;
-    // Spread rests at the minimum for the stance, plus movement up to MaxMovementSpread at full
-    // speed [Ours: linear in speed], and decays towards it.
-    float rest = in.in_air ? w.min_in_air : in.ducking && !in.down ? w.min_ducking : w.min_standing;
-    if (in.down && !w.magnum) rest += kDownSpread;
-    const float sp = w.max_player_speed > 0 ? in.speed / w.max_player_speed : 0.f;
-    rest += w.max_movement * (sp > 1 ? 1 : sp);
-    if (s->spread > rest) {
-        s->spread -= w.spread_decay * dt;
-        if (s->spread < rest) s->spread = rest;
-    } else {
-        s->spread = rest;
-    }
+    Stance stance;
+    stance.speed = in.speed;
+    stance.on_ground = !in.in_air;
+    stance.ducked = in.ducking;
+    stance.down = in.down;
+    stance.dragged = in.dragged;
+    stance.laser = s->laser;
+    stance.view = in.view;
+    settle_spread(&s->spread, w, stance, dt);
 
     // Reload finishing. [SDK] the next attack waits for the reload sequence; the viewmodel then
     // goes back to its idle by itself once the sequence has played to its end (v0.47: no idle
@@ -167,6 +188,7 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
         s->next_shove = s->now + st.interval;
         if (s->next_attack < s->now + st.duration) s->next_attack = s->now + st.duration;
         ev->shove = true;
+        widen_by_shove(&s->spread, w);  // v1.0.6
         if (!reloading(*s)) ev->anim = Anim::Shove;
     }
 
@@ -195,11 +217,10 @@ void update(State* s, const Script& w, const ShoveTuning& st, const Input& in, f
         --s->clip;
         s->next_attack = s->now + (in.down ? kDownCycle : w.cycle_time);
         ev->shots = w.bullets;
-        ev->spread = s->laser ? s->spread * 0.4f : s->spread;  // v0.62.8 [Bin] upgrade_laser_sight_spread_factor 0.4
+        ev->spread = s->spread;
         ev->punch = w.vertical_punch;
         ev->anim = s->clip == 0 ? Anim::FireLast : Anim::Fire;
-        s->spread += w.spread_per_shot;
-        if (s->spread > w.max_spread) s->spread = w.max_spread;
+        widen_by_shot(&s->spread, w, stance);
     }
 
     // Reload: on request with a part-used clip, or by itself once the clip is empty and the last

@@ -12,15 +12,15 @@
 // wish on the behaviour that cares; the next step acts on it. The place it is drawn at is on the way from one
 // step's to the next.
 //
-// Burning and dying are infected.cpp's, its voice infected_voice.h's. Not here yet: fleeing (the fallen
-// survivor), blinded by fire, the ambient mobs, a clown's calls. Platform-independent; host-tested
-// (common_mind_test).
+// Burning and dying are infected.cpp's, its voice infected_voice.h's. Not here yet: blinded by fire, the ambient
+// mobs, a clown's calls. Platform-independent; host-tested (infected_test).
 #pragma once
 
 #include <stdint.h>
 
 #include "area_state.h"
 #include "bot_path.h"
+#include "lurk.h"
 #include "zombie_loco.h"
 
 namespace infected {
@@ -67,7 +67,8 @@ enum class Act : uint8_t {
     Wander, Alert, Attack,                                  // in it
     Dazed, Stagger, Standing, Lean, Sit, Lie, Posture,      // in Wander (Posture over any)
     Chase, Punch, Lost,                                     // in Attack
-    Shoved                                                  // over any
+    Shoved,                                                 // over any
+    Flee                                                    // v1.0.6 in Behavior: the fallen survivor's
 };
 const char* act_name(Act a);
 
@@ -116,6 +117,7 @@ struct Around {
     bool daylight = false;              // [Data] worldspawn "timeofday" 2, 3 or 4
     bool ready = true;                  // the round has begun
     float fog_end = 0;                  // 0: no fog that hides anybody
+    lurk::Scene specials;               // v1.0.6 what the special infected go by
     bool lure[kLures] = {false, false};
     float lure_at[kLures][3] = {};
 };
@@ -130,6 +132,7 @@ struct Start {
     float secs = -1.f;            // ... for so long (less than 0: until the clip ends)
     zloco::Posture pose = zloco::Posture::Stand;  // Posture
     float then[3] = {0, 0, 0};
+    bool away = false;            // v1.0.6 Shoved: then it flees
 };
 
 // [SDK] ActionResult.
@@ -237,6 +240,10 @@ void stagger(infected::Agent* a, const float from[3], const infected::Tuning& t)
 void hurt(infected::Agent* a, const float from[3], uint32_t by_infected, const infected::Tuning& t);
 // Another infected died at `at` by a survivor's hand; `club`: of a blow.
 void other_killed(infected::Agent* a, const float at[3], bool club, const infected::Context& c, const infected::Tuning& t);
+
+// v1.0.6 [Bin] 0x10415028, 0x103fdcf0: is a hit in the head the end of it? Not of Jimmy Gibbs Jr.; of a fallen survivor
+// only while he stands, sits or strolls about and knows of nobody.
+bool dies_by_the_head(const Mind& m);
 
 // What it is about, for the rest of the game.
 Act doing(const Mind& m);              // the innermost behaviour

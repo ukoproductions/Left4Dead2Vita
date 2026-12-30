@@ -26,10 +26,7 @@ constexpr float kDeg = 3.14159265f / 180.f;
 constexpr int kSpecialTries = 5, kTankTries = 10;
 
 bool sight(const coll::World& w, const float a[3], const float b[3]) {
-    const float zero[3] = {0, 0, 0};
-    coll::Trace t;
-    w.trace(a, b, zero, zero, kMaskSight, &t);
-    return !t.start_solid && t.fraction >= 1.f;
+    return w.clear(a, b, kMaskSight, true);
 }
 
 }  // namespace
@@ -113,10 +110,10 @@ void Spawning::prepare(navm::NavMesh* nav, ent::System& ents, const coll::World&
     // [Bin] (0x102f2b48) rescue closets are what the map's info_survivor_rescues say: the areas up to 300
     // around the nearest area's middle, not on from one with a door in it.
     for (uint32_t a = 0; a < nav->area_count(); ++a) nav->set_spawn_attr(static_cast<int>(a), navm::kNavRescueCloset, false);
-    std::vector<float> spots;
+    std::vector<ent::System::RescueSpot> spots;
     ents.rescue_spots(&spots);
-    for (size_t k = 0; k + 2 < spots.size(); k += 3) {
-        const int at = nav->nearest_area(&spots[k], 350.f);
+    for (const ent::System::RescueSpot& s : spots) {
+        const int at = nav->nearest_area(s.pos, 350.f);
         if (at < 0) continue;
         float mid[3];
         nav->middle(at, mid);
@@ -125,7 +122,7 @@ void Spawning::prepare(navm::NavMesh* nav, ent::System& ents, const coll::World&
             const vnavfmt::VnavArea& v = nav->area(a);
             const float lo[3] = {v.x0, v.y0, std::min(std::min(v.z_nw, v.z_ne), std::min(v.z_se, v.z_sw))};
             const float hi[3] = {v.x1, v.y1, std::max(std::max(v.z_nw, v.z_ne), std::max(v.z_se, v.z_sw)) + 71.f};
-            return !ents.door_within(lo, hi);
+            return ents.prop_door(lo, hi) < 0;
         });
     }
     navm::NavMesh::GoalHints h;
@@ -252,7 +249,7 @@ void Spawning::look_out(int slot, player::Player* p, const Scene& s, float dt) {
 
 int Spawning::tell(director::Events* ev, const navm::NavMesh& nav) const {
     if (!nav.ok()) return -1;
-    int alive = 0, arena = 0, lead = -1;
+    int alive = 0, arena = 0, finale = 0, lead = -1;
     for (int k = 0; k < team_.n; ++k) {
         const areas::Survivor& s = team_.s[k];
         if (!s.alive) continue;
@@ -261,10 +258,12 @@ int Spawning::tell(director::Events* ev, const navm::NavMesh& nav) const {
         const uint32_t f = nav.spawn_attr(s.area);
         ev->in_checkpoint = ev->in_checkpoint || (f & navm::kNavCheckpoint);
         arena += (f & (navm::kNavFinale | navm::kNavBattlefield)) != 0;
+        finale += (f & navm::kNavFinale) != 0;
         if (nav.has_flow(s.area) && (lead < 0 || nav.flow(s.area) > ev->flow)) ev->flow = nav.flow(s.area), lead = k;
     }
     ev->one_in_arena = arena > 0;
     ev->all_in_arena = alive > 0 && arena == alive;
+    ev->all_in_finale = alive > 0 && finale == alive;
     return lead;
 }
 
@@ -280,6 +279,11 @@ areas::Host Spawning::host(Ctx* c) const {
         return InfectedCrowd::fits(*static_cast<Ctx*>(ctx)->s->world, p, half, height);
     };
     return h;
+}
+
+bool Spawning::watched(const Scene& s, const float p[3], int area, float most) const {
+    Ctx ctx{&s, false};
+    return area >= 0 && areas::seen(*s.nav, team_, host(&ctx), p, area, true, most);
 }
 
 // [Bin] versus: the area nearest to that flow and those within 120 of its middle, the first where nobody

@@ -49,6 +49,10 @@ enum class GameMsg : uint8_t {
     Music,             // v0.66.0 reliable: what the music of every player answers to
     Spit,              // v0.66.2 reliable: a Spitter's spit in the air, a pool of her acid
     Hurt,              // v1.0.3 reliable, only to whom it concerns: who hurt its survivor (older versions pass over it)
+    Rock,              // v1.0.6 reliable: a Tank's rock in the air, and where it burst (older versions pass over it)
+    Closet,            // v1.0.6 reliable: who waits in a rescue closet, calls from it or is free (older versions pass over it)
+    Past,              // v1.0.6 reliable, only to who came in while the map was on: what it has been through
+    Carry,             // v1.0.6 reliable, both ways: what a survivor carries
     kLast
 };
 
@@ -64,7 +68,7 @@ constexpr float kMaxCoord = 65536.f;  // the map's extent and then some
 constexpr float kMaxDamage = 10000.f;
 
 // v0.62.8 what a survivor's body is doing, for the others to see.
-enum class BodyAction : uint8_t { None, HealSelf, HealFriend, Revive, PourGas, PlaceCola, MountedGun, PressButton, kCount };  // PressButton v0.66.0
+enum class BodyAction : uint8_t { None, HealSelf, HealFriend, Revive, PourGas, PlaceCola, MountedGun, PressButton, Saw, kCount };  // PressButton v0.66.0; Saw v1.0.6: a chainsaw cuts
 
 struct CmdMsg {
     uint32_t seq = 0;
@@ -102,6 +106,8 @@ struct ItemMsg {
 };
 struct ReadyMsg {
     char map[kMapMax + 1] = {};
+    uint16_t round = 0;      // v1.0.6 MapMsg's
+    bool caught_up = false;  // v1.0.6 ... and it has been through all that Past told it
 };
 
 struct NetSurvivor {
@@ -187,6 +193,9 @@ struct MapMsg {
     char map[kMapMax + 1] = {};
     bool next_chapter = false;  // a chapter change (the team keeps its things), not a new game
     uint32_t seed = 0;          // v0.62.0 the round's item choices (Pickups::setup)
+    uint16_t round = 0;         // v1.0.6 counts the host's rounds: a map can start over while somebody loads it
+    bool late = false;          // v1.0.6 it has been on for a while: Past comes once it is loaded
+    bool brought = false;       // v1.0.6 the team came to it from the chapter before (also when it starts over)
 };
 
 constexpr int kNetChapterStats = 6;  // app/end_screens.h kChapterStats
@@ -208,6 +217,8 @@ enum class ItemOp : uint8_t {
     AddRuntime,  // host: the item of a run-time weapon spawn (entity)
     Gone,        // host: item `index` is gone
     Count,       // host: item `index` has `count` left
+    Turn,        // host: item `index` is a `cls` now (v1.0.6)
+    Blank,       // host: an empty place at the end of the list, where something was before one came in (v1.0.6)
     GoOff,       // host: an explosive prop (cls) went off at pos (the client shows it)
     Take,        // client: take item `index` (held: what its slot has, put down in its place)
     Drop,        // client: put held down at pos, facing vec[1]
@@ -218,6 +229,9 @@ enum class ItemOp : uint8_t {
 };
 struct NetItem {
     static constexpr uint8_t kFlying = 1, kLive = 2, kHasHeld = 4, kDual = 8, kAmmo = 16, kLaser = 32, kGlows = 64;  // kLaser v0.62.8, kGlows v0.66.0
+    // v1.0.6 an Add: the last chapter's (Pickups::bring): `count` of them, `vec` three angles, `entity` its spawnflags (0 to 15);
+    // no `cls`: a pile of ammunition, `box` which.
+    static constexpr uint8_t kLeft = 128;
     ItemOp op = ItemOp::Add;
     uint16_t index = 0;
     int16_t entity = -1;
@@ -315,6 +329,71 @@ struct HurtMsg {
     uint32_t id = 0;      // Infected: its uid; Survivor: 0..3, the character; else 0
 };
 
+// v1.0.6 a Tank's rock (rock::Rock): thrown it flies on every Vita by itself until the host says where it burst.
+// `id` is one of the infected's numbers: a shot at it is sent as one at them.
+constexpr float kMaxRockAge = 20.f;    // seconds
+struct RockMsg {
+    bool burst = false;
+    uint32_t id = 0;
+    float pos[3] = {};
+    // Not when it has burst:
+    uint32_t by = 0;                   // the Tank's number, 0 the map's
+    uint8_t kind = 0;                  // rock::Kind
+    float age = 0;
+    float vel[3] = {}, ang[3] = {}, turn[2] = {};
+};
+
+// v1.0.6 the rescue closets (game/rescue.h). "Calls" says all of it again, for whoever came later.
+enum class ClosetWhat : uint8_t { Waits, Calls, Free, Abandoned, kCount };
+struct ClosetMsg {
+    ClosetWhat what = ClosetWhat::Waits;
+    char who[kCharMax + 1] = "";       // the dead survivor
+    char by[kCharMax + 1] = "";        // Free: who freed them; "": nobody did
+    // Not when the place is given up:
+    float pos[3] = {};
+    float yaw = 0;                     // degrees
+    uint16_t entity = 0;               // the place's, in the map's own list
+};
+
+// v1.0.6 what the map's entities were told and which ones its scripts made (Inputs, EntSpawn), in order, each with the map's
+// time in ms (ent::System::now). Whoever comes in late lets the world on their Vita run up to each of them, unseen.
+enum class PastStep : uint8_t {
+    More,    // there is more
+    Answer,  // that is all until `now`: say so (ReadyMsg::caught_up) when you have got there
+    Here,    // go on from `now` with everybody else
+    kCount
+};
+struct PastEntry {
+    uint32_t ms = 0;
+    GameMsg what = GameMsg::Inputs;  // or EntSpawn
+    const uint8_t* body = nullptr;
+    size_t size = 0;
+};
+constexpr size_t kPastHead = 7;      // what an entry needs besides its body
+constexpr size_t kPastRoom = 995;    // a whole message's body but for `step` and `now`
+constexpr uint32_t kMaxMapTime = 24u * 3600u * 1000u;  // [Ours]
+struct PastMsg {
+    PastStep step = PastStep::More;
+    uint32_t now = 0;                // the map's time at the end of it
+    uint16_t size = 0;
+    uint8_t data[kPastRoom] = {};
+};
+// One more entry at the end of `m`; false: it has no room for it (one that is too big for any goes by itself, as Inputs or
+// EntSpawn, behind a Past that ends at its time).
+bool past_add(PastMsg* m, const PastEntry& e);
+// The entry at *at (0: the first), which then is the next one's; false at the end. `out` points into `data`.
+bool past_next(const uint8_t* data, size_t size, size_t* at, PastEntry* out);
+
+// v1.0.6 all that a survivor carries: a joined player says it of its own, the host of everybody's. So a bot goes on with it
+// when its player leaves, and whoever comes in has what the bot had.
+constexpr int kNetSlots = 6;         // items::kSlots; one more: the first weapon it died with (`reserve` its rounds)
+struct CarryMsg {
+    char who[kCharMax + 1] = {};
+    uint8_t active = 0;              // the slot in hand
+    uint8_t count = 0;
+    NetItem item[kNetSlots + 1];     // `index` the slot (each once), `cls`, `flags` kDual, kLaser, kGlows, what is in it; `entity` Held::spawner
+};
+
 // Each writes the body (false: it did not fit); each read fails unless the body is exactly one
 // well-formed message.
 bool write(Writer& w, const CmdMsg& m);
@@ -343,6 +422,10 @@ bool write(Writer& w, const FeedMsg& m);
 bool write(Writer& w, const MusicMsg& m);
 bool write(Writer& w, const SpitMsg& m);
 bool write(Writer& w, const HurtMsg& m);
+bool write(Writer& w, const RockMsg& m);
+bool write(Writer& w, const ClosetMsg& m);
+bool write(Writer& w, const PastMsg& m);
+bool write(Writer& w, const CarryMsg& m);
 bool read(Reader& r, CmdMsg* m);
 bool read(Reader& r, HitsMsg* m);
 bool read(Reader& r, ShoveMsg* m);
@@ -369,6 +452,10 @@ bool read(Reader& r, FeedMsg* m);
 bool read(Reader& r, MusicMsg* m);
 bool read(Reader& r, SpitMsg* m);
 bool read(Reader& r, HurtMsg* m);
+bool read(Reader& r, RockMsg* m);
+bool read(Reader& r, ClosetMsg* m);
+bool read(Reader& r, PastMsg* m);
+bool read(Reader& r, CarryMsg* m);
 
 // How many NetInput fit in one message after the ones already counted (the host batches).
 size_t input_size(const NetInput& in);

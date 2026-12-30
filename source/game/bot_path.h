@@ -35,6 +35,7 @@ struct Thing {
     bool breaks = false;  // it can break it, and go on then
     bool climb = true;    // [SDK] IsAbleToClimbOnto: no door, nothing its data keeps bots off
     bool thin = false;    // v0.66.6 [Bin] 0x10351d30: next to no health: a common or the Witch runs straight through
+    bool guarded = false; // v1.0.6 obst::Only: not while it wanders about calmly
     bool loose = false;   // [Bin] 0x104bc030: a thing that moves, or a breakable prop: climbed over at any time
     bool leaf = false;    // a prop_door standing open, and where to go to pass it by:
     float round[2] = {0, 0};

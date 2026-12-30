@@ -63,16 +63,28 @@ public:
             if (!strcmp(k.what, "lookup")) in.ry = -0.5f;
             if (!strcmp(k.what, "lookdown")) in.ry = 0.5f;
             if (!strcmp(k.what, "shot") && first) *shot = true;
-            if (!strcmp(k.what, "chapter") && first) chapter_ = true;
-            if (!strcmp(k.what, "lose") && first) lose_ = 2;
-            if (!strcmp(k.what, "die") && first) lose_ = 1;
-            if (!strcmp(k.what, "people") && first) lose_ = 3;
-            if (!strcmp(k.what, "bodies") && first) lose_ = 4;
-            if (!strcmp(k.what, "specials") && first) lose_ = 5;
-            if (!strcmp(k.what, "mob") && first) lose_ = 6;
-            if (!strcmp(k.what, "mates") && first) lose_ = 7;
+            if (first && k.put[0]) {
+                put_ = bench::Play::Put();
+                put_.what = k.put[0];
+                if (k.put[1] == ':') snprintf(put_.name, sizeof put_.name, "%s", k.put + 2);
+                has_put_ = true;
+            }
+            if (first) say(k.what);
         }
         return in;
+    }
+    // v1.0.6 what "put=" asks for now; once.
+    const bench::Play::Put* put_due() {
+        const bool had = has_put_;
+        has_put_ = false;
+        return had ? &put_ : nullptr;
+    }
+    // One of the words below.
+    void say(const char* word) {
+        static const char* const kLosses[] = {"die", "lose", "people", "bodies", "specials", "mob", "mates"};
+        if (!strcmp(word, "chapter")) chapter_ = true;
+        for (int k = 0; k < 7; ++k)
+            if (!strcmp(word, kLosses[k])) lose_ = k + 1;
     }
     // "chapter": the chapter is to be over now; once. Only the test program asks (L4D2VITA_ONLINE_TEST).
     // v1.0.0 "lose" (2): the whole team is to be dead now; v1.0.1 "die" (1): this player, "people" (3):
@@ -93,8 +105,9 @@ public:
 private:
     const bench::Script& s_;
     float t_ = 0;
-    bool chapter_ = false;
+    bool chapter_ = false, has_put_ = false;
     int lose_ = 0;
+    bench::Play::Put put_;
 };
 
 class PlayScript {
@@ -150,6 +163,12 @@ public:
         return &run_.puts[put_++];
     }
     bool over() const { return t_ >= run_.seconds; }
+    // v1.0.6 it goes on in the next chapter.
+    bool changes_chapter() const {
+        for (int i = 0; i < run_.put_count; ++i)
+            if (run_.puts[i].what == 'q' && !strcmp(run_.puts[i].name, "chapter")) return true;
+        return false;
+    }
     bool active() const { return run_.map[0] && !over(); }  // v0.67.0
     float time() const { return t_; }
     float shots() const { return run_.shots; }

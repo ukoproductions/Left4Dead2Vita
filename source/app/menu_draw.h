@@ -29,6 +29,7 @@ public:
     unsigned video = 0;
     // v0.59.2: seconds, for the searching spinner (the app sets it each frame).
     double time = 0;
+    render::HudFont icons;  // v1.0.6 L4D_Icons: "V", somebody speaks
 
 private:
     std::string dir_;

@@ -128,6 +128,39 @@ const char* kFs[2][2] = {
     {PE_IN PE_IN_BILE PE_READ_BILE PE_CONTRAST PE_OUT, PE_IN PE_IN_BILE PE_IN_LUT PE_READ_BILE PE_CONTRAST PE_LUT PE_OUT},
 };
 
+// v1.0.6 In a Boomer's bile and nothing else, which is how it mostly is: the same with what does not act left out
+// (no table, no blur, no fade, one contrast, not above 0), at half precision: 20 instructions a pixel instead of 33.
+// uPush: the push across and up, twice the picture's width and height.
+const char* kVsBile = R"(
+void main(
+    float4 aPosition,
+    uniform float4 uPush,
+    float2 out vUv : TEXCOORD0,
+    float2 out vAt : TEXCOORD1,
+    float4 out gl_Position : POSITION)
+{
+    gl_Position = float4(aPosition.xy, 0.0, 1.0);
+    vUv = aPosition.zw;
+    vAt = aPosition.zw - 0.5 * uPush.xy;
+}
+)";
+const char* kFsBile = R"(
+half4 main(float2 vUv : TEXCOORD0, float2 vAt : TEXCOORD1, uniform sampler2D uFrame, uniform sampler2D uSmall, uniform sampler2D uBile,
+           uniform float4 uPush, uniform float4 uK) : COLOR
+{
+    half3 m = tex2D(uBile, vUv).rgb;
+    float2 p = abs(vAt + uPush.xy * m.rg);
+    p = min(p, uPush.zw - p);
+    half3 c = tex2D(uFrame, p).rgb;
+    half b = tex2D(uSmall, p).r;
+    half3 tint = half3(0.675h, 0.735h, 0.0h) - half3(0.076h, 0.089h, 0.0h) * m.b;
+    c *= m.b * (tint - 1.0h) + 1.0h;
+    c += m.b * (tint * b - c);
+    c += half(uK.x) * (dot(c, half3(0.299h, 0.587h, 0.114h)) - b);
+    return half4(c, 1.0h);
+}
+)";
+
 unsigned link(unsigned vs, unsigned fs, const char* what) {
     if (!vs || !fs) return 0;
     const GLuint p = glCreateProgram();
@@ -196,6 +229,13 @@ bool PostEffect::init(const char* data_dir) {
     if (!ok) {
         LOGI("screen effects: unavailable (a program did not build)");
         return false;
+    }
+    if (Prog& p = bile_only_; (p.id = link(compile_shader(GL_CG_VERTEX_SHADER_EXT, kVsBile, "bile vertex"), compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsBile, "bile fragment"), "bile")) != 0) {
+        p.frame = glGetUniformLocation(p.id, "uFrame");
+        p.small = glGetUniformLocation(p.id, "uSmall");
+        p.bile = glGetUniformLocation(p.id, "uBile");
+        p.k = glGetUniformLocation(p.id, "uK");
+        p.push = glGetUniformLocation(p.id, "uPush");
     }
     // x, y and what is read there. The small passes: the frame, and the rows past its top edge,
     // which read what the last row reads. Then the grid. `top_`: how far up the frame reaches in
@@ -354,15 +394,21 @@ void PostEffect::apply(const screenfx::Values& v, float colours, bool bile, int 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);
     const bool table = colours > 0.f && lut_;
-    const Prog& p = prog_[bile && bile_.tex ? 1 : 0][table ? 1 : 0];
+    const bool only = !long_ && bile && bile_.tex && bile_only_.id && !table && v.blur == 0.f && v.fade == 0.f && v.contrast == v.edge && v.contrast <= 0.f && v.contrast > -0.75f;
+    const Prog& p = only ? bile_only_ : prog_[bile && bile_.tex ? 1 : 0][table ? 1 : 0];
     glUseProgram(p.id);
     glUniform1i(p.frame, 0);
     glUniform1i(p.small, 1);
     if (p.lut != -1) glUniform1i(p.lut, 2);
     if (p.bile != -1) glUniform1i(p.bile, 3);
     if (p.top != -1) glUniform1f(p.top, top_);
-    glUniform4f(p.range, v.contrast, v.edge, v.start, v.end > v.start ? 1.f / (v.end - v.start) : 1e6f);
-    glUniform4f(p.k, v.blur, 1.f - v.fade, table ? colours : 0.f, 0.f);
+    if (only) {
+        glUniform4f(p.push, 0.22f, -0.22f * top_, 2.f, 2.f * top_);
+        glUniform4f(p.k, v.contrast, 0.f, 0.f, 0.f);
+    } else {
+        glUniform4f(p.range, v.contrast, v.edge, v.start, v.end > v.start ? 1.f / (v.end - v.start) : 1e6f);
+        glUniform4f(p.k, v.blur, 1.f - v.fade, table ? colours : 0.f, 0.f);
+    }
     if (p.bile != -1) {
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D, bile_.tex);

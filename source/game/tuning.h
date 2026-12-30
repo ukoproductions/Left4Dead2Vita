@@ -27,10 +27,12 @@ inline const char* difficulty_name(Difficulty d) {
 // Normal 2, Advanced 5, Expert 20), at least 1; on an incapacitated survivor
 // z_attack_incapacitated_damage (10) instead. The victim's own factors (from behind,
 // incapacitated) are applied by player::take_damage.
-inline float common_claw_damage(Difficulty d, bool victim_incapacitated) {
+// v1.0.6 `base`: a mutation's own number for that 1 (mutation.h).
+inline float common_claw_damage(Difficulty d, bool victim_incapacitated, float base = 1.f) {
     if (victim_incapacitated) return 10.f;
     static const float k[4] = {1.f, 2.f, 5.f, 20.f};
-    return k[static_cast<int>(d)];
+    const float amount = base * k[static_cast<int>(d)];
+    return amount > 1.f ? amount : 1.f;
 }
 
 // v0.56.0 [Bin] z_throttle_hit_interval_<difficulty> ("Minimum time between damaging a

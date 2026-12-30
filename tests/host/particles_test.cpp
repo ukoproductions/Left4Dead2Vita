@@ -665,15 +665,133 @@ TEST(sheets_run_by_the_second) {
     CHECK_NEAR(uv[0], v.frames[q.frame_first + q.frame_count / 4].uv[0], 1e-6f);
 }
 
-// A file from the last converter: the same without what version 6 added.
+// v1.0.6 The game's smoke and mist: one row of the sheet gives the shape, a second one the colour.
+Fixture& smoke_fixture() {
+    static Fixture f;
+    static bool tried = false;
+    if (tried) return f;
+    tried = true;
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return f;
+    if (!pcfc::convert(fs, {"smoker_smokecloud", "gas_explosion_initialburst_smoke", "weapon_pipebomb_child_explosion", "fog_volume_1024_512"}, &f.r, &err)) return f;
+    const char* e = nullptr;
+    f.ok = f.sys.load(f.r.vpcf.data(), f.r.vpcf.size(), &e);
+    if (!f.ok) std::printf("  load: %s\n", e ? e : "?");
+    return f;
+}
+
+TEST(smoke_has_two_rows_of_pictures) {
+    Fixture& f = smoke_fixture();
+    if (!f.ok) return;
+    const vpcf::View& v = f.sys.view();
+    CHECK_EQ(v.header->version, 7u);
+    CHECK(v.v7() && v.more);
+    if (!v.more) return;
+    for (const std::string& w : f.r.warnings) CHECK(w.find("second sequence") == std::string::npos);
+    auto of = [&](const char* name) -> const vpcf::MaterialMore& { return v.more[v.systems[v.find(name)].material]; };
+    CHECK_EQ(of("smoker_smokecloud").dual, 2u);
+    CHECK_NEAR(of("smoker_smokecloud").zoom, 24.f, 1e-6f);
+    CHECK_NEAR(of("smoker_smokecloud").fog, 1.f, 1e-6f);
+    CHECK_EQ(of("smoker_smokecloud").noz, 0u);
+    CHECK_EQ(of("weapon_pipebomb_child_explosion").dual, 2u);
+    CHECK_NEAR(of("weapon_pipebomb_child_explosion").zoom, 2.f, 1e-6f);
+    CHECK_NEAR(of("weapon_pipebomb_child_explosion").fog, 0.f, 1e-6f);
+    CHECK_EQ(of("weapon_pipebomb_child_explosion").noz, 1u);
+    // [Data] the cloud's second sequence is 5 to 19; the explosion's "19 to 5", which the game's
+    // rounding makes 7 to 19.
+    struct { const char* name; int lo, hi; } want[2] = {{"smoker_smokecloud", 5, 19}, {"gas_explosion_initialburst_smoke", 7, 19}};
+    for (const auto& w : want) {
+        int lo = 99, hi = -1, n = 0;
+        for (int round = 0; round < 40; ++round) {
+            particles::ControlPoint cp;
+            const int id = f.sys.start(w.name, cp);
+            CHECK(id > 0);
+            for (int i = 0; i < 20; ++i) f.sys.update(1.f / 30.f), f.sys.drawn();
+            for (const particles::Instance& in : f.sys.instances()) {
+                if (in.effect != id || std::strcmp(v.str(v.systems[in.def].name), w.name) != 0) continue;
+                for (const particles::Particle& p : in.p) {
+                    lo = std::min(lo, p.seq2), hi = std::max(hi, p.seq2), ++n;
+                    CHECK(p.seq == 0 || p.seq == 1);
+                }
+            }
+            f.sys.kill(id);
+        }
+        CHECK(n > 40);
+        CHECK(lo >= w.lo && hi <= w.hi && hi - lo > 5);
+        if (lo < w.lo || hi > w.hi) std::printf("  %s: %d to %d\n", w.name, lo, hi);
+    }
+}
+
+// Its pictures grow from their middle, each going on where it was when the last one gave way to it.
+TEST(the_second_row_grows_without_a_jump) {
+    Fixture& f = smoke_fixture();
+    if (!f.ok || !f.sys.view().more) return;
+    const vpcf::View& v = f.sys.view();
+    const vpcf::System& d = v.systems[v.find("smoker_smokecloud")];
+    const vpcf::Material& m = v.materials[d.material];
+    vpcf::Op op = *particles::draw_op(v, d);
+    CHECK(op.type == vpcf::RENDER_SPRITES);
+    CHECK(op.p[vpcf::kRate2] > 0.f);
+    const float zoom = v.more[d.material].zoom;
+    particles::Particle p{};
+    p.seq2 = 5;
+    const vpcf::Sequence& q = v.sequences[m.seq_first + 5];
+    CHECK(q.frame_count > 2 && q.total > 0.f);
+    op.p[0] = 0.f;  // the first row stands still
+    op.p[1] = 0.f;
+    op.p[vpcf::kRate2] = 1.f;  // the second runs through in a second
+    const float one = v.frames[q.frame_first].duration / q.total;
+    float uv[4], uv2[4];
+    auto size = [](const float r[4]) { return r[2] - r[0]; };
+    const float whole = size(v.frames[q.frame_first].uv);
+    p.age = 0.f;
+    CHECK_NEAR(particles::frame_uv_second(v, m, zoom, &op, p, uv, uv2), 0.f, 1e-4f);
+    CHECK_NEAR(size(uv), whole * 0.5f * (1.f + 1.f / zoom), 1e-5f);  // half way
+    CHECK_NEAR(size(uv2), size(v.frames[q.frame_first + 1].uv), 1e-5f);  // all of the next
+    p.age = one * 0.999f;
+    CHECK(particles::frame_uv_second(v, m, zoom, &op, p, uv, uv2) > 0.99f);
+    CHECK_NEAR(size(uv), whole / zoom, whole * 0.01f);
+    float next[4], after[4];
+    p.age = one * 1.001f;
+    CHECK(particles::frame_uv_second(v, m, zoom, &op, p, next, after) < 0.01f);
+    for (int k = 0; k < 4; ++k) CHECK_NEAR(uv2[k], next[k], whole * 0.01f);
+    // Always within its own frame.
+    for (int i = 0; i < 200; ++i) {
+        p.age = static_cast<float>(i) * 0.01f;
+        particles::frame_uv_second(v, m, zoom, &op, p, uv, uv2);
+        bool in = false;
+        for (uint32_t k = 0; k < q.frame_count; ++k) {
+            const float* r = v.frames[q.frame_first + k].uv;
+            in = in || (uv[0] >= r[0] - 1e-5f && uv[1] >= r[1] - 1e-5f && uv[2] <= r[2] + 1e-5f && uv[3] <= r[3] + 1e-5f);
+        }
+        CHECK(in);
+    }
+    // The first row does not follow the second's rate.
+    float a[4], b[4];
+    p.age = 0.f, particles::frame_uv(v, m, &op, p, a, uv2);
+    p.age = 0.7f, particles::frame_uv(v, m, &op, p, b, uv2);
+    CHECK(std::memcmp(a, b, sizeof a) == 0);
+}
+
+// A file from the last converter: the same without what versions 6 and 7 added.
 TEST(files_of_the_version_before_still_load) {
     Fixture& f = spit_fixture();
     if (!f.ok) return;
     std::vector<uint8_t> old = f.r.vpcf;
     vpcf::Header h;
     std::memcpy(&h, old.data(), sizeof h);
-    CHECK_EQ(h.version, 6u);
+    CHECK_EQ(h.version, 7u);
     CHECK(h.looks != 0);
+    h.version = 6;
+    std::memcpy(old.data(), &h, sizeof h);
+    {
+        particles::System six;
+        const char* why = nullptr;
+        CHECK(six.load(old.data(), old.size(), &why));
+        CHECK(six.view().looks != nullptr && six.view().more == nullptr);
+    }
     h.version = 5;
     std::memcpy(old.data(), &h, sizeof h);
     particles::System s;

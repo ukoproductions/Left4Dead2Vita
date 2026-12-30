@@ -72,6 +72,7 @@ inline float get_field(const Particle& p, int f) {
         case 8: return p.created;
         case 9: return static_cast<float>(p.seq);
         case 10: return p.trail;
+        case 13: return static_cast<float>(p.seq2);
         case 16: return p.alpha2;
         default: return 0.f;
     }
@@ -84,6 +85,7 @@ inline void set_field(Particle& p, int f, float v) {
         case 7: p.alpha = v; break;
         case 9: p.seq = static_cast<int32_t>(v); break;
         case 10: p.trail = v; break;
+        case 13: p.seq2 = static_cast<int32_t>(v); break;
         case 16: p.alpha2 = v; break;
         default: break;
     }
@@ -228,6 +230,21 @@ void System::add(int sys, int effect, float delay, const ControlPoint* cps, int 
     }
 }
 
+bool System::endless(const char* name) const {
+    std::vector<int> open;
+    const int first = v_.find(name);
+    if (first >= 0) open.push_back(first);
+    for (size_t at = 0; at < open.size() && at < 256; ++at) {  // (a system is nobody's child's child: the converter saw to it)
+        const vpcf::System& s = v_.systems[open[at]];
+        for (uint32_t i = 0; i < s.op_count; ++i) {
+            const vpcf::Op& o = v_.ops[s.op_first + i];
+            if (o.kind == vpcf::KIND_EMITTER && o.type == vpcf::EMIT_CONTINUOUS && o.p[1] <= 0.f) return true;
+        }
+        for (uint32_t c = 0; c < s.child_count; ++c) open.push_back(static_cast<int>(v_.children[s.child_first + c].system));
+    }
+    return false;
+}
+
 int System::start(const char* name, const ControlPoint* cps, int count) {
     const int sys = v_.find(name);
     if (sys < 0 || count < 1) return 0;
@@ -351,7 +368,7 @@ void System::init_particle(Instance& in, Particle& p) {
     p.osc_st = p.osc_en = 0.f;
     p.osc_op = -1;
     p.fade_in = 0.f;
-    p.seq = 0;
+    p.seq = p.seq2 = 0;
     p.glow[0] = p.glow[1] = p.glow[2] = p.glow[3] = 1.f;
     p.flip = false;
     // v0.66.2 [Bin] 0x1036d340, the two rounds (particles.h). No initializer asks for its strength.
@@ -452,13 +469,15 @@ void System::initialize(Instance& in, Particle& p, const vpcf::Op& o) {
             case vpcf::INIT_ALPHA: p.alpha = (q[0] + (q[1] - q[0]) * powf(rnd(), q[2])) * (1.f / 255.f); break;
             case vpcf::INIT_RADIUS: p.radius = q[0] + (q[1] - q[0]) * powf(rnd(), q[2]); break;
             case vpcf::INIT_ROTATION: p.rot = (q[0] + q[1] + (q[2] - q[1]) * powf(rnd(), q[3])) * kDeg; break;
-            case vpcf::INIT_SEQUENCE: {
+            case vpcf::INIT_SEQUENCE:
+            case vpcf::INIT_SEQUENCE2: {  // v1.0.6 [Bin] 0x1039f370
+                // v1.0.6 [Bin] client.dll 0x1039e7bf: cut off towards 0, so "19 to 5" works too (7 to 19).
                 const int lo = static_cast<int>(q[0]), hi = static_cast<int>(q[1]);
-                p.seq = hi > lo ? lo + static_cast<int>(rnd() * static_cast<float>(hi - lo + 1)) : lo;
-                if (p.seq > hi && hi >= lo) p.seq = hi;
+                int s2 = lo + static_cast<int>(rnd() * static_cast<float>(hi - lo + 1));
+                if (s2 > hi && hi >= lo) s2 = hi;
+                (o.type == vpcf::INIT_SEQUENCE ? p.seq : p.seq2) = s2;
                 break;
             }
-            case vpcf::INIT_SEQUENCE2: break;  // the second sequence ($dualsequence) is not drawn
             case vpcf::INIT_TRAIL_LENGTH: p.trail = q[0] + (q[1] - q[0]) * powf(rnd(), q[2]); break;
             case vpcf::INIT_VELOCITY_NOISE: {
                 // [SDK] adds a velocity between the minimum and maximum (local: in the CP's frame);
@@ -1246,12 +1265,14 @@ const vpcf::Op* screen_rotate_op(const vpcf::View& v, const vpcf::System& s) {
     return nullptr;
 }
 
-float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4]) {
+// Of sequence `seq`, run at `rate`. Both sequences go by the same law ([Bin] 0x103c5060).
+static float sheet_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, const Particle& p, int seq, float rate, float uv[4], float uv2[4], int which[2] = nullptr) {
+    if (which) which[0] = which[1] = -1;
     uv[0] = uv[1] = 0.f;
     uv[2] = uv[3] = 1.f;
     memcpy(uv2, uv, 4 * sizeof(float));
     if (m.seq_count == 0) return 0.f;
-    uint32_t sq = static_cast<uint32_t>(p.seq < 0 ? 0 : p.seq);
+    uint32_t sq = static_cast<uint32_t>(seq < 0 ? 0 : seq);
     if (sq >= m.seq_count) sq = m.seq_count - 1;
     const vpcf::Sequence& s = v.sequences[m.seq_first + sq];
     const vpcf::Frame* fr = v.frames + s.frame_first;
@@ -1260,7 +1281,7 @@ float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, 
         // v0.66.2 [Bin] 0x103c9100, 0x103bf8b0: "animation rate" is passes through the sequence a
         // second (0.66.1 and before: a lifetime); "as FPS", units of its frames' durations a second.
         // "animation_fit_lifetime" is only looked at for materials that are not SpriteCards.
-        cycle = p.age * r->p[0];
+        cycle = p.age * rate;
         if (r->type == vpcf::RENDER_SPRITES && r->p[1] != 0.f) cycle /= s.total > 0.f ? s.total : static_cast<float>(s.frame_count);
     }
     if (s.clamp) cycle = clampf(cycle, 0.f, 0.99999f);
@@ -1305,7 +1326,30 @@ float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, 
     }
     memcpy(uv, fr[f].uv, sizeof fr[f].uv);
     memcpy(uv2, fr[g].uv, sizeof fr[g].uv);
+    if (which) which[0] = static_cast<int>(s.frame_first + f), which[1] = static_cast<int>(s.frame_first + g);
     return m.blendframes && g != f ? blend : 0.f;
+}
+
+float frame_uv(const vpcf::View& v, const vpcf::Material& m, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4], int which[2]) {
+    return sheet_uv(v, m, r, p, p.seq, r ? r->p[0] : 0.f, uv, uv2, which);
+}
+
+float frame_uv_second(const vpcf::View& v, const vpcf::Material& m, float zoom, const vpcf::Op* r, const Particle& p, float uv[4], float uv2[4]) {
+    const float blend = sheet_uv(v, m, r, p, p.seq2, r && r->type == vpcf::RENDER_SPRITES && v.v7() ? r->p[vpcf::kRate2] : 0.f, uv, uv2);
+    if (!(zoom > 1.f)) return blend;
+    // [Bin] spritecard_vs20 static 259: each picture is seen from its middle outwards, less of it the
+    // longer it is shown: this frame from half way down to 1 / zoom, the next from all of it to half way.
+    const float s1 = 1.f / zoom, s0 = 0.5f * (1.f + s1), a = s0 + (s1 - s0) * blend, b = 1.f + (s0 - 1.f) * blend;
+    auto shrink = [](float q[4], float k) {
+        for (int i = 0; i < 2; ++i) {
+            const float mid = 0.5f * (q[i] + q[i + 2]), half = 0.5f * (q[i + 2] - q[i]) * k;
+            q[i] = mid - half;
+            q[i + 2] = mid + half;
+        }
+    };
+    shrink(uv, a);
+    shrink(uv2, b);
+    return blend;
 }
 
 }  // namespace particles

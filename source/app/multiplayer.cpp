@@ -72,6 +72,7 @@ const char* failure_token(const net::Client& c) {
             case net::RejectReason::Version: return "#L4D360UI_SystemLink_OldClient_Title";
             case net::RejectReason::InGame: return "Game in progress";  // [Ours] no string in the game
             case net::RejectReason::Kicked: return "#L4D360UI_MsgBx_KickedFromSession";  // v0.67.0
+            case net::RejectReason::Finale: return "#L4D360UI_WaitScreen_GameInFinale";   // v1.0.6
             default: return "#L4D360UI_WaitScreen_SystemLinkFailed";
         }
     }
@@ -87,6 +88,7 @@ void fill_lobby(const net::Lobby& l, menu::LobbyView* v) {
     v->mode = l.mode;
     v->map = l.map;
     v->difficulty = l.difficulty;
+    v->in_game = l.state != net::LobbyState::Lobby;
     for (int i = 0; i < 4; ++i) {
         menu::LobbyView::Player& p = v->players[i];
         p.present = l.players[i].present;
@@ -157,6 +159,7 @@ void Multiplayer::go_online(net::Online::Role role, double now) {
     uint8_t secret[32];
     sceKernelGetRandomNumber(secret, sizeof secret);
     online_.dialer(net::vita_dialer());
+    online_.maker([](void*) { return net::open_udp(0); }, nullptr);  // v1.0.6
     online_.begin(role, secret, kAnywhere, now);
     if (role == net::Online::Role::Host && host_access_ == menu::kAccessPrivate) {  // v1.0.3 for those who are invited
         online_.invites().hide(true);
@@ -307,7 +310,7 @@ void Multiplayer::quick_update(double now, menu::Menu* m) {
     using Do = net::Quick::Do;
     menu::LobbyView& v = m->lobby;
     const net::Quick::Fits fits = [this](const net::Info& i) {
-        return i.protocol == net::kProtocolVersion && i.build == build_ && i.state == net::LobbyState::Lobby && i.players < i.max_players && host_mode_ == i.mode &&
+        return i.protocol == net::kProtocolVersion && i.build == build_ && i.state != net::LobbyState::Finale && i.players < i.max_players && host_mode_ == i.mode &&
                has_map(i.map);
     };
     if (role_ == Role::Joining) {
@@ -420,7 +423,7 @@ void Multiplayer::hear(net::Meet& from, double now) {
     while (from.take_invitation(&v)) {
         size_t i = 0;
         while (i < called_.size() && memcmp(called_[i].v.key, v.key, sizeof v.key) != 0) ++i;
-        if (v.gone || v.info.state != net::LobbyState::Lobby) {
+        if (v.gone) {  // v1.0.6 (a game that is on can be joined)
             if (i < called_.size()) called_.erase(called_.begin() + static_cast<long>(i));
             continue;
         }
@@ -466,6 +469,7 @@ void Multiplayer::show_invite(double now, menu::Menu* m) {
         o.difficulty = f.difficulty;
         o.compatible = f.protocol == net::kProtocolVersion && f.build == build_;
         o.have_map = has_map(f.map);
+        o.in_finale = f.state == net::LobbyState::Finale;
     }
     m->invite.on = asked_id_ != 0;
 }
@@ -502,7 +506,7 @@ bool Multiplayer::invite(const std::string& typed, double now) {
     size_t a = typed.find_first_not_of(' ');
     const std::string name = a == std::string::npos ? std::string() : typed.substr(a, typed.find_last_not_of(' ') + 1 - a);
     const std::string plain = net::Meet::plain_name(name);
-    if (plain.empty() || plain == net::Meet::plain_name(name_) || !hosting() || access_ == menu::kAccessLan || host_.lobby().state != net::LobbyState::Lobby) return false;
+    if (plain.empty() || plain == net::Meet::plain_name(name_) || !hosting() || access_ == menu::kAccessLan) return false;
     allowed_ = true;
     if (!online_.on()) go_online(net::Online::Role::Host, now);
     if (!online_.on() || !online_.invites().invite(name)) return false;
@@ -564,6 +568,7 @@ void Multiplayer::kick(int slot, double now) {
 void Multiplayer::browse(int access, bool online, double now) {
     if (role_ == Role::Hosting) host_.stop(now);
     if (role_ == Role::Joining) client_.disconnect(now);
+    end_play();
     role_ = Role::Browsing;
     ear_.stop();
     by_invite_ = false;
@@ -591,8 +596,14 @@ void Multiplayer::browse(int access, bool online, double now) {
     go_online(net::Online::Role::Seeker, now);
 }
 
+int Multiplayer::most(const std::string& mode) const {
+    const int n = most_ ? most_(mode.c_str()) : 0;
+    return n < 1 || n > net::kMaxPlayers ? net::kMaxPlayers : n;
+}
+
 bool Multiplayer::host(const menu::Menu& m, double now) {
     browser_.stop();
+    end_play();
     if (role_ == Role::Joining) client_.disconnect(now);
     role_ = Role::Hosting;
     ear_.stop();
@@ -630,6 +641,7 @@ bool Multiplayer::start_host(double now) {
     sceKernelGetRandomNumber(c.secret, sizeof c.secret);
     c.network = host_access_ == menu::kAccessLan ? 0 : 1;
     c.lobby = random32() | 1u;  // v0.67.0
+    c.max_players = static_cast<uint8_t>(most(host_mode_));  // v1.0.6
     if (!host_.start(&online_, c, now)) return false;
     host_.expect([this](const net::Address& a) { return online_.on() && online_.meet().expects(a); });  // v1.0.3
     share_at_ = 0;
@@ -654,6 +666,7 @@ void Multiplayer::change_settings(const menu::Menu& m) {
     copy(l.mode, sizeof l.mode, host_mode_);
     copy(l.map, sizeof l.map, host_map_);
     l.difficulty = static_cast<uint8_t>(host_difficulty_);
+    host_.set_most(most(host_mode_));  // v1.0.6
     host_.lobby_changed();
     LOGI("mp: the lobby is for %s %s now, difficulty %d", l.mode, l.map, host_difficulty_);
 }
@@ -793,7 +806,11 @@ bool Multiplayer::start_game(double now, net::Start* out, int* host_character) {
     st.difficulty = static_cast<uint8_t>(difficulty < 0 ? 0 : difficulty > 3 ? 3 : difficulty);
     st.seed = static_cast<uint32_t>(now * 1000.0) | 1u;
     host_.start_game(st);
-    leave_online();  // v0.67.0 nobody can join any more
+    host_.let_in(true);  // v1.0.6 who comes now takes a bot's place: the lobby stays on the lists
+    begin_play(l);
+    start_ = st;
+    for (int s = 0; s < net::kMaxPlayers; ++s)
+        if (got[s] >= 0) plays_[s] = got[s], note_had(names_[s], got[s]);
     *out = st;
     host_.set_timeout(net::kGameTimeout);
     host_.update(now);
@@ -809,7 +826,80 @@ bool Multiplayer::take_start(net::Start* out, int* character) {
     const int c = slot >= 0 && slot < net::kMaxPlayers ? client_.lobby().players[slot].character : 0;
     *character = c >= 0 && c < 4 ? c : 0;
     client_.set_timeout(net::kGameTimeout);
+    begin_play(client_.lobby());  // v1.0.6
     return true;
+}
+
+// ---- v1.0.6 people come and go while a game is on ----
+
+void Multiplayer::begin_play(const net::Lobby& l) {
+    end_play();
+    playing_ = true;
+    for (int s = 0; s < net::kMaxPlayers; ++s) names_[s] = l.players[s].present ? l.players[s].name : "";
+}
+
+void Multiplayer::end_play() {
+    playing_ = false;
+    online_at_ = 0;
+    guests_.clear();
+    had_.clear();
+    for (int s = 0; s < net::kMaxPlayers; ++s) names_[s].clear(), plays_[s] = -1;
+}
+
+void Multiplayer::note_had(const std::string& name, int character) {
+    for (size_t i = 0; i < had_.size(); ++i)
+        if (had_[i].name == name) had_.erase(had_.begin() + static_cast<long>(i--));
+    if (had_.size() >= 32) had_.erase(had_.begin());  // [Ours]
+    had_.push_back({name, character});
+}
+
+bool Multiplayer::take_guest(Guest* out) {
+    if (guests_.empty()) return false;
+    *out = guests_.front();
+    guests_.erase(guests_.begin());
+    return true;
+}
+
+int Multiplayer::seat(int slot, const bool there[4], const bool alive[4]) {
+    if (!hosting() || !playing_ || !host_.connected(slot)) return -1;
+    net::LobbyPlayer& p = host_.lobby().players[slot];
+    bool left[4];
+    for (int c = 0; c < 4; ++c) {
+        left[c] = there[c];
+        for (int s = 0; s < net::kMaxPlayers; ++s) left[c] = left[c] && (s == slot || plays_[s] != c);
+    }
+    int got = -1;
+    for (const Had& h : had_)
+        if (h.name == p.name && left[h.character]) got = h.character;
+    if (got < 0 && p.character < 4 && left[p.character]) got = p.character;
+    for (int k = 0; k < 8 && got < 0; ++k)
+        if (left[k & 3] && (alive[k & 3] || k >= 4)) got = k & 3;
+    if (got < 0) return -1;
+    p.character = static_cast<uint8_t>(got);
+    plays_[slot] = got;
+    note_had(p.name, got);
+    host_.lobby_changed();
+    net::Start st = start_;
+    copy(st.map, sizeof st.map, host_.lobby().map);
+    host_.start_for(slot, st);
+    LOGI("mp: %s plays survivor %d", p.name, got);
+    return got;
+}
+
+void Multiplayer::now_on(const char* map) {
+    if (!hosting() || !playing_) return;
+    net::Lobby& l = host_.lobby();
+    if (l.state == net::LobbyState::InGame && strcasecmp(l.map, map) == 0) return;
+    copy(l.map, sizeof l.map, map);
+    l.state = net::LobbyState::InGame;
+    host_.lobby_changed();
+}
+
+void Multiplayer::finale() {
+    if (!hosting() || !playing_ || host_.lobby().state == net::LobbyState::Finale) return;
+    host_.lobby().state = net::LobbyState::Finale;
+    host_.lobby_changed();
+    LOGI("mp: the finale has begun: nobody comes in any more");
 }
 
 // v0.67.0 while a map loads.
@@ -818,18 +908,17 @@ void Multiplayer::still_here(double now) {
     if (role_ == Role::Joining) client_.still_here(now);
 }
 
-void Multiplayer::update_game(double now) {
-    log_traffic(now);
-    if (role_ == Role::Hosting && pending_ == Pending::None) host_.update(now);
-    if (role_ == Role::Joining) client_.update(now);
+int Multiplayer::slot_of(int character) {
+    if (role_ != Role::Hosting && role_ != Role::Joining) return -1;
+    const net::Lobby& l = role_ == Role::Hosting ? host_.lobby() : client_.lobby();
+    for (int s = 0; s < net::kMaxPlayers; ++s)
+        if (l.players[s].present && l.players[s].character == character) return s;
+    return -1;
 }
 
 const char* Multiplayer::name_of(int character) {
-    if (role_ != Role::Hosting && role_ != Role::Joining) return "";
-    const net::Lobby& l = role_ == Role::Hosting ? host_.lobby() : client_.lobby();
-    for (const net::LobbyPlayer& p : l.players)
-        if (p.present && p.character == character) return p.name;
-    return "";
+    const int s = slot_of(character);
+    return s < 0 ? "" : (role_ == Role::Hosting ? host_.lobby() : client_.lobby()).players[s].name;
 }
 
 int Multiplayer::players() {
@@ -839,6 +928,7 @@ int Multiplayer::players() {
 
 void Multiplayer::leave(double now) {
     have_start_ = false;
+    end_play();
     quick_.stop();
     if (role_ == Role::Hosting) host_.stop(now);
     if (role_ == Role::Joining) client_.disconnect(now);
@@ -885,7 +975,8 @@ void Multiplayer::update(double now, menu::Menu* m) {
         }
     }
     log_traffic(now);
-    if (online_.on()) {  // v0.67.0
+    if (online_.on() && now >= online_at_) {  // v0.67.0
+        if (playing_) online_at_ = now + 0.1;  // v1.0.6
 #ifndef L4D2VITA_ONLINE_TEST
         net::Address a;
         int which;
@@ -907,7 +998,8 @@ void Multiplayer::update(double now, menu::Menu* m) {
         online_.update(now, role_ == Role::Browsing ? &browser_ : nullptr);
     }
     clock_ = now;
-    m->net_line = role_ == Role::Joining ? std::string() : online_line();
+    const bool looked_at = !playing_ || m->active();  // v1.0.6 the menu's words cost time
+    if (looked_at) m->net_line = role_ == Role::Joining ? std::string() : online_line();
     switch (role_) {
         case Role::None: return;
         case Role::Browsing: {
@@ -925,18 +1017,23 @@ void Multiplayer::update(double now, menu::Menu* m) {
                         return;
                     }
                 bool there = false;
-                for (const net::Meet::Far& g : online_.meet().far(now, browser_)) there |= g.info.lobby == wanted_;
+                net::Meet::Far way{};
+                for (const net::Meet::Far& g : online_.meet().far(now, browser_))
+                    if (g.info.lobby == wanted_) there = true, way = g;
                 v.state = menu::LobbyView::State::Joining;
                 v.access = access_;
                 v.players[0].name = joining_host_;
                 if ((there || by_invite_) && now < wanted_until_) return;
                 const bool served = online_.meet().up() > 0;
                 LOGI("mp: join ended (%s)", there ? "no way through" : served ? "the lobby is gone" : "no server");
+                if (there)  // v1.0.6 (what is needed to find out why; no addresses)
+                    LOGI("mp: this router %s, theirs %s and has %d addresses; the second socket was %s", online_.strict() ? "is strict" : online_.meet().found_self() ? "is not strict" : "is not known",
+                         way.strict ? "is strict" : "is not", way.ways, way.second ? "tried too" : "not tried");
                 leave(now);
                 v.state = menu::LobbyView::State::Failed;
                 v.failure = there ? "The two routers don't let you connect to this player. Another game may work, or another network."  // [Ours]
                             : by_invite_ && !served ? "The game servers don't answer. Check your Wi-Fi and try again."  // v1.0.3 [Ours]
-                            : by_invite_ ? "This lobby doesn't answer any more. It may have closed, or its game has begun."
+                            : by_invite_ ? "This lobby doesn't answer any more. It may have closed."
                                   : "#L4D360UI_MsgBx_DisconnectedFromSession";
                 return;
             }
@@ -957,7 +1054,8 @@ void Multiplayer::update(double now, menu::Menu* m) {
                 f.players = i.players;
                 f.max_players = i.max_players;
                 f.difficulty = i.difficulty;
-                f.in_game = i.state == net::LobbyState::InGame;
+                f.in_game = i.state != net::LobbyState::Lobby;
+                f.in_finale = i.state == net::LobbyState::Finale;  // v1.0.6
                 f.ping = static_cast<int>(ping * 1000.f + 0.5f);
                 f.compatible = i.protocol == net::kProtocolVersion && i.build == build_;
                 f.reach = reach;
@@ -981,14 +1079,19 @@ void Multiplayer::update(double now, menu::Menu* m) {
             host_.update(now);
             net::Host::Event e;
             while (host_.poll_event(&e)) {
-                const char* who = host_.lobby().players[e.slot].name;
-                if (e.type == net::Host::Event::Joined) LOGI("mp: %s joined", who);
-                else if (e.type == net::Host::Event::Left) LOGI("mp: a player left (slot %d, reason %d)", e.slot, static_cast<int>(e.reason));
+                const bool came = e.type == net::Host::Event::Joined;
+                if (!came && e.type != net::Host::Event::Left) continue;
+                if (came) names_[e.slot] = host_.lobby().players[e.slot].name;
+                else plays_[e.slot] = -1;
+                if (came) LOGI("mp: %s joined", names_[e.slot].c_str());
+                else LOGI("mp: a player left (slot %d, reason %d)", e.slot, static_cast<int>(e.reason));
+                if (playing_) guests_.push_back({e.slot, came, names_[e.slot]});  // v1.0.6
             }
             if (quick_.on()) {  // v1.0.2 it is new, and Quick Match may still go to somebody else's
                 quick_update(now, m);
                 if (quick_.on() || role_ != Role::Hosting) return;
             }
+            if (!looked_at) return;
             menu::LobbyView& v = m->lobby;
             v.state = menu::LobbyView::State::In;
             v.host = true;
@@ -1032,8 +1135,16 @@ void Multiplayer::update(double now, menu::Menu* m) {
             } else if (st == S::Connected) {
                 v.state = menu::LobbyView::State::In;
                 v.you = client_.slot();
-                fill_lobby(client_.lobby(), &v);
-                if (!has_map(client_.lobby().map)) {  // [Data] as the game does with a campaign that isn't installed
+                if (looked_at) fill_lobby(client_.lobby(), &v);
+                for (int s = 0; s < net::kMaxPlayers && playing_; ++s) {  // v1.0.6 who came, who left, by the host's list
+                    const net::LobbyPlayer& p = client_.lobby().players[s];
+                    const char* const is = p.present ? p.name : "";
+                    if (names_[s] == is) continue;
+                    if (!names_[s].empty()) guests_.push_back({s, false, names_[s]});
+                    if (*is) guests_.push_back({s, true, is});
+                    names_[s] = is;
+                }
+                if (!playing_ && !has_map(client_.lobby().map)) {  // [Data] as the game does with a campaign that isn't installed
                     LOGI("mp: %s is not on this Vita: out of the lobby", client_.lobby().map);
                     leave(now);
                     v.state = menu::LobbyView::State::Failed;

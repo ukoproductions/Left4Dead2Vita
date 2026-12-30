@@ -13,6 +13,7 @@
 #include "flashlight.h"
 #include "tone.h"
 #include "infected_tint.h"
+#include "vchr_shell.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,6 +137,15 @@ const char* kVsOutline =
     "    gl_Position = c;\n"
     "}\n";
 static_assert(kOutlineBones * 3 == 192, "keep the outline shader array size in sync");
+// v1.0.6 the survivors have up to 88: the same program with room for them, for them only.
+constexpr uint32_t kOutlineBonesMany = 96;
+std::string outline_many_source() {
+    std::string s = kVsOutline;
+    const std::string few = "uBones[" CR_STR(192) "]", many = "uBones[" CR_STR(288) "]";
+    s.replace(s.find(few), few.size(), many);
+    return s;
+}
+static_assert(kOutlineBonesMany * 3 == 288, "keep the outline shader array size in sync");
 const char* kFsOutline = "float4 main(uniform float4 uColor) : COLOR\n{\n    return uColor;\n}\n";
 
 // v0.51.2 the flashlight's pass over a character (render/flashlight.h, [SDK] DoFlashlight, the
@@ -193,39 +203,37 @@ const char* kFsFlashChar =
 // and offset), the way to the light (vLight) and the normal; vColor.a is the fog amount.
 #define CR_FL_IN "float3 vProj : TEXCOORD2, float3 vLight : TEXCOORD3, float3 vNormal : TEXCOORD4"
 #define CR_FL_UNI "uniform sampler2D uCookie, uniform float4 uAtten, uniform float uFlashFar, uniform float uFade"
-#define CR_FL_TERM                                                                                                      \
-    "    float dd = dot(vLight, vLight);\n    float rd = rsqrt(dd);\n"                                                   \
-    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                              \
-    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n"       \
-    "    float3 flash = tex2Dproj(uCookie, vProj).rgb * (step(0.0, vProj.z) * nl * at * uAtten.w * (1.0 - vColor.a));\n"
+// v1.0.6 only where some of it arrives (world_renderer.cpp WR_FL_WHERE); the picture is grey, its red is all of it.
+#define CR_FL_WHERE                                                                                                     \
+    "    float ck = tex2Dproj(uCookie, vProj).r;\n    float dd = dot(vLight, vLight);\n    float3 light = vColor.rgb;\n"   \
+    "    if (ck > 0.0 && vProj.z > 0.0 && dd * uFlashFar * uFlashFar < 6.25) {\n        float rd = rsqrt(dd);\n"         \
+    "        float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                          \
+    "        float at = saturate(uAtten.y * rd) * saturate(2.5 - dd * rd * uFlashFar);\n"
+#define CR_FL_TERM CR_FL_WHERE "        light = light + ck * nl * at * uAtten.w * (1.0 - vColor.a);\n    }\n"
 // v0.66.0 the light on a held or hanging survivor in that place (flashlight.h `cinematic`), added
 // in linear light (world_renderer.cpp WR_FS_CINE_TERM: the same terms).
 #define CR_CI_UNI CR_FL_UNI ", uniform float3 uFlashColor"
 #define CR_CI_TERM                                                                                                      \
-    "    float dd = dot(vLight, vLight);\n    float rd = rsqrt(dd);\n"                                                   \
-    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                              \
-    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n"       \
-    "    float ck = tex2Dproj(uCookie, vProj).r;\n"                                                                      \
-    "    ck = pow(max(ck * (1.0 - vColor.a), 0.0001), 2.2);\n"                                                          \
-    "    float3 flash = uFlashColor * (step(0.0, vProj.z) * nl * at * ck);\n"
-#define CR_SUM_FL "(vColor.rgb + flash)"
-#define CR_SUM_CI "pow(pow(max(vColor.rgb, float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) + flash, float3(0.4545455, 0.4545455, 0.4545455))"
-#define CR_FS_FL(uni, term, sum)                                                                                         \
+    CR_FL_WHERE                                                                                                         \
+    "        ck = pow(max(ck * (1.0 - vColor.a), 0.0001), 2.2);\n"                                                      \
+    "        light = pow(max(light, float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) + uFlashColor * (nl * at * ck);\n" \
+    "        light = pow(light, float3(0.4545455, 0.4545455, 0.4545455));\n    }\n"
+#define CR_FS_FL(uni, term)                                                                                         \
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, " CR_FL_IN ",\n"                                         \
     "            uniform sampler2D uTex, uniform float3 uFogColor, " uni ") : COLOR\n"                                    \
     "{\n    float4 t = tex2D(uTex, vTex);\n" term                                                                        \
-    "    return float4(t.rgb * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
-#define CR_FS_TINT_FL(uni, term, sum)                                                                                    \
+    "    return float4(t.rgb * light * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
+#define CR_FS_TINT_FL(uni, term)                                                                                    \
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, " CR_FL_IN ",\n"                                         \
     "            uniform sampler2D uTex, uniform sampler2D uPal, uniform float4 uTint, uniform float3 uFogColor,\n"       \
     "            " uni ") : COLOR\n"                                                                                      \
     "{\n    float4 b = tex2D(uTex, vTex);\n    float u = b.a * uTint.z + uTint.w;\n"                                     \
     "    float3 s = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uPal, float2(u, uTint.y)).rgb;\n" term     \
-    "    return float4(lerp(c, s, b.g) * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
-const char* kFsFl = CR_FS_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
-const char* kFsCi = CR_FS_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
-const char* kFsTintFl = CR_FS_TINT_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
-const char* kFsTintCi = CR_FS_TINT_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
+    "    return float4(lerp(c, s, b.g) * light * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
+const char* kFsFl = CR_FS_FL(CR_FL_UNI, CR_FL_TERM);
+const char* kFsCi = CR_FS_FL(CR_CI_UNI, CR_CI_TERM);
+const char* kFsTintFl = CR_FS_TINT_FL(CR_FL_UNI, CR_FL_TERM);
+const char* kFsTintCi = CR_FS_TINT_FL(CR_CI_UNI, CR_CI_TERM);
 #define CR_CUT_FL_HEAD(extra, uni)                                                                                 \
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float3 vRef : TEXCOORD1, " CR_FL_IN ",\n"           \
     "            uniform sampler2D uTex,\n" extra "            uniform float4 uCut[6], uniform float3 uFogColor, " uni ") : COLOR\n" \
@@ -233,25 +241,23 @@ const char* kFsTintCi = CR_FS_TINT_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
     "    float3 a = float3(dot(uCut[0].xyz, vRef) + uCut[0].w, dot(uCut[1].xyz, vRef) + uCut[1].w, dot(uCut[2].xyz, vRef) + uCut[2].w);\n" \
     "    float3 b = float3(dot(uCut[3].xyz, vRef) + uCut[3].w, dot(uCut[4].xyz, vRef) + uCut[4].w, dot(uCut[5].xyz, vRef) + uCut[5].w);\n" \
     "    clip(min(dot(a, a), dot(b, b)) - 1.0);\n"
-#define CR_FS_CUT_FL(uni, term, sum)                                                                               \
+#define CR_FS_CUT_FL(uni, term)                                                                               \
     CR_CUT_FL_HEAD("", uni)                                                                                        \
     "    float4 t = tex2D(uTex, vTex);\n" term                                                                     \
-    "    return float4(t.rgb * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
-#define CR_FS_TINT_CUT_FL(uni, term, sum)                                                                          \
+    "    return float4(t.rgb * light * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
+#define CR_FS_TINT_CUT_FL(uni, term)                                                                          \
     CR_CUT_FL_HEAD("            uniform sampler2D uPal, uniform float4 uTint,\n", uni)                             \
     "    float4 bt = tex2D(uTex, vTex);\n    float u = bt.a * uTint.z + uTint.w;\n"                                \
     "    float3 s = tex2D(uPal, float2(u, uTint.x)).rgb;\n    float3 c = tex2D(uPal, float2(u, uTint.y)).rgb;\n" term \
-    "    return float4(lerp(c, s, bt.g) * " sum " * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
-const char* kFsCutFl = CR_FS_CUT_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
-const char* kFsCutCi = CR_FS_CUT_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
-const char* kFsTintCutFl = CR_FS_TINT_CUT_FL(CR_FL_UNI, CR_FL_TERM, CR_SUM_FL);
-const char* kFsTintCutCi = CR_FS_TINT_CUT_FL(CR_CI_UNI, CR_CI_TERM, CR_SUM_CI);
+    "    return float4(lerp(c, s, bt.g) * light * (1.0 + vColor.a) + uFogColor * (vColor.a * vColor.a), uFade);\n}\n"
+const char* kFsCutFl = CR_FS_CUT_FL(CR_FL_UNI, CR_FL_TERM);
+const char* kFsCutCi = CR_FS_CUT_FL(CR_CI_UNI, CR_CI_TERM);
+const char* kFsTintCutFl = CR_FS_TINT_CUT_FL(CR_FL_UNI, CR_FL_TERM);
+const char* kFsTintCutCi = CR_FS_TINT_CUT_FL(CR_CI_UNI, CR_CI_TERM);
 #undef CR_FS_TINT_CUT_FL
 #undef CR_FS_CUT_FL
 #undef CR_FS_TINT_FL
 #undef CR_FS_FL
-#undef CR_SUM_CI
-#undef CR_SUM_FL
 #undef CR_CI_TERM
 #undef CR_CI_UNI
 #undef CR_CUT_FL_HEAD
@@ -425,6 +431,18 @@ bool CharacterModel::make_face(const uint8_t* flexed) {
     return true;
 }
 
+bool CharacterModel::make_shell(float cell) {
+    if (!ok || shell_ibo) return shell_ibo != 0;
+    if (!view.vertices) return false;
+    const std::vector<uint16_t> idx = vchrfmt::vchr_shell(view, cell);
+    if (idx.empty()) return false;
+    glGenBuffers(1, &shell_ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, shell_ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizei>(idx.size() * sizeof(uint16_t)), idx.data(), GL_STATIC_DRAW);
+    shell_count = static_cast<uint32_t>(idx.size());
+    return true;
+}
+
 void CharacterModel::reset_face() {
     if (!face.bind.empty()) memcpy(face.cur.data(), face.bind.data(), face.bind.size() * sizeof face.bind[0]);
 }
@@ -455,7 +473,9 @@ void CharacterModel::unload() {
     tint = nullptr;
     if (vbo) glDeleteBuffers(1, &vbo);
     if (ibo) glDeleteBuffers(1, &ibo);
-    vbo = ibo = 0;
+    if (shell_ibo) glDeleteBuffers(1, &shell_ibo);
+    vbo = ibo = shell_ibo = 0;
+    shell_count = 0;
     if (face.vbo) glDeleteBuffers(1, &face.vbo);
     if (face.ibo) glDeleteBuffers(1, &face.ibo);
     face = FaceMesh();
@@ -880,7 +900,7 @@ bool link_program(Prog& p, GLuint vs, const char* fs_src, const char* what, bool
 // v0.64.1 linked by the first init(), copied by the rest.
 struct SharedPrograms {
     bool tried = false;
-    Prog prog, tint, cutp, cutt, outline, fl[4], ci[4], see;
+    Prog prog, tint, cutp, cutt, outline, outline_many, fl[4], ci[4], see;
     bool merge = false, cine = false;
     unsigned white = 0;
 };
@@ -988,11 +1008,12 @@ bool CharacterRenderer::init() {
                      all ? "ready" : set ? "unavailable (that light leaves them out)" : "unavailable (the added pass is used)");
             }
         }
-        // v0.50: the glow outline program (optional: without it nothing glows).
-        {
-            GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, kVsOutline, "outline vertex");
-            GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsOutline, "outline fragment");
-            Prog& o = g_sh.outline;
+        // v0.50: the glow outline program (optional: without it nothing glows). v1.0.6 and the one for more bones.
+        const GLuint fs = compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsOutline, "outline fragment");
+        const std::string many = outline_many_source();
+        for (int k = 0; k < 2; ++k) {
+            GLuint vs = compile_shader(GL_CG_VERTEX_SHADER_EXT, k ? many.c_str() : kVsOutline, k ? "outline vertex, more bones" : "outline vertex");
+            Prog& o = k ? g_sh.outline_many : g_sh.outline;
             if (vs && fs) {
                 o.id = glCreateProgram();
                 glAttachShader(o.id, vs);
@@ -1027,6 +1048,7 @@ bool CharacterRenderer::init() {
     cutp_ = g_sh.cutp;
     cutt_ = g_sh.cutt;
     outline_ = g_sh.outline;
+    outline_many_ = g_sh.outline_many;
     for (int i = 0; i < 4; ++i) {
         fl_[i] = g_sh.fl[i];
         ci_[i] = g_sh.ci[i];
@@ -1327,9 +1349,18 @@ void CharacterRenderer::set_cuts(const float* rows, int n) {
                 cuts_[e * 12 + r * 4 + k] = e < n ? rows[e * 12 + r * 4 + k] : (r == 0 && k == 3 ? 2.f : 0.f);
 }
 
+void CharacterRenderer::light_cube(const float p[3], bool boosted, const float* other, float out[6][3]) {
+    if (g_model_light) g_model_light->cube_at(p, out, boosted, other);
+    else ModelLight::fallback(out);
+}
+
+void CharacterRenderer::set_light(const float cube[6][3]) {
+    memcpy(cube_, cube, sizeof cube_);
+    scene_cube();
+}
+
 void CharacterRenderer::light_at(const float p[3], bool boosted, const float* other) {
-    if (g_model_light) g_model_light->cube_at(p, cube_, boosted, other);
-    else ModelLight::fallback(cube_);
+    light_cube(p, boosted, other, cube_);
     scene_cube();
 }
 
@@ -1349,9 +1380,8 @@ void CharacterRenderer::scene_cube() {
 
 void CharacterRenderer::outline_begin() {
     if (!cur_ || !outline_.id) return;
-    glUseProgram(outline_.id);
     cur_ = &outline_;
-    glUniformMatrix4fv(outline_.vp, 1, GL_FALSE, vp_.m);
+    outline_vp_[0] = outline_vp_[1] = false;
     glDisableVertexAttribArray(2);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -1361,47 +1391,80 @@ void CharacterRenderer::outline_begin() {
     glBlendFunc(GL_ONE, GL_ONE);
 }
 
-void CharacterRenderer::outline(const CharacterModel& m, const float* skin, const float rgb[3], CharacterDrawStats* stats) {
-    if (!m.ok || cur_ != &outline_) return;
+const CharacterRenderer::Program* CharacterRenderer::outline_for(const CharacterModel& m) {
+    if (!m.ok || cur_ != &outline_) return nullptr;
+    const uint32_t bones = m.view.header->bones.count;
+    const bool many = bones > kOutlineBones;
+    if (bones > kOutlineBonesMany || (many && !outline_many_.id)) return nullptr;  // [Ours] none of what glows has more
+    const Program* p = many ? &outline_many_ : &outline_;
+    glUseProgram(p->id);
+    if (!outline_vp_[many]) glUniformMatrix4fv(p->vp, 1, GL_FALSE, vp_.m);
+    outline_vp_[many] = true;
+    return p;
+}
+
+void CharacterRenderer::outline_draw(const CharacterModel& m, const float* skin, bool coarse, CharacterDrawStats* stats) {
     const vchrfmt::VchrHeader& h = *m.view.header;
-    if (h.bones.count > kOutlineBones) return;  // [Ours] no glow for a model with more bones (none of the pickups)
+    const Program& p = h.bones.count > kOutlineBones ? outline_many_ : outline_;
+    coarse = coarse && m.shell_ibo;
     glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
-    glUniform4fv(outline_.bones, static_cast<GLsizei>(h.bones.count * 3), skin);
-    glUniform4f(outline_.tint, rgb[0], rgb[1], rgb[2], 1.f);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, coarse ? m.shell_ibo : m.ibo);
+    glUniform4fv(p.bones, static_cast<GLsizei>(h.bones.count * 3), skin);
     const GLsizei stride = sizeof(vchrfmt::VchrVertex);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, pos)));
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, normal)));
     glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, bone)));
     glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(offsetof(vchrfmt::VchrVertex, weight)));
-    // Pass 0 marks the silhouette in stencil bit 2; pass 1 draws it pushed out 2 pixels where
-    // nothing is marked: a ring round it (as the map props' glow, WorldRenderer::draw_glows).
-    glStencilMask(0x02);
-    for (int pass = 0; pass < 2; ++pass) {
-        if (pass == 0) {
-            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-            glStencilFunc(GL_ALWAYS, 0x02, 0x02);
-            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-            glUniform2f(outline_.pal, 0.f, 0.f);
-        } else {
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            glStencilFunc(GL_NOTEQUAL, 0x02, 0x02);
-            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-            glUniform2f(outline_.pal, 2.f * 2.f / 960.f, 2.f * 2.f / 544.f);
-        }
-        for (uint32_t i = 0; i < h.meshes.count; ++i) {
-            const vchrfmt::VchrMesh& me = m.view.meshes[i];
-            if (me.material < h.materials.count && (m.view.materials[me.material].flags & vchrfmt::VCHRM_NODRAW)) continue;
-            if (vchrfmt::mesh_body_part(me) >= 0 && vchrfmt::mesh_submodel(me) != 0) continue;
-            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(me.index_count), GL_UNSIGNED_SHORT,
-                           reinterpret_cast<void*>(static_cast<uintptr_t>(me.index_start) * sizeof(uint16_t)));
-            if (stats) ++stats->draws;
-        }
+    if (coarse) {
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(m.shell_count), GL_UNSIGNED_SHORT, nullptr);
+        if (stats) ++stats->draws, stats->triangles += m.shell_count / 3;
+        return;
     }
+    for (uint32_t i = 0; i < h.meshes.count; ++i) {
+        const vchrfmt::VchrMesh& me = m.view.meshes[i];
+        if (me.material < h.materials.count && (m.view.materials[me.material].flags & vchrfmt::VCHRM_NODRAW)) continue;
+        if (vchrfmt::mesh_body_part(me) >= 0 && vchrfmt::mesh_submodel(me) != 0) continue;
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(me.index_count), GL_UNSIGNED_SHORT,
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(me.index_start) * sizeof(uint16_t)));
+        if (stats) ++stats->draws, stats->triangles += me.index_count / 3;
+    }
+}
+
+// Marks the silhouette in stencil bit 2 ...
+void CharacterRenderer::outline_mark(const CharacterModel& m, const float* skin, bool coarse, CharacterDrawStats* stats) {
+    const Program* p = outline_for(m);
+    if (!p) return;
+    glStencilMask(0x02);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glStencilFunc(GL_ALWAYS, 0x02, 0x02);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glUniform4f(p->tint, 0.f, 0.f, 0.f, 0.f);
+    glUniform2f(p->pal, 0.f, 0.f);
+    outline_draw(m, skin, coarse, stats);
+}
+
+// ... and draws it pushed out 2 pixels where nothing is marked: a ring round it (as the map props' glow,
+// WorldRenderer::draw_glows).
+void CharacterRenderer::outline_ring(const CharacterModel& m, const float* skin, const float rgb[3], bool coarse, CharacterDrawStats* stats) {
+    const Program* p = outline_for(m);
+    if (!p) return;
+    glStencilMask(0x02);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glStencilFunc(GL_NOTEQUAL, 0x02, 0x02);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);  // once a pixel: the colour is added, and a body lies over itself many times
+    glUniform4f(p->tint, rgb[0], rgb[1], rgb[2], 1.f);
+    glUniform2f(p->pal, 2.f * 2.f / 960.f, 2.f * 2.f / 544.f);
+    outline_draw(m, skin, coarse, stats);
+}
+
+void CharacterRenderer::outline(const CharacterModel& m, const float* skin, const float rgb[3], CharacterDrawStats* stats) {
+    outline_mark(m, skin, false, stats);
+    outline_ring(m, skin, rgb, false, stats);
 }
 
 void CharacterRenderer::outline_end() {
     if (cur_ != &outline_) return;
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glStencilMask(0xFF);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_BLEND);

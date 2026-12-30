@@ -184,38 +184,14 @@ int main(int argc, char** argv) {
         else { usage(); return 1; }
     }
     if (list_maps) {
-        // Every maps/*.bsp the game's search paths hold (loose or in VPKs), one name a line,
-        // sorted: the converter window's map list.
+        // One name a line, sorted.
         gamefs::GameFS gfs;
         std::string err;
         if (!gfs.mount_gameinfo(game_dir, mod, &err)) {
             std::fprintf(stderr, "game filesystem: %s\n", err.c_str());
             return 2;
         }
-        // Loose maps from each search path's maps/ folder (not a walk of the whole tree) and
-        // the maps inside its VPK.
-        std::set<std::string> names;
-        auto add = [&](const std::string& p) {
-            if (p.size() > 9 && p.compare(0, 5, "maps/") == 0 && p.find('/', 5) == std::string::npos &&
-                p.compare(p.size() - 4, 4, ".bsp") == 0)
-                names.insert(p.substr(5, p.size() - 9));
-        };
-        const std::vector<gamefs::GameFS::MountInfo> mi = gfs.mounts();
-        std::vector<std::string> paths;
-        std::vector<bool> in_vpk;
-        for (size_t m = 0; m < mi.size(); ++m) {
-            std::error_code ec;
-            if (!mi[m].dir.empty())
-                for (const auto& e : fs::directory_iterator(fs::path(mi[m].dir) / "maps", ec))
-                    {
-                        const auto u = e.path().filename().u8string();  // v0.53.1: never throws (gamefs.cpp)
-                        add("maps/" + vpk::normalize_path(std::string(u.begin(), u.end())));
-                    }
-            if (!mi[m].has_vpk) continue;
-            gfs.list_vpk(m, &paths);
-            for (const std::string& p : paths) add(p);
-        }
-        for (const std::string& n : names) std::printf("%s\n", n.c_str());
+        for (const std::string& n : gfs.map_names()) std::printf("%s\n", n.c_str());
         return 0;
     }
     if (in.empty()) { usage(); return 1; }

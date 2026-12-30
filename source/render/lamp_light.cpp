@@ -84,7 +84,7 @@ bool LampLight::load(const char* data_dir, const char* map, const vmapfmt::VmapV
     for (uint32_t i = 0; i < patches; ++i)
         for (uint32_t c = 0; c < w.patches[i].chunk_count; ++c) chunk_patches_[at[w.chunk_refs[w.patches[i].first_chunk + c]]++] = i;
     table_.assign(size_t(lightstyle::kStyles) * 256, 0);
-    sight_.assign(w.header->lamps.count ? kSights : 0, Sight());
+    sight_.assign(w.header->lamps.count ? kSights : 0, 0u);
     view_ = w;
     math();
     LOGI("lamps: %u with a style of their own light %u lightmaps and %u props; %u materials of glows; %u KB", w.header->lamps.count, patches, props, w.header->sprites.count,
@@ -319,16 +319,23 @@ void LampLight::light_at(const float p[3], const coll::World& world, float cube[
         if (much <= 0.f || (l.type != 0 && most * much < 0.0002f)) continue;  // [Bin] r_worldlightmin
         // What it sees: by cells of 32, the world does not move.
         const int cx = static_cast<int>(floorf(p[0] / 32.f)), cy = static_cast<int>(floorf(p[1] / 32.f)), cz = static_cast<int>(floorf(p[2] / 32.f));
-        const uint32_t key = ((i + 1) * 0x9E3779B1u) ^ (static_cast<uint32_t>(cx & 0x7FF) << 21 | static_cast<uint32_t>(cy & 0x7FF) << 10 | static_cast<uint32_t>(cz & 0x3FF));
-        Sight& s = sight_[(key ^ key >> 13) % kSights];
-        if (s.key != key) {
-            const float zero[3] = {0, 0, 0};
-            coll::Trace t;
-            world.trace(p, l.pos, zero, zero, 0x4481, &t);
-            s.key = key;
-            s.sees = t.fraction >= 1.f || (1.f - t.fraction) * dist <= 8.f;
+        uint32_t key = ((i + 1) * 0x9E3779B1u) ^ (static_cast<uint32_t>(cx & 0x7FF) << 21 | static_cast<uint32_t>(cy & 0x7FF) << 10 | static_cast<uint32_t>(cz & 0x3FF));
+        key = (key ^ key >> 16) * 0x85EBCA6Bu;  // well mixed: one bit of it is not kept
+        key = (key ^ key >> 13) * 0xC2B2AE35u;
+        key ^= key >> 16;
+        uint32_t& cell = sight_[key % kSights];
+        uint32_t known = __atomic_load_n(&cell, __ATOMIC_RELAXED);
+        if (known >> 1 != (key & 0x7FFFFFFFu) || !known) {
+            bool sees = dist <= 8.f;
+            if (!sees) {
+                const float back = 8.f / dist;
+                const float to[3] = {l.pos[0] - (l.pos[0] - p[0]) * back, l.pos[1] - (l.pos[1] - p[1]) * back, l.pos[2] - (l.pos[2] - p[2]) * back};
+                sees = world.clear(p, to, 0x4481);
+            }
+            known = key << 1 | (sees ? 1u : 0u);
+            __atomic_store_n(&cell, known, __ATOMIC_RELAXED);
         }
-        if (!s.sees) continue;
+        if (!(known & 1u)) continue;
         for (int f = 0; f < 6; ++f) {
             const float c = (f & 1 ? -1.f : 1.f) * d[f / 2];
             if (c <= 0.f) continue;

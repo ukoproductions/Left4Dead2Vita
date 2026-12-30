@@ -85,6 +85,8 @@ SoundMixers::Layer* SoundMixers::find_layer(const char* name) {
 
 bool SoundMixers::load(const char* text, size_t size, const char* mixer) {
     rules_.clear();
+    set_of_.clear();
+    sets_.clear();
     groups_.clear();
     layers_.clear();
     last_update_ = -1;
@@ -153,10 +155,32 @@ bool SoundMixers::load(const char* text, size_t size, const char* mixer) {
     return !rules_.empty();
 }
 
+void SoundMixers::rules_of(const char* wave, std::vector<uint16_t>* out) const {
+    out->clear();
+    for (size_t k = 0; k < rules_.size() && k < 0xFFFF; ++k)
+        if (contains_nocase(wave, rules_[k].wave)) out->push_back(static_cast<uint16_t>(k));
+}
+
 MixMatch SoundMixers::match(const MixSource& s) const {
     MixMatch m;
-    for (const Rule& r : rules_) {
-        if (!contains_nocase(s.wave, r.wave)) continue;
+    std::vector<uint16_t> own;
+    const std::vector<uint16_t>* of = &own;
+    if (s.wave_id < 0) {
+        rules_of(s.wave, &own);
+    } else {
+        const size_t id = static_cast<size_t>(s.wave_id);
+        if (set_of_.size() <= id) set_of_.resize(id + 256, 0);
+        if (!set_of_[id]) {
+            rules_of(s.wave, &own);
+            size_t k = 0;
+            while (k < sets_.size() && sets_[k] != own) ++k;
+            if (k == sets_.size()) sets_.push_back(own);
+            set_of_[id] = static_cast<uint16_t>(k + 1);
+        }
+        of = &sets_[set_of_[id] - 1u];
+    }
+    for (const uint16_t at : *of) {
+        const Rule& r = rules_[at];
         if (!r.classname.empty()) {
             if (strcasecmp(r.classname.c_str(), "localPlayer") == 0) {
                 if (!s.local_player) continue;

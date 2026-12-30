@@ -65,6 +65,19 @@ TEST(parses_rounds_to_play) {
     CHECK(s.plays[0].runs[0].at == 1.f && s.plays[0].runs[0].seconds == 1.2f && s.plays[0].runs[0].yaw == -90.f);
 }
 
+// v1.0.6 a round in a mode of its own, and the words of "keys" in it.
+TEST(a_round_may_have_a_mode_and_a_change_of_chapter) {
+    const char* txt = "play c1m1_hotel 60 mode=mutation3 put=q:chapter,20 put=q:lose,45\nplay c1m2_streets 30\n";
+    bench::Script s;
+    bench::parse(txt, std::strlen(txt), &s);
+    CHECK_EQ(s.play_count, 2);
+    const bench::Play& p = s.plays[0];
+    CHECK(std::strcmp(p.mode, "mutation3") == 0 && s.plays[1].mode[0] == 0);
+    CHECK_EQ(p.put_count, 2);
+    CHECK(p.puts[0].what == 'q' && std::strcmp(p.puts[0].name, "chapter") == 0 && p.puts[0].at == 20.f);
+    CHECK(p.puts[1].what == 'q' && std::strcmp(p.puts[1].name, "lose") == 0);
+}
+
 // v0.67.0
 TEST(parses_the_pads_script) {
     bench::Script s;

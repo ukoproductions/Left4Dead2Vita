@@ -24,4 +24,8 @@ struct Result {
 
 bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Result* out, std::string* err);
 
+// v1.0.6 what of its pictures there is to see (source/shared/sprite_shape.h), measured in the texture as the
+// Vita gets it (`vtex`) and written into `vpcf`, for every material that shows it. convert() leaves all of them whole.
+void measure_pictures(std::vector<uint8_t>* vpcf, const std::string& texture, const std::vector<uint8_t>& vtex);
+
 }  // namespace pcfc

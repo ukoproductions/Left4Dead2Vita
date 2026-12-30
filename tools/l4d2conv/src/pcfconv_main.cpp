@@ -113,8 +113,13 @@ int main(int argc, char** argv) {
     for (const char* n : {"boomer_vomit_screeneffect", "boomer_vomit_survivor", "blood_incapacitated", "blood_bleedout"}) names.push_back(n);
     // v0.66.0 [Data] prop_fuel_barrel's "flyingparticles": the trail of each piece thrown up.
     names.push_back("barrel_fly");
-    // v0.51 [Data] particles/tank_fx: the rock's burst ([Bin] CTankRock names it).
-    for (const char* n : {"tank_rock_throw_impact"}) names.push_back(n);
+    // v0.51 [Data] particles/tank_fx: the rock's burst ([Bin] CTankRock names it). v1.0.6 what goes with it as it flies, the
+    // tree trunk's, and the ground as he tears it out.
+    for (const char* n : {"tank_rock_throw_impact", "tank_rock_throw_rock", "tank_rock_throw_impact_stump", "tank_rock_throw_stump",
+                          "tank_rock_throw_ground_generic"})
+        names.push_back(n);
+    // v1.0.6 [Data] what else the infected's clips start (AE_CL_CREATE_PARTICLE_EFFECT).
+    for (const char* n : {"hunter_claw", "hunter_stab", "hunter_motion_blur", "charger_motion_blur"}) names.push_back(n);
     // v0.62.8 [Bin] the laser sights (client.dll: the player's own, another survivor's) and the
     // grenade launcher's blasts (server.dll CGrenadeLauncher_Projectile).
     for (const char* n : {"weapon_laser_sight_FP", "weapon_laser_sight", "weapon_grenadelauncher", "weapon_grenadelauncher_dirt",
@@ -211,7 +216,6 @@ int main(int argc, char** argv) {
     for (const std::string& w : r.warnings) std::printf("warning   %s\n", w.c_str());
     const std::filesystem::path out(out_dir);
     int failed = 0;
-    if (!write_file(out / "particles/effects.vpcf", r.vpcf)) ++failed;
     std::printf("particles %d systems, %d operators, %d materials, %d sheet sequences -> particles/effects.vpcf (%zu bytes)\n", r.systems,
                 r.ops, r.materials, r.sequences, r.vpcf.size());
     for (const std::string& t : r.textures) {
@@ -223,8 +227,10 @@ int main(int argc, char** argv) {
             ++failed;
             continue;
         }
+        pcfc::measure_pictures(&r.vpcf, t, ob);
         std::printf("texture   %s %dx%d (%s)\n", t.c_str(), tx.width, tx.height, vtf::format_name(tx.format));
     }
+    if (!write_file(out / "particles/effects.vpcf", r.vpcf)) ++failed;
     // v0.50.1: the impact and blood decals ([Data] scripts/decals_subrect.txt): each group's
     // decals (a rectangle of a sheet texture, its scale and the scale's variation, its weight),
     // the game-material letter to group table, and the sheets' textures, as particles/decals.txt:

@@ -4,6 +4,7 @@
 #include "collision.h"
 
 #include <math.h>
+#include <string.h>
 
 #include <algorithm>
 
@@ -19,6 +20,15 @@ inline float dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1
 const float* zero3() {
     static const float z[3] = {0, 0, 0};
     return z;
+}
+// The next number above f (0 <= f < 1; nearly nothing for 0).
+inline float just_above(float f) {
+    if (!(f > 0.f)) return 1e-30f;
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    ++u;
+    memcpy(&f, &u, sizeof f);
+    return f;
 }
 
 }  // namespace
@@ -91,7 +101,7 @@ void World::clear() {
     boxes_.clear();
     brushes_ = nullptr;
     planes_ = nullptr;
-    brush_count_ = 0;
+    brush_count_ = plane_count_ = 0;
     has_water_ = false;
     cell_start_.clear();
     cell_items_.clear();
@@ -105,6 +115,9 @@ void World::clear() {
     terrain_first_ = terrain_count_ = 0;
     loose_.clear();
     loose_count_ = 0;
+    wide_.clear();
+    for (auto& of_slot : places_)
+        for (Place& p : of_slot) p = Place();
     dims_[0] = dims_[1] = dims_[2] = 0;
 }
 
@@ -121,8 +134,8 @@ void World::find_loose_props(const vmapfmt::VmapView& v) {
         if (p.entity == vmapfmt::kNone || (p.flags & vmapfmt::PROP_BREAK_PIECE) || std::binary_search(apart.begin(), apart.end(), p.entity)) continue;
         int c0[3], c1[3];
         for (int a = 0; a < 3; ++a) {
-            c0[a] = std::max(0, static_cast<int>((p.bounds_min[a] - origin_[a]) / cell_));
-            c1[a] = std::min(dims_[a] - 1, static_cast<int>((p.bounds_max[a] - origin_[a]) / cell_));
+            c0[a] = std::max(0, static_cast<int>((p.bounds_min[a] - origin_[a]) * per_cell_));
+            c1[a] = std::min(dims_[a] - 1, static_cast<int>((p.bounds_max[a] - origin_[a]) * per_cell_));
         }
         for (int z = c0[2]; z <= c1[2]; ++z)
             for (int y = c0[1]; y <= c1[1]; ++y)
@@ -182,12 +195,15 @@ void World::init(const vmapfmt::VmapView& v, float cell_size) {
     brushes_ = v.coll_brushes;
     planes_ = v.coll_planes;
     brush_count_ = v.header->coll_brushes.count;
+    plane_count_ = v.header->coll_planes.count;
     for (uint32_t b = 0; b < brush_count_ && !has_water_; ++b) has_water_ = (brushes_[b].contents & vmapfmt::CONTENTS_WATER) != 0;
     cell_ = cell_size;
+    per_cell_ = 1.f / cell_;
     for (int k = 0; k < par::kSlots; ++k) {
         stamp_[k].assign(brush_count_, 0);
         trace_id_[k] = 0;
-        found_[k].reserve(1024);  // v0.63.3: no allocation on the first long traces of a worker
+        met_[k].reserve(1024);  // no allocation on the first long traces of a worker
+        for (Place& p : places_[k]) p.near.reserve(24);
     }
     if (!brush_count_) return;
     find_terrain();
@@ -226,16 +242,15 @@ void World::init(const vmapfmt::VmapView& v, float cell_size) {
         }
     for (int a = 0; a < 3; ++a) {
         origin_[a] = lo[a];
-        dims_[a] = static_cast<int>((hi[a] - lo[a]) / cell_) + 1;
+        dims_[a] = static_cast<int>((hi[a] - lo[a]) * per_cell_) + 1;
         if (dims_[a] < 1) dims_[a] = 1;
         if (dims_[a] > 1024) dims_[a] = 1024;  // guard against absurd extents
     }
-    for (auto& xs : slabs_) xs.reserve(static_cast<size_t>(2 * dims_[0]));
     const size_t ncells = static_cast<size_t>(dims_[0]) * dims_[1] * dims_[2];
     auto cell_range = [&](uint32_t b, int c0[3], int c1[3]) {
         for (int a = 0; a < 3; ++a) {
-            c0[a] = static_cast<int>((brushes_[b].bounds_min[a] - origin_[a]) / cell_);
-            c1[a] = static_cast<int>((brushes_[b].bounds_max[a] - origin_[a]) / cell_);
+            c0[a] = static_cast<int>((brushes_[b].bounds_min[a] - origin_[a]) * per_cell_);
+            c1[a] = static_cast<int>((brushes_[b].bounds_max[a] - origin_[a]) * per_cell_);
             if (c0[a] < 0) c0[a] = 0;
             if (c1[a] >= dims_[a]) c1[a] = dims_[a] - 1;
         }
@@ -263,6 +278,18 @@ void World::init(const vmapfmt::VmapView& v, float cell_size) {
                 for (int x = c0[0]; x <= c1[0]; ++x) cell_items_[fill[(static_cast<size_t>(z) * dims_[1] + y) * dims_[0] + x]++] = b;
     }
     find_loose_props(v);
+    // v1.0.6 [Data] every brush has planes along all six directions, but about one in ten has one beyond what is left
+    // of it (a side the map's compiler cut away whole). Beside a slanted corner a box is "in" such a brush a little
+    // further out than the bounds say.
+    wide_.assign(brush_count_, false);
+    for (uint32_t b = 0; b < brush_count_; ++b) {
+        const vmapfmt::CollisionBrush& br = brushes_[b];
+        for (uint32_t k = 0; k < br.plane_count && !wide_[b]; ++k) {
+            const vmapfmt::Plane& p = planes_[br.first_plane + k];
+            for (int a = 0; a < 3; ++a)
+                if ((p.n[a] > 0.9999f && p.d > br.bounds_max[a] + 0.04f) || (p.n[a] < -0.9999f && -p.d < br.bounds_min[a] - 0.04f)) wide_[b] = true;
+        }
+    }
 }
 
 void World::trace_brush(uint32_t bi, const float start[3], const float end[3], const float mins[3], const float maxs[3],
@@ -270,6 +297,88 @@ void World::trace_brush(uint32_t bi, const float start[3], const float end[3], c
     if (bi - terrain_first_ < terrain_count_) return trace_triangle(bi, start, end, mins, maxs, tr);  // v0.66.3
     const vmapfmt::CollisionBrush& b = brushes_[bi];
     trace_planes(planes_ + b.first_plane, b.plane_count, b.contents, bi, start, end, mins, maxs, tr);
+}
+
+// v1.0.6 The same sums as trace_planes in the same order, on four planes at a time: the result is the same to the bit.
+struct World::Way {
+    const float *start, *end, *mins, *maxs;
+    bool box;
+    four::V s[3], e[3], mn[3], mx[3];
+    Way(const float a[3], const float b[3], const float lo[3], const float hi[3], bool sized) : start(a), end(b), mins(lo), maxs(hi), box(sized) {
+        for (int k = 0; k < 3; ++k) {
+            s[k] = four::all(a[k]);
+            e[k] = four::all(b[k]);
+            mn[k] = four::all(lo[k]);
+            mx[k] = four::all(hi[k]);
+        }
+    }
+};
+
+void World::test(uint32_t bi, const Way& w, Trace* tr) const {
+    if (bi - terrain_first_ < terrain_count_) return trace_triangle(bi, w.start, w.end, w.mins, w.maxs, tr);
+    const vmapfmt::CollisionBrush& br = brushes_[bi];
+    const uint32_t n = br.plane_count;
+    if (br.first_plane + ((n + 3) & ~3u) > plane_count_)  // the last ones of the map: nothing may be read after them
+        return trace_planes(planes_ + br.first_plane, n, br.contents, bi, w.start, w.end, w.mins, w.maxs, tr);
+    float enter = -1.f, leave = 1.f;
+    uint32_t lead = 0, outside = 0, comes_out = 0;
+    const float* p = planes_[br.first_plane].n;
+    for (uint32_t k = 0; k < n; k += 4, p += 16) {
+        four::V pn[3], dist;
+        four::planes(p, pn, &dist);
+        if (w.box) {  // the corner that reaches furthest against each plane
+            four::V o = four::mul(four::by_sign(pn[0], w.mx[0], w.mn[0]), pn[0]);
+            o = four::add_mul(o, four::by_sign(pn[1], w.mx[1], w.mn[1]), pn[1]);
+            o = four::add_mul(o, four::by_sign(pn[2], w.mx[2], w.mn[2]), pn[2]);
+            dist = four::sub(dist, o);
+        }
+        const four::V d1 = four::sub(four::add_mul(four::add_mul(four::mul(w.s[0], pn[0]), w.s[1], pn[1]), w.s[2], pn[2]), dist);
+        const four::V d2 = four::sub(four::add_mul(four::add_mul(four::mul(w.e[0], pn[0]), w.e[1], pn[1]), w.e[2], pn[2]), dist);
+        uint32_t a, z;
+        four::above(d1, d2, &a, &z);
+        if (n - k < 4) {
+            const uint32_t have = (1u << ((n - k) * four::kLane)) - 1u;
+            a &= have;
+            z &= have;
+        }
+        if (a & z) return;  // in front of one at both ends
+        if (!(a | z)) continue;
+        outside |= a;
+        comes_out |= z;
+        float f1[4], f2[4];
+        four::store(f1, d1);
+        four::store(f2, d2);
+        for (uint32_t l = 0; l < 4; ++l) {
+            const uint32_t bit = 1u << (l * four::kLane);
+            if (a & bit) {
+                float f = (f1[l] - kEps) / (f1[l] - f2[l]);
+                if (f < 0) f = 0;
+                if (f > enter) enter = f, lead = k + l;
+            } else if (z & bit) {
+                float f = (f1[l] + kEps) / (f1[l] - f2[l]);
+                if (f > 1) f = 1;
+                if (f < leave) leave = f;
+            }
+        }
+    }
+    if (!outside) {
+        tr->start_solid = true;
+        if (!comes_out) {
+            tr->all_solid = true;
+            tr->fraction = 0.f;
+            tr->contents = br.contents;
+            tr->brush = static_cast<int>(bi);
+        }
+        return;
+    }
+    if (enter < leave && enter > -1.f && (enter < tr->fraction || (enter == tr->fraction && before(bi, *tr)))) {
+        const vmapfmt::Plane& at = planes_[br.first_plane + lead];
+        tr->fraction = enter;
+        memcpy(tr->normal, at.n, sizeof tr->normal);
+        tr->contents = br.contents;
+        tr->brush = static_cast<int>(bi);
+        tr->plane = static_cast<int>(br.first_plane + lead);
+    }
 }
 
 // v0.66.3 [SDK] public/dispcoll_common.cpp (SweepAABBTriIntersect, ResolveRayPlaneIntersect), [Bin] the same
@@ -435,75 +544,68 @@ void World::trace(const float start[3], const float end[3], const float mins[3],
                   Trace* tr) const {
     *tr = Trace();
     const int sl = par::slot();
-    std::vector<uint32_t>& stamp = stamp_[sl];
     const Skip& skip = skip_[sl];  // v0.66.3
-    uint32_t& trace_id = trace_id_[sl];
-    uint32_t& last_tests = last_tests_[sl];
-    last_tests = 0;
+    last_tests_[sl] = 0;
     if (brush_count_) {
-        ++trace_id;
-        if (trace_id == 0) {  // wrapped: reset stamps
-            stamp.assign(brush_count_, 0);
-            trace_id = 1;
-        }
         // Swept AABB of the box.
         float lo[3], hi[3];
         for (int a = 0; a < 3; ++a) {
             lo[a] = (start[a] < end[a] ? start[a] : end[a]) + mins[a] - 1.f;
             hi[a] = (start[a] > end[a] ? start[a] : end[a]) + maxs[a] + 1.f;
         }
-        int c0[3], c1[3];
-        for (int a = 0; a < 3; ++a) {
-            c0[a] = static_cast<int>(floorf((lo[a] - origin_[a]) / cell_));
-            c1[a] = static_cast<int>(floorf((hi[a] - origin_[a]) / cell_));
-            if (c0[a] < 0) c0[a] = 0;
-            if (c1[a] >= dims_[a]) c1[a] = dims_[a] - 1;
-        }
         const bool line = mins[0] == 0 && mins[1] == 0 && mins[2] == 0 && maxs[0] == 0 && maxs[1] == 0 && maxs[2] == 0;
-        if (line && !reference_) {
-            if (scan_line(start, end, mask, lo, hi, c0, c1, tr)) goto done;
-        } else
-        for (int z = c0[2]; z <= c1[2]; ++z)
-            for (int y = c0[1]; y <= c1[1]; ++y)
-                for (int x = c0[0]; x <= c1[0]; ++x) {
-                    const size_t c = (static_cast<size_t>(z) * dims_[1] + y) * dims_[0] + x;
-                    for (uint32_t i = cell_start_[c]; i < cell_start_[c + 1]; ++i) {
-                        const uint32_t b = cell_items_[i];
-                        if (stamp[b] == trace_id) continue;
-                        stamp[b] = trace_id;
-                        const vmapfmt::CollisionBrush& br = brushes_[b];
-                        if (!(br.contents & mask)) continue;
-                        const int mi = model_of_[b];
-                        if (mi >= 0 && (models_[mi].moved || !models_[mi].solid || models_[mi].hidden || (skip.n && skip.has(mi)))) continue;
-                        if (br.bounds_max[0] < lo[0] || br.bounds_min[0] > hi[0] || br.bounds_max[1] < lo[1] ||
-                            br.bounds_min[1] > hi[1] || br.bounds_max[2] < lo[2] || br.bounds_min[2] > hi[2])
-                            continue;
-                        ++last_tests;
-                        trace_brush(b, start, end, mins, maxs, tr);
-                        if (tr->all_solid) goto done;
-                    }
-                }
+        ++swept_[sl][line ? 0 : 2];
+        // v1.0.6 Lines and boxes that go far only look at what lies along their way, boxes that stay near at what stands there.
+        const bool done = !reference_ && (line ? walk<false>(sl, start, end, zero3(), zero3(), mask, false, tr) != Line::Again
+                                               : sweep_near(sl, start, end, mins, maxs, lo, hi, mask, tr));
+        if (!done) scan_box(start, end, mins, maxs, lo, hi, mask, tr);
         // Brush models away from their spawn position: their world-space planes.
-        for (uint32_t mi : moving_) {
+        for (size_t i = 0; i < moving_.size() && !tr->all_solid; ++i) {
+            const uint32_t mi = moving_[i];
             if (models_[mi].hidden || (skip.n && skip.has(static_cast<int>(mi)))) continue;  // v0.66.0
             trace_moved(mi, start, end, mins, maxs, mask, false, tr);
-            if (tr->all_solid) goto done;
         }
         // v0.53.4: the scripts' blocker boxes.
-        if (!boxes_.empty()) {
-            float lo[3], hi[3];
-            for (int a = 0; a < 3; ++a) {
-                lo[a] = (start[a] < end[a] ? start[a] : end[a]) + mins[a] - 1.f;
-                hi[a] = (start[a] > end[a] ? start[a] : end[a]) + maxs[a] + 1.f;
-            }
-            for (size_t i = 0; i < boxes_.size(); ++i) {
-                trace_box(i, start, end, mins, maxs, lo, hi, mask, tr);
-                if (tr->all_solid) goto done;
-            }
-        }
+        for (size_t i = 0; i < boxes_.size() && !tr->all_solid; ++i) trace_box(i, start, end, mins, maxs, lo, hi, mask, tr);
     }
-done:
     ended(start, end, tr);
+}
+
+// The grid part: every brush of the cells the swept box touches, until it is all solid.
+void World::scan_box(const float start[3], const float end[3], const float mins[3], const float maxs[3], const float lo[3], const float hi[3],
+                     uint32_t mask, Trace* tr) const {
+    const int sl = par::slot();
+    uint32_t* const stamp = stamp_[sl].data();
+    const uint32_t id = next_stamp(sl);
+    const Skip& skip = skip_[sl];  // v0.66.3
+    uint32_t& last_tests = last_tests_[sl];
+    int c0[3], c1[3];
+    for (int a = 0; a < 3; ++a) {
+        c0[a] = cell_of(a, lo[a]);
+        c1[a] = cell_of(a, hi[a]);
+        if (c0[a] < 0) c0[a] = 0;
+        if (c1[a] >= dims_[a]) c1[a] = dims_[a] - 1;
+    }
+    for (int z = c0[2]; z <= c1[2]; ++z)
+        for (int y = c0[1]; y <= c1[1]; ++y)
+            for (int x = c0[0]; x <= c1[0]; ++x) {
+                const size_t c = (static_cast<size_t>(z) * dims_[1] + y) * dims_[0] + x;
+                for (uint32_t i = cell_start_[c]; i < cell_start_[c + 1]; ++i) {
+                    const uint32_t b = cell_items_[i];
+                    if (stamp[b] == id) continue;
+                    stamp[b] = id;
+                    const vmapfmt::CollisionBrush& br = brushes_[b];
+                    if (!(br.contents & mask)) continue;
+                    const int mi = model_of_[b];
+                    if (mi >= 0 && (models_[mi].moved || !models_[mi].solid || models_[mi].hidden || (skip.n && skip.has(mi)))) continue;
+                    if (br.bounds_max[0] < lo[0] || br.bounds_min[0] > hi[0] || br.bounds_max[1] < lo[1] ||
+                        br.bounds_min[1] > hi[1] || br.bounds_max[2] < lo[2] || br.bounds_min[2] > hi[2])
+                        continue;
+                    ++last_tests;
+                    trace_brush(b, start, end, mins, maxs, tr);
+                    if (tr->all_solid) return;
+                }
+            }
 }
 
 void World::trace_box(size_t i, const float start[3], const float end[3], const float mins[3], const float maxs[3], const float lo[3],
@@ -527,20 +629,16 @@ void World::gather(const float box_lo[3], const float box_hi[3], uint32_t mask, 
     out->boxes = false;
     if (!brush_count_) return;
     const int sl = par::slot();
-    std::vector<uint32_t>& stamp = stamp_[sl];
+    uint32_t* const stamp = stamp_[sl].data();
     const Skip& skip = skip_[sl];
-    uint32_t& id = trace_id_[sl];
-    if (++id == 0) {  // wrapped: reset stamps
-        stamp.assign(brush_count_, 0);
-        id = 1;
-    }
+    const uint32_t id = next_stamp(sl);
     float lo[3], hi[3];
     int c0[3], c1[3];
     for (int a = 0; a < 3; ++a) {
         lo[a] = box_lo[a] - 1.f;
         hi[a] = box_hi[a] + 1.f;
-        c0[a] = static_cast<int>(floorf((lo[a] - origin_[a]) / cell_));
-        c1[a] = static_cast<int>(floorf((hi[a] - origin_[a]) / cell_));
+        c0[a] = cell_of(a, lo[a]);
+        c1[a] = cell_of(a, hi[a]);
         if (c0[a] < 0) c0[a] = 0;
         if (c1[a] >= dims_[a]) c1[a] = dims_[a] - 1;
     }
@@ -589,131 +687,321 @@ void World::trace_near(const Near& near, const float start[3], const float end[3
 
 void World::trace_near(const Near& near, const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
                        Trace* tr) const {
+    ++swept_[par::slot()][3];
     *tr = Trace();
     float lo[3], hi[3];
     for (int a = 0; a < 3; ++a) {
         lo[a] = (start[a] < end[a] ? start[a] : end[a]) + mins[a] - 1.f;
         hi[a] = (start[a] > end[a] ? start[a] : end[a]) + maxs[a] + 1.f;
     }
+    const Way way(start, end, mins, maxs, true);
     for (size_t i = 0; i < near.brushes.size() && !tr->all_solid; ++i) {
         const vmapfmt::CollisionBrush& br = brushes_[near.brushes[i]];
         if (br.bounds_max[0] < lo[0] || br.bounds_min[0] > hi[0] || br.bounds_max[1] < lo[1] || br.bounds_min[1] > hi[1] ||
             br.bounds_max[2] < lo[2] || br.bounds_min[2] > hi[2])
             continue;
-        trace_brush(near.brushes[i], start, end, mins, maxs, tr);
+        test(near.brushes[i], way, tr);
     }
     for (size_t i = 0; i < near.movers.size() && !tr->all_solid; ++i) trace_moved(near.movers[i], start, end, mins, maxs, mask, false, tr);
     for (size_t i = 0; near.boxes && i < boxes_.size() && !tr->all_solid; ++i) trace_box(i, start, end, mins, maxs, lo, hi, mask, tr);
     ended(start, end, tr);
 }
 
-// v0.63.3: the grid part of a line trace, without the cells and brushes the line cannot touch.
-// The box scan above visits every cell of the line's bounding box, so a long diagonal line tested
-// every brush in a block of the map (c8m1: 191 brushes for a 1,000-unit line). Here a cell or a
-// brush is skipped when the line misses it grown by kPad on every side. That cannot change the
-// result: trace_planes only reports a brush when some point of the line is within kEps of all its
-// planes, and every converted brush is inside its bounds grown by 0.04 units at most (all 1.18
-// million brushes of the converted maps checked by their corners, 2026-12-22; the 55 whose planes
-// enclose nothing can never be hit). The brushes kept are then tested in the box scan's order,
-// first the cell where the box scan meets them and then the brush number, so a tie between two
-// brushes hit at the same fraction goes the same way. [Ours]
-bool World::scan_line(const float start[3], const float end[3], uint32_t mask, const float lo[3], const float hi[3], const int c0[3],
-                      const int c1[3], Trace* tr) const {
-    constexpr float kPad = 1.f;
-    const int sl = par::slot();
-    std::vector<uint32_t>& stamp = stamp_[sl];
-    const Skip& skip = skip_[sl];  // v0.66.3
-    const uint32_t id = trace_id_[sl];
-    uint32_t& last_tests = last_tests_[sl];
-    std::vector<uint64_t>& found = found_[sl];
-    std::vector<float>& xs = slabs_[sl];
-    const int n[3] = {c1[0] - c0[0] + 1, c1[1] - c0[1] + 1, c1[2] - c0[2] + 1};
-    if (n[0] <= 0 || n[1] <= 0 || n[2] <= 0) return false;
-    float inv[3];
-    bool flat[3];
-    for (int a = 0; a < 3; ++a) {
-        const float d = end[a] - start[a];
-        flat[a] = fabsf(d) < 1e-6f;
-        inv[a] = flat[a] ? 0.f : 1.f / d;
+// v1.0.6: the grid part of a line trace, from its start on. One layer of cells after the other, along the axis on
+// which the line crosses the most of them; in each layer the cells it comes near (kPad); and it is over once it has
+// met something nearer than the next layer. Before (v0.63.3) every brush along the whole line was looked up, put in
+// order and tested: on the Vita a look at a lamp far away took 0.3 ms.
+// That cannot change the result: trace_planes only reports a brush when some point of the line is within kEps of all
+// its planes, and every converted brush is inside its bounds grown by 0.04 units at most (all 1.18 million brushes of
+// the converted maps checked by their corners, 2026-12-22; the 55 whose planes enclose nothing can never be hit).
+// Which of two brushes met at the very same place counts is a matter of the plain scan's order (first the cell where
+// it meets them, then the brush's number): when it comes to that, those met are gone through again in that order.
+// A line that never leaves a brush is short: the plain scan has it. [Ours]
+uint32_t World::next_stamp(int sl) const {
+    uint32_t& id = trace_id_[sl];
+    if (++id == 0) {  // wrapped: reset stamps
+        stamp_[sl].assign(brush_count_, 0);
+        id = 1;
     }
-    // The part of the line (0..1) inside [l, h] on axis a; false when none.
-    auto span = [&](int a, float l, float h, float* t0, float* t1) {
-        if (flat[a]) {
-            *t0 = 0.f;
-            *t1 = 1.f;
-            return start[a] >= l && start[a] <= h;
+    return id;
+}
+
+template <bool kBox>
+World::Line World::walk(int sl, const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask, bool any,
+                        Trace* tr) const {
+    constexpr float kPad = 1.f;
+    uint32_t* const stamp = stamp_[sl].data();
+    const Skip& skip = skip_[sl];  // v0.66.3
+    uint32_t& last_tests = last_tests_[sl];
+    const uint32_t id = next_stamp(sl);
+    float lo[3], hi[3], d[3], inv[3], below[3], above[3];
+    int c0[3], c1[3];
+    for (int a = 0; a < 3; ++a) {
+        below[a] = kBox ? kPad - mins[a] : kPad;  // how far what is swept reaches from its origin
+        above[a] = kBox ? kPad + maxs[a] : kPad;
+        lo[a] = (start[a] < end[a] ? start[a] : end[a]) - below[a];
+        hi[a] = (start[a] > end[a] ? start[a] : end[a]) + above[a];
+        c0[a] = cell_of(a, lo[a]);
+        c1[a] = cell_of(a, hi[a]);
+        if (c0[a] < 0) c0[a] = 0;
+        if (c1[a] >= dims_[a]) c1[a] = dims_[a] - 1;
+        if (c0[a] > c1[a]) return Line::Done;
+        d[a] = end[a] - start[a];
+        inv[a] = fabsf(d[a]) < 1e-6f ? 0.f : 1.f / d[a];
+    }
+    int m = 0;
+    for (int a = 1; a < 3; ++a)
+        if (c1[a] - c0[a] > c1[m] - c0[m]) m = a;
+    const int u = (m + 1) % 3, w = (m + 2) % 3;
+    const size_t stride[3] = {1, static_cast<size_t>(dims_[0]), static_cast<size_t>(dims_[0]) * static_cast<size_t>(dims_[1])};
+    // Cell k of axis u or w that `p` lies in, no further than it goes at all.
+    auto cell_at = [&](int a, float p) {
+        const int k = cell_of(a, p);
+        return k < c0[a] ? c0[a] : k > c1[a] ? c1[a] : k;
+    };
+    std::vector<uint32_t>& met = met_[sl];
+    met.clear();
+    bool again = false;
+    const Way way(start, end, mins, maxs, kBox);
+    const int step = d[m] < 0 ? -1 : 1, last = step > 0 ? c1[m] : c0[m];
+    for (int k = step > 0 ? c0[m] : c1[m];; k += step) {
+        // The part of the way in this layer (the outermost ones hold whatever the grid's size limit cut off).
+        float t0 = 0.f, t1 = 1.f;
+        if (inv[m] != 0.f) {
+            const float from = k == 0 ? -1e30f : origin_[m] + static_cast<float>(k) * cell_ - above[m];
+            const float to = k == dims_[m] - 1 ? 1e30f : origin_[m] + static_cast<float>(k + 1) * cell_ + below[m];
+            const float a = ((step > 0 ? from : to) - start[m]) * inv[m], b = ((step > 0 ? to : from) - start[m]) * inv[m];
+            if (a > 0.f) t0 = a;
+            if (b < 1.f) t1 = b;
         }
-        float ta = (l - start[a]) * inv[a], tb = (h - start[a]) * inv[a];
-        if (ta > tb) std::swap(ta, tb);
-        *t0 = ta > 0.f ? ta : 0.f;
-        *t1 = tb < 1.f ? tb : 1.f;
-        return *t0 <= *t1;
-    };
-    // Cell i of axis a, grown by kPad; the outermost cells reach to infinity (they also hold
-    // whatever the grid's size limit cut off).
-    auto cell_span = [&](int a, int i, float* t0, float* t1) {
-        const float l = i == 0 ? -INFINITY : origin_[a] + static_cast<float>(i) * cell_ - kPad;
-        const float h = i == dims_[a] - 1 ? INFINITY : origin_[a] + static_cast<float>(i + 1) * cell_ + kPad;
-        return span(a, l, h, t0, t1);
-    };
-    xs.resize(static_cast<size_t>(2 * n[0]));
-    for (int x = 0; x < n[0]; ++x)
-        if (!cell_span(0, c0[0] + x, &xs[2 * x], &xs[2 * x + 1])) xs[2 * x] = 2.f;  // never
-    found.clear();
-    for (int z = c0[2]; z <= c1[2]; ++z) {
-        float z0, z1;
-        if (!cell_span(2, z, &z0, &z1)) continue;
-        for (int y = c0[1]; y <= c1[1]; ++y) {
-            float y0, y1;
-            if (!cell_span(1, y, &y0, &y1)) continue;
-            const float zy0 = z0 > y0 ? z0 : y0, zy1 = z1 < y1 ? z1 : y1;
-            if (zy0 > zy1) continue;
+        if (t0 > tr->fraction) break;  // nothing further on can be nearer
+        if (t0 <= t1) {
+            const float u0 = start[u] + d[u] * t0, u1 = start[u] + d[u] * t1, w0 = start[w] + d[w] * t0, w1 = start[w] + d[w] * t1;
+            const int uk0 = cell_at(u, (u0 < u1 ? u0 : u1) - below[u]), uk1 = cell_at(u, (u0 > u1 ? u0 : u1) + above[u]);
+            const int wk0 = cell_at(w, (w0 < w1 ? w0 : w1) - below[w]), wk1 = cell_at(w, (w0 > w1 ? w0 : w1) + above[w]);
+            for (int wk = wk0; wk <= wk1; ++wk)
+                for (int uk = uk0; uk <= uk1; ++uk) {
+                    const size_t c = static_cast<size_t>(k) * stride[m] + static_cast<size_t>(uk) * stride[u] + static_cast<size_t>(wk) * stride[w];
+                    for (uint32_t i = cell_start_[c], n = cell_start_[c + 1]; i < n; ++i) {
+                        const uint32_t b = cell_items_[i];
+                        if (stamp[b] == id) continue;
+                        stamp[b] = id;
+                        const vmapfmt::CollisionBrush& br = brushes_[b];
+                        if (!(br.contents & mask)) continue;
+                        if (br.bounds_max[0] < lo[0] || br.bounds_min[0] > hi[0] || br.bounds_max[1] < lo[1] || br.bounds_min[1] > hi[1] ||
+                            br.bounds_max[2] < lo[2] || br.bounds_min[2] > hi[2])
+                            continue;
+                        // Where on the way it is within kPad of its bounds, if anywhere as near as what it has met.
+                        float in = 0.f, out = tr->fraction;
+                        for (int a = 0; a < 3; ++a) {
+                            if (inv[a] == 0.f) continue;  // (its box above has said it)
+                            const float ta = (br.bounds_min[a] - above[a] - start[a]) * inv[a], tb = (br.bounds_max[a] + below[a] - start[a]) * inv[a];
+                            const float n0 = ta < tb ? ta : tb, n1 = ta < tb ? tb : ta;
+                            if (n0 > in) in = n0;
+                            if (n1 < out) out = n1;
+                        }
+                        if (in > out && !(kBox && wide_[b])) continue;
+                        const int mi = model_of_[b];
+                        if (mi >= 0 && (models_[mi].moved || !models_[mi].solid || models_[mi].hidden || (skip.n && skip.has(mi)))) continue;
+                        ++last_tests;
+                        met.push_back(b);
+                        Trace one;  // by itself; at the same place as another it counts too
+                        if (tr->fraction < 1.f) one.fraction = just_above(tr->fraction);
+                        test(b, way, &one);
+                        if (one.all_solid) {
+                            if (!any) *tr = Trace();
+                            return any ? Line::Solid : Line::Again;
+                        }
+                        if (any && one.brush >= 0) return Line::Solid;
+                        again = !take(b, one, c0, tr) || again;
+                    }
+                }
+        }
+        if (k == last) break;
+    }
+    if (again) in_order(sl, c0, way, tr);
+    return Line::Done;
+}
+
+// The first cell a box from `lo` on lies in.
+void World::first_cell(const float lo[3], int c[3]) const {
+    for (int a = 0; a < 3; ++a) {
+        c[a] = cell_of(a, lo[a]);
+        if (c[a] < 0) c[a] = 0;
+    }
+}
+
+// Would the plain scan come to brush b before a? By the first cell of its box (which begins in `first`) that each lies
+// in, then by number.
+bool World::earlier(uint32_t b, uint32_t a, const int first[3]) const {
+    for (int x = 2; x >= 0; --x) {
+        const int kb = static_cast<int>((brushes_[b].bounds_min[x] - origin_[x]) * per_cell_), ka = static_cast<int>((brushes_[a].bounds_min[x] - origin_[x]) * per_cell_);
+        const int fb = kb > first[x] ? kb : first[x], fa = ka > first[x] ? ka : first[x];
+        if (fb != fa) return fb < fa;
+    }
+    return b < a;
+}
+
+// `one`, what brush b gives by itself, added to what was met before it. False: all has to be tested again, in order (a
+// triangle of the terrain that overlaps by a hair stands in for whatever else is met at the very start). `first` null:
+// they come in the plain scan's order.
+bool World::take(uint32_t b, const Trace& one, const int* first, Trace* tr) const {
+    const bool started = tr->start_solid || one.start_solid;
+    bool sure = true;
+    if (one.brush >= 0) {
+        if (one.fraction < tr->fraction) {
+            *tr = one;
+        } else {  // at the very same place: the world counts before an entity (`before`), else what the scan meets first
+            const uint32_t a = static_cast<uint32_t>(tr->brush);
+            if (one.fraction <= 0.f && (b - terrain_first_ < terrain_count_ || a - terrain_first_ < terrain_count_)) sure = false;
+            const bool wb = model_of_[b] < 0, wa = model_of_[a] < 0;
+            if (wb != wa ? wb : first && earlier(b, a, first)) *tr = one;
+        }
+    }
+    tr->start_solid = started;
+    return sure;
+}
+
+void World::in_order(int sl, const int* first, const Way& way, Trace* tr) const {
+    std::vector<uint32_t>& met = met_[sl];
+    if (first) std::sort(met.begin(), met.end(), [&](uint32_t x, uint32_t y) { return earlier(x, y, first); });
+    const bool started = tr->start_solid;
+    *tr = Trace();
+    for (size_t i = 0; i < met.size() && !tr->all_solid; ++i) test(met[i], way, tr);
+    tr->start_solid = tr->start_solid || started;
+}
+
+// v1.0.6 Whoever walks sweeps their box ten or twenty times a frame within a few units, and each time all brushes of
+// those cells were looked up all over memory. What stands round the last few places is kept instead, for each
+// thread, until a sweep leaves them. Nothing in it depends on time: which models are solid is asked at every sweep.
+// The result is the plain scan's, ties and all. [Ours]
+const World::Place& World::look_round(int sl, const float lo[3], const float hi[3]) const {
+    constexpr float kRound = 48.f;
+    Place* at = nullptr;
+    for (Place& p : places_[sl]) {
+        if (lo[0] >= p.lo[0] && hi[0] <= p.hi[0] && lo[1] >= p.lo[1] && hi[1] <= p.hi[1] && lo[2] >= p.lo[2] && hi[2] <= p.hi[2]) {
+            p.used = ++place_clock_[sl];
+            return p;
+        }
+        if (!at || p.used < at->used) at = &p;
+    }
+    at->used = ++place_clock_[sl];
+    at->near.clear();
+    at->count = 0;
+    int c1[3];
+    int* const c0 = at->first;
+    first_cell(lo, c0);
+    for (int a = 0; a < 3; ++a) {
+        const float edge = origin_[a] + static_cast<float>(c0[a]) * cell_;  // (not into the cell before: see `first`)
+        at->lo[a] = lo[a] - kRound > edge || lo[a] <= edge ? lo[a] - kRound : edge;
+        at->hi[a] = hi[a] + kRound;
+        c1[a] = cell_of(a, at->hi[a]);
+        if (c1[a] >= dims_[a]) c1[a] = dims_[a] - 1;
+    }
+    uint32_t* const stamp = stamp_[sl].data();
+    const uint32_t id = next_stamp(sl);
+    for (int z = c0[2]; z <= c1[2]; ++z)
+        for (int y = c0[1]; y <= c1[1]; ++y)
             for (int x = c0[0]; x <= c1[0]; ++x) {
-                const float x0 = xs[2 * (x - c0[0])], x1 = xs[2 * (x - c0[0]) + 1];
-                if ((x0 > zy0 ? x0 : zy0) > (x1 < zy1 ? x1 : zy1)) continue;
                 const size_t c = (static_cast<size_t>(z) * dims_[1] + y) * dims_[0] + x;
-                for (uint32_t i = cell_start_[c]; i < cell_start_[c + 1]; ++i) {
+                for (uint32_t i = cell_start_[c], n = cell_start_[c + 1]; i < n; ++i) {
                     const uint32_t b = cell_items_[i];
                     if (stamp[b] == id) continue;
                     stamp[b] = id;
                     const vmapfmt::CollisionBrush& br = brushes_[b];
-                    if (!(br.contents & mask)) continue;
-                    const int mi = model_of_[b];
-                    if (mi >= 0 && (models_[mi].moved || !models_[mi].solid || models_[mi].hidden || (skip.n && skip.has(mi)))) continue;
-                    if (br.bounds_max[0] < lo[0] || br.bounds_min[0] > hi[0] || br.bounds_max[1] < lo[1] ||
-                        br.bounds_min[1] > hi[1] || br.bounds_max[2] < lo[2] || br.bounds_min[2] > hi[2])
+                    if (br.bounds_max[0] < at->lo[0] || br.bounds_min[0] > at->hi[0] || br.bounds_max[1] < at->lo[1] || br.bounds_min[1] > at->hi[1] ||
+                        br.bounds_max[2] < at->lo[2] || br.bounds_min[2] > at->hi[2])
                         continue;
-                    float t0 = 0.f, t1 = 1.f;
-                    bool hit = true;
-                    for (int a = 0; a < 3 && hit; ++a) {
-                        float u0, u1;
-                        hit = span(a, br.bounds_min[a] - kPad, br.bounds_max[a] + kPad, &u0, &u1);
-                        if (u0 > t0) t0 = u0;
-                        if (u1 < t1) t1 = u1;
-                        hit = hit && t0 <= t1;
+                    const uint32_t l = at->count++ & 3u;
+                    if (l == 0) {
+                        four::Boxes none;
+                        for (int k = 0; k < 4; ++k) {
+                            for (int a = 0; a < 3; ++a) none.mn[a][k] = 1e30f, none.mx[a][k] = -1e30f;
+                            none.bits[k] = none.id[k] = 0;
+                        }
+                        at->near.push_back(none);
                     }
-                    if (!hit) continue;
-                    // Where the box scan meets it: its first cell inside the box (init's rounding).
-                    int m[3];
-                    for (int a = 0; a < 3; ++a) {
-                        int k = static_cast<int>((br.bounds_min[a] - origin_[a]) / cell_);
-                        if (k < 0) k = 0;
-                        m[a] = k > c0[a] ? k : c0[a];
-                    }
-                    const uint64_t at = (static_cast<uint64_t>(m[2] - c0[2]) * static_cast<uint64_t>(n[1]) + static_cast<uint64_t>(m[1] - c0[1])) *
-                                            static_cast<uint64_t>(n[0]) + static_cast<uint64_t>(m[0] - c0[0]);
-                    found.push_back(at << 32 | b);
+                    four::Boxes& g = at->near.back();
+                    for (int a = 0; a < 3; ++a) g.mn[a][l] = br.bounds_min[a], g.mx[a][l] = br.bounds_max[a];
+                    g.bits[l] = br.contents;
+                    g.id[l] = b;
                 }
             }
+    return *at;
+}
+
+// False: the plain scan has to say (it goes far, and never leaves a brush).
+bool World::sweep_near(int sl, const float start[3], const float end[3], const float mins[3], const float maxs[3], const float lo[3],
+                       const float hi[3], uint32_t mask, Trace* tr) const {
+    constexpr float kFar = 256.f;
+    if (hi[0] - lo[0] > kFar || hi[1] - lo[1] > kFar || hi[2] - lo[2] > kFar) return walk<true>(sl, start, end, mins, maxs, mask, false, tr) != Line::Again;
+    const Place& at = look_round(sl, lo, hi);
+    const Skip& skip = skip_[sl];
+    std::vector<uint32_t>& met = met_[sl];
+    met.clear();
+    bool again = false, stuck = false, over = false;
+    const bool still = start[0] == end[0] && start[1] == end[1] && start[2] == end[2];
+    const Way way(start, end, mins, maxs, true);
+    int first[3];
+    first_cell(lo, first);
+    const int* const order = first[0] == at.first[0] && first[1] == at.first[1] && first[2] == at.first[2] ? nullptr : first;
+    const four::V l[3] = {four::all(lo[0]), four::all(lo[1]), four::all(lo[2])}, h[3] = {four::all(hi[0]), four::all(hi[1]), four::all(hi[2])};
+    for (size_t i = 0; i < at.near.size() && !over; ++i) {
+        const four::Boxes& g = at.near[i];
+        uint32_t in = four::touching(g, l, h, mask);
+        for (int k = 0; in && !over; ++k, in >>= four::kLane) {
+            if (!(in & 1u)) continue;
+            const uint32_t b = g.id[k];
+            const int mi = model_of_[b];
+            if (mi >= 0 && (models_[mi].moved || !models_[mi].solid || models_[mi].hidden || (skip.n && skip.has(mi)))) continue;
+            met.push_back(b);
+            if (stuck) continue;
+            ++last_tests_[sl];
+            Trace one;
+            if (tr->fraction < 1.f && !still) one.fraction = just_above(tr->fraction);
+            test(b, way, &one);
+            if (one.all_solid) {  // it never leaves this one: the first such ends it, with what was met before that one
+                if (!still) stuck = true;
+                else if (!tr->all_solid || earlier(b, static_cast<uint32_t>(tr->brush), first)) *tr = one;
+                over = !order;  // (in order, none after it can be the first)
+                continue;
+            }
+            again = !take(b, one, order, tr) || again;
         }
     }
-    std::sort(found.begin(), found.end());
-    for (const uint64_t f : found) {
-        ++last_tests;
-        trace_brush(static_cast<uint32_t>(f), start, end, zero3(), zero3(), tr);
-        if (tr->all_solid) return true;
+    if (again || stuck) in_order(sl, order, way, tr);
+    return true;
+}
+
+bool World::clear(const float start[3], const float end[3], uint32_t mask, bool outside) const {
+    if (!brush_count_) return true;
+    Trace tr;
+    if (reference_) {
+        trace(start, end, zero3(), zero3(), mask, &tr);
+        return tr.fraction >= 1.f && !(outside && tr.start_solid);
     }
-    return false;
+    const int sl = par::slot();
+    last_tests_[sl] = 0;
+    ++swept_[sl][1];
+    if (walk<false>(sl, start, end, zero3(), zero3(), mask, true, &tr) == Line::Solid) return false;
+    const Skip& skip = skip_[sl];
+    for (uint32_t mi : moving_) {
+        if (models_[mi].hidden || (skip.n && skip.has(static_cast<int>(mi)))) continue;
+        trace_moved(mi, start, end, zero3(), zero3(), mask, false, &tr);
+        if (tr.fraction < 1.f) return false;
+    }
+    if (!boxes_.empty()) {
+        float lo[3], hi[3];
+        for (int a = 0; a < 3; ++a) {
+            lo[a] = (start[a] < end[a] ? start[a] : end[a]) - 1.f;
+            hi[a] = (start[a] > end[a] ? start[a] : end[a]) + 1.f;
+        }
+        for (size_t i = 0; i < boxes_.size(); ++i) {
+            trace_box(i, start, end, zero3(), zero3(), lo, hi, mask, &tr);
+            if (tr.fraction < 1.f) return false;
+        }
+    }
+    return !(outside && tr.start_solid);
 }
 
 void World::trace_moved(uint32_t mi, const float start[3], const float end[3], const float mins[3], const float maxs[3],

@@ -12,6 +12,10 @@
 #include "navmesh.h"
 #include "special_class.h"
 
+namespace areas {
+class State;
+}
+
 namespace iway {
 
 struct Cost : navm::NavMesh::Toll {
@@ -25,6 +29,14 @@ struct Cost : navm::NavMesh::Toll {
     float cost(int from, int to, const navm::NavMesh::LadderLink* ladder, float up) const override;
     float cost(int from, int to, const navm::NavMesh::LadderLink* ladder) const { return cost(from, to, ladder, ladder ? 0.f : nav->step_up(from, to)); }
     bool can(navm::NavMesh::Can* out) const override;
+};
+
+// v1.0.6 [Bin] InfectedFleePathCost (0x104169e0): a way out of the survivors' sight; it never stoops, and climbs only if it must.
+struct Away : navm::NavMesh::Toll {
+    const navm::NavMesh* nav = nullptr;
+    const areas::State* areas = nullptr;  // what the survivors might see (null: not known)
+    float climb = 180.f;
+    float cost(int from, int to, const navm::NavMesh::LadderLink* ladder, float up) const override;
 };
 
 }  // namespace iway

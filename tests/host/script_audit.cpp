@@ -16,6 +16,7 @@
 #include "game/collision.h"
 #include "game/convars.h"
 #include "game/entities.h"
+#include "game/mutation.h"
 #include "game/vscript.h"
 #include "shared/vmap_reader.h"
 
@@ -138,12 +139,13 @@ static bool run_map(const std::string& map) {
     h.spawn_blocker = blk;
     g_phase = "init";
     if (!h.init(&ents)) return false;
-    h.set_mode("coop", "coop", false);
+    // v1.0.6 AUDIT_MODE: another game mode's script, and what it changes (game/mutation.h).
+    const std::string mode = getenv("AUDIT_MODE") ? getenv("AUDIT_MODE") : "coop";
+    h.set_mode(mode.c_str(), "coop", false);
     h.set_map(map.c_str(), 1);
     h.reset_director_scopes();
     g_phase = "scriptedmode";
-    h.run_file("scriptedmode", -1);
-    h.run_code(("::__scripted_mode <- ScriptMode_Init(\"coop\", \"" + map + "\");").c_str());
+    h.begin_mode(mode.c_str(), map.c_str());
     h.run_code("printl(\"sm_utilities in MapScript: \" + MapScript.rawin(\"TeleportPlayersToStartPoints\") + \", scripted mode: \" + ::__scripted_mode);");
     g_phase = "director_base";
     h.run_file_into("director_base", "DirectorScript");
@@ -158,6 +160,45 @@ static bool run_map(const std::string& map) {
     h.fire_event("round_start_post_nav");
     h.fire_event("player_connect_full", "{ userid = 1 }");
     h.call_in("MapScript", "Update");
+    if (mode != "coop") {
+        h.call_in("ChallengeScript", "Update");
+        std::printf("%s:", mode.c_str());
+        for (const char* scope : {"ChallengeScript", "LocalScript", "MapScript", "DirectorScript"}) {
+            float o[mutation::kOptions];
+            bool there[mutation::kOptions];
+            if (!h.read_numbers(scope, mutation::names(), mutation::kOptions, o, there)) continue;
+            for (int k = 0; k < mutation::kOptions; ++k)
+                if (there[k]) std::printf(" %s.%s=%g", scope, mutation::names()[k], static_cast<double>(o[k]));
+        }
+        std::printf("\n");
+        h.run_code("::__players_in <- true;");
+        {  // what its functions say of the things that lie about, and what everybody starts with
+            static const char* const kThings[] = {"weapon_pistol", "weapon_pistol_magnum", "weapon_smg", "weapon_smg_silenced", "weapon_smg_mp5", "weapon_pumpshotgun", "weapon_shotgun_chrome",
+                                                  "weapon_autoshotgun", "weapon_shotgun_spas", "weapon_rifle", "weapon_rifle_ak47", "weapon_rifle_desert", "weapon_rifle_sg552", "weapon_rifle_m60",
+                                                  "weapon_hunting_rifle", "weapon_sniper_military", "weapon_sniper_awp", "weapon_sniper_scout", "weapon_grenade_launcher", "weapon_chainsaw", "weapon_melee",
+                                                  "weapon_first_aid_kit", "weapon_defibrillator", "weapon_upgradepack_incendiary", "weapon_upgradepack_explosive", "weapon_pain_pills", "weapon_adrenaline",
+                                                  "weapon_molotov", "weapon_pipe_bomb", "weapon_vomitjar", "weapon_gascan", "weapon_propanetank", "weapon_oxygentank", "weapon_fireworkcrate", "ammo", "upgrade_item"};
+            float n = 0;
+            std::string t;
+            for (const char* w : kThings) {
+                if (h.ask("AllowWeaponSpawn", w, 0, &n, &t) == vscript::Host::Answer::Number && n == 0) std::printf(" -%s", w);
+                if (h.ask("ConvertWeaponSpawn", w, 0, &n, &t) == vscript::Host::Answer::Text) std::printf(" %s>%s", w, t.c_str());
+                if (h.ask("ShouldAvoidItem", w, 0, &n, &t) == vscript::Host::Answer::Number && n != 0) std::printf(" !%s", w);
+                if (h.ask("AllowFallenSurvivorItem", w, 0, &n, &t) == vscript::Host::Answer::Number && n == 0) std::printf(" f%s", w);
+            }
+            for (int i = 0; i < 10 && h.ask("GetDefaultItem", nullptr, i, &n, &t) == vscript::Host::Answer::Text; ++i) std::printf(" [%s]", t.c_str());
+            for (int z = 1; z <= 8; ++z)
+                if (h.ask("ConvertZombieClass", nullptr, z, &n, &t) == vscript::Host::Answer::Number && static_cast<int>(n) != z) std::printf(" %d>%g", z, static_cast<double>(n));
+            std::printf("\n");
+        }
+        std::printf("  mode waits for:");
+        for (const char* e : {"round_start", "player_spawn", "player_transitioned", "player_hurt", "defibrillator_used", "revive_success", "heal_success", "player_death", "player_left_safe_area", "player_bot_replace"})
+            if (h.hears(e)) std::printf(" %s", e);
+        std::printf("\n");
+        for (const char* e : {"player_spawn", "player_transitioned", "player_hurt", "defibrillator_used", "revive_success", "heal_success", "player_death", "player_left_safe_area"})
+            h.fire_event(e, "{ userid = 1, subject = 1, ledge_hang = 1 }");
+        h.call_in("ChallengeScript", "Update");
+    }
 
     // A finale map: its finale script and stages first, as the finale's I/O runs during it.
     bool finale = false;

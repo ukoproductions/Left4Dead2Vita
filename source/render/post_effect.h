@@ -48,6 +48,7 @@ class PostEffect {
     // anything drawn goes to their picture.
     bool begin_bile(int w, int h, float proj[16]);
     void end_bile(int w, int h);
+    void set_long(bool on) { long_ = on; }  // v1.0.6 for a comparison: always the program that can do everything
 
   private:
     struct Target {
@@ -56,16 +57,17 @@ class PostEffect {
     };
     struct Prog {
         unsigned id = 0;
-        int frame = -1, small = -1, lut = -1, bile = -1, range = -1, k = -1, top = -1;
+        int frame = -1, small = -1, lut = -1, bile = -1, range = -1, k = -1, top = -1, push = -1;
     };
     static bool make(Target& t, int w, int h);
     bool targets(int w, int h);
     void copy(int w, int h);
 
-    bool ready_ = false, failed_ = false;
+    bool ready_ = false, failed_ = false, long_ = false;
     unsigned luma_ = 0, blur_ = 0, fill_ = 0;
     int luma_tex_ = -1, luma_step_ = -1, blur_tex_ = -1, blur_step_ = -1, fill_color_ = -1;
     Prog prog_[2][2];       // [bile][colour table]
+    Prog bile_only_;        // v1.0.6 with no other effect
     unsigned vbo_ = 0, ibo_ = 0, lut_ = 0;
     int indices_ = 0;
     float top_ = 1;

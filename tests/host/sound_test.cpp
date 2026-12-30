@@ -574,6 +574,48 @@ TEST(mix_groups_set_the_volumes) {
     CHECK(full > 0 && mixed > 0 && mixed < full);
 }
 
+// v1.0.6 A wave's rules are looked up once and kept by its number: the same groups come out as when they are looked for
+// each time, whoever makes the sound, wherever it was first made.
+TEST(rules_kept_by_a_waves_number_are_the_same) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    std::vector<uint8_t> text;
+    CHECK(fs.read("scripts/soundmixers.txt", text));
+    snd::SoundMixers m;
+    CHECK(m.load(reinterpret_cast<const char*>(text.data()), text.size()));
+    const char* const waves[] = {
+        "player/survivor/voice/gambler/reloading01.wav", "player/survivor/voice/coach/hurrah01.wav", "music/stmusic/southofhuman.wav", "music/mob/mallgermm1a.wav",
+        "music/cpmusic/prayfordeath.wav", "music/something_else.wav", "ambient/ambience/tunnel_tone_loop.wav", "weapons/pistol/gunfire/pistol_fire.wav",
+        "npc/infected/action/rageat/rage_at_victim01.wav", "npc/infected/idle/mumbling01.wav", "doors/door_squeek1.wav", "nothing/known.wav", "player/footsteps/survivor/walk/concrete1.wav",
+        "player/tank/voice/yell/tank_yell_01.wav", "player/boomer/explode/explo_medium_09.wav", "physics/glass/glass_sheet_break1.wav", "weapons/hegrenade/explode3.wav", "ui/menu_accept.wav", ""};
+    const char* const classes[] = {"", "player", "infected", "witch", "ambient_generic", "prop_door_rotating", "weapon_pistol"};
+    int looks = 0, differ = 0;
+    for (int round = 0; round < 2; ++round)
+        for (size_t w = 0; w < sizeof waves / sizeof waves[0]; ++w)
+            for (const char* c : classes)
+                for (int channel : {-1, 0, 1, 2, 6})
+                    for (float level : {0.f, 60.f, 75.f, 90.f, 140.f})
+                        for (bool own : {false, true}) {
+                            snd::MixSource s;
+                            s.wave = waves[w];
+                            s.classname = c;
+                            s.channel = channel;
+                            s.soundlevel = level;
+                            s.local_player = own;
+                            const snd::MixMatch plain = m.match(s);
+                            s.wave_id = static_cast<int>(w * 700);  // (far apart: the list of numbers grows)
+                            const snd::MixMatch kept = m.match(s);
+                            ++looks;
+                            bool same = plain.mix == kept.mix && plain.count == kept.count;
+                            for (int k = 0; same && k < plain.count; ++k) same = plain.groups[k] == kept.groups[k];
+                            differ += !same;
+                        }
+    std::printf("  %d looks, %d differ\n", looks, differ);
+    CHECK(looks > 10000 && differ == 0);
+}
+
 // Soundscapes: the nearest visible env_soundscape in range picks the soundscape; its loop fades
 // in over the fadetime; its random sound plays within its time range; leaving for another
 // soundscape fades the loop out.
@@ -583,9 +625,9 @@ TEST(soundscapes_fade_loops_and_play_randoms) {
     snd::Sounds s;
     CHECK(s.open(f.path.c_str(), nullptr));
     const char* text =
-        "\"a\" { \"fadetime\" \"1\" \"playlooping\" { \"volume\" \".5\" \"wave\" \"(ambient/fire/Interior_Fire02_stereo.wav\" \"position\" \"random\" }\n"
+        "\"a\" { \"fadetime\" \"1\" \"playlooping\" { \"volume\" \".5\" \"wave\" \"(ambient\\fire\\Interior_Fire02_stereo.wav\" \"position\" \"random\" }\n"  // v1.0.6 [Data] some are written with backslashes
         "  \"playsoundscape\" { \"name\" \"gusts\" \"volume\" \".5\" } }\n"
-        "\"gusts\" { \"playrandom\" { \"time\" \"1,2\" \"volume\" \"1\" \"position\" \"random\" \"rndwave\" { \"wave\" \"ambient/Random_Amb_sounds/ThinWindGust_01.wav\" } } }\n"
+        "\"gusts\" { \"playrandom\" { \"time\" \"1,2\" \"volume\" \"1\" \"position\" \"random\" \"rndwave\" { \"none.wav\" \"ambient/Random_Amb_sounds/ThinWindGust_01.wav\" } } }\n"  // v1.0.6 and two in a line
         "\"b\" { \"fadetime\" \"1\" }\n";
     snd::Soundscapes ss;
     CHECK(ss.load(text, std::strlen(text)));

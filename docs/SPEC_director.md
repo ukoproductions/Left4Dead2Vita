@@ -125,6 +125,10 @@ The map output `OnPanicEventFinished` exists in the game's data, but the game ne
 - **A class may come** when its timer is up, its last one died longer ago than that interval, and its limit
   allows it. No more than `DominatorLimit` (2) of the classes that pin.
 - A class that may not come waits 20 s. One without a place waits 5 s.
+- **None come at all** (0x10264ba0; 1.0.6) while a peak of the tempo fades and in the calm after it, nor while a Tank is awake and has not been left 1500 behind.
+  A script's `ShouldAllowSpecialsWithTank` and a gauntlet's escape lift both. Nor do they come while the whole team stands in the area of a
+  finale or an arena that has not begun. In survival they come only during the round. (Until 1.0.5 ours came at those times too.)
+- **What they do then** is in `docs/SPEC_infected_behaviour.md`, section 10.
 
 ## 7. Tanks and Witches
 
@@ -232,5 +236,6 @@ The scripts also set `cm_DominatorLimit`, which the game never reads.
   - four areas of a pass over the wandering infected a frame;
   - each common is looked for by the survivors' eyes five times a second.
 - **A map converted before 0.66.0** has no visibility file. Lines of sight to the areas' middles stand in.
-- **Not done:** rescue closets with survivors in them; the rule by which a Tank that finds nobody gives up; a
+- Rescue closets with survivors in them came with 1.0.6 (docs/SPEC_spectator.md).
+- **Not done:** the rule by which a Tank that finds nobody gives up; a
   Witch placed off the way becoming a common; the special infected's own rules in versus.

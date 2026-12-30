@@ -20,10 +20,12 @@
 #include <vector>
 
 #include "nav_maker.h"
+#include "uncommon.h"
 #include "animator.h"
 #include "chr_writer.h"
 #include "collision.h"
 #include "infected.h"
+#include "nav_maker.h"
 #include "infected_voice.h"
 #include "tuning.h"
 #include "mdl.h"
@@ -1399,6 +1401,124 @@ TEST(hunter_pounces_and_shreds_at_the_game_rate) {
     CHECK(a.pin == infected::Pin::None);
 }
 
+// v1.0.6 the body does what lurk.h decides: a Hunter who waits out of sight stays where he is, crouched; hurt, he leaps into cover, and
+// from there he comes for the survivor again.
+TEST(a_hunter_waits_and_leaps_into_cover) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = hunter();
+    if (!c.ok) return;
+    NavMaker k;
+    // The survivor's part of the pen, the Hunter's, and a corner nobody looks into.
+    const int theirs = k.area(-100, -100, 512, 100), open = k.area(-300, -100, -100, 100), corner = k.area(-512, -100, -300, 100), away = k.area(-300, 100, -100, 500);
+    k.link(theirs, open), k.link(open, corner), k.link(open, away);
+    k.sees(theirs, open, vvisfmt::kPotentially | vvisfmt::kCompletely);
+    CHECK(k.build());
+    k.mesh.compute_flow(theirs, corner);
+    areas::State st;
+    st.reset(&k.mesh, &k.sights);
+    areas::Team seen_from;
+    seen_from.n = 1;
+    seen_from.s[0].alive = true;
+    seen_from.s[0].area = theirs;
+    st.update(seen_from, 1500.f, true);
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-450, 0, 0}, player[3] = {420, 0, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    infected::make_special(&a, special::Class::Hunter, t);
+    cmind::Around around;
+    around.areas = &st;
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.nav = &k.mesh;
+    ctx.around = &around;
+    ctx.player = player;
+    infected::Context::Body team[1];
+    std::memcpy(team[0].feet, player, sizeof team[0].feet);
+    team[0].up = team[0].alive = true;
+    team[0].area = theirs;
+    team[0].flow = k.mesh.flow(theirs);
+    ctx.team = team;
+    ctx.team_n = 1;
+    auto go = [&](float secs, auto&& until) {
+        for (int i = 0; i < static_cast<int>(secs * 30); ++i) {
+            const int at = k.mesh.find_area(a.pos);
+            if (at >= 0) a.lurk.area = at;
+            tick(&a, 1.f / 30.f, ctx, t);
+            if (until()) return static_cast<float>(i) / 30.f;
+        }
+        return -1.f;
+    };
+    a.lurk.area = corner;
+    go(3, [] { return false; });
+    std::printf("    waiting: at (%.0f %.0f), %s, %s\n", a.pos[0], a.pos[1], a.activity, a.lurk.why);
+    CHECK(a.lurk.act == lurk::Act::Still && std::fabs(a.pos[0] + 450) < 40);
+    a.lurk.in_view = a.lurk.in_open = true;
+    const float came = go(6, [&] { return a.phase == infected::Phase::Windup && a.phase_t > 0.5f; });  // crouched, about to pounce
+    CHECK(came > 0);
+    infected::damage(&a, 20.f, false, player, t, 2);
+    const float left = go(2, [&] { return a.lurk.leaving; });
+    CHECK(left >= 0);
+    const float down = go(3, [&] { return !a.lurk.leaving; });
+    std::printf("    he comes after %.1f s, leaves %.1f s after he was hurt, and lands %.1f s later at (%.0f %.0f %.0f)\n", came, left, down, a.pos[0], a.pos[1], a.pos[2]);
+    CHECK(down > 0.2f);
+    const int in = k.mesh.find_area(a.pos);
+    CHECK(in == away || in == corner);
+    CHECK(a.pin == infected::Pin::None);
+    const float again = go(12, [&] { return a.pin == infected::Pin::Pounce; });
+    std::printf("    and has the survivor after another %.1f s\n", again);
+    CHECK(again > 0);
+}
+
+// v1.0.6 [Bin] 0x1032bc10: the fourth or fifth shove within ten seconds is one too many; how many, is drawn anew once all are
+// forgotten. A Charger shrugs them off unless the mode allows it, a Tank and a Witch are not counted.
+TEST(a_special_shoved_too_often) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/boomer.mdl", "models/infected/anim_boomer.mdl");
+    CHECK(c.ok);
+    if (!c.ok) return;
+    infected::Tuning t;
+    infected::Context ctx;
+    ctx.world = &w.world;
+    const float start[3] = {0, 0, 0}, from[3] = {40, 0, 0};
+    int at4 = 0, at5 = 0;
+    for (uint32_t seed = 1; seed <= 60; ++seed) {
+        infected::Agent a;
+        CHECK(infected::spawn(&a, &c.rig, start, 0.f, seed * 7919u, t));
+        infected::make_special(&a, special::Class::Boomer, t);
+        int n = 1;
+        while (n < 9 && !infected::shove(&a, from, t)) {
+            CHECK_EQ(infected::almost_shoved_dead(a), n + 1 >= a.shove_most);
+            for (int k = 0; k < 30; ++k) infected::update(&a, 1.f / 30.f, ctx, t);
+            ++n;
+        }
+        at4 += n == 4;
+        at5 += n == 5;
+    }
+    CHECK_EQ(at4 + at5, 60);
+    CHECK(at4 > 15 && at5 > 15);
+    infected::Agent slow;  // one every four seconds: never more than three of them count
+    CHECK(infected::spawn(&slow, &c.rig, start, 0.f, 5, t));
+    infected::make_special(&slow, special::Class::Boomer, t);
+    for (int n = 0; n < 12; ++n) {
+        CHECK(!infected::shove(&slow, from, t));
+        for (int k = 0; k < 120; ++k) infected::update(&slow, 1.f / 30.f, ctx, t);
+        CHECK(slow.shove_n <= 3);
+    }
+    infected::Agent charger;
+    CHECK(infected::spawn(&charger, &c.rig, start, 0.f, 9, t));
+    infected::make_special(&charger, special::Class::Charger, t);
+    for (int n = 0; n < 8; ++n) CHECK(!infected::shove(&charger, from, t));
+    CHECK_EQ(int(charger.shove_n), 0);
+    t.sp.charger_shoved = true;
+    bool enough = false;
+    for (int n = 0; n < 5; ++n) enough = infected::shove(&charger, from, t) || enough;
+    CHECK(enough);
+}
+
 // v0.59.1 [Bin] the specials' own sounds: the spawn's Alert, the Hunter's growl while it
 // crouches, HunterZombie.Pounce on the lunge, Pounce.Hit on landing on the survivor and the
 // shred while it holds them; the Smoker's warning, tongue launch and hit, its tongue loop.
@@ -1729,6 +1849,59 @@ TEST(tank_yells_on_sight_then_every_few_seconds) {
     CHECK(n >= 3 && yells[0] < 0.3f);
     CHECK(other == 0);
     for (int k = 1; k < n; ++k) CHECK(yells[k] - yells[k - 1] >= (k == 1 ? 2.95f : 3.95f) && yells[k] - yells[k - 1] <= 6.05f);
+}
+
+// v1.0.6 [Data] his clips' own moments: he bends down, has the rock in his hands, and lets go of it at the end of the swing.
+TEST(a_tank_lifts_the_rock_before_he_throws_it) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/hulk.mdl", "models/infected/anim_hulk.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    for (uint32_t seed = 11; seed < 17; ++seed) {
+        infected::Agent a;
+        const float start[3] = {0, 0, 0}, player[3] = {400, 0, 0};
+        CHECK(infected::spawn(&a, &c.rig, start, 0.f, seed, t));
+        infected::make_special(&a, special::Class::Tank, t);
+        infected::Context ctx;
+        ctx.world = &w.world;
+        ctx.player = player;
+        float starts = -1, lifts = -1, goes = -1, again = -1;
+        int thrown = 0, dust = 0;
+        for (int i = 0; i < 12 * 30 && again < 0; ++i) {
+            const float s = (i + 1) / 30.f;
+            const bool was = a.phase == infected::Phase::Throw;
+            a.pos[0] = 0;  // he stays far enough away
+            tick(&a, 1.f / 30.f, ctx, t);
+            const bool is = a.phase == infected::Phase::Throw;
+            if (is && !was) (starts < 0 ? starts : again) = s;
+            if (is && lifts < 0 && infected::holds_rock(a)) lifts = s;
+            if (again < 0) dust += a.clip_fx_n;
+            a.clip_fx_n = 0;
+            if (!(a.shots & 16)) continue;
+            ++thrown;
+            goes = s;
+            CHECK(!infected::holds_rock(a));
+            CHECK_NEAR(a.rock_at[0], 400.f, 1.f);
+            CHECK(a.rock_at[2] > 36.f);
+        }
+        std::printf("    seed %u: starts at %.2f s, in his hands %.2f s later, away %.2f s later, the next after %.2f s\n", seed, starts, lifts - starts, goes - starts, again - starts);
+        CHECK(starts >= 0 && thrown == 1);
+        CHECK(lifts - starts > 0.7f && lifts - starts < 1.2f);   // [Data] 0.31 to 0.33 of about 3 s
+        CHECK(goes - starts > 1.9f && goes - starts < 2.9f);     // 0.78 to 0.88
+        CHECK_EQ(dust, 2);                                       // from the ground, at both hands
+        CHECK_NEAR(again - starts, 8.f, 0.2f);                   // tank_throw_min_interval
+        // One who is down he does not throw at.
+        ctx.player_down = true;
+        infected::Agent b;
+        CHECK(infected::spawn(&b, &c.rig, start, 0.f, seed, t));
+        infected::make_special(&b, special::Class::Tank, t);
+        for (int i = 0; i < 60; ++i) {
+            b.pos[0] = 0;
+            tick(&b, 1.f / 30.f, ctx, t);
+            CHECK(b.phase != infected::Phase::Throw);
+        }
+    }
 }
 
 TEST(jockey_rides_and_charger_carries_then_pounds) {
@@ -2171,7 +2344,7 @@ struct Gate {
             switch (b.who) {
                 case S::Common: ++common, d = o.is_door() ? 75.f : 4.f; break;
                 case S::Burst: ++burst, d = 100.f; break;
-                case S::RunInto: ++run, d = 10.f; break;
+                case S::Dash: ++run, d = 10.f; break;
                 case S::Claw: ++claw, d = o.is_door() ? 375.f : 4.f; break;
                 case S::Charge: ++charge, d = o.is_door() ? 1250.f : 20.f; break;
                 case S::Pounce: ++pounce, d = 500.f; break;
@@ -2637,5 +2810,152 @@ TEST(what_they_showed_was_asked_for_beforehand) {
         seen += used;
     }
     CHECK(seen > 100);
+}
+
+// v1.0.6 [Bin] what the uncommon ones have on them, and how much they take (game/uncommon.h).
+TEST(what_the_uncommon_ones_carry) {
+    uint32_t seed = 7;
+    const auto r01 = [&seed] { return static_cast<float>(anim::next_random(&seed) % 10000u) / 10000.f; };
+    uncommon::Odds o;
+    int jars = 0, riot = 0, police = 0, plain = 0;
+    constexpr int kTries = 20000;
+    for (int k = 0; k < kTries; ++k) {
+        jars += uncommon::load_of("common_male_ceda", o, r01) == uncommon::kJar;
+        riot += uncommon::load_of("common_male_riot", o, r01) == uncommon::kBaton;
+        police += uncommon::load_of("common_police_male01", o, r01) == uncommon::kBaton;
+        plain += uncommon::load_of("common_male_mud", o, r01) || uncommon::load_of("common_male_tshirt_cargos", o, r01);
+    }
+    std::printf("  of %d: %d jars, %d and %d batons\n", kTries, jars, riot, police);
+    CHECK(jars > 1800 && jars < 2200 && riot > 2750 && riot < 3250 && police > 480 && police < 720 && plain == 0);
+    // A map as full of things as the campaigns' first ones: he has everything.
+    using namespace uncommon;
+    CHECK_EQ(int(load_of("common_male_fallen_survivor", o, r01)), kMolotov | kPipeBomb | kPills | kKit);
+    o.pipe_bombs = o.pills = 0;
+    CHECK_EQ(int(load_of("common_male_fallen_survivor_l4d1", o, r01)), int(kMolotov));
+    o.pills = 1.5f;  // half of them
+    int pills = 0, kits = 0, both = 0;
+    for (int k = 0; k < kTries; ++k) {
+        const uint8_t l = load_of("common_male_fallen_survivor", o, r01);
+        pills += (l & kPills) != 0, kits += (l & kKit) != 0, both += (l & kPills) && (l & kKit);
+    }
+    CHECK(std::abs(pills - kTries / 2) < 400 && std::abs(kits - kTries / 2) < 400 && std::abs(both - kTries / 4) < 400);  // each by itself
+    o.pills = 6.48f, o.none = kKit;  // Bleed Out
+    CHECK_EQ(int(load_of("common_male_fallen_survivor", o, r01)), kMolotov | kPills);
+
+    CHECK(toughness("common_male_fallen_survivor", true) == 20.f && toughness("common_male_jimmy", true) == 1.f);
+    CHECK(toughness("common_male_jimmy", false) == 20.f && toughness("common_male_riot", false) == 1.f);
+    CHECK(traits_of("common_male_jimmy") & kFireproof && traits_of("common_male_jimmy") & kDeaf);
+}
+
+// v1.0.6 [Bin] 0x10405e80: which rounds are the end of a common wherever they land.
+TEST(heavy_rounds_end_a_common) {
+    using uncommon::round_takes;
+    uncommon::Round pistol, magnum, sniper, heavy;
+    magnum.magnum = sniper.sniper = heavy.heavy = true;
+    CHECK(round_takes(18.f, 50.f, false, pistol, false, false) == 18.f);
+    CHECK(round_takes(40.f, 50.f, false, magnum, false, false) == 50.f && round_takes(40.f, 50.f, false, magnum, false, true) == 50.f);
+    CHECK(round_takes(45.f, 50.f, false, sniper, false, false) == 50.f && round_takes(45.f, 50.f, false, sniper, false, true) == 45.f);  // Realism
+    CHECK(round_takes(90.f, 50.f, false, sniper, false, false) == 90.f);
+    CHECK(round_takes(40.f, 1000.f, false, magnum, true, false) == 500.f && round_takes(80.f, 1000.f, true, magnum, true, false) == 80.f);
+    CHECK(round_takes(25.f, 1000.f, false, heavy, true, false) >= 1000.f);
+    if (!have_game() || !commons().ok) return;
+    // A hit in the head: the end of any of them, but not of Jimmy Gibbs Jr., and of a fallen survivor only while he is calm.
+    infected::Tuning t;
+    const float start[3] = {0, 0, 0}, from[3] = {200, 0, 0};
+    for (const char* who : {"common_male_mud", "common_male_jimmy", "common_male_fallen_survivor"})
+        for (const bool calm : {true, false}) {
+            infected::Agent a;
+            CHECK(infected::spawn(&a, &commons().rig, start, 0.f, 5, t));
+            a.mind.traits = uncommon::traits_of(who);
+            a.health *= uncommon::toughness(who, false);
+            a.mind.clip = calm ? cmind::Clip::Walk : cmind::Clip::Run;
+            const bool died = infected::damage(&a, 90.f, true, from, t);
+            CHECK(died == (!std::strcmp(who, "common_male_mud") || (calm && std::strstr(who, "fallen"))));
+            CHECK(died || a.health == 910.f);
+        }
+}
+
+// v1.0.6 [Bin] InfectedFlee: hurt, a fallen survivor runs along the map's main route, away from the survivors; who stands
+// in his way is attacked, until he is hurt again; a shove never kills him.
+TEST(a_fallen_survivor_runs_away) {
+    if (!have_game() || !commons().ok) return;
+    constexpr int kAreas = 24;
+    constexpr float kLong = 500.f;
+    static TestWorld w;
+    static bool built = [] {
+        std::string m = "world { \"id\" \"1\" \"classname\" \"worldspawn\"\n";
+        m += box(2, -100, -300, -64, static_cast<int>(kAreas * kLong) + 100, 300, 0);
+        m += "}\n";
+        return build_world(m, w);
+    }();
+    CHECK(built);
+    static NavMaker nav;
+    if (!nav.mesh.ok()) {
+        for (int k = 0; k < kAreas; ++k) nav.area(static_cast<float>(k) * kLong, -200, static_cast<float>(k + 1) * kLong, 200);
+        for (int k = 1; k < kAreas; ++k) nav.link(k - 1, k);
+        CHECK(nav.build());
+        nav.mesh.compute_flow(0, kAreas - 1);
+        nav.mesh.compute_route(nullptr);
+    }
+    CHECK_EQ(int(nav.mesh.route().size()), kAreas);
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.nav = &nav.mesh;
+    infected::Context::Body team[1];
+    ctx.team = team;
+    ctx.team_n = 1;
+    ctx.player = team[0].feet;
+    team[0].up = team[0].alive = true;
+    // Where the one survivor is (beside the way he takes), and which way he then runs: from behind, on; from ahead, or
+    // near the end, back; close to the start, on.
+    const struct { float him, survivor; int way; } cases[] = {{5000, 4000, 1}, {5000, 6000, -1}, {11600, 9000, -1}, {600, 1200, 1}};
+    for (const auto& k : cases) {
+        infected::Agent a;
+        const float start[3] = {k.him, 0, 0};
+        CHECK(infected::spawn(&a, &commons().rig, start, 0.f, 4, t));
+        a.mind.traits = uncommon::traits_of("common_male_fallen_survivor");
+        a.health = 1000.f;
+        team[0].feet[0] = k.survivor, team[0].feet[1] = 190.f, team[0].feet[2] = 0;
+        team[0].flow = k.survivor;
+        for (int i = 0; i < 3; ++i) tick(&a, 1.f / 30.f, ctx, t);
+        CHECK(!infected::damage(&a, 40.f, false, team[0].feet, t));
+        for (int i = 0; i < 30 * 5; ++i) tick(&a, 1.f / 30.f, ctx, t);
+        std::printf("    from %.0f with a survivor at %.0f: after 5 s at %.0f (%s)\n", k.him, k.survivor, a.pos[0], cmind::act_name(cmind::doing(a.mind)));
+        CHECK((a.pos[0] - k.him) * static_cast<float>(k.way) > 500.f);
+        CHECK(cmind::doing(a.mind) == cmind::Act::Flee && a.state == infected::State::Chase);
+    }
+    // One who gets in his way.
+    infected::Agent a;
+    const float start[3] = {5000, 0, 0};
+    CHECK(infected::spawn(&a, &commons().rig, start, 0.f, 4, t));
+    a.mind.traits = uncommon::traits_of("common_male_fallen_survivor");
+    a.health = 1000.f;
+    team[0].flow = team[0].feet[0] = 4000, team[0].feet[1] = 0;
+    for (int i = 0; i < 3; ++i) tick(&a, 1.f / 30.f, ctx, t);
+    infected::damage(&a, 40.f, false, team[0].feet, t);
+    for (int i = 0; i < 30; ++i) tick(&a, 1.f / 30.f, ctx, t);
+    CHECK(cmind::doing(a.mind) == cmind::Act::Flee);
+    bool fights = false;
+    for (int i = 0; i < 30 * 2 && !fights; ++i) {
+        team[0].feet[0] = a.pos[0] + 20.f, team[0].feet[1] = a.pos[1];
+        tick(&a, 1.f / 30.f, ctx, t);
+        fights = cmind::prey(a.mind) == cmind::Prey::survivor(0);
+    }
+    CHECK(fights);
+    team[0].feet[0] = a.pos[0] - 300.f;
+    CHECK(!infected::damage(&a, 40.f, false, team[0].feet, t));
+    tick(&a, 1.f / 10.f, ctx, t);
+    tick(&a, 1.f / 10.f, ctx, t);
+    CHECK(cmind::doing(a.mind) == cmind::Act::Flee);
+    // Shoved over and over: he staggers and runs.
+    team[0].feet[0] = a.pos[0] - 40.f;
+    for (int s = 0; s < 12; ++s) {
+        CHECK(cmind::shove(&a, team[0].feet, true, t) != cmind::Shove::Dies);
+        for (int i = 0; i < 30; ++i) tick(&a, 1.f / 30.f, ctx, t);
+    }
+    for (int i = 0; i < 30 * 3; ++i) tick(&a, 1.f / 30.f, ctx, t);
+    CHECK(infected::alive(&a) && cmind::doing(a.mind) == cmind::Act::Flee);
 }
 TEST_MAIN()

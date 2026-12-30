@@ -102,7 +102,7 @@ struct Tuning {
                                             // Charger's [Ours] (z_speed); z_tank_speed, z_witch_speed
         float gravity = 800.f;              // [SDK] sv_gravity: specials are players and fly as players do
         // Hunter.
-        float pounce_ready_range = 500.f;   // hunter_pounce_ready_range
+        float pounce_range = 750.f;         // v1.0.6 z_hunter_lunge_distance
         float pounce_crouch = 1.f;          // z_pounce_crouch_delay: crouched before the lunge
         float pounce_speed = 700.f;         // hunter_pounce_air_speed
         float pounce_max_loft = 45.f;       // hunter_pounce_max_loft_angle (degrees)
@@ -113,6 +113,7 @@ struct Tuning {
         float lunge_again = 1.f;            // [Ours] after a missed lunge
         // Smoker.
         float tongue_range = 750.f;         // tongue_range
+        float tongue_aim = 1.5f;            // v1.0.6 smoker_tongue_delay (Easy: twice that)
         float tongue_speed = 1000.f;        // tongue_fly_speed
         float tongue_pull = 175.f;          // tongue_victim_max_speed
         float tongue_drag_damage = 3.f;     // tongue_drag_damage_amount ([Ours] each second while dragged)
@@ -134,6 +135,12 @@ struct Tuning {
         float vomit_pitch = 15.f;           // z_vomit_hit_pitch_max
         float bile_time = 20.f;             // v0.66.0 [Bin] survivor_it_duration
         float splat_radius = 200.f;         // z_exploding_splat_radius: biled when it bursts
+        int female_boomers = 25;            // v1.0.6 z_female_boomer_spawn_chance: so many of a hundred are women, where the mission has them
+        // v1.0.6 [Bin] 0x1032bc10 whatever makes a special stagger, a Smoker to a Charger, is counted for z_exploding_shove_interval;
+        // the 4th or the 5th (which, is drawn anew whenever none is left, 0x1034b2f0) hurts it by 250 as a blow does.
+        int shove_min = 4, shove_max = 5;   // z_exploding_shove_min, z_exploding_shove_max
+        float shove_interval = 10.f;
+        float shove_damage = 250.f;
         // Spitter.
         float spit_range = 850.f;           // z_spitter_range
         float spit_latency = 0.3f;          // z_spit_latency
@@ -152,7 +159,8 @@ struct Tuning {
         float charge_near = 72.f, charge_far = 937.5f;  // charges at a survivor between these (0.75 of the way a charge goes)
         float charge_height = 120.f;        // no higher or lower than this
         float charge_aim = 0.9f;            // facing it this closely (cosine)
-        float charge_react[2] = {0.1f, 0.33f};  // seconds before it goes (Normal; the crowd sets them by the difficulty)
+        float charge_react[2] = {0.1f, 0.33f};  // seconds before it goes (Normal; the crowd sets them by the difficulty);
+                                            // v1.0.6 [Bin] the Hunter's lunge and the Jockey's leap wait as long
         float charge_max_speed = 500.f;     // z_charge_max_speed
         float charge_duration = 2.5f;       // z_charge_duration
         float charge_interval = 12.f;       // z_charge_interval
@@ -163,6 +171,7 @@ struct Tuning {
         float charge_force[2] = {550.f, 800.f};  // z_charge_min_force, z_charge_max_force
         float slam_damage = 10.f;           // by the difficulty: 10, 10, 15, 20
         float pound_damage = 15.f;          // z_charger_pound_dmg, each slam
+        bool charger_shoved = false;        // v1.0.6 z_charger_allow_shove (0x10431110)
         // v0.51 Tank. [Bin] ZombieTankHealth: z_tank_health x 0.75 on Easy, x 1 on Normal, x 2 on
         // Advanced and Expert (the crowd sets the factor from the difficulty).
         float tank_health_scale = 1.f;
@@ -172,11 +181,10 @@ struct Tuning {
         float tank_swing_interval = 1.5f;   // tank_swing_interval: after a punch that hit
         float tank_swing_miss = 1.f;        // tank_swing_miss_interval: after one that missed
         float tank_throw_range = 250.f;     // tank_throw_allow_range: throws only at survivors farther than this
-        float tank_throw_interval = 5.f;    // z_tank_throw_interval
-        float tank_throw_force = 800.f;     // z_tank_throw_force: the rock's speed
-        float tank_throw_lead = 0.5f;       // tank_throw_lead_time_factor
-        float tank_throw_loft_max = 30.f;   // tank_throw_max_loft_angle (degrees)
-        float tank_rock_radius = 100.f;     // z_tank_rock_radius ([Ours] reading: hits a survivor this close)
+        float tank_throw_interval = 8.f;    // v1.0.6 tank_throw_min_interval: from the start of one throw to the next
+        float tank_throw_force = 800.f;     // z_tank_throw_force: the rock's speed (rock.h), and a punched survivor's
+        float rock_health = 50.f;           // v1.0.6 z_tank_throw_health
+        bool tank_misses = false;           // v1.0.6 Easy: he throws past them (rock::aim)
         float tank_burn_time[4] = {75.f, 75.f, 80.f, 85.f};  // tank_burn_duration(_hard/_expert): burns to death in
         // Witch. [Bin] the witch's anger: from 0 to 1 at z_witch_anger_rate a second, scaled by
         // the threat (below); at 1 she attacks it. With no threat it falls at z_witch_relax_rate.
@@ -227,6 +235,8 @@ struct Context {
     bool player_down = false;  // incapacitated (or dead): punched low
     // v0.50: the survivor is held by another special (no other pins them).
     bool player_pinned = false;
+    bool player_spared = false;  // v1.0.6 no Charger goes for them for now (mutation.h)
+    bool baited = false;         // v1.0.6 `player` is no survivor but a pipe bomb or a biled infected
     // v0.51 the Witch: the target is hostile ([Bin] within z_witch_personal_space, ...) and looking
     // at her (the player's aim within cos 0.98 of her).
     const float* player_look = nullptr;  // unit view direction (null: not known)
@@ -248,6 +258,7 @@ struct Context {
         float eye = 64.f;                          // above the feet
         float look[3] = {1, 0, 0}, vel[3] = {0, 0, 0};
         float fired_ago = 1e9f, ran_for = 0;       // seconds since their last shot, and of running
+        float hurt_ago = 1e9f;                     // v1.0.6 ... since an infected hurt them
         int area = -1;                             // where they stand on the navigation mesh
         float flow = -1e30f;                       // how far along the map that is
     };
@@ -266,6 +277,7 @@ struct Agent : anim::EventSink {
     const anim::Rig* rig = nullptr;
     anim::Animator anim;
     cmind::Mind mind;  // v0.66.6 a common's behaviours and legs
+    lurk::Mind lurk;   // v1.0.6 a special's between its attacks
     uint32_t rng = 1;
     float pos[3] = {0, 0, 0};  // feet
     float yaw_deg = 0;         // facing (model +X)
@@ -333,6 +345,8 @@ struct Agent : anim::EventSink {
     bool stuck = false;
     float health = 50.f;       // set from Tuning::health at spawn
     float shove_dir[2] = {0, 0};  // Shoved: unit push direction (world), moved along by the clip
+    uint8_t shove_n = 0, shove_most = 0;  // v1.0.6 a special: how often it was shoved of late (Special::shove_min), and how often is too often
+    float shove_left[8] = {};             // for how long each of them counts, the oldest first
     float dead_for = 0;        // Dead: seconds since the death clip ended
     bool death_clip = false;   // Dead: a death clip is playing (none: straight to the ragdoll)
     const char* death_tag = "";  // Dead: the AE_HIT_* tag the death clip was chosen by ("" none)
@@ -380,11 +394,14 @@ struct Agent : anim::EventSink {
     int8_t victim = -2;        // the survivor it locked on to (-1 the player, 0.. a bot; -2 none)
     uint8_t shots = 0;         // this step: 1 spit launched, 2 vomiting, 4 charge hit someone
     float ride_dir[2] = {1, 0};// the Jockey: where it steers (the crowd sets it)
-    // v0.51 bosses. The Tank's punch timer and thrown rock (the crowd takes `rock_out`); the
-    // Witch's anger (0..1) and whether her current target is hostile ([Bin] see Tuning).
+    // v0.51 bosses. The Tank's punch timer; the Witch's anger (0..1) and whether her current target is
+    // hostile ([Bin] see Tuning).
     float swing_in = 0;
-    bool rock_out = false;
-    float rock_from[3] = {0, 0, 0}, rock_vel[3] = {0, 0, 0};
+    // v1.0.6 the Tank's throw (rock.h): his clip has let go (AE_ATTACK_END); where he looks as the rock leaves him
+    // (`shots` 16: the crowd, which knows where his hands are, lets it fly); Easy's angle for this throw.
+    uint8_t lets_go = 0;
+    float rock_at[3] = {0, 0, 0}, rock_miss = 0;
+    uint8_t rock_kind = 0;     // 0 not looked at yet, else 1 + rock::Kind (the crowd's)
     float anger = 0;
     bool startled = false;     // the Witch has attacked (never calms down again)
     bool retreating = false;   // the Witch: her victim is dead; she runs off
@@ -418,6 +435,10 @@ struct Agent : anim::EventSink {
     // the next idle line comes after `voice_in`; Pain at most every 0.7 s.
     const char* sfx[4] = {nullptr, nullptr, nullptr, nullptr};
     uint8_t sfx_n = 0;
+    // v1.0.6 [SDK] AE_CL_CREATE_PARTICLE_EFFECT: the effects the clip started this step, with where on the model they are
+    // ("hunter_claw follow_attachment lhand"). The crowd takes them.
+    const char* clip_fx[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint8_t clip_fx_n = 0;
     const char* loop = nullptr;
     float voice_lock = 0;
     bool lock_to_clip = false, voice_busy = false;
@@ -476,10 +497,17 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
 void push(Agent* a, const float v[3], float dt, const coll::World& w, const Tuning& t);
 // v0.59.1: the caller played the agent's sounds; `busy` whether its voice line still plays.
 void consume_sounds(Agent* a, bool busy);
+// v1.0.6 [Bin] a Tank has the rock in his hands: his clip is between AE_ATTACK_HIT and AE_ATTACK_END.
+bool holds_rock(const Agent& a);
+// ... and that it is one of his throws ([Data] the clips with both).
+bool throwing(const Agent& a);
 // A shove from `from`: the stagger clip for the push direction relative to the agent's facing
 // (ACT_TERROR_SHOVED_BACKWARD when pushed from the front, ...). Ignored when dead. v0.66.0 `blast`: a bomb
 // did it, which moves a Tank and a Charger too ([Bin] 0x10331ae0; game/blast.h says when).
-void shove(Agent* a, const float from[3], const Tuning& t, bool blast = false);
+// v1.0.6 true: it was one too many, and the caller has it take Special::shove_damage.
+bool shove(Agent* a, const float from[3], const Tuning& t, bool blast = false);
+// v1.0.6 [Bin] 0x1038c840 a Boomer, a Smoker or a Hunter whom the next shove will be one too many.
+bool almost_shoved_dead(const Agent& a);
 // v0.50: makes a spawned agent a special infected of class `c` (health and speed), rushing.
 void make_special(Agent* a, special::Class c, const Tuning& t);
 // v0.50: drops the survivor it holds, if any (back to chasing; knocked off: staggered first).

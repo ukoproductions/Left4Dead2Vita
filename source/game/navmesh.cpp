@@ -698,6 +698,67 @@ bool NavMesh::search(int start, int goal, const float goal_at[3], const Toll& to
     return found && there;
 }
 
+void NavMesh::ways_from(int start, const Toll& toll, int team, float limit, const std::vector<int>& goals, std::vector<Way>* out) const {
+    out->assign(goals.size(), Way());
+    if (!ok() || start < 0) return;
+    Scratch& S = scratch_[par::slot()];
+    if (++S.search == 0) {
+        std::fill(S.stamp.begin(), S.stamp.end(), 0u);
+        S.search = 1;
+    }
+    S.last_expanded = 0;
+    auto worse = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) { return a.first > b.first; };
+    auto& open = S.open;
+    open.clear();
+    // (S.f holds the way's length here.)
+    auto reach = [&](int a, float g, float length, int from) {
+        S.stamp[static_cast<size_t>(a)] = S.search;
+        S.g[static_cast<size_t>(a)] = g;
+        S.f[static_cast<size_t>(a)] = length;
+        S.parent[static_cast<size_t>(a)] = from;
+        open.emplace_back(g, a);
+        std::push_heap(open.begin(), open.end(), worse);
+    };
+    size_t left = 0;
+    for (int g : goals) left += g >= 0;
+    reach(start, 0.f, 0.f, -1);
+    while (!open.empty() && left) {
+        std::pop_heap(open.begin(), open.end(), worse);
+        const std::pair<float, int32_t> top = open.back();
+        open.pop_back();
+        const int cur = top.second;
+        const float so_far = S.g[static_cast<size_t>(cur)], length = S.f[static_cast<size_t>(cur)];
+        if (top.first > so_far || blocked(cur, team)) continue;
+        ++S.last_expanded;
+        const int from = S.parent[static_cast<size_t>(cur)];
+        for (size_t k = 0; k < goals.size(); ++k) {
+            Way& w = (*out)[k];
+            if (goals[k] != cur || w.length >= 0) continue;
+            w.length = length;
+            w.before = from;
+            w.so_far = from >= 0 ? S.f[static_cast<size_t>(from)] : 0.f;
+            --left;
+        }
+        float at[3];
+        middle(cur, at);
+        auto go = [&](int nb, const LadderLink* ladder, float up) {
+            if (nb == from || nb == cur || blocked(nb, team)) return;
+            const float c = toll.cost(cur, nb, ladder, up);
+            if (c < 0) return;
+            const float g = std::max(so_far + c, so_far * 1.00001f + 0.00001f);  // [SDK] every step costs something
+            if (S.stamp[static_cast<size_t>(nb)] == S.search && S.g[static_cast<size_t>(nb)] <= g) return;
+            float m[3];
+            middle(nb, m);
+            const float l = length + sqrtf((m[0] - at[0]) * (m[0] - at[0]) + (m[1] - at[1]) * (m[1] - at[1]) + (m[2] - at[2]) * (m[2] - at[2]));
+            if (l <= limit) reach(nb, g, l, cur);
+        };
+        const vnavfmt::VnavArea& a = view_.areas[cur];
+        for (uint32_t k = 0; k < a.conn_count; ++k) go(static_cast<int>(view_.connections[a.conn_first + k].area), nullptr, up_[a.conn_first + k]);
+        beyond(cur, [&](int nb, const LadderLink* ladder) { go(nb, ladder, 0.f); });
+    }
+    S.done(left == 0);
+}
+
 NavMesh::Work NavMesh::take_work() const {
     Work w;
     for (Scratch& s : scratch_) {

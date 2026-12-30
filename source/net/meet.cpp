@@ -37,6 +37,9 @@ enum Flag : uint8_t { kHeardYou = 1, kGone = 2 };  // of an invite
 constexpr size_t kCallers = 16;
 const double kKnocks[] = {0.0, 0.15, 0.4, 0.8, 1.4, 2.2, 3.2, 4.5};  // after a letter
 constexpr int kKnocksN = static_cast<int>(sizeof kKnocks / sizeof kKnocks[0]);
+constexpr int kKnocksShort = 4;       // v1.0.6 of these, so many go only a few routers far
+constexpr double kSecondSoon = 2.5;   // v1.0.6 no way to a host that has answered: the second socket is made...
+constexpr double kSecondTry = 4.0;    // ... and tried
 
 std::string name_of(const uint8_t key[32]) {
     uint8_t h[32];
@@ -95,7 +98,7 @@ void Meet::start(Role r, Socket* out, Dialer* dialer, const uint8_t secret[32], 
     stop();
     if (r == Role::None || (!out && r != Role::Listener) || !dialer) return;
     role_ = r;
-    out_ = out;
+    line_[0].out = out;
     dial_ = dialer;
     anywhere_ = anywhere;
     memcpy(secret_, secret, 32);
@@ -119,12 +122,11 @@ void Meet::stop() {
         s.m.close();
         s = Server();
     }
-    for (Mirror& m : mirrors_) m = Mirror();
+    for (Line& l : line_) l = Line();
+    want_second_ = false;
+    second_ways_.clear();
     role_ = Role::None;
     servers_n_ = mirrors_n_ = 0;
-    mine_.clear();
-    version_ = 0;
-    strict_ = false;
     number_ = 0;
     offer_.clear();
     offer_version_ = 0;
@@ -147,8 +149,9 @@ void Meet::server(const Address& a) {
 void Meet::mirror(const Address& a) {
     if (role_ == Role::None || mirrors_n_ >= kMirrors || !a.valid()) return;
     for (int k = 0; k < mirrors_n_; ++k)
-        if (mirrors_[k].at == a) return;
-    mirrors_[mirrors_n_++].at = a;
+        if (line_[0].mirrors[k].at == a) return;
+    for (Line& l : line_) l.mirrors[mirrors_n_].at = a;
+    ++mirrors_n_;
 }
 
 int Meet::up() const {
@@ -180,7 +183,7 @@ int Meet::answered() const {
 std::vector<Meet::Far> Meet::far(double now, const Browser& list) const {
     std::vector<Far> v;
     for (const Game& g : games_)
-        if (g.answered >= 0 && !reached(list, g.info.lobby)) v.push_back({g.info, now - g.answered > kHopeless});
+        if (g.answered >= 0 && !reached(list, g.info.lobby)) v.push_back({g.info, now - g.answered > kHopeless, g.strict, static_cast<int>(g.at.size()), g.line == 1});
     return v;
 }
 
@@ -391,9 +394,10 @@ void Meet::has_it(const uint8_t* p, size_t n, double now) {
 // ---- our own address: [RFC 8489] a "binding" question is a header alone; the answer has the address, mixed with the cookie ----
 
 void Meet::ask_mirrors(double now) {
-    for (int k = 0; k < mirrors_n_; ++k) {
-        Mirror& m = mirrors_[k];
-        if (now < m.next) continue;
+    for (int k = 0; k < 2 * mirrors_n_; ++k) {
+        Line& l = line_[k / mirrors_n_];
+        Mirror& m = l.mirrors[k % mirrors_n_];
+        if (!l.out || now < m.next) continue;
         uint8_t q[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
         if (m.tries == 0)
             for (int i = 0; i < 12; i += 4) {
@@ -401,7 +405,7 @@ void Meet::ask_mirrors(double now) {
                 memcpy(m.id + i, &v, 4);
             }
         memcpy(q + 8, m.id, 12);
-        out_->send(m.at, q, sizeof q);
+        l.out->send(m.at, q, sizeof q);
         ++m.tries;
         m.next = now + (m.tries <= 6 ? 0.5 : 10.0);
     }
@@ -409,9 +413,10 @@ void Meet::ask_mirrors(double now) {
 
 bool Meet::packet(const Address& from, const uint8_t* p, size_t n, double now) {
     if (role_ == Role::None || n < 20 || p[0] != 0x01 || (p[1] != 0x01 && p[1] != 0x11) || p[4] != 0x21 || p[5] != 0x12 || p[6] != 0xA4 || p[7] != 0x42) return false;
-    for (int k = 0; k < mirrors_n_; ++k) {
-        Mirror& m = mirrors_[k];
-        if (m.at != from || memcmp(m.id, p + 8, 12) != 0 || p[1] != 0x01 || static_cast<size_t>(p[2] << 8 | p[3]) + 20 != n) continue;
+    for (int k = 0; k < 2 * mirrors_n_; ++k) {
+        Line& l = line_[k / mirrors_n_];  // (the number says which socket the question came from)
+        Mirror& m = l.mirrors[k % mirrors_n_];
+        if (!l.out || m.at != from || memcmp(m.id, p + 8, 12) != 0 || p[1] != 0x01 || static_cast<size_t>(p[2] << 8 | p[3]) + 20 != n) continue;
         for (size_t at = 20; at + 4 <= n;) {
             const unsigned type = static_cast<unsigned>(p[at] << 8 | p[at + 1]), len = static_cast<unsigned>(p[at + 2] << 8 | p[at + 3]);
             const uint8_t* v = p + at + 4;
@@ -426,7 +431,7 @@ bool Meet::packet(const Address& from, const uint8_t* p, size_t n, double now) {
                     m.heard = now;
                     m.tries = 0;
                     m.next = now + kRefresh;
-                    look_at_self(now);
+                    look_at_self(l, now);
                 }
                 if (mixed) break;
             }
@@ -437,39 +442,45 @@ bool Meet::packet(const Address& from, const uint8_t* p, size_t n, double now) {
     return true;
 }
 
-void Meet::look_at_self(double now) {
+void Meet::look_at_self(Line& l, double now) {
     std::vector<Address> a;
     bool strict = false;
     for (int k = 0; k < mirrors_n_; ++k) {
-        const Mirror& m = mirrors_[k];
+        const Mirror& m = l.mirrors[k];
         if (m.heard < 0 || now - m.heard > 3 * kRefresh || std::count(a.begin(), a.end(), m.seen)) continue;
         strict |= !a.empty();
         if (a.size() < 2) a.push_back(m.seen);
     }
     if (strict && role_ == Role::Host) {  // behind a strict router the game's port may have been opened by hand
         Address f = a[0];
-        f.port = out_->local().port;
+        f.port = l.out->local().port;
         if (!std::count(a.begin(), a.end(), f)) a.push_back(f);
     }
-    if (a != mine_) ++version_;
-    mine_ = a;
-    strict_ = strict;
+    if (a != l.mine) ++l.version;
+    l.mine = a;
+    l.strict = strict;
+}
+
+bool Meet::goes_by_second(Address* a) {
+    if (second_ways_.empty()) return false;
+    *a = second_ways_.back();
+    second_ways_.pop_back();
+    return true;
 }
 
 // ---- letters ----
 
-
-std::string Meet::write_letter(uint8_t kind, const uint8_t key[32]) {
+std::string Meet::write_letter(uint8_t kind, const uint8_t key[32], const Line& l) {
     uint8_t plain[64], out[160], nonce[12] = {};
     Writer w(plain, sizeof plain);
     w.u16(kProtocolVersion);
-    w.u8(strict_ ? 1 : 0);
-    w.u8(static_cast<uint8_t>(mine_.size()));
-    for (const Address& a : mine_) {
+    w.u8(l.strict ? 1 : 0);
+    w.u8(static_cast<uint8_t>(l.mine.size()));
+    for (const Address& a : l.mine) {
         w.u32(a.ip);
         w.u16(a.port);
     }
-    const Address home = out_->local();
+    const Address home = l.out->local();
     w.u32(home.adhoc ? 0 : home.ip);
     w.u16(home.port);
     Writer o(out, sizeof out);
@@ -482,21 +493,22 @@ std::string Meet::write_letter(uint8_t kind, const uint8_t key[32]) {
     return std::string(reinterpret_cast<const char*>(out), kHead + w.size() + kSealTag);
 }
 
-bool Meet::read_letter(const uint8_t key[32], const uint8_t* p, size_t n, std::vector<Address>* at) const {
+bool Meet::read_letter(const uint8_t key[32], const uint8_t* p, size_t n, std::vector<Address>* at, bool* strict) const {
     uint8_t plain[64], nonce[12] = {};
     if (n < kHead + kSealTag || n - kHead - kSealTag > sizeof plain) return false;
     memcpy(nonce + 8, p + kHead - 4, 4);
     if (!unseal(key, nonce, p, kHead, p + kHead, n - kHead, plain)) return false;
     Reader r(plain, n - kHead - kSealTag);
     r.u16();
-    r.u8();
+    *strict = r.u8() != 0;
     const int count = r.u8_max(4);
-    bool same = count == 0 && mine_.empty();
+    const std::vector<Address>& mine = line_[0].mine;
+    bool same = count == 0 && mine.empty();
     for (int i = 0; i < count; ++i) {
         Address a;
         a.ip = r.u32();
         a.port = r.u16();
-        for (const Address& m : mine_) same |= m.ip == a.ip;
+        for (const Address& m : mine) same |= m.ip == a.ip;
         if (r.ok() && a.valid() && (anywhere_ || on_internet(a)) && !std::count(at->begin(), at->end(), a)) at->push_back(a);
     }
     Address home;
@@ -514,16 +526,20 @@ void Meet::letter(int k, const uint8_t* p, size_t n, double now) {
     const uint8_t* const from = p + 2;
     const uint32_t number = number_of(p);
     std::vector<Address> at;
+    bool strict = false;
     if (role_ == Role::Seeker) {
         for (Game& g : games_) {
             if (memcmp(g.key, from, 32) != 0) continue;
-            if (!g.keyed || number <= g.last || !read_letter(g.keys.answer, p, n, &at)) return;
+            if (!g.keyed || number <= g.last || !read_letter(g.keys.answer, p, n, &at, &strict)) return;
             g.last = number;
+            g.at = at;
+            g.strict = strict;
             if (g.answered < 0) {
                 g.answered = now;
                 g.tries = 0;
             }
             g.next = now + 3.0;
+            if (g.line) second_ways_.insert(second_ways_.end(), at.begin(), at.end());
             if (list_)
                 for (const Address& a : at) list_->ask(a, now, true);
             return;
@@ -542,7 +558,7 @@ void Meet::letter(int k, const uint8_t* p, size_t n, double now) {
     } else if (number <= q->last) {
         return;  // the same one by way of another server, or an old one
     }
-    if (!read_letter(q ? q->keys.ask : fresh.keys.ask, p, n, &at)) return;
+    if (!read_letter(q ? q->keys.ask : fresh.keys.ask, p, n, &at, &strict)) return;
     if (!q) {
         if (people_.size() >= kPeople) people_.erase(people_.begin());
         fresh.name = name_of(from);
@@ -555,7 +571,7 @@ void Meet::letter(int k, const uint8_t* p, size_t n, double now) {
     q->knocked = 0;
     if (reply_ < 1.f) return;
     reply_ -= 1.f;
-    const std::string s = write_letter(kAnswer, q->keys.answer);
+    const std::string s = write_letter(kAnswer, q->keys.answer, line_[0]);
     servers_[k].m.publish(topic('s', q->name), reinterpret_cast<const uint8_t*>(s.data()), s.size(), false, 10);
 }
 
@@ -665,7 +681,7 @@ void Meet::offer(const Info& game) {
     uint8_t b[300];
     b[0] = kVersion;
     memcpy(b + 1, me_, 32);
-    b[33] = strict_ ? 1 : 0;
+    b[33] = strict() ? 1 : 0;
     const size_t n = write_oob(b + 34, sizeof b - 34, game);
     if (!n || (offer_.size() == n + 34 && memcmp(offer_.data(), b, n + 34) == 0)) return;
     offer_.assign(reinterpret_cast<const char*>(b), n + 34);
@@ -673,7 +689,7 @@ void Meet::offer(const Info& game) {
 }
 
 void Meet::tell_all(double now) {
-    if (hidden_ || offer_.empty() || (mine_.empty() && now - since_ < kSelf)) return;
+    if (hidden_ || offer_.empty() || (line_[0].mine.empty() && now - since_ < kSelf)) return;
     for (int k = 0; k < servers_n_; ++k) {
         Server& s = servers_[k];
         if (!s.m.up()) continue;
@@ -708,7 +724,8 @@ void Meet::knock(double now) {
         ++i;
         const float cost = static_cast<float>(p.at.size());
         if (p.knocked >= kKnocksN || now < p.next || send_ < cost) continue;
-        for (const Address& a : p.at) out_->send(a, b, n);
+        for (const Address& a : p.at)
+            if (p.knocked >= kKnocksShort || !line_[0].out->send_short(a, b, n)) line_[0].out->send(a, b, n);
         send_ -= cost;
         ++knocks_;
         if (++p.knocked < kKnocksN) p.next = p.first + kKnocks[p.knocked];
@@ -717,6 +734,7 @@ void Meet::knock(double now) {
 
 void Meet::ask(double now, Browser* list) {
     bool reckoned = false;
+    want_second_ = false;
     for (size_t i = 0; i < games_.size();) {
         Game& g = games_[i];
         if (!g.wanted && now - g.seen > kKept + 5.0) {  // nobody says it any more
@@ -734,15 +752,30 @@ void Meet::ask(double now, Browser* list) {
             g.next = now + 3.0;
             continue;
         }
-        if (mine_.empty() && now - since_ < kSelf) continue;
-        if ((now < g.next && g.version == version_) || (g.wanted && !up())) continue;
-        const std::string s = write_letter(kAsk, g.keys.ask);
+        // v1.0.6 It has answered, and no way to it: once more from the second socket, as soon as that one's address is known.
+        want_second_ |= g.answered >= 0 && now - g.answered > kSecondSoon;
+        if (!g.line && g.answered >= 0 && now - g.answered > kSecondTry && !line_[1].mine.empty() && !g.at.empty()) {
+            g.line = 1;
+            g.version = -1;
+            g.tries = 0;
+        }
+        const Line& l = line_[g.line];
+        if (l.mine.empty() && now - since_ < kSelf) continue;
+        if ((now < g.next && g.version == l.version) || (g.wanted && !up())) continue;
+        if (g.line) {  // our router hears of the host before the host hears of this port
+            uint8_t b[32];
+            const size_t bn = write_oob(b, sizeof b, Knock());
+            for (const Address& a : g.at)
+                if (!l.out->send_short(a, b, bn)) l.out->send(a, b, bn);
+            // (The list's questions go this way when the host has answered: before that they could be what its router minds.)
+        }
+        const std::string s = write_letter(kAsk, g.keys.ask, l);
         for (int k = 0; k < servers_n_; ++k) {
             if ((!(g.servers >> k & 1) && !g.wanted) || !servers_[k].m.up()) continue;
             servers_[k].m.publish(topic('h', g.name), reinterpret_cast<const uint8_t*>(s.data()), s.size(), false, 10);
             if (g.tries == 0 && !g.wanted) break;  // through one of them first, then through all
         }
-        g.version = version_;
+        g.version = l.version;
         ++g.tries;
         g.next = now + (g.answered < 0 ? (g.tries <= 3 ? 1.5 : g.tries <= 6 ? 5.0 : 20.0) : (g.tries <= 3 ? 3.0 : 15.0));
     }

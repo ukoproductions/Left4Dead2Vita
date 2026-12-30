@@ -74,6 +74,10 @@ mqtt.eclipseprojects.io, all on port 1883. They pass short messages on by topic.
 - **Without any message server** for 7 s the public table is used, as in 1.0.0. It stays the second way because those servers promise nothing: Halo CE Vita's notes say that three of them were down for hours on one day in
   October 2026.
 
+**A router that remembers a stranger's packet** (1.0.6, tested in the simulated internet only). A log of 2026-12-27 shows a player who could be joined by a friend, but could not join that
+friend: the friend's answer came, and nothing after it. Some routers take a knock that arrives too early for a connection of its own, and then give the player's own packets another port. So both sides now send their first
+knocks with a time to live too short to reach the other home (they still open one's own router), and a guest whose way stays shut tries once more from a second socket, which stays open as long as the game reached through it is played.
+
 **Quick Match** (`source/net/quick.*`) waits 4 to 9 s once a message server has answered (by lot, so that of two who start together one hosts), and takes the best game that fits.
 For two who press it at nearly the same moment the lot is not enough: a new lobby takes up to a second or so to get onto the other one's list. So (1.0.2) the lobby it opens can be joined at once, but its owner still sees
 "Searching for Game..." until it has been on the lists for 3 s. If there is another game that fits by then, one of the two closes their lobby and goes over: the one with the higher lobby number at once, the other one only if nobody has come after 2.5 s
@@ -105,6 +109,27 @@ the same PC.
 | Two copies press Quick Match together | 1.0.1: both hosted, and never met. With the change below: both opened a lobby 0.04 s apart, one went over, and was in the other's 1.5 s after both had given up looking; then both played c1m1_hotel |
 
 Both were behind the same router, so they met by their home addresses. Its router does not lead back in what is sent to its outer address, so **the way between two different homes is still only tested in the simulated internet.**
+
+## Joining a game that is running (1.0.6)
+
+- **From where:** the lists show running games as well ("In Game"), Quick Match takes a lobby before a running game, and the pause menu has Invite Friends. As in the original ([Bin] matchmaking.dll 0x100036a0,
+  gameui.dll 0x10046745) nobody comes into a game whose finale has started, except in Survival and Scavenge.
+- **How many:** as many as the mode takes ([Data] gamemodes.txt): four, but one in Last Man on Earth and Lone Gunman.
+- **Who comes** takes over a bot, as in the original ([Bin] server.dll 0x1032b1a0): its place, health and things. Who comes back gets the survivor they had, if a bot has it. Who leaves is followed by a bot with their
+  survivor and things (0x1032b6f0).
+- **What the newcomer's Vita does:** it loads the map, gets everything that has happened in it since the round began (`GameMsg::Past`: the inputs of the map's entities, in order, and what became of the things), and runs its map
+  ahead through that time. On the PC that is 2 ms or less a step.
+- **Not told:** a long piece of the map's own music that already plays, and the flames of a molotov that already burns.
+
+## Voices (1.0.6)
+
+- **Speaking:** hold the lower left corner of the screen. In the lobby there is also START VOICE CHAT, which leaves the microphone open.
+- **The sound:** 16,000 samples a second in blocks of 16 ms, 103 bytes each, 6.4 kB a second for every speaker (`source/net/voice.h`; our own coder, no library). Every block stands alone, so a lost one is a gap of 16 ms.
+- **The way:** to the host, who hands it on to the others (`kVoiceUp`, `kVoiceDown`), and not twice when lost.
+- **Limits:** a block that is not exactly as long as it must be ends the connection. Any 103 bytes give 256 samples and nothing else. More than a voice can be is thrown away.
+- **Privacy:** the microphone is open only while one speaks. Nothing is recorded or kept. The voices are **not encrypted** on their way, like the rest of the game's packets.
+- **Muting:** each player in the lobby's list; all voices in the options.
+- **Not tried:** the microphone of a real Vita. In Vita3K a melody took its place.
 
 ## The second way: the public table (1.0.0)
 
@@ -172,13 +197,13 @@ there after 4.3 s on average (10 % of packets lost, 30 % of the computers dead).
 - Remote humans take the bots' survivor slots. A survivor body is driven by network input
   instead of the bot brain, and a bot takes it back when its player leaves.
 
-## Where it stands (1.0.4)
+## Where it stands (1.0.6)
 
 - Steps 1 to 3: 0.59.0 to 0.59.2. Step 4: 0.61.0 to 0.62.8. Played on two Vitas over the home network with
   0.61 and 0.62. On 2026-12-26 four players were in one lobby and in the game, with 1.0.1 and 1.0.2 (by word, without a log); a log of 1.0.3 shows two homes playing two chapters together. The ad hoc link has not been seen working.
 - Online lobbies: written, and tried with two copies of Vita3K on one PC, which met through the real message servers and through a stand-in for the public table. The table itself has been
   used from a Vita (the log of 1.0.0); the message servers too (the log of 1.0.3: a public lobby on three of them, three players who came to it).
-- The protocol is version 14, so every Vita needs the same build (`kPlaysWith` in `source/app/main.cpp`: 1.0.1 to 1.0.4 count as one). What is still different from the game is in
+- The protocol is version 14, so every Vita needs the same build (`kPlaysWith` in `source/app/main.cpp`: 1.0.1 to 1.0.5 count as one, and 1.0.6 begins a new one). What is still different from the game is in
   `KNOWN_ISSUES.md`.
 
 ## Steps
@@ -199,5 +224,5 @@ there after 4.3 s on average (10 % of packets lost, 30 % of the computers dead).
 4. **In game**: input commands up, snapshots down; remote survivors in the bot slots; client
    prediction and interpolation; map changes and transitions together; disconnects.
 5. **Online lobbies** (1.0.0): the public table, the list, Quick Match, kicking. (1.0.1): the message servers.
-6. **Later**: lag compensation, joining a running game, a relay for strict routers, friends and invites, Versus (playable Special
+6. (1.0.3) invites, (1.0.6) voices, joining a running game. **Later**: lag compensation, a relay for strict routers, Versus (playable Special
    Infected).

@@ -96,6 +96,18 @@ struct Frustum {
     Plane p[6];  // left, right, bottom, top, near, far
 };
 
+// A sphere reaches into the picture.
+inline bool sphere_in_view(const Mat4& vp, const float c[3], float r) {
+    for (int k = 0; k < 6; ++k) {
+        const int row = k / 2;
+        const float sg = (k & 1) ? -1.f : 1.f;
+        const float a = vp.at(3, 0) + sg * vp.at(row, 0), b = vp.at(3, 1) + sg * vp.at(row, 1), cc = vp.at(3, 2) + sg * vp.at(row, 2),
+                    d = vp.at(3, 3) + sg * vp.at(row, 3);
+        if (a * c[0] + b * c[1] + cc * c[2] + d < -r * sqrtf(a * a + b * b + cc * cc)) return false;
+    }
+    return true;
+}
+
 // Gribb-Hartmann plane extraction from a clip matrix (projection * view).
 inline Frustum frustum_from(const Mat4& clip) {
     Frustum f;

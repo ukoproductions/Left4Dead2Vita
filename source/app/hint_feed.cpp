@@ -258,10 +258,7 @@ std::string HintFeed::convar(const std::string& name) { return name == "mp_gamem
 bool HintFeed::occluded(const float from[3], const float at[3], int) {
     if (!f_.world) return false;
     // [SDK] CalculateOcclusion: from the target to the eye, the world and moving brushes only.
-    const float zero[3] = {0, 0, 0};
-    coll::Trace t;
-    f_.world->trace(at, from, zero, zero, vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE, &t);
-    return t.fraction < 1.f;
+    return !f_.world->clear(at, from, vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE);
 }
 
 bool HintFeed::sight(const float from[3], const float to[3], int own_model) {
@@ -332,6 +329,7 @@ void HintFeed::survivor_hurt(int s, const float from[3], special::Class cls, int
 
 void HintFeed::act_changed(int s, Was& w, net::BodyAction now, int on) {
     using A = net::BodyAction;
+    if (now == w.action && on == w.on) return;  // v1.0.6: it said "begins" every frame, and the helper looked for a line each time
     const int me = instr::kSurvivor + s;
     auto healing = [](A a) { return a == A::HealSelf || a == A::HealFriend; };
     if (healing(w.action) && (!healing(now) || on != w.on))

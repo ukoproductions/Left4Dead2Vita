@@ -52,6 +52,15 @@ inline bool istarts(const Str& a, const char* b) {
         if (lower(a.p[i]) != lower(b[i])) return false;
     return true;
 }
+inline bool icontains(const Str& a, const char* b) {  // v1.0.6 [SDK] V_stristr
+    const uint32_t n = static_cast<uint32_t>(strlen(b));
+    for (uint32_t at = 0; at + n <= a.n; ++at) {
+        uint32_t i = 0;
+        while (i < n && lower(a.p[at + i]) == lower(b[i])) ++i;
+        if (i == n) return true;
+    }
+    return false;
+}
 // [SDK] name matching: case-insensitive, a trailing '*' matches any rest.
 inline bool names_match(const Str& query, const Str& name) {
     if (query.n && query.p[query.n - 1] == '*') {

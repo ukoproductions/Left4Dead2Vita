@@ -22,12 +22,15 @@ inline void fog_params(bool enabled, float start, float end, float max_density, 
     out[2] = on ? max_density : 0.f;
 }
 
-// How much of the fog's colour at horizontal distance d: the vertex programs pass f, the fragment
-// programs square it.
-inline float fog_amount(const float p[3], float d) {
+// The share of the way into the fog at horizontal distance d; the vertex programs pass it on.
+inline float fog_share(const float p[3], float d) {
     float f = (d - p[0]) * p[1];
     f = f < 0.f ? 0.f : (f > 1.f ? 1.f : f);
-    f = f > p[2] ? p[2] : f;
+    return f > p[2] ? p[2] : f;
+}
+// How much of the fog's colour there: the fragment programs square it.
+inline float fog_amount(const float p[3], float d) {
+    const float f = fog_share(p, d);
     return f * f;
 }
 

@@ -5,15 +5,21 @@
 // values from pcfconv): camera-facing sprites turned by the particle's roll, or trails along
 // the velocity (render_sprite_trail); the sheet frame for the particle's age, blended with the
 // next one when the material has $blendframes (one texture read when it has not); texture x
-// colour x $overbrightfactor (colour and fog passed at half precision, 0.55.7); alpha blended,
+// colour x $overbrightfactor (v1.0.6: in the corners' colour); alpha blended,
 // additive, or $addself; sprites limited to $maxsize of the screen and faded between
-// $startfadesize and $endfadesize. Depth tested, not written. Fog as the world's.
+// $startfadesize and $endfadesize. Depth tested ($ignorez: not), not written.
+// v1.0.6 [Bin] stdshader_dx9.dll 0x10033a53, spritecard_ps20b: a sprite has no fog; with
+// $vertexfogamount its alpha goes down by that much of it. $dualsequence: the colour of a second
+// sequence of the sheet under the first's alpha (all the game's smoke and mist).
 //
 // v0.66.2 [Bin] spritecard_vs20, client.dll 0x103c9910: sprites that stand upright and turn round
 // their axis toward the camera (orientation_type 1), or lie flat as a control point does (2);
 // $distancealpha materials cut where their alpha says half, with an outline round it (the Spitter's
 // spit in the air); the goo of its acid, a Refract material: the picture behind it bent by a normal
 // map and turned green. An effect with several renderers is drawn by each.
+//
+// v1.0.6 The same pictures for less work of the graphics chip: a sprite large on the screen is drawn as the
+// shape round what shows of it (source/shared/sprite_shape.h), and of the goo only what is seen (draw_goo).
 #pragma once
 
 #include <stdint.h>
@@ -31,8 +37,9 @@ struct ParticleView {
     rmath::Mat4 view_proj;
     float eye[3], fwd[3], right[3], up[3];
     float tan_half_vfov;          // of the projection drawn with
+    float pixels = 0.f;           // v1.0.6 the picture's height in pixels (0: every sprite drawn as its whole square)
     float fog[3] = {0, 0, 0};     // as WorldRenderer (rmath::fog_params)
-    float fog_color[3] = {0, 0, 0};
+    float fog_color[3] = {0, 0, 0};  // for the Smoker's tongue
     // v0.66.2 the picture behind (PostEffect::scene), for what bends it. 0: not drawn.
     unsigned scene = 0;
     float scene_top = 1.f;
@@ -49,12 +56,8 @@ public:
     void load(const char* data_dir, const vpcf::View& v);
     // Draws the systems with SYS_VIEW_MODEL set to `view_model`.
     void draw(const particles::System& s, const ParticleView& pv, bool view_model, ParticleDrawStats* stats);
-    // 0.55.7: colour and fog amount reach the fragment programs at half precision (0.55.6's
-    // trial, kept). The before/after capture (main.cpp) switches to the float programs per frame;
-    // prepare_capture builds them (not built at start-up unless the half set fails).
-    void set_half_inputs(bool on) { half_inputs_ = on; }
-    bool half_inputs() const { return half_ok_ && (half_inputs_ || !float_ok_); }
-    bool prepare_capture();  // both sets ready; false if either can't be built
+    // v1.0.6 every sprite as its whole square, the goo's all over each other (main.cpp BeforeAfterCapture).
+    void set_whole(bool on) { whole_ = on; }
     // 0.55.11: the pixel visibility the renderers' pixel input reads (nullptr: counts as fully
     // visible; main.cpp sets it).
     void set_pixel_vis(PixelVis* pv) { pixel_vis_ = pv; }
@@ -65,29 +68,38 @@ private:
     struct Prog {
         unsigned id = 0;
         int vp = -1, fog = -1, fog_color = -1, tex = -1, params = -1;
-        int edge = -1, scene = -1, noise = -1;  // v0.66.2 the cut sprites', the goo's
+        int edge = -1, scene = -1, noise = -1, top = -1;  // v0.66.2 the cut sprites', the goo's
+        uint32_t view = 0;                                 // the last view_ it was given
+    };
+    // v1.0.6 a sprite of the goo: its picture's middle, from it to its right edge and to its lower edge.
+    struct Blob {
+        float mid[3], x[3], y[3], color[3], alpha;
+        float area;      // pixels, about
+        int level;       // which of its shapes (sprite::Solid): 0 near, 1 farther, 2 the whole square
+        uint16_t first;  // its first corner
     };
     bool build(Prog& p, unsigned vs, const char* fs, const char* what);
-    bool build_set(int half);     // compiles and links one precision's six programs
-    Prog progs_[2][2][3];         // [half inputs][$blendframes][vpcf::Blend: alpha, additive, addself]
-    Prog cut_[2];                 // v0.66.2 [blended, additive]
-    Prog mod_;                    // v0.66.2 vpcf::BLEND_MOD2X
-    Prog goo_;
+    void use(Prog& p, const ParticleView& pv);
+    void draw_goo(const vpcf::View& v, uint32_t material, const ParticleView& pv, ParticleDrawStats* stats);
+    Prog progs_[3][3];            // [one frame, $blendframes, v1.0.6 $dualsequence][vpcf::Blend: alpha, additive, addself]
+    Prog cut_;                    // v0.66.2
+    Prog cable_;                  // v1.0.6 the Smoker's tongue: the only one with the world's fog
+    Prog mod_[2];                 // v0.66.2 vpcf::BLEND_MOD2X; of a texture without colour
+    Prog goo_[2], goo_plain_;     // without blue, with; the mark of what covers
+    std::vector<Blob> blobs_;     // the goo of one pool, the last on top
+    unsigned goo_vbo_ = 0;
+    bool whole_ = false;
+    uint32_t view_ = 0;
+    float focal_ = 0.f;           // pixels for a unit one unit away, 0: not to be used
+    std::vector<uint8_t> moves_;   // v1.0.6 per material: some of its pictures fade into a next one
     std::vector<unsigned> noise_;  // per material: the goo's second texture
     bool ready_ = false;
-    bool half_ok_ = false;        // the half set compiled and linked
-    bool float_ok_ = false;       // the float set compiled and linked (built on demand)
-    bool half_inputs_ = true;
     std::vector<unsigned> tex_;   // per material (0: missing)
-    std::vector<float> verts_;          // four corners per particle
+    std::vector<float> verts_;          // four or eight corners per particle
     std::vector<uint16_t> quad_idx_;    // 0 1 2 0 2 3 per quad (built once, grows)
+    std::vector<uint16_t> idx_;         // v1.0.6 the triangles when some have eight corners, and the goo's
     std::vector<uint32_t> order_;
     PixelVis* pixel_vis_ = nullptr;
 };
-
-// 0.55.3: the particle programs' source, so the fill test (fill_test.cpp) measures them as they
-// are drawn.
-const char* particle_vs_source();
-const char* particle_fs_source(int blend, bool blendframes);  // vpcf::Blend: alpha, additive, addself
 
 }  // namespace render

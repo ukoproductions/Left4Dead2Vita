@@ -77,6 +77,33 @@ TEST(the_catalog_reads_every_weapon_script) {
     CHECK(rifle->snd_shot == "Rifle.Fire");
 }
 
+// v1.0.6 [Bin] 0x102fb010, 0x1027a120.
+TEST(what_a_survivor_comes_to_life_with) {
+    items::Catalog cat = catalog();
+    items::Inventory inv;
+    auto has = [&](int slot, const char* cls) { return inv.slot(slot).kind && inv.slot(slot).kind->cls == cls; };
+    inv.reset(cat);
+    CHECK(has(items::kSecondary, "weapon_pistol") && !inv.slot(items::kSecondary).state.dual && inv.active() == items::kSecondary);
+    CHECK(!inv.slot(items::kPrimary).kind && !inv.slot(items::kKit).kind && !inv.slot(items::kPills).kind);
+    cat.rich = true;  // Survival, Scavenge
+    inv.reset(cat);
+    CHECK(has(items::kSecondary, "weapon_pistol") && inv.slot(items::kSecondary).state.dual && inv.active() == items::kSecondary);
+    CHECK(has(items::kKit, "weapon_first_aid_kit") && has(items::kPills, "weapon_pain_pills"));
+    cat.first = {"katana"};  // Four Swordsmen: nothing else
+    inv.reset(cat);
+    CHECK(has(items::kSecondary, "weapon_melee") && inv.slot(items::kSecondary).kind->melee == "katana" && !inv.slot(items::kKit).kind);
+    cat.rich = false;
+    cat.first = {"weapon_chainsaw", "weapon_pistol"};  // Chainsaw Massacre
+    inv.reset(cat);
+    CHECK(has(items::kSecondary, "weapon_chainsaw"));
+    cat.first = {"weapon_rifle_m60", "weapon_pistol_magnum"};  // Gib Fest
+    inv.reset(cat);
+    CHECK(has(items::kPrimary, "weapon_rifle_m60") && has(items::kSecondary, "weapon_pistol_magnum") && inv.active() == items::kSecondary);
+    cat.first = {"weapon_pistol", "weapon_pistol"};  // Death's Door
+    inv.reset(cat);
+    CHECK(has(items::kSecondary, "weapon_pistol") && inv.slot(items::kSecondary).state.dual);
+}
+
 // v0.65.0: what a survivor's body plays with each item ([Bin] the weapon classes' own tables).
 TEST(each_weapon_has_its_own_stance) {
     using S = items::Kind::Stance;
@@ -461,6 +488,151 @@ TEST(down_on_the_ground_only_a_pistol_is_in_hand) {
     CHECK(!inv.down());
     CHECK(!inv.get_up());
     CHECK(inv.current().kind == cat.find("weapon_pistol"));
+}
+
+// v1.0.6 what falls when they die, what a defibrillator leaves them, what they have after a rescue closet.
+TEST(what_the_dead_leave_and_what_comes_back) {
+    const items::Catalog& cat = catalog();
+    if (cat.size() == 0) return;
+    items::Inventory inv;
+    items::Held dropped;
+    std::vector<items::Held> fall;
+    auto k = [&](const char* cls) { return cat.find(cls); };
+    inv.reset(cat);
+    for (const char* cls : {"weapon_rifle", "weapon_pistol", "weapon_pipe_bomb", "weapon_first_aid_kit", "weapon_pain_pills", "weapon_gascan"})
+        CHECK(inv.take(k(cls), &dropped));
+    inv.slot(items::kPrimary).state.clip = 20;
+    inv.slot(items::kPrimary).state.reserve = 100;
+    inv.slot(items::kPrimary).state.laser = true;
+    CHECK(inv.slot(items::kSecondary).state.dual);
+    inv.die(cat, &fall);
+    CHECK_EQ(fall.size(), static_cast<size_t>(5));
+    if (fall.size() == 5) {
+        CHECK(fall[0].kind == k("weapon_rifle") && fall[0].state.clip == 20 && fall[0].state.reserve == 100 && fall[0].state.laser);
+        CHECK(fall[1].kind == k("weapon_pipe_bomb") && fall[2].kind == k("weapon_first_aid_kit"));
+        CHECK(fall[3].kind == k("weapon_pain_pills") && fall[4].kind == k("weapon_gascan"));
+    }
+    // A defibrillator: one pistol, full, and nothing else.
+    CHECK(inv.current().kind == k("weapon_pistol") && !inv.current().state.dual && inv.current().state.clip == 15);
+    for (int s = 0; s < items::kSlots; ++s) CHECK(s == items::kSecondary || !inv.slot(s).kind);
+    // A rescue: the submachine gun for the rifle.
+    inv.rescued(cat, false);
+    CHECK(inv.slot(items::kPrimary).kind == k("weapon_smg") && inv.active() == items::kPrimary);
+    CHECK(inv.slot(items::kPrimary).state.clip == 50 && inv.slot(items::kPrimary).state.reserve == 650 && !inv.slot(items::kPrimary).state.laser);
+    CHECK(inv.slot(items::kSecondary).kind == k("weapon_pistol") && !inv.slot(items::kSecondary).state.dual);
+    CHECK(!inv.slot(items::kKit).kind && !inv.slot(items::kPills).kind && !inv.slot(items::kThrowable).kind);
+
+    // Down with a melee weapon hidden: it is theirs again after a defibrillator, but not after a rescue.
+    const items::Kind* axe = cat.find("weapon_melee", "fireaxe");
+    CHECK(axe != nullptr);
+    inv.reset(cat);
+    CHECK(inv.take(axe, &dropped));
+    inv.go_down(cat, &dropped);
+    CHECK(inv.current().kind == k("weapon_pistol"));
+    fall.clear();
+    inv.die(cat, &fall);
+    CHECK(fall.empty() && !inv.down());
+    CHECK(inv.current().kind == axe);
+    inv.rescued(cat, false);  // no first weapon before, none now
+    CHECK(inv.current().kind == k("weapon_pistol") && !inv.slot(items::kPrimary).kind);
+    // The Magnum stays, a throwable that has left the hand does not fall.
+    CHECK(inv.take(k("weapon_pistol_magnum"), &dropped) && inv.take(k("weapon_molotov"), &dropped));
+    CHECK(inv.select(items::kThrowable, &dropped));
+    inv.consume();
+    inv.die(cat, &fall);
+    CHECK(fall.empty() && inv.current().kind == k("weapon_pistol_magnum") && !inv.slot(items::kThrowable).kind);
+
+    // What each first weapon becomes, and how much there is for it.
+    struct Case { const char* had; int clip, reserve; const char* after; int rounds; };
+    static const Case kCases[] = {
+        {"weapon_rifle_ak47", 1, 0, "weapon_smg", 650},          {"weapon_rifle_desert", 1, 0, "weapon_smg", 650},
+        {"weapon_hunting_rifle", 1, 0, "weapon_smg", 650},       {"weapon_sniper_military", 1, 0, "weapon_smg", 650},
+        {"weapon_autoshotgun", 1, 0, "weapon_pumpshotgun", 72},  {"weapon_shotgun_spas", 1, 0, "weapon_pumpshotgun", 72},
+        {"weapon_grenade_launcher", 1, 2, "weapon_pumpshotgun", 72},
+        {"weapon_smg", 10, 200, "weapon_smg", 210},              {"weapon_smg_silenced", 0, 0, "weapon_smg_silenced", 0},
+        {"weapon_smg", 50, 640, "weapon_smg", 650},              {"weapon_shotgun_chrome", 3, 9, "weapon_shotgun_chrome", 12},
+        {"weapon_rifle_m60", 70, 0, "weapon_rifle_m60", 0},
+    };
+    for (const Case& c : kCases) {
+        CHECK(k(c.had) != nullptr);
+        if (!k(c.had)) continue;
+        for (bool bare : {false, true}) {
+            inv.reset(cat);
+            CHECK(inv.take(k(c.had), &dropped));
+            inv.slot(items::kPrimary).state.clip = c.clip;
+            inv.slot(items::kPrimary).state.reserve = c.reserve;
+            inv.die(cat, &fall);
+            inv.rescued(cat, bare);
+            const items::Held& h = inv.slot(items::kPrimary);
+            if (bare) {
+                CHECK(!h.kind && inv.current().kind == k("weapon_pistol"));
+                continue;
+            }
+            CHECK(h.kind == k(c.after));
+            CHECK_EQ(h.state.reserve, c.rounds);
+            if (h.kind) CHECK_EQ(h.state.clip, h.kind->gun.clip_size);
+        }
+    }
+    inv.reset(cat);  // a new round knows nothing of it
+    inv.rescued(cat, false);
+    CHECK(!inv.slot(items::kPrimary).kind);
+}
+
+// v1.0.6 a player takes a bot's place, or a bot a player's: all that is theirs goes along.
+TEST(what_is_theirs_goes_along) {
+    const items::Catalog& cat = catalog();
+    if (cat.size() == 0) return;
+    auto k = [&](const char* cls) { return cat.find(cls); };
+    items::Inventory a, b;
+    items::Held dropped;
+    a.reset(cat);
+    b.reset(cat);
+    for (const char* cls : {"weapon_rifle", "weapon_pistol", "weapon_pipe_bomb", "weapon_first_aid_kit", "weapon_pain_pills"}) CHECK(a.take(k(cls), &dropped));
+    a.slot(items::kPrimary).state.clip = 20;
+    a.slot(items::kPrimary).state.reserve = 100;
+    a.slot(items::kPrimary).state.laser = true;
+    if (a.active() != items::kPrimary) CHECK(a.select(items::kPrimary, &dropped));
+    b.set_whole(a.whole());
+    CHECK_EQ(b.active(), items::kPrimary);
+    for (int s = 0; s < items::kSlots; ++s) CHECK(b.slot(s).kind == a.slot(s).kind);
+    CHECK(b.current().state.clip == 20 && b.current().state.reserve == 100 && b.current().state.laser);
+    CHECK(b.slot(items::kSecondary).state.dual);
+    // With a gas can in the arms.
+    CHECK(a.take(k("weapon_gascan"), &dropped));
+    b.set_whole(a.whole());
+    CHECK(b.active() == items::kCarried && b.current().kind == k("weapon_gascan"));
+    // Down, with a pistol lent: their own weapon goes along, and they are down again by themselves.
+    const items::Kind* axe = cat.find("weapon_melee", "fireaxe");
+    CHECK(axe != nullptr);
+    a.reset(cat);
+    CHECK(a.take(axe, &dropped));
+    a.go_down(cat, &dropped);
+    CHECK(a.current().kind == k("weapon_pistol"));
+    const items::Inventory::Whole w = a.whole();
+    CHECK(w.slot[items::kSecondary].kind == axe);
+    b.set_whole(w);
+    CHECK(!b.down() && b.current().kind == axe);
+    CHECK(b.go_down(cat, &dropped) && b.current().kind == k("weapon_pistol"));
+    CHECK(b.get_up() && b.current().kind == axe);
+    // Dead: what the rescue will give them is known to whoever has them then.
+    std::vector<items::Held> fall;
+    a.reset(cat);
+    CHECK(a.take(k("weapon_smg"), &dropped));
+    a.slot(items::kPrimary).state.reserve = 200;
+    a.slot(items::kPrimary).state.clip = 10;
+    a.die(cat, &fall);
+    b.set_whole(a.whole());
+    b.rescued(cat, false);
+    CHECK(b.slot(items::kPrimary).kind == k("weapon_smg") && b.slot(items::kPrimary).state.reserve == 210);
+    // Nothing that is there is in hand: what there is.
+    items::Inventory::Whole odd;
+    odd.slot[items::kPrimary] = b.slot(items::kPrimary);
+    odd.active = items::kPills;
+    b.set_whole(odd);
+    CHECK(b.active() == items::kPrimary && b.current().kind == k("weapon_smg"));
+    odd.active = 77;
+    b.set_whole(odd);
+    CHECK_EQ(b.active(), items::kPrimary);
 }
 
 TEST(the_last_weapon_button_swaps_the_two_weapons) {

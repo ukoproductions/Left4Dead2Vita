@@ -51,7 +51,13 @@ Quick::Do Quick::look(double now, const Browser& list, const Meet& meet, const F
     const Browser::Game* best = nullptr;
     for (const Browser::Game& g : list.games()) {
         if (!fits(g.info) || has(no_, g.info.lobby)) continue;
-        if (!best || g.info.players > best->info.players || (g.info.players == best->info.players && g.ping < best->ping)) best = &g;
+        const bool on = g.info.state != LobbyState::Lobby;
+        const auto better = [&](const Browser::Game& o) {
+            if (g.info.players != o.info.players) return g.info.players > o.info.players;
+            if (on != (o.info.state != LobbyState::Lobby)) return !on;
+            return g.ping < o.ping;
+        };
+        if (!best || better(*best)) best = &g;
     }
     if (best) {
         if (seen_ < 0) seen_ = now;
@@ -80,7 +86,7 @@ Quick::Do Quick::host(double now, uint32_t lobby, int players, bool shown, const
     if (shown && shown_ < 0) shown_ = now;
     bool comes = false;
     for (const Info& o : others) {
-        if (o.lobby == lobby || !fits(o) || has(been_, o.lobby) || has(no_, o.lobby)) continue;
+        if (o.lobby == lobby || o.state != LobbyState::Lobby || !fits(o) || has(been_, o.lobby) || has(no_, o.lobby)) continue;
         double since = -1;
         for (const auto& t : there_)
             if (t.first == o.lobby) since = t.second;

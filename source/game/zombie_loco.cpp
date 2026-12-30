@@ -130,7 +130,9 @@ bool Legs::meet(const Scene& w, const float a[3], const float b[3], const float 
     for (;;) {
         if (n) c.skip(skip, n);
         c.trace(a, b, lo, hi, w.way->mask, &t);
-        if (t.model < 0 || !w.way->thing || (t.fraction >= 1.f && !t.start_solid) || burst_n >= 4 || n >= 5 || !w.way->thing(t.model).thin) break;
+        if (t.model < 0 || !w.way->thing || (t.fraction >= 1.f && !t.start_solid) || burst_n >= 4 || n >= 5) break;
+        const bpath::Thing thing = w.way->thing(t.model);
+        if (!thing.thin || (thing.guarded && w.calm)) break;
         burst[burst_n++] = skip[n++] = t.model;
     }
     if (n) c.skip(nullptr, 0);

@@ -11,9 +11,11 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 
 #include "dmx.h"
 #include "kv.h"
+#include "vmap_reader.h"
 #include "vmt.h"
 #include "vpcf_format.h"
 #include "vtf.h"
@@ -190,7 +192,7 @@ const std::vector<OpDef>& op_defs() {
         // v0.66.2 the control point a sprite lying flat turns with (-1: the world) comes after them.
         {"render_animated_sprites", KIND_RENDER, RENDER_SPRITES,
          with_vis({{"animation rate", 1, {0.1f}}, {"use animation rate as FPS", 1, {0}}, {"orientation_type", 1, {0}},
-                   {"animation_fit_lifetime", 1, {0}}}, {{"orientation control point", 1, {-1}}})},
+                   {"animation_fit_lifetime", 1, {0}}}, {{"orientation control point", 1, {-1}}, {"second sequence animation rate", 1, {0}}})},
         {"render_sprite_trail", KIND_RENDER, RENDER_TRAIL,
          with_vis({{"animation rate", 1, {0.1f}}, {"length fade in time", 1, {0}}, {"min length", 1, {0}}, {"max length", 1, {2000}}})},
         {"render_rope", KIND_RENDER, RENDER_ROPE,
@@ -300,6 +302,7 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     std::vector<Op> ops;
     std::vector<Material> mats;
     std::vector<MaterialLook> looks;  // v0.66.2 one a material
+    std::vector<MaterialMore> mores;  // v1.0.6 the same
     std::vector<Sequence> seqs;
     std::vector<Frame> frames;
     std::map<std::string, uint32_t> sys_index, mat_index;
@@ -387,7 +390,20 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
             m.blendframes = 0;
         }
         looks.push_back(look);
-        if (vm.flag("$dualsequence")) warn("material " + n + ": $dualsequence (the second sequence is not drawn)");
+        // v1.0.6 the second sequence. (All of the game's blend it in by mode 1. $maxlumframeblend1 is 0 in
+        // all of them, and $maxlumframeblend2 without effect: [Bin] stdshader_dx9.dll 0x10034938.)
+        MaterialMore more{};
+        more.zoom = 1.f;
+        if (vm.shader == "spritecard") {
+            if (vm.flag("$dualsequence")) {
+                more.dual = 1u + static_cast<uint32_t>(pf("$sequence_blend_mode", 0.f));
+                more.zoom = std::max(1.f, pf("$zoomanimateseq2", 1.f));
+                if (more.dual != 2) warn("material " + n + ": $sequence_blend_mode " + std::to_string(more.dual - 1) + " (the second sequence is not drawn)");
+            }
+            more.fog = pf("$vertexfogamount", 0.f);
+        }
+        more.noz = vm.flag("$ignorez") ? 1u : 0u;
+        mores.push_back(more);
         m.seq_first = static_cast<uint32_t>(seqs.size());
         m.seq_count = 0;
         // The sheet ([SDK] sheet.cpp: version, sequence count; per sequence: number, clamp,
@@ -564,7 +580,22 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     h.materials = o.put(mats);
     h.sequences = o.put(seqs);
     h.frames = o.put(frames);
-    h.looks = o.put(looks).offset;
+    // One block: the looks, then the rest of what a material needs (vpcf_format.h).
+    std::vector<uint8_t> block;
+    auto add = [&](const void* data, size_t bytes) {
+        const uint8_t* b = static_cast<const uint8_t*>(data);
+        block.insert(block.end(), b, b + bytes);
+    };
+    sprite::Shape whole;
+    std::copy(sprite::kWhole, sprite::kWhole + sprite::kSides, whole.close);
+    std::copy(sprite::kWhole, sprite::kWhole + sprite::kSides, whole.far);
+    const std::vector<sprite::Shape> shapes(frames.size() + mats.size(), whole);
+    const std::vector<sprite::Solid> solids(mats.size(), sprite::Solid{});
+    add(looks.data(), looks.size() * sizeof(MaterialLook));
+    add(mores.data(), mores.size() * sizeof(MaterialMore));
+    add(shapes.data(), shapes.size() * sizeof(sprite::Shape));
+    add(solids.data(), solids.size() * sizeof(sprite::Solid));
+    h.looks = o.put(block).offset;
     h.strings = o.put(st.data);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());
@@ -575,6 +606,66 @@ bool convert(const gamefs::GameFS& fs, const std::vector<std::string>& names, Re
     out->materials = static_cast<int>(mats.size());
     out->sequences = static_cast<int>(seqs.size());
     return true;
+}
+
+void measure_pictures(std::vector<uint8_t>* vpcf, const std::string& texture, const std::vector<uint8_t>& vtex) {
+    View v;
+    vmapfmt::VtexView t;
+    const char* e = nullptr;
+    if (!parse(vpcf->data(), vpcf->size(), &v, &e) || !v.shapes || !vmapfmt::parse_vtex(vtex.data(), vtex.size(), &t, &e)) return;
+    // Each level's alpha and brightest colour.
+    std::vector<std::vector<uint8_t>> planes;
+    std::vector<sprite::Level> levels;
+    bool grey = true;  // (565 colours: a grey one's green can lie a step or two away from its red)
+    const int count = static_cast<int>(std::min<uint32_t>(t.header->mip_count, sprite::kFarMip + 1));
+    planes.reserve(static_cast<size_t>(count) * 2);
+    for (int m = 0; m < count; ++m) {
+        uint32_t off, sz, w, hh;
+        if (!t.mip(static_cast<uint32_t>(m), &off, &sz, &w, &hh)) break;
+        planes.emplace_back(static_cast<size_t>(w) * hh);
+        planes.emplace_back(static_cast<size_t>(w) * hh);
+        uint8_t *alpha = planes[planes.size() - 2].data(), *light = planes.back().data();
+        const uint8_t* src = t.data + off;
+        auto texel = [&](uint32_t x, uint32_t y, const uint8_t* c) {
+            if (x >= w || y >= hh) return;
+            alpha[y * w + x] = c[3];
+            light[y * w + x] = std::max(c[0], std::max(c[1], c[2]));
+            if (c[3] && light[y * w + x] - std::min(c[0], std::min(c[1], c[2])) > 8) grey = false;
+        };
+        if (t.header->format == vmapfmt::TEX_RGBA8) {
+            for (uint32_t i = 0; i < w * hh; ++i) texel(i % w, i / w, src + i * 4);
+        } else {
+            const uint32_t bw = (w + 3) / 4, bh = (hh + 3) / 4, each = t.header->format == vmapfmt::TEX_DXT1 ? 8 : 16;
+            for (uint32_t b = 0; b < bw * bh; ++b) {
+                uint8_t px[64];
+                if (t.header->format == vmapfmt::TEX_DXT1) vtf::decode_dxt1_block(src + b * each, px, true);
+                else if (t.header->format == vmapfmt::TEX_DXT3) vtf::decode_dxt3_block(src + b * each, px);
+                else vtf::decode_dxt5_block(src + b * each, px);
+                for (uint32_t i = 0; i < 16; ++i) texel(b % bw * 4 + i % 4, b / bw * 4 + i / 4, px + i * 4);
+            }
+        }
+        levels.push_back({static_cast<int>(w), static_cast<int>(hh), alpha, light});
+    }
+    if (levels.empty()) return;
+    // The view reads the file's own bytes: it is written through the same places.
+    auto own = [&](const auto* at) { return reinterpret_cast<std::remove_const_t<std::remove_pointer_t<decltype(at)>>*>(vpcf->data() + (reinterpret_cast<const uint8_t*>(at) - vpcf->data())); };
+    const int n = static_cast<int>(levels.size());
+    for (uint32_t i = 0; i < v.header->materials.count; ++i) {
+        const Material& m = v.materials[i];
+        if (texture != v.str(m.texture)) continue;
+        MaterialMore* more = own(&v.more[i]);
+        more->size[0] = static_cast<uint16_t>(levels[0].w);
+        more->size[1] = static_cast<uint16_t>(levels[0].h);
+        more->grey = grey ? 1u : 0u;
+        const bool adds = m.blend == BLEND_ADDITIVE && v.looks[i].look == LOOK_CARD && more->dual != 2;
+        const float all[4] = {0.f, 0.f, 1.f, 1.f};
+        sprite::measure(levels.data(), n, all, adds, own(&v.shapes[v.header->frames.count + i]));
+        for (uint32_t s = 0; s < m.seq_count; ++s) {
+            const Sequence& q = v.sequences[m.seq_first + s];
+            for (uint32_t k = 0; k < q.frame_count; ++k) sprite::measure(levels.data(), n, v.frames[q.frame_first + k].uv, adds, own(&v.shapes[q.frame_first + k]));
+        }
+        if (v.looks[i].look == LOOK_REFRACT) sprite::measure_solid(levels.data(), n, own(&v.solids[i]));
+    }
 }
 
 }  // namespace pcfc

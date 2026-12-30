@@ -79,6 +79,12 @@ SQInteger nat_frame_time(HSQUIRRELVM v) {
     return 1;
 }
 
+// v1.0.6 GetFrameCount()
+SQInteger nat_frame_count(HSQUIRRELVM v) {
+    sq_pushinteger(v, host_of(v)->frame());
+    return 1;
+}
+
 // [SDK] RandomInt(lo, hi) inclusive; RandomFloat(lo, hi).
 SQInteger nat_random_int(HSQUIRRELVM v) {
     const SQInteger lo = arg_int(v, 2), hi = arg_int(v, 3);
@@ -249,6 +255,20 @@ SQInteger nat_pl(HSQUIRRELVM v) {
     return 1;
 }
 
+// v1.0.6 __pl_set(userid, what, value)
+SQInteger nat_pl_set(HSQUIRRELVM v) {
+    Host* h = host_of(v);
+    if (h->player_set) h->player_set(static_cast<int>(arg_int(v, 2)), arg_str(v, 3), arg_float(v, 4));
+    return 0;
+}
+
+// v1.0.6 __pl_sound(userid, sound, on)
+SQInteger nat_pl_sound(HSQUIRRELVM v) {
+    Host* h = host_of(v);
+    if (h->player_sound) h->player_sound(static_cast<int>(arg_int(v, 2)), arg_str(v, 3), arg_int(v, 4) != 0);
+    return 0;
+}
+
 SQInteger nat_pl_name(HSQUIRRELVM v) {
     Host* h = host_of(v);
     const char* n = h->player_name ? h->player_name(static_cast<int>(arg_int(v, 2))) : nullptr;
@@ -349,6 +369,12 @@ class CTerrorPlayer extends CBaseEntity {
     function IsIncapacitated() { return __pl(_uid, "incap") != 0; }
     function IsHangingFromLedge() { return __pl(_uid, "ledge") != 0; }
     function GetHealth() { return __pl(_uid, "health").tointeger(); }
+    // v1.0.6
+    function GetMaxHealth() { return 100; }
+    function SetHealth(h) { __pl_set(_uid, "health", h); }
+    function GetHealthBuffer() { return __pl(_uid, "temp"); }
+    function SetHealthBuffer(h) { __pl_set(_uid, "temp", h); }
+    function SetReviveCount(n) { __pl_set(_uid, "revived", n); }
     function IsFakeClient() { return __pl(_uid, "bot") != 0; }
     function GetOrigin() { local o = __pl(_uid, "origin"); return Vector(o[0], o[1], o[2]); }
     function _tostring() { return "([" + _i + "] player: " + GetPlayerName() + ")"; }
@@ -361,6 +387,12 @@ function GetPlayerFromUserID(uid) {
 }
 function PlayerInstanceFromIndex(i) { return GetPlayerFromUserID(i); }
 function GetListenServerHost() { return GetPlayerFromUserID(1); }
+function IsPlayerABot(p) { return p.IsFakeClient(); }  // v1.0.6
+function EmitSoundOnClient(sound, p) { __pl_sound(p._uid, sound, 1); }  // v1.0.6
+function StopSoundOn(sound, p) { if (p instanceof CTerrorPlayer) __pl_sound(p._uid, sound, 0); }  // v1.0.6
+function AddToScriptHelp(scope) {}  // v1.0.6 (the console's)
+// v1.0.6 the survivors are in the world: before, as the map starts, a script finds none ([Obs] player_spawn comes after round_start).
+::__players_in <- false;
 
 ::__handles <- {};
 function __handle(i) {
@@ -374,7 +406,7 @@ function __scope(i) {
     if (!(i in ::__scopes)) {
         local s = {};
         s.setdelegate(getroottable());
-        s.self <- __handle(i);
+        s.self <- i > 100000 ? GetPlayerFromUserID(i - 100000) : __handle(i);  // v1.0.6 a player's
         s.__vname <- "ent" + i;
         ::__scopes[i] <- s;
     }
@@ -405,7 +437,14 @@ class CEntities {
     function First() { return __handle(__ent_find_class(0, "*")); }
     function Next(prev) { return __handle(__ent_find_class(prev ? prev._i + 1 : 0, "*")); }
     function FindByName(prev, name) { return __handle(__ent_find_name(prev ? prev._i + 1 : 0, name)); }
-    function FindByClassname(prev, cls) { return __handle(__ent_find_class(prev ? prev._i + 1 : 0, cls)); }
+    function FindByClassname(prev, cls) {
+        if (cls == "player") {  // v1.0.6
+            for (local u = prev ? prev._uid + 1 : 1; ::__players_in && u <= 8; ++u)
+                if (__pl(u, "valid") != 0) return GetPlayerFromUserID(u);
+            return null;
+        }
+        return __handle(__ent_find_class(prev ? prev._i + 1 : 0, cls));
+    }
     function __by_key(prev, key, val) {
         local i = __ent_find_class(prev ? prev._i + 1 : 0, "*");
         while (i >= 0) {
@@ -579,7 +618,8 @@ foreach (n in ["IsTankInPlay", "IsAnySurvivorInCombat"])
 ::__base_mode <- "coop";
 ::__pcz <- false;
 ::Director.GetGameModeBase <- function() { return ::__base_mode; }
-::Director.IsSessionStartMap <- function() { return false; }
+::__session_begins <- false;  // v1.0.6
+::Director.IsSessionStartMap <- function() { return ::__session_begins; }
 ::Director.HasAnySurvivorLeftSafeArea <- function() { return ::__left_safe_area; }
 ::Director.GetGameMode <- function() { return ::__game_mode; }
 ::Director.IsPlayingOnConsole <- function() { return false; }
@@ -611,11 +651,38 @@ function IsMissionFinalMap() { return ::__final_map; }
     }
 };
 ::NetProps <- __unbound("NetProps");
+// v1.0.6 [SDK] of the players' networked fields those that the mutations' scripts read and set.
+::__props <- { m_iHealth = "health", m_healthBuffer = "temp", m_currentReviveCount = "revived", m_bIsOnThirdStrike = "third",
+               m_isGoingToDie = "fading", m_isIncapacitated = "incap", m_lifeState = "life" };
+// ... and of the map's entities, by the key that sets them.
+::__ent_props <- { m_szPopulation = "population", m_itemCount = "count", m_spawnflags = "spawnflags", m_bAllowIncapTouch = "allowincap" };
+::NetProps.GetPropInt <- function(e, prop, ...) {
+    if (e instanceof ::CTerrorPlayer) {
+        if (prop in ::__props) return ::__pl(e._uid, ::__props[prop]).tointeger();
+        if (prop == "m_iTeamNum") return 2;
+    } else if (e != null && prop in ::__ent_props) {
+        local s = ::__ent_key(e._i, ::__ent_props[prop]);
+        return s.len() ? s.tointeger() : 0;
+    }
+    ::printl("NetProps.GetPropInt(" + prop + "): not bound yet");
+    return 0;
+}
+::NetProps.GetPropString <- function(e, prop, ...) {
+    if (e != null && !(e instanceof ::CTerrorPlayer) && prop in ::__ent_props) return ::__ent_key(e._i, ::__ent_props[prop]);
+    ::printl("NetProps.GetPropString(" + prop + "): not bound yet");
+    return "";
+}
+::NetProps.SetPropInt <- function(e, prop, val, ...) {
+    if (e instanceof ::CTerrorPlayer && prop in ::__props) ::__pl_set(e._uid, ::__props[prop], val.tointeger());
+    else ::printl("NetProps.SetPropInt(" + prop + "): not bound yet");
+}
 ::StringToFile <- function(...) { return null; }
 ::FileToString <- function(...) { return null; }
 
 // v0.53.4 game events: the game's __CollectEventCallbacks gathers a scope's OnGameEvent_<name>
 // functions into GameEventCallbacks; the game then calls them with the event's fields.
+// v1.0.6 [SDK] what it keeps is the scope, once for each event: the function is looked up when the event comes, the
+// scope that came last is asked first, and one that has gone is forgotten.
 ::GameEventCallbacks <- {};
 ::ScriptEventCallbacks <- {};
 // v0.56.1 [Bin] server.dll's built-in script: both callback tables start afresh
@@ -629,17 +696,49 @@ function __CollectEventCallbacks(scope, prefix, tname, reg) {
     if (!(tname in getroottable())) getroottable()[tname] <- {};
     local t = getroottable()[tname];
     foreach (k, v in scope) {
-        if (typeof v != "function" || k.find(prefix) != 0) continue;
+        if (typeof v != "function" || typeof k != "string" || k.find(prefix) != 0 || k.len() == prefix.len()) continue;
         local ev = k.slice(prefix.len());
-        if (!(ev in t)) t[ev] <- [];
-        t[ev].append(v.bindenv(scope));
-        reg(ev);
+        if (!(ev in t)) {
+            t[ev] <- [];
+            reg(ev);
+        }
+        local known = false;
+        foreach (s in t[ev]) known = known || s == scope;  // (a weak reference read from an array is what it stands for)
+        if (!known) t[ev].append(scope.weakref());
     }
+}
+// v1.0.6 [Bin] (0x10220e30) what the game calls it with: a scope whose script has just run.
+function __CollectGameEventCallbacks(scope) {
+    __CollectEventCallbacks(scope, "OnGameEvent_", "GameEventCallbacks", RegisterScriptGameEventListener);
+    __CollectEventCallbacks(scope, "OnScriptEvent_", "ScriptEventCallbacks", RegisterScriptGameEventListener);
+}
+// v1.0.6 [Bin] (0x10266950) after each script of the director's: all four of its scopes. (Until now a mode's own functions
+// were never collected.)
+function __collect_director() {
+    foreach (s in [::DirectorScript, ::MapScript, ::LocalScript, ::ChallengeScript]) __CollectGameEventCallbacks(s);
+}
+// v1.0.6 [Bin] a function of the options in force, asked by the game.
+::__scripted_mode <- false;
+function __ask_options(fn, arg) {
+    if (!::__scripted_mode && fn != "AllowFallenSurvivorItem") return null;
+    local f = null, o = null;
+    try {
+        o = ::DirectorScript.GetDirectorOptions();
+        f = o[fn];
+    } catch (e) { return null; }
+    return typeof f == "function" ? f.call(o, arg) : null;
 }
 function __FireGameEvent(ev, params) {
     if (!(ev in ::GameEventCallbacks)) return;
-    foreach (f in ::GameEventCallbacks[ev]) {
-        try { f(params); } catch (e) { ::printl("OnGameEvent_" + ev + ": " + e); }
+    local l = ::GameEventCallbacks[ev];
+    for (local i = l.len() - 1; i >= 0; --i) {
+        if (i >= l.len()) continue;
+        local s = l[i];
+        if (s == null) {
+            l.remove(i);
+            continue;
+        }
+        try { s["OnGameEvent_" + ev](params); } catch (e) { ::printl("OnGameEvent_" + ev + ": " + e); }
     }
 }
 
@@ -732,6 +831,7 @@ bool Host::init(ent::System* ents) {
     bind(v, "Msg", nat_print);
     bind(v, "Time", nat_time);
     bind(v, "FrameTime", nat_frame_time);
+    bind(v, "GetFrameCount", nat_frame_count);
     bind(v, "RandomInt", nat_random_int);
     bind(v, "RandomFloat", nat_random_float);
     bind(v, "EntFire", nat_ent_fire);
@@ -754,6 +854,8 @@ bool Host::init(ent::System* ents) {
     bind(v, "__spawn_kv", nat_spawn_kv);
     bind(v, "__pl", nat_pl);
     bind(v, "__pl_name", nat_pl_name);
+    bind(v, "__pl_set", nat_pl_set);
+    bind(v, "__pl_sound", nat_pl_sound);
     sq_pop(v, 1);
     if (!run_code(kPrelude)) {
         say("script: the bindings' prelude failed");
@@ -829,6 +931,7 @@ bool Host::run_file(const char* name, int e) {
     }
     const bool ok = SQ_SUCCEEDED(sq_call(v, 1, SQFalse, SQTrue));
     sq_settop(v, top);
+    if (e >= 0) run_code("__CollectGameEventCallbacks(this);", e);  // v1.0.6 [Bin] 0x10064591
     if (ok) say("script: ran %s%s", rel.c_str(), e >= 0 ? " (entity scope)" : "");
     return ok;
 }
@@ -877,6 +980,18 @@ std::string Host::finale_music(int number, int from, int to) {
     return run_code(code) ? read_root_string("__finale_music") : std::string();
 }
 
+// v1.0.6 [Bin] (0x102799c0) scriptedmode.nut into MapScript, whose ScriptMode_Init loads the mode's own script and says
+// whether there is one; the callbacks it clears are collected again.
+void Host::begin_mode(const char* mode, const char* map) {
+    run_file_into("scriptedmode", "MapScript");
+    char b[320];
+    snprintf(b, sizeof b,
+             "::__scripted_mode <- (\"ScriptMode_Init\" in ::MapScript) && ::MapScript.ScriptMode_Init(\"%s\", \"%s\"); __collect_director();"
+             " printl(\"scriptedmode: %s \" + (::__scripted_mode ? \"is\" : \"is not\") + \" a scripted mode\");",
+             mode, map, mode);
+    run_code(b);
+}
+
 bool Host::run_file_into(const char* name, const char* table) {
     if (!vm_ || !read_file) return false;
     // v0.56.1 [Bin] LocalScript is emptied first (a script beginning); the other scopes keep
@@ -906,6 +1021,7 @@ bool Host::run_file_into(const char* name, const char* table) {
     const bool ok = SQ_SUCCEEDED(sq_call(v, 1, SQFalse, SQTrue));
     sq_settop(v, top);
     say("script: %s %s into %s", ok ? "ran" : "FAILED", rel.c_str(), table);
+    run_code("__collect_director();");  // v1.0.6
     return ok;
 }
 
@@ -916,9 +1032,9 @@ void Host::set_mode(const char* mode, const char* base, bool player_controlled_z
     run_code(b);
 }
 
-void Host::set_map(const char* map, int difficulty) {
-    char b[192];
-    snprintf(b, sizeof b, "::g_MapName <- \"%s\"; ::__difficulty <- %d;", map, difficulty);
+void Host::set_map(const char* map, int difficulty, bool begins) {
+    char b[224];
+    snprintf(b, sizeof b, "::g_MapName <- \"%s\"; ::__difficulty <- %d; ::__session_begins <- %s;", map, difficulty, begins ? "true" : "false");
     run_code(b);
 }
 
@@ -964,7 +1080,55 @@ bool Host::call_in(const char* table, const char* fn, int nargs, int a, int b, b
     return ok;
 }
 
+Host::Answer Host::ask(const char* fn, const char* about, int number, float* value, std::string* text) {
+    if (!vm_) return Answer::None;
+    HSQUIRRELVM v = static_cast<HSQUIRRELVM>(vm_);
+    const SQInteger top = sq_gettop(v);
+    Answer r = Answer::None;
+    sq_pushroottable(v);
+    sq_pushstring(v, "__ask_options", -1);
+    if (SQ_SUCCEEDED(sq_rawget(v, -2))) {
+        sq_pushroottable(v);
+        sq_pushstring(v, fn, -1);
+        if (about) sq_pushstring(v, about, -1);
+        else sq_pushinteger(v, number);
+        if (SQ_SUCCEEDED(sq_call(v, 3, SQTrue, SQTrue))) {
+            const SQChar* s = nullptr;
+            SQFloat f = 0;
+            SQBool b = SQFalse;
+            if (sq_gettype(v, -1) == OT_STRING && SQ_SUCCEEDED(sq_getstring(v, -1, &s)) && s) {
+                r = Answer::Text;
+                if (text) *text = s;
+            } else if (sq_gettype(v, -1) == OT_BOOL && SQ_SUCCEEDED(sq_getbool(v, -1, &b))) {
+                r = Answer::Number;
+                if (value) *value = b ? 1.f : 0.f;
+            } else if (SQ_SUCCEEDED(sq_getfloat(v, -1, &f))) {
+                r = Answer::Number;
+                if (value) *value = f;
+            }
+        }
+    }
+    sq_settop(v, top);
+    return r;
+}
+
+bool Host::hears(const char* event) {
+    if (!vm_) return false;
+    HSQUIRRELVM v = static_cast<HSQUIRRELVM>(vm_);
+    const SQInteger top = sq_gettop(v);
+    sq_pushroottable(v);
+    sq_pushstring(v, "GameEventCallbacks", -1);
+    bool r = false;
+    if (SQ_SUCCEEDED(sq_rawget(v, -2)) && sq_gettype(v, -1) == OT_TABLE) {
+        sq_pushstring(v, event, -1);
+        r = SQ_SUCCEEDED(sq_rawget(v, -2));
+    }
+    sq_settop(v, top);
+    return r;
+}
+
 void Host::fire_event(const char* name, const char* params) {
+    if (!hears(name)) return;  // v1.0.6 (nothing to compile then)
     std::string code = std::string("__FireGameEvent(\"") + name + "\", " + (params && *params ? params : "{}") + ");";
     run_code(code.c_str());
 }

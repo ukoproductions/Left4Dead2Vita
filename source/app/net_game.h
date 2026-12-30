@@ -14,6 +14,11 @@
 // outputs of its own ("follower" mode), and shows the infected as the host has them. It moves
 // its own survivor, and sends its hits, shoves, uses and items up; the host does them. Nothing
 // the network carries is run as code or read as a file name outside this Vita's own lists.
+//
+// v1.0.6 Somebody may come in while a map is on. Their Vita loads the map from the start as everybody's did, then goes
+// through what the host has written down since: every input of the map's entities with its time (Past), run ahead as fast
+// as it can; then what there is of the items (ItemOps) and what everybody carries (Carry). Once it is as far as the host,
+// its survivor, a bot until then, is theirs. When a player leaves, a bot goes on with that survivor and its things.
 #pragma once
 
 #include <stdint.h>
@@ -24,12 +29,13 @@
 #include <vector>
 
 #include "../game/damage.h"
+#include "../game/items.h"
+#include "../game/talker.h"
 #include "../net/interp.h"
 #include "../net/game_msgs.h"
 #include "../net/session.h"
 
 namespace player { struct Player; }
-namespace items { class Catalog; class Inventory; struct Kind; }
 namespace ent { class System; }
 namespace cstats { class Campaign; }
 class SurvivorBots;
@@ -65,12 +71,20 @@ public:
     struct Hooks {
         // A client: load this map (a new game when !next_chapter). Returns false if it is not
         // in this Vita's own list (the game then ends).
-        std::function<bool(const char* map, bool next_chapter, uint32_t seed)> load_map;
+        std::function<bool(const net::MapMsg& m)> load_map;
+        // v1.0.6 A client that came in late: the map's things run until its time is `to` (seconds), without a picture or a
+        // sound; it is there now, and goes on with everybody else.
+        std::function<void(double to)> run_ahead;
+        std::function<void()> arrived;
+        // ... what its own survivor has, by the host.
+        std::function<void(const items::Inventory::Whole& has)> carries;
+        // The host: the player in `slot` is in the game now (what goes on is to be told to them); `bot`, a player's survivor
+        // until now, goes on by itself.
+        std::function<void(int slot)> seated;
+        std::function<void(int bot)> left;
         std::function<void(const char* why)> ended;  // the game is over for this Vita
         // The host: a client used pills / adrenaline / a kit on itself (its survivor's body).
         std::function<void(player::Player& who, const char* character, net::ItemUse item)> item_used;
-        // A client: the host's word on its own survivor's state changed (life).
-        std::function<void(int from_life, int to_life)> life_changed;
         // v0.62.0 the host: what a client did with an item (taken, thrown, ...; for its sounds
         // and statistics), a teammate it helped, an explosive it set off.
         std::function<void(const char* character, const net::NetItem& done)> item_done;
@@ -85,8 +99,9 @@ public:
         std::function<void(int cls, const char* by)> feed;
         std::function<void(const net::MusicMsg& m)> music;  // v0.66.0
         std::function<void(float amount, const dmg::By& by)> hurt;  // v1.0.3 a client: who hurt its survivor
-        // v0.63.0 the host: a client's survivor has something to say (a concept of its rules).
-        std::function<void(const char* character, const char* concept)> ask;
+        std::function<void(const net::ClosetMsg& m)> closet;        // v1.0.6 a client: of the rescue closets
+        // v0.63.0 the host: a client's survivor has something to say (game/asks.h).
+        std::function<void(const char* character, const char* concept, const talker::Facts& facts)> ask;
         // Both: another survivor fired (its gun's sound at its place).
         std::function<void(const char* character, const items::Kind* weapon, const float pos[3])> gunfire;
     };
@@ -103,10 +118,20 @@ public:
 
     // The host: a map is starting (sent to everyone). The simulation waits (waiting()) until
     // each client says it has the map loaded, or 60 s.
-    void host_map(const char* map, bool next_chapter, uint32_t seed, double now);
+    // v1.0.6 `brought`: the team came here from the chapter before (also when this one starts over).
+    void host_map(const char* map, bool next_chapter, bool brought, uint32_t seed, double now);
     // A client: its map is loaded.
     void client_ready(const char* map);
     bool waiting(double now) const;
+
+    // v1.0.6 The host: the player in lobby slot `slot` came in while the game is on, and gets survivor `character` (0..3).
+    // `open`: they can go through what it has been through; otherwise, or when that was too much to keep, they wait for the
+    // next map.
+    void join(int slot, int character, bool open);
+    // Whether that player plays by now, and whether they wait for the next map.
+    bool seated(int slot) const { return slot > 0 && slot < net::kMaxPlayers && seat_[slot] == Seat::In; }
+    // A client that came in late: not there yet.
+    bool catching_up() const { return role_ == Role::Client && came_late_ && (late_ || !self_placed_); }
 
     // Each frame after the simulation: messages in, then out.
     void update(double now, float dt);
@@ -128,10 +153,10 @@ public:
     // The host: a line a survivor speaks, a kill feed line, an explosive gone off (to everyone).
     void speak(const char* character, const char* sound);
     // v0.63.0 a client: its own survivor has something to say about `concept` (the host decides).
-    void client_ask(const char* concept);
+    void client_ask(const std::string& concept, const talker::Facts& facts);
     void feed(int cls, const char* by);
-    // v0.66.0 the host: what everybody's music answers to (app/game_music.h).
-    void music(const net::MusicMsg& m);
+    // v0.66.0 the host: what everybody's music answers to (app/game_music.h). v1.0.6 `only`: that slot alone is told.
+    void music(const net::MusicMsg& m, int only = 0);
     // A client: what the host's last snapshot says holds a survivor, and whether it is covered in bile, stands
     // in spit or falls from an edge. False: nothing yet.
     struct Plight {
@@ -140,6 +165,12 @@ public:
     };
     bool plight(const char* character, Plight* out) const;
     void go_off(const items::Kind* kind, const float pos[3]);
+    // v1.0.6 the host: what a rescue closet's rule decided, to everyone.
+    void closet(const net::ClosetMsg& m, int only = 0);
+    // A joined player: what falls out of its survivor's hands or off its body, by the host's list.
+    void client_throw(const items::Held& what, const float from[3], const float vel[3]);
+    // ... its survivor is out of a closet: a snapshot from before that must not make it dead again.
+    void self_back();
     // The outro's vote ([Bin] COuttroStats: it ends when the skips reach the players). This
     // Vita's own vote; true once everyone has voted (the host's word on a client).
     void vote_skip();
@@ -158,6 +189,7 @@ private:
     bool synced_ = false;               // v0.62.2 a snapshot has come since the map loaded
     void client_send();
     int bot_of_slot(int slot) const;  // the host: the bot index a client's survivor is (-1 none)
+    int may_fall_[net::kMaxPlayers] = {};  // v1.0.6 the host: how many things a dead client's survivor may still lose
     const items::Kind* weapon_kind(const char* cls) const;
 
     Role role_ = Role::Off;
@@ -166,6 +198,45 @@ private:
     Hooks hooks_;
     World w_;
     int slot_char_[net::kMaxPlayers] = {-1, -1, -1, -1};
+    // v1.0.6 The host: where each player is.
+    enum class Seat : uint8_t {
+        None,     // nobody, or not let in yet
+        In,       // in the game
+        Later,    // waits for the next map
+        Loading,  // loads this one
+        Asked,    // has it loaded, and is to hear what it has been through
+        Past,     // goes through that
+    };
+    Seat seat_[net::kMaxPlayers] = {};
+    bool caught_[net::kMaxPlayers] = {};     // ... and says that it is through
+    bool owes_[net::kMaxPlayers] = {};       // has no things of its own for this map: it is told at every start of it
+    bool due_[net::kMaxPlayers] = {};        // ... which is now
+    bool in(int slot) const;
+    void take_seat(int slot);
+    void gone(int slot);
+    // What the map's entities were told since it began, for who comes later: entries as in net::PastMsg.
+    std::vector<uint8_t> past_;
+    bool past_lost_ = false;                 // it became too much
+    size_t past_at_[net::kMaxPlayers] = {};  // so far each has it
+    void remember(net::GameMsg what, const uint8_t* body, size_t size);
+    void send_past(int slot, net::PastStep last);
+    uint32_t map_ms() const;
+    uint16_t round_ = 0;                     // both: the host's count of its rounds
+    uint32_t seed_ = 0;
+    bool brought_ = false;
+    // Both: what the survivors carry, as it was last told (by character), and when.
+    struct Told {
+        net::CarryMsg m;
+        bool any = false;
+        double at = 0;
+    };
+    Told told_[4];
+    double carry_at_ = 0;
+    bool changed(int character, const net::CarryMsg& m);
+    void host_carry(int only);
+    void client_carry();
+    // A client.
+    bool late_ = false, came_late_ = false;  // goes through a map's past; this map was on already when it came
     // The host.
     bool ready_[net::kMaxPlayers] = {};
     double wait_until_ = 0;
@@ -175,6 +246,8 @@ private:
     struct SentSpit { uint32_t id; int pieces; };
     std::vector<SentSpit> sent_spits_, sent_pools_;
     void host_spits();
+    std::vector<uint32_t> sent_rocks_;  // v1.0.6 the rocks they have in the air
+    void host_rocks();
     // v0.62.0 each client's reliable messages in order (inputs, spawns, items, lines, ...),
     // sent as its queue has room.
     struct Queued {
@@ -204,6 +277,7 @@ private:
     bool self_held_ = false;
     Plight plight_[4];  // v0.66.0 by character
     bool self_placed_ = false;
+    double self_back_until_ = 0;  // v1.0.6 (self_back)
     // v0.62.5 the senders' clocks (net/interp.h): the host's, here on a client; each player's on
     // the host. now_ the time this update began.
     netinterp::Clock host_clock_;

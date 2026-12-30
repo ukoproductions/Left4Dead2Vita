@@ -87,6 +87,36 @@ unsigned compile_shader(unsigned stage, const char* text, const char* what) {
     return s;
 }
 
+#ifdef L4D2VITA_ONLINE_TEST
+void shader_lab(const char* data_dir) {
+    for (int i = 1; i < 100; ++i) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/lab/%02d.cg", data_dir, i);
+        plat::FileData f;
+        if (!plat::read_file(path, &f)) continue;
+        const std::string text(reinterpret_cast<const char*>(f.data), f.size);
+        f.release();
+        const char* p = text.c_str();
+        GLuint s = glCreateShader(GL_CG_FRAGMENT_SHADER_EXT);
+        glShaderSource(s, 1, &p, nullptr);
+        glCompileShader(s);
+        if (!shader_ok(s)) {
+            char msg[512] = {};
+            glGetShaderInfoLog(s, sizeof msg, nullptr, msg);
+            LOGI("lab %02d: failed: %s", i, msg);
+        } else {
+            std::vector<uint8_t> out(shaderstore::kMaxProgram);
+            GLsizei n = 0;
+            vglGetShaderBinary(s, static_cast<GLsizei>(out.size()), &n, out.data());
+            snprintf(path, sizeof path, "%s/lab/%02d.gxp", data_dir, i);
+            plat::write_file(path, out.data(), static_cast<size_t>(n > 0 ? n : 0));
+            LOGI("lab %02d: %d bytes", i, static_cast<int>(n));
+        }
+        glDeleteShader(s);
+    }
+}
+#endif
+
 void shader_cache_save() {
     if (g_loaded || g_compiled) {
         LOGI("shaders: %u loaded in %.0f ms, %u compiled in %.0f ms", g_loaded, g_loaded_ms, g_compiled, g_compiled_ms);

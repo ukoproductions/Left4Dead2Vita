@@ -121,7 +121,8 @@ The input and output system itself is in `docs/DESIGN_entity_io.md`. Buttons and
   that `population` names, by weight. The model's name decides the class. A common infected made this way rushes at once.
   The matching output fires (`OnSpawnNormal`, `OnSpawnTank`, …). The Tank in The Sacrifice's train car comes this way.
 - **`commentary_zombie_spawner`** (11). [Bin] 0x103820a0. The class or the model is the input's parameter.
-- **`env_rock_launcher`** (8). [Bin] 0x1036a300. Throws a Tank's rock at its target, or ahead.
+- **`env_rock_launcher`** (8). [Bin] 0x1036a300. Throws a Tank's rock at its target, or ahead. The rock is the same as the Tank's own
+  (`source/game/rock.h`, 1.0.6): 800 units a second, 0.4 of the world's gravity, 50 health.
 
 ## 8. Explosions, fire and one-off damage
 
@@ -165,7 +166,10 @@ another. [Data] c4m1 writes what the survivors opened, and c4m4, the same street
 - [Bin] 0x100e5310 `MoveToFloor`: `top` and `bottom` are the lift's own keys (heights of its own origin); any other word is an entity's name, whose height counts. The origin of the lift itself goes there, not its floor's surface.
 - It starts `after` the input's delay, speeds up and brakes with `acceleration` (0: the same number as `speed`) and is there as soon as it would be without braking (0x100e5f70). 0.75 s after it stands, `OnReachedTop`, `OnReachedBottom` or the floor entity's `OnReachedFloor` fires (0x100e5750).
 - [Bin] 0x102fc0b0: a bot counts as "on a platform" only while the lift itself is under its feet. When the team's leader stands on one, the bots come along (docs/SPEC_survivor_bots.md, section 16).
-- Not done: waking the loose props inside, `blockdamage`.
+- **Who jumps in a lift** (1.0.6; client 0x10103f50, server 0x100f8f60): is taken along as long as they are over its floor, whether they stand on it or not, and
+  is never pushed through its ceiling. Until 1.0.5 a jump in a rising lift could end on its roof.
+- Loose things in it go along and fall again when their floor is gone (`source/game/tossed.h`).
+- Not done: `blockdamage`.
 
 ## 13. Collision that hangs on a bone
 
@@ -187,7 +191,12 @@ another. [Data] c4m1 writes what the survivors opened, and c4m4, the same street
 - [Bin] A poured can is a point for the team (0x1025dab0) and fires the `info_director`'s `OnTeamScored`. The survivor says `PlayerPourFinished` with `Score` and `ToWin`.
 - [Bin] 0x103cda00: a can that is destroyed comes back where it was made after `scavenge_item_respawn_delay` 20 s. A can remembers its place while it is carried, put down or thrown.
 - The counter on the screen: shown between `TurnOn` and `TurnOff`; its goal is `max` until `SetTotalItems`. [Data] resource/ui/hud/hudscavengeprogress.res.
+- **Pouring** (1.0.6; 0x103cd680): within 65 units of the nozzle, 2 s with the button held, half of that on adrenaline. Without a nozzle the same button
+  throws the can.
 - Not done: a can that is shot burns for 10 to 15 s first; the Spitter's acid sets cans alight.
+
+**The cola** (c1m2; 0x103cc4e0): handed over within 75 units of the hatch, 1.95 s with the button held. Thrown or dropped, it and the gas cans come to rest on
+the floor. Propane, oxygen, fireworks and the gnome become loose props when they are thrown (0x103c87d0).
 
 ## 16. Left out
 

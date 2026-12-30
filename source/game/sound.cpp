@@ -438,6 +438,7 @@ int Sounds::start_voice(int script, int wave, const PlayParams& p, float vol, fl
     if (mixers_) {
         MixSource ms;
         ms.wave = v_.str(w.name);
+        ms.wave_id = wave;
         ms.classname = p.classname ? p.classname : "";
         ms.local_player = p.local_player;
         ms.channel = chan;
@@ -497,6 +498,11 @@ int Sounds::play(const char* name, const PlayParams& p) {
     const float lvl = p.soundlevel >= 0.f ? p.soundlevel : s.soundlevel[0] + (s.soundlevel[1] - s.soundlevel[0]) * rnd();
     const float pitch = p.pitch > 0.f ? p.pitch : s.pitch[0] + (s.pitch[1] - s.pitch[0]) * rnd();
     return start_voice(si, int(s.wave_first + k), p, vol, lvl, pitch);
+}
+
+bool Sounds::loops(const char* name) const {
+    const int si = f_ ? v_.find(name) : -1;
+    return si >= 0 && v_.scripts[si].wave_count && v_.waves[v_.scripts[si].wave_first].loop_start >= 0;
 }
 
 std::string Sounds::next_unknown() {
@@ -753,6 +759,7 @@ void Sounds::mix(int16_t* out, int frames) {
         st_.streams = streams;
         ++tick_;
     }
+    if (Over* const o = over_.load()) o->over(acc, frames);
     for (int i = 0; i < 2 * frames; ++i) {
         const float s = acc[i];
         out[i] = int16_t(s > 32767.f ? 32767.f : s < -32768.f ? -32768.f : s);

@@ -54,7 +54,7 @@ const char* const kModeFlyoutTips[kFlyItems] = {"#L4D360UI_QuickMatch_Tip", "#L4
 const char* const kAccessLabels[kAccessCount] = {"#L4D360UI_Access_LAN", "#L4D360UI_Access_Public", "#L4D360UI_Access_Private"};
 const char* const kAccessTips[kAccessCount] = {"#L4D360UI_Access_Tooltip_LAN", "#L4D360UI_Access_Tooltip_Public", "#L4D360UI_Access_Tooltip_Invite"};
 
-const char* lobby_row_tip(int row, const LobbyView& v) {
+const char* lobby_row_tip(int row, const LobbyView& v, bool voice_open) {
     switch (row) {
         case kLobbySettings: return v.host ? "#L4D360UI_Lobby_Change_GameSettings_Tip" : "#L4D360UI_Lobby_Change_GameSettings_DisabledTip";
         case kLobbyCharacter: return "#L4D360UI_GameSettings_Tooltip_Character";
@@ -67,6 +67,12 @@ const char* lobby_row_tip(int row, const LobbyView& v) {
             return v.access == kAccessLan ? "#L4D360UI_Lobby_Change_GameAccess_Disabled_Syslink_Tip"
                    : v.host               ? "#L4D360UI_Lobby_Change_GameAccess_Tip"
                                           : "#L4D360UI_Lobby_Change_GameAccess_Disabled_Tip";
+        case kLobbyVoice:  // v1.0.6 [Data] gamelobby.res BtnVoiceButton
+            return v.voice_off      ? "Voice chat is off (see Options)."  // [Ours]
+                   : !v.voice_ready ? "#L4D360UI_Lobby_StartVoiceChat_Disabled_Tip"
+                   : v.voice_failed ? "The microphone can't be opened."  // [Ours]
+                   : voice_open     ? "#L4D360UI_Lobby_StopVoiceChat_Tip"
+                                    : "#L4D360UI_Lobby_StartVoiceChat_Tip";
         default: return v.host ? "#L4D360UI_Lobby_StartMatchmacking_Tip" : "#L4D360UI_Lobby_RequestStartMatchmacking_Tip";
     }
 }
@@ -382,6 +388,8 @@ void Menu::open(Screen s) {
     mode_fly_ = false;
     player_ = -1;
     kick_open_ = false;
+    option_ = -1;
+    voice_open_ = false;
     edit_ = false;
     if (s == Screen::Lobby) ready_ = false;
     if (s == Screen::Main) said_no_ = false;
@@ -499,10 +507,12 @@ Action Menu::update(const Input& in, float dt) {
     // a screen or dropdown a back.
     const Screen s0 = screen_;
     const int st0[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
-                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_};
+                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_,
+                       kick_item_, option_, lock30_, voice_on_, voice_open_};
     const Action a = ask_first(update_inner(in, dt));
     const int st1[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
-                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_};
+                       mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_,
+                       kick_item_, option_, lock30_, voice_on_, voice_open_};
     bool changed = screen_ != s0;
     for (size_t k = 0; k < sizeof st0 / sizeof st0[0]; ++k) changed |= st0[k] != st1[k];
     ui_sound_ = UISound::None;
@@ -516,6 +526,21 @@ Action Menu::update(const Input& in, float dt) {
     else if ((in.confirm || in.start) && (changed || a != Action::None)) ui_sound_ = UISound::Accept;
     else if ((in.up || in.down || in.left || in.right) && changed) ui_sound_ = UISound::Focus;
     return a;
+}
+
+// v1.0.6 The options' flyout: X changes the focused one.
+Action Menu::options(const Input& in, int vert) {
+    if (vert) option_ = (option_ + vert + kOptions) % kOptions;
+    if (in.back || in.left) {
+        option_ = -1;
+    } else if (in.confirm && option_ == kOptFrameRate) {
+        lock30_ = !lock30_;
+        return Action::FrameRate;
+    } else if (in.confirm) {
+        voice_on_ = !voice_on_;
+        return Action::VoiceChat;
+    }
+    return Action::None;
 }
 
 Action Menu::update_inner(const Input& in, float dt) {
@@ -591,6 +616,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                 }
                 return Action::None;
             }
+            if (option_ >= 0) return options(in, vert);  // v1.0.6
             if (vert) focus_ = step(focus_, vert, kMainRows);
             if (focus_ == kRowModes && horiz) mode_ = step(mode_, horiz, kModeCount);
             if (in.confirm) {
@@ -606,8 +632,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                 } else if (focus_ == kRowQuit) {
                     return Action::Quit;
                 } else if (focus_ == kRowOptions) {
-                    lock30_ = !lock30_;
-                    return Action::FrameRate;
+                    option_ = 0;
                 } else {
                     notice_ = 2.f;
                 }
@@ -807,14 +832,19 @@ Action Menu::update_inner(const Input& in, float dt) {
             const bool in_lobby = lobby.state == LobbyView::State::In;
             if (player_ >= 0) {  // v0.67.0 among the players
                 const LobbyView::Player* const ps = lobby.players;
-                if (!in_lobby || !lobby.host || !ps[player_].present || ps[player_].name != kick_name_) {
+                if (!in_lobby || !ps[player_].present || ps[player_].name != kick_name_) {
                     player_ = -1;  // they left
                     kick_open_ = false;
                 } else if (kick_open_) {
+                    if (vert) kick_item_ = step(kick_item_, vert, kick_items());
                     if (in.confirm) {
+                        kick_open_ = false;
+                        if (kick_item_ == 0) {  // v1.0.6
+                            mute_name_ = kick_name_;
+                            return Action::LobbyMute;
+                        }
                         kick_slot_ = player_;
                         player_ = -1;
-                        kick_open_ = false;
                         return Action::LobbyKick;
                     }
                     if (in.back || in.left) kick_open_ = false;
@@ -822,6 +852,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                     player_ = -1;
                 } else if (in.confirm) {
                     kick_open_ = true;
+                    kick_item_ = 0;
                 } else if (vert) {
                     do player_ = step(player_, vert, 4);
                     while (player_ == lobby.you || !ps[player_].present);  // ends at the one it came from
@@ -829,7 +860,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                 }
                 return Action::None;
             }
-            if (in.right && focus_ != kLobbyCharacter && in_lobby && lobby.host) {
+            if (in.right && focus_ != kLobbyCharacter && in_lobby) {  // v1.0.6 not only the leader: everybody can mute
                 for (int i = 0; i < 4 && player_ < 0; ++i)
                     if (i != lobby.you && lobby.players[i].present) player_ = i;
                 if (player_ >= 0) kick_name_ = lobby.players[player_].name;
@@ -865,11 +896,14 @@ Action Menu::update_inner(const Input& in, float dt) {
                     screen_ = Screen::Solo;
                     focus_ = mode_ == kChallengeMode ? kRowMutation : kRowMission;
                 } else if (focus_ == kLobbyInvite) {  // v1.0.3 the lobby goes on
+                    invite_from_ = Screen::Lobby;
                     screen_ = Screen::Invite;
                     focus_ = friends.empty() ? 0 : 1;
                 } else if (focus_ == kLobbyAccess) {
                     flyout_ = kRowAccess;
                     fly_item_ = access_ == lobby_access(0) ? 0 : 1;
+                } else if (focus_ == kLobbyVoice) {  // v1.0.6
+                    voice_open_ = !voice_open_;
                 } else if (lobby.host) {
                     return Action::LobbyStart;
                 } else {
@@ -881,8 +915,8 @@ Action Menu::update_inner(const Input& in, float dt) {
         }
         case Screen::Invite: {  // v1.0.3 a name to type, then the friends
             if (in.back || lobby.state != LobbyView::State::In || !lobby.host) {
-                screen_ = Screen::Lobby;  // not open(): the lobby goes on
-                focus_ = kLobbyInvite;
+                screen_ = invite_from_;  // not open(): the lobby goes on
+                focus_ = invite_from_ == Screen::Pause ? static_cast<int>(kRowPauseInvite) : static_cast<int>(kLobbyInvite);
                 return Action::None;
             }
             const int n = 1 + static_cast<int>(friends.size());
@@ -898,6 +932,7 @@ Action Menu::update_inner(const Input& in, float dt) {
             return focus_ == 0 ? Action::InviteType : Action::InviteFriend;
         }
         case Screen::Pause:
+            if (option_ >= 0 && !in.start) return options(in, vert);
             if (vert) focus_ = step(focus_, vert, kPauseRows);
             if (in.back || in.start) {
                 screen_ = Screen::None;
@@ -913,8 +948,14 @@ Action Menu::update_inner(const Input& in, float dt) {
                     return Action::ExitToMain;
                 }
                 if (focus_ == kRowPauseOptions) {
-                    lock30_ = !lock30_;
-                    return Action::FrameRate;
+                    option_ = 0;
+                    return Action::None;
+                }
+                if (focus_ == kRowPauseInvite && pause_row_works(focus_)) {  // v1.0.6 the game goes on
+                    invite_from_ = Screen::Pause;
+                    screen_ = Screen::Invite;
+                    focus_ = friends.empty() ? 0 : 1;
+                    return Action::None;
                 }
                 notice_ = 2.f;
             }

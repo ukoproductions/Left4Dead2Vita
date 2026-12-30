@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -45,6 +46,15 @@ struct PlayParams {
     bool local_player = false;     // the owner is the local player
     bool held = false;             // v0.66.0 made ready, but silent until go()
     bool music = false;            // v0.66.0 its voice is never taken for another sound
+};
+
+// v1.0.6 What is heard over all of the game's sounds (voice chat): the sound's thread hands it the frames as they are, two
+// floats each at kRate, before they are cut to 16 bits. It changes them in place.
+struct Over {
+    virtual void over(float* stereo, int frames) = 0;
+
+protected:
+    ~Over() = default;
 };
 
 struct Stats {
@@ -94,6 +104,7 @@ public:
     // The listener (camera): position and right axis. Recomputes every placed voice's gains.
     void set_listener(const float pos[3], const float right[3]);
     bool known(const char* name) const;  // v0.56.1: a sound script of that name exists
+    bool loops(const char* name) const;  // v1.0.6 it goes on until it is stopped (its first wave does)
     // Game thread, once a frame: the mix layers ([Bin] at most every 0.1 s: `now` in seconds) and every
     // voice's gains.
     void update(double now = 0);
@@ -103,6 +114,7 @@ public:
     void set_layer(const char* name, float amount);  // a layer the game drives (soundmix.h)
     // Audio thread: `frames` stereo frames (interleaved) at kRate.
     void mix(int16_t* out, int frames);
+    void set_over(Over* o) { over_.store(o); }  // v1.0.6; it must outlive the sounds
     // Loader thread: loads waiting waves and refills streams. Returns true if it did work.
     bool service();
     Stats stats() const;
@@ -180,6 +192,7 @@ private:
     std::vector<float> group_vol_;  // update()'s sums
     mutable plat::Mutex m_;  // v1.0.1 a real one (platform/mutex.h); held for a moment only: the mixer takes it voice by voice
     Stats st_;
+    std::atomic<Over*> over_{nullptr};
     std::vector<std::string> unknown_;  // at most 64
     size_t unknown_told_ = 0;
 };

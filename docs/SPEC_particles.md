@@ -27,6 +27,12 @@ copy; facts only, no code. **[SDK]** Valve's public Source SDK 2013. **[Ours]** 
 rate as FPS` it is divided by the sequence's own length. At the end the picture stays if the sequence clamps, else it starts over.
 Until 0.66.1 ours took it as passes a *lifetime*: 65 converted effects (fire, smoke, explosions, muzzle flashes) ran at the wrong speed.
 
+**The second sequence** (1.0.6) **[Bin]** client.dll 0x103c5060, spritecard_ps20b. A material with `$dualsequence` shows two pictures at once: the
+particle's field 13 picks the second one, and `second sequence animation rate` runs it. With `$sequence_blend_mode` 1, the only one the
+game's files use, **the colour comes from the second and the shape (alpha) from the first**. `$zoomanimateseq2` makes the second grow from
+frame to frame. Without this the mist over the water showed the raw colours of a picture that is only meant as a shape, which is why it
+was orange.
+
 ## 3. How a sprite stands (`orientation_type`)
 
 - **0** faces the camera. A yaw of half a turn mirrors it.

@@ -30,14 +30,13 @@ struct Params {
     float walkable_normal_z = 0.7f; // steeper than ~45.6 degrees is not ground
     float hull_mins[3] = {-16.f, -16.f, 0.f};
     float hull_maxs[3] = {16.f, 16.f, 71.f};
-    float eye_height = 64.f;
+    float eye_height = 62.f;  // v1.0.6 [Bin] CTerrorGameRules' view vectors (server.dll 0x107acee0, client.dll 0x106e8550); 64 before
     uint32_t mask = vmapfmt::MASK_PLAYERSOLID;
-    // Crouching. [SDK] gamemovement / shareddefs: the ducked hull is 36 tall with the eyes at
-    // 28; ducking takes 0.4 s on the ground (the view lowers, then the hull shrinks), standing
+    // Crouching. [Bin] the same vectors: the ducked hull is 55 tall with the eyes at 44 (before v1.0.6 the SDK's 36 and
+    // 28). [SDK] gamemovement: ducking takes 0.4 s on the ground (the view lowers, then the hull shrinks), standing
     // up 0.2 s, and in the air both are instant, the feet moving so the head stays put.
-    // [Pending] L4D2's own survivor duck hull and view.
-    float duck_hull_height = 36.f;
-    float duck_eye_height = 28.f;
+    float duck_hull_height = 55.f;
+    float duck_eye_height = 44.f;
     float time_to_duck = 0.4f;
     float time_to_unduck = 0.2f;
     // Ladders. v0.62.8 [Bin] a survivor climbs at 100 units/s (server.dll 0x102d25d0; 200 is a

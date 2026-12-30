@@ -42,7 +42,7 @@ void GameMusic::start(const Map& m, double now) {
     player_.set_map(m.postfix.c_str(), m.start_type);
     player_.set_l4d1(m.l4d1);
     player_.set_seed(static_cast<uint32_t>(now * 1000.0) | 1u);
-    player_.enter(deck_, m.survival ? 4 : 1, now);
+    player_.enter(deck_, m.late ? 0 : m.survival ? 4 : 1, now);
 }
 
 void GameMusic::silence() {
@@ -129,10 +129,7 @@ bool GameMusic::noticed(void* self, int k) {
     const int seen = f.spawning && f.nav ? f.spawning->in_sight(m.area_, f.nav->find_area(at)) : -1;
     if (seen >= 0) return seen > 0;
     if (!f.world) return true;  // [Ours] without the map's list: a line between their eyes
-    const float zero[3] = {0, 0, 0};
-    coll::Trace t;
-    f.world->trace(f.eye, eye, zero, zero, vmapfmt::CONTENTS_SOLID, &t);
-    return t.fraction >= 1.f;
+    return f.world->clear(f.eye, eye, vmapfmt::CONTENTS_SOLID);
 }
 
 // The way to infected `i` along the mesh, huge when there is none or it is too far to be heard.

@@ -24,7 +24,7 @@
 // - The level scales the sound's level in dB for distance fall-off: the level, truncated to a
 //   whole dB, times the column, truncated again (75 dB at 1.35: 101 dB).
 // Not used: the dsp column (no room effects here), ducking (no L4D2 group has it on; the
-// engine's other ducker, snd_ducktovolume, only answers voice chat). The game's own layers
+// engine's other ducker, snd_ducktovolume, answers voice chat only: v1.0.6 app/voice_chat). The game's own layers
 // (mobBeatingLayer and the horde music's, set by the client's dynamic music) can be set with
 // set_layer().
 //
@@ -45,6 +45,7 @@ struct MixSource {
     bool local_player = false;   // emitted by the local player ([Data] classname "localPlayer")
     int channel = -1;
     float soundlevel = 0;
+    int wave_id = -1;            // v1.0.6 the wave's number in the bank, if it has one (match() keeps what it finds by it)
 };
 
 constexpr int kMaxMixGroups = 8;  // [Data] a sound may be in up to 8 groups
@@ -60,6 +61,7 @@ public:
     // Parses the text; `mixer` is the active mixer's name. Returns false if it has no groups.
     bool load(const char* text, size_t size, const char* mixer = "Default_Mix");
     bool ready() const { return !rules_.empty(); }
+    // One thread at a time (Sounds holds its lock).
     MixMatch match(const MixSource& s) const;
     // The volume factor of a mix group now (layers, solo and mute included); 1 for -1.
     float factor(int mix) const;
@@ -106,6 +108,13 @@ private:
     int group_index(const std::string& name);
     Layer* find_layer(const char* name);
     void apply_layers();
+    void rules_of(const char* wave, std::vector<uint16_t>* out) const;
+    // v1.0.6 The rules whose wave text is part of a wave's path, in their order: they were looked for in each of the 130
+    // groups' rules at every start of a sound, 25 us on a PC and about a millisecond on the Vita (every shot, every step
+    // of every infected). Now once a wave: `set_of_` holds, by the wave's number, which of the few different lists it
+    // has (0: not asked for yet).
+    mutable std::vector<uint16_t> set_of_;
+    mutable std::vector<std::vector<uint16_t>> sets_;
 
     std::vector<Rule> rules_;
     std::vector<Group> groups_;

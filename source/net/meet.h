@@ -29,6 +29,14 @@
 // each of them sees another port, the router is strict: it shows everybody a different one, and nobody can be told where
 // to knock. Two strict routers, or one and a careful one, don't come together; the list says so.
 //
+// v1.0.6 Some routers (those built on Linux among them) keep in mind what a stranger sent to a port of theirs before anything
+// went out to him, and then give our own packets to him another port than the one that we have told him: his router lets none
+// of them in ([Obs] a player whom a friend could join, but who could not join that friend; [Est] how such a router's table
+// works). So the host's first knocks go only a few routers far: they open its own and never arrive. Those that arrive come
+// when the other side has had the time to send first. And who looks for a game and has an answer but no way to the host after
+// a few seconds tries once more from a second socket, whose port nobody has sent to yet: that also helps with hosts of
+// earlier versions.
+//
 // Everything that comes in is a stranger's: strict decoders, fixed upper limits for all lists, and limits for how often
 // a stranger can make us calculate, answer or send.
 #pragma once
@@ -62,11 +70,19 @@ public:
     void offer(const Info& game);   // a host: what the list shows; every frame if need be
     void update(double now, Browser* list);
     bool packet(const Address& from, const uint8_t* p, size_t n, double now);  // true: a mirror's answer, dealt with
+    // v1.0.6 a seeker: a second socket is wanted; here it is; the next address that is reached through it from now on.
+    bool wants_second() const { return want_second_ && !line_[1].out; }
+    void second(Socket* s) { line_[1].out = s; }
+    bool goes_by_second(Address* a);
 
     // Games whose host has answered, but which `list` has not reached itself.
     struct Far {
         Info info;
         bool hopeless;  // both have knocked for a while: the routers don't let them come together
+        // v1.0.6 for the log: what the host says of its own router, how many addresses it has, and whether the second socket was tried.
+        bool strict;
+        int ways;
+        bool second;
     };
     std::vector<Far> far(double now, const Browser& list) const;
 
@@ -98,8 +114,8 @@ public:
     int people() const { return static_cast<int>(people_.size()); }  // a host: who wrote to it lately
     int answered() const;                                         // a seeker: how many hosts have answered
     int knocks() const { return knocks_; }
-    bool found_self() const { return !mine_.empty(); }
-    bool strict() const { return strict_; }
+    bool found_self() const { return !line_[0].mine.empty(); }
+    bool strict() const { return line_[0].strict; }
     int why(int server) const { return server < servers_n_ ? servers_[server].why : 0; }  // Mqtt::why of the last failure
 
 private:
@@ -136,6 +152,9 @@ private:
         int tries = 0, version = -1;
         uint32_t last = 0;
         bool wanted = false;  // v1.0.3 invited: it need not be on the list
+        int line = 0;         // v1.0.6 the socket that is tried
+        std::vector<Address> at;  // where its host says it is
+        bool strict = false;
     };
     struct Person {
         uint8_t key[32];
@@ -174,13 +193,25 @@ private:
     void knock(double now);
     void ask(double now, Browser* list);
     void ask_mirrors(double now);
-    void look_at_self(double now);
-    std::string write_letter(uint8_t kind, const uint8_t key[32]);
-    bool read_letter(const uint8_t key[32], const uint8_t* p, size_t n, std::vector<Address>* at) const;
+    struct Line;
+    void look_at_self(Line& l, double now);
+    std::string write_letter(uint8_t kind, const uint8_t key[32], const Line& l);
+    bool read_letter(const uint8_t key[32], const uint8_t* p, size_t n, std::vector<Address>* at, bool* strict) const;
     uint32_t random();
 
+    // A socket and what the mirrors say of it: the game's, and v1.0.6 a seeker's second one.
+    struct Line {
+        Socket* out = nullptr;
+        Mirror mirrors[kMirrors];
+        std::vector<Address> mine;  // this end as others see it
+        int version = 0;            // of `mine`
+        bool strict = false;
+    };
+    Line line_[2];
+    bool want_second_ = false;
+    std::vector<Address> second_ways_;
+
     Role role_ = Role::None;
-    Socket* out_ = nullptr;
     Dialer* dial_ = nullptr;
     bool anywhere_ = false;
     uint8_t secret_[32], me_[32];
@@ -190,11 +221,7 @@ private:
     uint32_t number_ = 0;
     Server servers_[kServers];
     int servers_n_ = 0;
-    Mirror mirrors_[kMirrors];
     int mirrors_n_ = 0;
-    std::vector<Address> mine_;  // this end as others see it
-    int version_ = 0;            // of `mine_`
-    bool strict_ = false;
     std::string offer_;
     int offer_version_ = 0;
     Browser* list_ = nullptr;  // while update() runs

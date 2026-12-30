@@ -169,6 +169,16 @@ its shack walls are missing altogether.
   wall. Survivor bots do not avoid marked areas; nothing that reads the mark for them was found.
 - **[Data]** There are 108: 84 in c3m3, 8 in c6m2, 7 each in c4m2 and c4m3, 2 in c3m2.
 
+### What only the infected can break (1.0.6)
+
+- **[Bin]** Props (0x101a64c0, 0x101a6a30) and brushes (0x100de9c0, 0x100dd1e0) can be left to the infected: `breakabletype` 1 for all of them (a
+  common only when it is after somebody), 2 for a Tank's fists and rock. A brush can say the same with the spawnflags 0x2000 and 0x1000. A
+  blow that counts takes ten times the thing's health. Survivors, their bullets and their grenades do nothing to it.
+- **[Data]** 91 brushes and 99 props in the maps.
+- **The green marks** on such walls are materials that ask for the player's team (the proxy `PlayerTeam`): only the infected see them. Survivors don't
+  since 1.0.6.
+- **Not done [Bin]** (0x100dd36f): before the finale begins, in its area, special infected other than a Tank can't break such a brush.
+
 ## 9. Not done
 
 - The Smoker's tongue breaking glass; a wandering Witch choosing another way; commons shoving survivors

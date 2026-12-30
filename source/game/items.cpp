@@ -220,6 +220,8 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
                         const char* fk = f.key.c_str();
                         const float v = static_cast<float>(atof(f.value.c_str()));
                         if (!strcasecmp(fk, "activity")) sw.activity = f.value;
+                        else if (!strcasecmp(fk, "player_activity")) sw.body = f.value;
+                        else if (!strcasecmp(fk, "player_activity_idle")) sw.body_still = f.value;
                         else if (!strcasecmp(fk, "duration")) sw.duration = v;
                         else if (!strcasecmp(fk, "starttime")) sw.start = v;
                         else if (!strcasecmp(fk, "endtime")) sw.end = v;
@@ -237,7 +239,7 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
         }
         if (!strcasecmp(key, "bucket") && !melee) k.slot = atoi(n.value.c_str());
         else if (!strcasecmp(key, "WeaponType")) k.type = lower(n.value);
-        else if (!strcasecmp(key, "playermodel")) k.world = stem(n.value);
+        else if (!strcasecmp(key, "playermodel")) k.world = stem(n.value), k.model = lower(n.value);
         else if (!strcasecmp(key, "viewmodel")) k.view = stem(n.value);
         else if (!strcasecmp(key, "viewmodel_dual")) k.view_dual = stem(n.value);
         else if (!strcasecmp(key, "damage") && melee) k.damage = static_cast<float>(atof(n.value.c_str()));
@@ -323,7 +325,6 @@ const Kind* Catalog::carryable_by_model(const std::string& model) const {
 
 // ---- inventory --------------------------------------------------------------------------
 
-namespace {
 Held fresh(const Kind* k) {
     Held h;
     h.kind = k;
@@ -332,14 +333,40 @@ Held fresh(const Kind* k) {
     h.state.reserve = m == -2 ? -2 : m < 0 ? 0 : m;
     return h;
 }
-}  // namespace
+
+const Kind* Catalog::named(const std::string& name) const {
+    if (const Kind* k = find(name)) return k;
+    if (const Kind* k = find("weapon_" + name)) return k;
+    return find("weapon_melee", name);
+}
 
 void Inventory::reset(const Catalog& cat) {
     for (Held& h : slots_) h = Held();
-    if (const Kind* p = cat.find("weapon_pistol")) slots_[kSecondary] = fresh(p);
-    active_ = last_weapon_ = kSecondary;
     hidden_ = Held();
     down_ = false;
+    had_ = nullptr;
+    had_rounds_ = 0;
+    active_ = last_weapon_ = kSecondary;
+    Held none;
+    int drawn = kSecondary;
+    for (const std::string& name : cat.first) {
+        const Kind* k = cat.named(name);
+        if (!k) continue;
+        // [Est] of two for the same place the first stays (Chainsaw Massacre names the chainsaw, then the pistol; in the
+        // game's words it is played "with only a chainsaw"); a second pistol goes with the first.
+        const Kind* there = slots_[k->slot].kind;
+        if (there && !(there == k && k->cls == "weapon_pistol")) continue;
+        take(k, &none);
+        if (k->slot == kPrimary || k->slot == kSecondary) drawn = k->slot;  // [Bin] 0x1030624b the last weapon given
+    }
+    if (cat.first.empty()) {
+        const Kind* p = cat.find("weapon_pistol");
+        if (p) slots_[kSecondary] = fresh(p);
+        if (p && cat.rich) take(p, &none);
+        for (const char* more : {"weapon_first_aid_kit", "weapon_pain_pills"})
+            if (const Kind* k = cat.rich ? cat.find(more) : nullptr) take(k, &none);
+    }
+    active_ = last_weapon_ = drawn;
 }
 
 bool Inventory::take(const Kind* k, Held* dropped) {
@@ -447,6 +474,65 @@ bool Inventory::get_up() {
     hidden_ = Held();
     active_ = last_weapon_ = kSecondary;
     return true;
+}
+
+void Inventory::die(const Catalog& cat, std::vector<Held>* fall) {
+    get_up();
+    const Held& first = slots_[kPrimary];
+    had_ = first.kind;
+    had_rounds_ = 0;
+    if (had_) {
+        const int most = ammo_max(had_->ammo);
+        for (int n : {first.state.clip, first.state.reserve}) had_rounds_ += n > 0 ? n : 0;
+        if (had_rounds_ > most) had_rounds_ = most > 0 ? most : 0;
+    }
+    for (int s = 0; s < kSlots; ++s) {
+        Held& h = slots_[s];
+        if (s == kSecondary || !h.kind) continue;
+        fall->push_back(h);
+        h = Held();
+    }
+    Held& second = slots_[kSecondary];
+    if (!second.kind || second.kind->cls == "weapon_pistol") {
+        const Kind* p = cat.find("weapon_pistol");
+        second = p ? fresh(p) : Held();
+    }
+    active_ = last_weapon_ = kSecondary;
+}
+
+Inventory::Whole Inventory::whole() const {
+    Whole w;
+    for (int s = 0; s < kSlots; ++s) w.slot[s] = slots_[s];
+    if (hidden_.kind) w.slot[kSecondary] = hidden_;
+    w.active = active_;
+    w.had = had_;
+    w.had_rounds = had_rounds_;
+    return w;
+}
+
+void Inventory::set_whole(const Whole& w) {
+    for (int s = 0; s < kSlots; ++s) slots_[s] = w.slot[s];
+    hidden_ = Held();
+    down_ = false;
+    had_ = w.had;
+    had_rounds_ = w.had_rounds;
+    active_ = w.active >= 0 && w.active < kSlots && slots_[w.active].kind ? w.active : slots_[kSecondary].kind || !slots_[kPrimary].kind ? kSecondary : kPrimary;
+    last_weapon_ = active_ == kCarried ? kSecondary : active_;
+}
+
+void Inventory::rescued(const Catalog& cat, bool bare) {
+    const Kind* had = had_;
+    const int rounds = had_rounds_;
+    reset(cat);
+    if (bare || !had) return;
+    const char* other = had->type == "grenade_launcher" ? "weapon_pumpshotgun"
+                        : had->tier != 2                ? nullptr
+                        : had->type == "shotgun"        ? "weapon_pumpshotgun"
+                        : had->type == "rifle" || had->type == "sniper_rifle" ? "weapon_smg" : nullptr;
+    const Kind* k = other ? cat.find(other) : had;
+    Held none;
+    if (!k || !take(k, &none)) return;
+    if (!other && slots_[kPrimary].state.reserve >= 0) slots_[kPrimary].state.reserve = rounds;
 }
 
 }  // namespace items

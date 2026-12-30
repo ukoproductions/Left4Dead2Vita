@@ -59,6 +59,8 @@ public:
     void list(size_t mount, std::vector<std::string>* paths, std::vector<bool>* in_vpk = nullptr) const;
     // The paths in one mount's VPK only (none if it has no VPK).
     void list_vpk(size_t mount, std::vector<std::string>* paths) const;
+    // Every maps/*.bsp the search paths hold (loose or in VPKs), by name, sorted and once each.
+    std::vector<std::string> map_names() const;
     // Reads `path` from one mount only; `from_vpk` chooses the VPK copy or the loose one.
     bool read_from(size_t mount, std::string_view path, bool from_vpk, std::vector<uint8_t>& out) const;
 

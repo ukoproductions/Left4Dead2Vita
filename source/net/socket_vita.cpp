@@ -100,6 +100,18 @@ public:
         a.sin_addr.s_addr = sceNetHtonl(to.ip);
         return count_send(sceNetSendto(fd_, data, static_cast<unsigned>(n), 0, reinterpret_cast<SceNetSockaddr*>(&a), sizeof a), n) != 0;
     }
+    bool send_short(const Address& to, const uint8_t* data, size_t n) override {
+        // [Ours] four routers: this home's own and, where the provider has one of his own for many homes, that one; between
+        // two homes there are more. (ZeroTier's program does the same with two.)
+        const int few = 4;
+        int usual = 64;  // [RFC 1700]
+        unsigned int len = sizeof usual;
+        sceNetGetsockopt(fd_, SCE_NET_IPPROTO_IP, SCE_NET_IP_TTL, &usual, &len);
+        if (usual <= few || sceNetSetsockopt(fd_, SCE_NET_IPPROTO_IP, SCE_NET_IP_TTL, &few, sizeof few) < 0) return false;
+        const bool sent = send(to, data, n);
+        if (sceNetSetsockopt(fd_, SCE_NET_IPPROTO_IP, SCE_NET_IP_TTL, &usual, sizeof usual) < 0) LOGI("net: a packet's way can't be made long again");
+        return sent;
+    }
     int recv(Address* from, uint8_t* buf, size_t cap) override {
         SceNetSockaddrIn a;
         unsigned int len = sizeof a;

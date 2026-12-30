@@ -128,6 +128,7 @@ bool Jobs::init(bool core3) {
 }
 
 void Jobs::shutdown() {
+    finish();
     if (g_slot_jobs == this) {
         par::set_slot_fn(nullptr);
         g_slot_jobs = nullptr;
@@ -143,21 +144,44 @@ void Jobs::shutdown() {
     done_ = -1;
 }
 
-void Jobs::parallel_for(int n, Fn fn, void* ctx) {
-    if (n <= 0) return;
+// Hands out `n` items and wakes up to `most` workers.
+int Jobs::wake(int n, Fn fn, void* ctx, int most) {
     fn_ = fn;
     ctx_ = ctx;
     n_ = n;
     __atomic_store_n(&next_, 0, __ATOMIC_SEQ_CST);
-    // Wake only as many workers as there are items beyond the caller's first.
-    const int avail = active() - 1;
-    const int helpers = n - 1 < avail ? n - 1 : avail;
-    for (int k = 0; k < helpers; ++k) sceKernelSignalSema(start_[k], 1);
-    cpu_[0] = sceKernelGetCpuId();
-    run(0);
+    const int avail = active() - 1 < most ? active() - 1 : most;
+    for (int k = 0; k < avail; ++k) sceKernelSignalSema(start_[k], 1);
+    return avail;
+}
+
+void Jobs::count(int n) {
     ++stats_.calls;
     stats_.items += static_cast<uint32_t>(n);
     if (static_cast<uint32_t>(n) > stats_.max_items) stats_.max_items = static_cast<uint32_t>(n);
+}
+
+void Jobs::parallel_for(int n, Fn fn, void* ctx) {
+    finish();
+    if (n <= 0) return;
+    // Only as many workers as there are items beyond the caller's first.
+    waiting_ = wake(n, fn, ctx, n - 1);
+    count(n);
+    finish();
+}
+
+void Jobs::start(int n, Fn fn, void* ctx) {
+    finish();
+    if (n <= 0) return;
+    waiting_ = wake(n, fn, ctx, n);
+    count(n);
+}
+
+void Jobs::finish() {
+    if (waiting_ < 0) return;
+    const int helpers = waiting_;
+    cpu_[0] = sceKernelGetCpuId();
+    run(0);
     if (helpers > 0) {
         const uint64_t tw = sceKernelGetProcessTimeWide();
         sceKernelWaitSema(done_, helpers, nullptr);
@@ -165,6 +189,7 @@ void Jobs::parallel_for(int n, Fn fn, void* ctx) {
         stats_.wait_us += w;
         if (w > stats_.max_wait_us) stats_.max_wait_us = w;
     }
+    waiting_ = -1;
 }
 
 }  // namespace plat

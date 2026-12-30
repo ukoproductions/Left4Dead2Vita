@@ -10,7 +10,6 @@
 #include <string.h>
 #include <vitaGL.h>
 
-#include "particle_renderer.h"
 #include "texture_cache.h"
 #include "../platform/log.h"
 #include "../platform/timer.h"
@@ -19,16 +18,38 @@ namespace render {
 
 namespace {
 
-// Vertex layout as the particle renderer's: position, uv of this frame, uv of the next,
-// colour (rgb, alpha), frame blend.
+// Vertex layout as the particle renderer's was until 1.0.5: position, uv of this frame, uv of the next,
+// colour (rgb, alpha), frame blend. (What it draws with since: particle_renderer.cpp.)
 constexpr int kFloats = 3 + 2 + 2 + 4 + 1;
 constexpr int kLayers = 8;    // full-screen quads per frame: about the smoke's overdraw [Est]
 constexpr int kWarmup = 2;    // rounds not counted (first use of a program patches it)
 constexpr int kRounds = 15;   // rounds counted; the median is logged
 
 // Vertex programs. All take the particle renderer's attributes and uniforms; they differ in
-// what they pass on. The particle one itself comes from particle_vs_source().
+// what they pass on.
 //
+// The particle programs as they were until 0.55.5.
+const char* kVsParticle =
+    "void main(float3 aPosition, float2 aTexCoord, float2 aTexCoord2, float4 aColor, float aBlend,\n"
+    "    uniform float4x4 uVP,\n"
+    "    float4 out gl_Position : POSITION, float4 out vColor : COLOR, float2 out vTex : TEXCOORD0,\n"
+    "    float2 out vTex2 : TEXCOORD1, float2 out vMisc : TEXCOORD2)\n"
+    "{\n"
+    "    gl_Position = mul(float4(aPosition, 1.0), uVP);\n"
+    "    vMisc = float2(aBlend, 0.0);\n"
+    "    vColor = aColor;\n"
+    "    vTex = aTexCoord;\n"
+    "    vTex2 = aTexCoord2;\n"
+    "}\n";
+#define FT_PARTICLE(READ)                                                                                 \
+    "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vTex2 : TEXCOORD1, float2 vMisc : TEXCOORD2,\n" \
+    "    uniform sampler2D uTex, uniform float4 uParams) : COLOR\n"                                    \
+    "{\n"                                                                                               \
+    "    float4 t = tex2D(uTex, vTex);\n" READ                                                          \
+    "    float4 c = t * vColor;\n"                                                                     \
+    "    return float4(c.rgb * uParams.x, c.a);\n}\n"
+const char* kFsParticle[2] = {FT_PARTICLE(""), FT_PARTICLE("    t = lerp(t, tex2D(uTex, vTex2), vMisc.x);\n")};
+#undef FT_PARTICLE
 // "no 2nd uv": as the particle program, without the next frame's coordinate.
 const char* kVsNoUv2 =
     "void main(float3 aPosition, float2 aTexCoord, float2 aTexCoord2, float4 aColor, float aBlend,\n"
@@ -64,7 +85,7 @@ const char* kVsHalf =
     "    uniform sampler2D uTex, uniform float4 uParams, uniform float3 uFogColor) : COLOR\n"           \
     "{\n"
 
-// Fragment programs. The particle alpha programs themselves come from particle_fs_source().
+// Fragment programs.
 // 1 read, float: the particle one-frame alpha program without its unused next-frame input
 // (for the vertex programs that don't pass it).
 const char* kFsOne = FT_SIG_F
@@ -110,7 +131,7 @@ enum { VS_PARTICLE, VS_NO_UV2, VS_HALF };
 struct Variant {
     const char* name;
     int vs;
-    const char* fs;  // nullptr: a particle alpha program (particle_fs_source)
+    const char* fs;  // nullptr: a particle alpha program (kFsParticle)
     bool blendframes;  // which particle program, when fs is nullptr
     int layers;
 };
@@ -207,7 +228,7 @@ void run_fill_test(const char* data_dir, int screen_w, int screen_h) {
     }
 
     // Programs.
-    const char* vs_src[3] = {particle_vs_source(), kVsNoUv2, kVsHalf};
+    const char* vs_src[3] = {kVsParticle, kVsNoUv2, kVsHalf};
     GLuint vs[3] = {};
     for (int i = 0; i < 3; ++i) {
         char what[48];
@@ -219,7 +240,7 @@ void run_fill_test(const char* data_dir, int screen_w, int screen_h) {
     for (int v = 0; v < kVariantCount; ++v) {
         const Variant& var = kVariants[v];
         if (var.layers == 0 || !vs[var.vs]) continue;
-        fs[v] = compile(GL_CG_FRAGMENT_SHADER_EXT, var.fs ? var.fs : particle_fs_source(0, var.blendframes), var.name);
+        fs[v] = compile(GL_CG_FRAGMENT_SHADER_EXT, var.fs ? var.fs : kFsParticle[var.blendframes ? 1 : 0], var.name);
         if (!fs[v]) continue;
         GLuint p = glCreateProgram();
         glAttachShader(p, vs[var.vs]);

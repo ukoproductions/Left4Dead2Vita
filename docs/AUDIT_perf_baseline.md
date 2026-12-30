@@ -723,3 +723,34 @@ Not proposed:
 - Lower resolution, fewer mipmaps or a lower-quality texture format on faces, text or UI.
 - Two display buffers instead of three. That saves 2 MB of VRAM but costs CPU/GPU overlap.
 - A smaller GXM parameter buffer. Partial renders can't be measured with the current tools.
+
+## 1.0.6: what costs so much where Last Man on Earth doesn't
+
+**The question** (from the user): Last Man on Earth holds 60 fps on every map. What is off there? No bots and no common infected. The log of a Vita with 1.0.5 (500/222/222/166 MHz, milliseconds a frame on the main thread):
+
+| Situation | Frames a second | Main thread | The largest parts |
+|---|---|---|---|
+| Calm | 36.9 | 24.6 | |
+| Horde, 5 to 14 awake | 31.9 | 32.5 | world 6.1, infected 6.0, bots 3.8, particles 2.1, characters 1.6, talk 1.3, voices 1.2, events 1.2 |
+| Horde, 15 and more | 29.2 | 35.1 | |
+| Dark windows, flashlight off | 38.2 | | |
+| The same, flashlight on | 29.0 | | |
+
+**What was done.** Every step was compared with the old way; the differences are named.
+
+| What | How it was checked | Result |
+|---|---|---|
+| The infected think on the second and third core while the first draws | the same rounds | off the main thread |
+| Bots' and characters' poses in the background | the same rounds | off the main thread |
+| Boxes against the world four at a time (`game/four.h`) | 60,000 sweeps on each of 6 maps | 0 differ |
+| A sound's rules looked up once | 97,220 matches | 0 differ; 22.56 to 0.065 microseconds on the PC |
+| What the flashlight's beam can't reach is left out | the same pictures | 13 times faster on the PC |
+| The flashlight's pixel programs | instruction counts, pictures | fewer instructions, the same picture |
+| Bile: a short pass for the pixels it does not touch | pictures | 0.76 % of the pixels differ by 1 of 255 |
+| The Spitter's goo: its shape instead of its square | pictures | 0.02 to 0.05 % of the pixels differ |
+| Smoke and fire: the pictures' empty borders cut away | pictures | 0.12 to 0.17 % of the pixels differ |
+
+**Estimates [Est], not measured on a Vita:** a pixel program costs about 0.147 ms for each instruction over the whole screen at 222 MHz. Standing in acid took about 60 ms a frame by that, and should take 10 to 14 now.
+
+**The transfer unit** (PTLA, `sceGxmTransfer*`): it copies about one pixel a clock, so a whole picture takes about 2.3 ms, where the 3D cores take about 0.6 [Est]. It can't blend, which bile, fades and the HUD need. Our textures are already in the
+Vita's order and compressed when they are read. So it would gain nothing here, and was left alone.

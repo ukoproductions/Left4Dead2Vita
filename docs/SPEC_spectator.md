@@ -26,9 +26,21 @@ camera section of `source/app/main.cpp`.
 ## Our own, and what is missing
 - [Ours] The flashlight, if the player had it on, shines from the watched one's eye: nobody tells whose light is on.
 - [Ours] Through the eyes the weapon is drawn, idles and shoots; reloads and shoves are not shown.
-- The bar's second line is missing ("...but your teammates can still escape" in a finale; "You will be rescued soon", which would be
-  untrue here: rescue closets are not built).
+- The bar's second line ([Bin] client.dll 0x102cc7a0; 1.0.6): "You will be rescued soon" where the dead come back, "...but your teammates can still
+  escape" in a finale.
 - The original's menu of the spectator (crouch) is not built.
 
 ## Coming back
-A defibrillator, the next chapter, or the round starting again. The own weapon is taken in hand again then.
+A defibrillator, a rescue closet, the next chapter, or the round starting again. The own weapon is taken in hand again then.
+
+**The rescue closets** (1.0.6; [Bin] server.dll 0x102cc7d0 to 0x102cf920, 0x1026eb10; `source/game/rescue.*`, whose header has the rule in full):
+- **Who:** every 2.5 s the director looks for somebody dead for 60 s, players before bots, then the one dead longest. Not while an event or a finale's
+  fight goes on.
+- **Where:** in a closet ahead that nobody has used yet, out of sight or behind a shut door, at most 2000 of the way from the nearest survivor.
+- **Free** when somebody opens its door, or stands within 1000 with nothing between. Whoever waits calls after 1 s and every 6 s, and is outlined.
+- **They come back** with 50 health, and with a gun like the one they had last. If all survivors are farther than 2500, another closet is
+  looked for.
+- **Not in** Iron Man and Death's Door (`cm_AllowSurvivorRescue`), nor with `sv_rescue_disabled`. In single player the round is lost as soon as the
+  player is dead (0x1026d7ee), so only others are brought back there.
+
+**What a death leaves** ([Bin] 0x10336120, 0x103009a0): the things in the hands and on the back lie where the survivor fell.

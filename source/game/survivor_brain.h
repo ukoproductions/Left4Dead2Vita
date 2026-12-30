@@ -26,7 +26,8 @@ struct Foe {
     enum Mood : uint8_t { Calm, Alert, Angry };
     Mood mood = Calm;
     bool ready = false;     // its ability can be used now or is in use (tongue, vomit)
-    bool busy = false;      // a Boomer vomiting on someone, or staggering: neither ambushed nor shoved
+    bool busy = false;      // [Bin] 0x102d3320 it staggers: not ambushed
+    bool fragile = false;   // v1.0.6 [Bin] 0x1038c840 the next shove would burst it: neither ambushed nor shoved
     bool lunging = false;   // a Hunter crouched to pounce or in the air
     bool throwing = false;  // a Tank with a rock in its hands
     int holds = kNobody;    // the survivor it holds
@@ -68,7 +69,8 @@ bool more_dangerous(const Ranked& a, const Ranked& b);
 
 // [Bin] a bot backs off from a dangerous threat closer than this (0: never). `reloading`: its own
 // gun; `near`: known infected in sight within common_danger_crowd_range (500).
-float danger_range(const Foe& f, bool reloading, int near, const Tuning& tu);
+// v1.0.6 `dist`: how far away it is; `seen`: in view.
+float danger_range(const Foe& f, bool reloading, int near, const Tuning& tu, float dist = 1e9f, bool seen = true);
 
 // ---- fighting ----
 
@@ -83,8 +85,8 @@ constexpr float kSightedRange = 2000.f, kSightedDot = 0.7f;  // [Bin] an enemy i
 // [Bin] how long the aim must have been steady before a shot at something `range` away.
 float steady_time(float range);
 // [Bin] the part of an infected's height a bot aims at. `pose`: a common's (0 standing, 1 crouched
-// or sitting, 2 lying).
-float aim_height(const Foe& f, int pose);
+// or sitting, 2 lying). `eyes` v1.0.6: where only the head counts (mutation.h), a common's eyes.
+float aim_height(const Foe& f, int pose, bool eyes = false);
 
 // [Bin] whether a bot shoves the infected it fights (in view and within kShoveRange of its hull).
 // `timer_up`: its shove timer for commons (1 to 2 s) has run out; `roll`: 0..100.
@@ -94,10 +96,13 @@ constexpr float kShoveRange = 50.f;
 // [Bin] which gun: the primary while it has ammo; a shotgun gives way to the pistol for something
 // farther than 750 until it is within 500, a sniper rifle for something within 300 until it is
 // past 500 (never against a Tank or a Witch).
+// v1.0.6 `blade`: the other weapon is a melee weapon or a chainsaw, which either gives way to within 180, not in a finale or
+// a scripted panic (`event`).
 enum class GunType : uint8_t { Other, Shotgun, Sniper };
 enum class Hand : uint8_t { Keep, Primary, Pistol };
-Hand best_gun(GunType primary, bool primary_has_ammo, bool has_pistol, bool holding_primary, bool reloading, bool threat,
-              special::Class cls, float dist);
+Hand best_gun(GunType primary, bool primary_has_ammo, bool has_second, bool holding_primary, bool reloading, bool threat,
+              special::Class cls, float dist, bool blade = false, bool event = false);
+constexpr float kBladeReach = 80.f;  // v1.0.6 [Bin] 0x103b4f07: no blow at anything whose middle is farther from the eyes
 
 // ---- the head ----
 // [SDK] NextBotPlayerBody::Upkeep / AimHeadTowards, with the game's own numbers ([Bin]): a look has

@@ -1001,10 +1001,10 @@ TEST(specials_come_by_the_game_limits) {
 
 // v0.59.1 [Bin] each class has its own start timer (30..60 s), so the first specials come one by
 // one: over many rounds the first two are on average several seconds apart (the old shared timer
-// sent them 1 s apart every time). And they come while the tempo relaxes too.
+// sent them 1 s apart every time).
 TEST(first_specials_arrive_one_by_one) {
     float gap_sum = 0;
-    int rounds = 0, relax_spawns = 0;
+    int rounds = 0;
     for (uint32_t seed = 1; seed <= 300; ++seed) {
         director::Director d;
         d.start(1, seed * 13);
@@ -1014,11 +1014,8 @@ TEST(first_specials_arrive_one_by_one) {
         float first = -1, second = -1, t = 0;
         for (int i = 0; i < 1200 && second < 0; ++i, t += 0.1f) {
             for (int k = 0; k < special::kClassCount; ++k) ev.specials_alive[k] = alive[k], ev.specials_died[k] = 0;
-            ev.team[0].felt = stress::Felt();
-            if (i == 200) ev.team[0].felt.event(5);  // a peak, and the rest after it
             const director::Orders o = d.update(0.1f, ev, 0);
             if (o.special == special::Class::None) continue;
-            if (d.phase() == director::Phase::Relax) ++relax_spawns;
             ++alive[static_cast<int>(o.special)];
             d.special_placed(o.special, true);
             if (first < 0) first = t;
@@ -1030,10 +1027,100 @@ TEST(first_specials_arrive_one_by_one) {
         ++rounds;
     }
     const float mean_gap = rounds ? gap_sum / rounds : 0;
-    std::printf("  first two specials: %.1f s apart on average (%d rounds), %d spawned while relaxing\n", mean_gap, rounds, relax_spawns);
+    std::printf("  first two specials: %.1f s apart on average (%d rounds)\n", mean_gap, rounds);
     CHECK(rounds > 250);
     CHECK(mean_gap > 3.f);
-    CHECK(relax_spawns > 0);
+}
+
+// v1.0.6 [Bin] (0x10264ba0) when special infected may come.
+TEST(specials_wait_out_the_calm_a_tank_and_an_arena) {
+    using namespace director;
+    // Rounds of ten minutes with a peak every 90 s: none comes in the calm after it, some come before the next.
+    int came[4] = {};
+    for (uint32_t seed = 1; seed <= 40; ++seed) {
+        Director d;
+        d.set_vm_scripts(true);
+        d.start(1, seed * 13);
+        Events ev;
+        ev.team_n = 1;
+        for (int i = 0; i < 6000; ++i) {
+            ev.team[0].felt = stress::Felt();
+            if (i % 900 == 200) ev.team[0].felt.event(5);
+            const Orders o = d.update(0.1f, ev, 0);
+            if (o.special == special::Class::None) continue;
+            ++came[static_cast<int>(d.phase())];
+            d.special_placed(o.special, true);
+        }
+    }
+    std::printf("  specials by the tempo: build-up %d, peak %d, fade %d, relax %d\n", came[0], came[1], came[2], came[3]);
+    CHECK(came[0] > 100);
+    CHECK_EQ(came[2] + came[3], 0);
+
+    Director d;
+    d.set_vm_scripts(true);
+    open(d, false);
+    Events ev;
+    ev.team_n = 1;
+    ev.flow = 1000;
+    d.update(0.1f, ev, 0);
+    CHECK(d.specials_allowed());
+    // An awake Tank keeps them away until it is left 1500 behind, or a script allows them.
+    ev.tanks_awake = 1;
+    ev.specials_alive[static_cast<int>(special::Class::Tank)] = 1;
+    d.update(0.1f, ev, 0);
+    CHECK(!d.specials_allowed());
+    Options o;
+    o.set(kShouldAllowSpecialsWithTank, 1);
+    d.set_script_options(nullptr, nullptr, &o, nullptr);
+    CHECK(d.specials_allowed());
+    d.set_script_options(nullptr, nullptr, nullptr, nullptr);
+    CHECK(!d.specials_allowed());
+    ev.flow = 2600;
+    d.update(0.1f, ev, 0);
+    CHECK(d.specials_allowed());
+    ev.tanks_awake = 0;
+    ev.specials_alive[static_cast<int>(special::Class::Tank)] = 0;
+    d.update(0.1f, ev, 0);
+    CHECK(d.specials_allowed());
+    // All of them in the finale's area before it has begun; all of them in an arena.
+    ev.all_in_finale = true;
+    d.update(0.1f, ev, 0);
+    CHECK(!d.specials_allowed());
+    ev.all_in_finale = false;
+    ev.all_in_arena = ev.one_in_arena = true;
+    d.update(0.1f, ev, 0);
+    CHECK(!d.specials_allowed());
+}
+
+// v1.0.6 [Bin] (0x1026cd00) no mobs by the clock with NoMobSpawns or director_no_mobs.
+TEST(a_mode_may_have_no_mobs_by_the_clock) {
+    using namespace director;
+    for (int how = 0; how < 3; ++how) {
+        Director d;
+        d.set_vm_scripts(true);
+        d.start(1, 5);
+        d.tune.no_mobs = how == 1;
+        Options o;
+        if (how == 2) o.set(kNoMobSpawns, 1);
+        d.set_script_options(nullptr, nullptr, &o, nullptr);
+        Events ev;
+        ev.team_n = 1;
+        int mobs = 0;
+        for (int i = 0; i < 6000; ++i) {
+            const Orders r = d.update(0.1f, ev, 0);
+            if (r.mob > 0) ++mobs, d.mob_placed(r.mob);
+        }
+        if (how == 0) CHECK(mobs > 0);
+        else CHECK_EQ(mobs, 0);
+    }
+    // Options beyond the 64th are kept apart from the first ones.
+    Options o;
+    o.set(kZombieTankHealth, 2667);
+    CHECK(o.has(kZombieTankHealth) && !o.has(kCommonLimit) && !o.has(kMegaMobSize));
+    CHECK_NEAR(o.get(kZombieTankHealth, 0), 2667.f, 0.1f);
+    o.erase(kZombieTankHealth);
+    CHECK(!o.has(kZombieTankHealth));
+    CHECK_EQ(std::string(key_name(kZombieTankHealth)), "ZombieTankHealth");
 }
 
 // v0.59.1 [Bin] MaxSpecials' default (no script setting it) by difficulty and the chapter's place;

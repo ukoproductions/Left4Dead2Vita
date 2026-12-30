@@ -160,6 +160,15 @@ TEST(backs_off_by_class) {
     Foe b = foe(Class::Boomer, 0);
     b.ready = true;
     CHECK_NEAR(sbot::danger_range(b, false, 0, t), 500.f, 1e-3f);
+    // v1.0.6 out of view; so close that a shove does better; but not when that shove would burst it, nor while it staggers.
+    CHECK_NEAR(sbot::danger_range(b, false, 0, t, 300.f, false), 450.f, 1e-3f);
+    CHECK_NEAR(sbot::danger_range(b, false, 0, t, 90.f), 0.f, 1e-3f);
+    b.fragile = true;
+    CHECK_NEAR(sbot::danger_range(b, false, 0, t, 90.f), 500.f, 1e-3f);
+    CHECK(!sbot::want_shove(b, true, false, 0));
+    b.fragile = false, b.busy = true;
+    CHECK_NEAR(sbot::danger_range(b, false, 0, t, 90.f), 220.f, 1e-3f);
+    CHECK(sbot::want_shove(b, true, false, 0));
     CHECK_NEAR(sbot::danger_range(foe(Class::None, 0), false, 4, t), 0.f, 1e-3f);
     CHECK_NEAR(sbot::danger_range(foe(Class::None, 0), false, 5, t), 125.f, 1e-3f);
     CHECK_NEAR(sbot::danger_range(foe(Class::None, 0), true, 0, t), 125.f, 1e-3f);  // reloading
@@ -191,6 +200,12 @@ TEST(guns_by_range) {
     CHECK(sbot::best_gun(GunType::Shotgun, true, true, false, false, true, n, 400) == Hand::Primary);
     CHECK(sbot::best_gun(GunType::Shotgun, true, true, true, false, true, Class::Tank, 900) == Hand::Primary);
     CHECK(sbot::best_gun(GunType::Sniper, true, true, true, false, true, n, 200) == Hand::Pistol);
+    // v1.0.6 a melee weapon beside it: drawn close by, but not in a finale
+    CHECK(sbot::best_gun(GunType::Shotgun, true, true, true, false, true, n, 800, true) == Hand::Keep);
+    CHECK(sbot::best_gun(GunType::Shotgun, true, true, true, false, true, n, 170, true) == Hand::Pistol);
+    CHECK(sbot::best_gun(GunType::Shotgun, true, true, true, false, true, n, 170, true, true) == Hand::Primary);
+    CHECK(sbot::best_gun(GunType::Sniper, true, true, true, false, true, n, 200, true) == Hand::Keep);
+    CHECK(sbot::best_gun(GunType::Sniper, true, true, true, false, true, n, 170, true) == Hand::Pistol);
     CHECK(sbot::best_gun(GunType::Sniper, true, true, false, false, true, n, 600) == Hand::Primary);
     CHECK(sbot::best_gun(GunType::Other, true, true, false, false, true, n, 50) == Hand::Primary);
     CHECK(sbot::best_gun(GunType::Other, true, true, false, true, false, n, 0) == Hand::Keep);  // mid-reload

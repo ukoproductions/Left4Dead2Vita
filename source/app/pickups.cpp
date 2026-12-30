@@ -13,7 +13,8 @@
 #include <algorithm>
 #include <string>
 
-#include "../game/item_placement.h"
+#include "../game/carry.h"
+#include "../game/convars.h"
 
 namespace {
 
@@ -31,6 +32,8 @@ std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
     return s;
 }
+
+bool spawner(const std::string& cls) { return cls.size() > 6 && cls.compare(cls.size() - 6, 6, "_spawn") == 0; }
 
 std::string stem_of(const std::string& model) {
     std::string r = lower(model);
@@ -74,18 +77,7 @@ float rest_radius(const vchrfmt::VchrHeader& h, const std::vector<float>& rest) 
     return sqrtf(r2);
 }
 
-// v0.54.3: a sphere at least partly inside the view frustum of `vp` (planes from the clip-space
-// rows, Gribb-Hartmann), as the infected are tested.
-bool sphere_in_view(const rmath::Mat4& vp, const float c[3], float r) {
-    for (int k = 0; k < 6; ++k) {
-        const int row = k / 2;
-        const float sg = (k & 1) ? -1.f : 1.f;
-        const float a = vp.at(3, 0) + sg * vp.at(row, 0), b = vp.at(3, 1) + sg * vp.at(row, 1), cc = vp.at(3, 2) + sg * vp.at(row, 2),
-                    d = vp.at(3, 3) + sg * vp.at(row, 3);
-        if (a * c[0] + b * c[1] + cc * c[2] + d < -r * sqrtf(a * a + b * b + cc * cc)) return false;
-    }
-    return true;
-}
+using rmath::sphere_in_view;
 
 }  // namespace
 
@@ -100,6 +92,7 @@ void Pickups::clear() {
     items_.clear();
     back_.clear();  // v0.67.0
     recorded_.clear();
+    base_ = 0;
 }
 
 int Pickups::model_index(const std::string& stem, const char* data_dir, render::TexFilter filter) {
@@ -192,42 +185,89 @@ bool Pickups::settle(Item* it, const coll::World& world, const float from[3], fl
     return true;
 }
 
+bool Pickups::hold(ent::System& ents, const items::Catalog& cat, int e, const std::string& c, uint32_t* rng, const char* data_dir,
+                   render::TexFilter filter, Item* it, std::string* cls) {
+    static const mutation::Things kAll;
+    const mutation::Things& words = round_ ? round_->words : kAll;
+    *cls = c;
+    if (c == "upgrade_laser_sight") {
+        it->box = kLaserBox;
+        it->model = model_index("w_laser_sights", data_dir, filter);  // [Bin] CUpgradeLaserSight's model
+        if (!words.allows("upgrade_item")) cls->clear();
+    } else if (c == "weapon_ammo_spawn") {
+        it->ammo = true;
+        const std::string mdl = ents.value(e, "model");
+        it->model = model_index(mdl.empty() ? "ammo_stack" : stem_of(mdl), data_dir, filter);  // [Bin] the class's own model
+        if (!words.allows("ammo")) cls->clear();
+    } else if (c == "weapon_melee_spawn") {
+        // [Bin] "any", or one of a comma-separated list of those this map has.
+        std::vector<const items::Kind*> opts;
+        const std::string l = lower(ents.value(e, "melee_weapon"));
+        for (size_t a = 0; a < l.size();) {
+            size_t b = l.find(',', a);
+            if (b == std::string::npos) b = l.size();
+            const items::Kind* k = cat.find("weapon_melee", l.substr(a, b - a));
+            if (k && std::find(melee_.begin(), melee_.end(), k) != melee_.end()) opts.push_back(k);
+            a = b + 1;
+        }
+        if (l.empty() || l == "any") opts = melee_;
+        if (opts.empty()) return false;
+        it->kind = opts[next(rng) % opts.size()];
+        if (!words.allows("weapon_melee")) cls->clear();
+    } else if (c == "weapon_scavenge_item_spawn") {
+        it->kind = cat.find("weapon_gascan");
+        it->scavenge = true;
+        return it->kind != nullptr;
+    } else if (c == "weapon_spawn") {  // one the scripts made (setup() arms the map's own)
+        std::vector<const items::Kind*> opts;
+        for (const items::Kind* k : cat.selection(ents.value(e, "weapon_selection")))
+            if (words.allows(k->cls)) opts.push_back(k);
+        it->kind = opts.empty() ? nullptr : cat.find(words.spawned(opts[next(rng) % opts.size()]->cls));
+        if (!it->kind) cls->clear();
+    } else if (spawner(c)) {
+        it->kind = cat.find(c.substr(0, c.size() - 6));
+        if (!it->kind) return false;
+        const std::string is = words.spawned(it->kind->cls);
+        if (is != it->kind->cls) {
+            it->kind = is.empty() ? nullptr : cat.find(is);
+            *cls = it->kind ? is + "_spawn" : std::string();
+        }
+    } else {
+        it->kind = cat.find(c);  // a weapon placed as itself: nobody is asked
+        return it->kind != nullptr;
+    }
+    return true;
+}
+
 void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::NavMesh* nav, const coll::World& world,
                     const std::string& map_melee, const char* data_dir, render::TexFilter filter, uint32_t seed,
                     void (*log)(const char*, ...)) {
     log_ = log;
     items_.clear();  // the models stay loaded across rounds of the same map
     back_.clear();   // v0.67.0
-    uint32_t rng = seed ? seed : 0x9E3779B9u;
+    uint32_t rng = seed_ = seed ? seed : 0x9E3779B9u;
+    world_ = &world;
     int unknown = 0;
     char cls[64];
     // [Data] the mission's "meleeweapons": the kinds "any" means on this map.
-    std::vector<const items::Kind*> any_melee;
+    melee_.clear();
     for (size_t a = 0; a < map_melee.size();) {
         size_t b = map_melee.find(';', a);
         if (b == std::string::npos) b = map_melee.size();
         if (b > a)
-            if (const items::Kind* k = cat.find("weapon_melee", map_melee.substr(a, b - a))) any_melee.push_back(k);
+            if (const items::Kind* k = cat.find("weapon_melee", map_melee.substr(a, b - a))) melee_.push_back(k);
         a = b + 1;
     }
-    if (any_melee.empty()) any_melee = cat.melee_all();
-    auto melee_kind = [&](const std::string& list) -> const items::Kind* {
-        // [Bin] "any", or one of a comma-separated list of those this map has.
-        std::vector<const items::Kind*> opts;
-        const std::string l = lower(list);
-        for (size_t a = 0; a < l.size();) {
-            size_t b = l.find(',', a);
-            if (b == std::string::npos) b = l.size();
-            const items::Kind* k = cat.find("weapon_melee", l.substr(a, b - a));
-            if (k && std::find(any_melee.begin(), any_melee.end(), k) != any_melee.end()) opts.push_back(k);
-            a = b + 1;
-        }
-        if (l.empty() || l == "any") opts = any_melee;
-        return opts.empty() ? nullptr : opts[next(&rng) % opts.size()];
-    };
+    if (melee_.empty()) melee_ = cat.melee_all();
+    // v1.0.6 the map's own entities, and those of them that were there before the round's scripts ran.
+    const uint32_t own = round_ && !round_->lived.empty() ? static_cast<uint32_t>(round_->lived.size()) : ents.count();
+    auto lived = [&](int e) { return round_ && !round_->lived.empty() ? round_->lived[static_cast<size_t>(e)] != 0 : ents.alive(e); };
     // [Data] the map's item densities.
-    place::Params params;
-    for (uint32_t e = 0; e < ents.count(); ++e) {
+    params_ = place::Params();
+    place::Params& params = params_;
+    const bool by_convars = cvar::get_bool("director_scavenge_item_override", false);  // v1.0.6
+    if (by_convars) params.from_convars([](const char* name, float def) { return cvar::get_float(name, def); });
+    for (uint32_t e = 0; e < own && !by_convars; ++e) {
         if (strcasecmp(ents.classname(static_cast<int>(e), cls, sizeof cls), "info_map_parameters") != 0) continue;
         for (const char* key : {"PainPillDensity", "MolotovDensity", "AmmoDensity", "PipeBombDensity", "PistolDensity", "GasCanDensity",
                                 "PropaneTankDensity", "OxygenTankDensity", "MeleeWeaponDensity", "AdrenalineDensity", "DefibrillatorDensity",
@@ -241,7 +281,9 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
     std::vector<Item> all;
     std::vector<place::Spawn> spawns;  // one per item of `all`
     std::vector<int> guns;             // the weapon_spawns, armed below
-    for (uint32_t e = 0; e < ents.count(); ++e) {
+    std::vector<int> spent;            // v1.0.6 spawners that are gone from now on
+    int refused = 0, turned = 0;
+    for (uint32_t e = 0; e < own; ++e) {
         const int ei = static_cast<int>(e);
         ents.classname(ei, cls, sizeof cls);
         std::string c = lower(cls);
@@ -284,10 +326,8 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
             if (c.rfind("models/", 0) == 0) model = c;
         }
         sp.pool = place::pool_of(model.empty() ? c : model);
-        if (c == "upgrade_laser_sight") {
-            it.box = kLaserBox;
-            it.model = model_index("w_laser_sights", data_dir, filter);  // [Bin] CUpgradeLaserSight's model
-        } else if (prop || !model.empty()) {
+        bool other = false;  // v1.0.6 another spawn has taken its place
+        if (prop || !model.empty()) {
             it.kind = cat.carryable_by_model(prop ? ents.value(ei, "model") : model);
             if (!it.kind) continue;
             it.count = 1;
@@ -296,34 +336,36 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
                 it.carry_prop = true;
                 sp.pool = c == "prop_physics" ? place::pool_of(ents.value(ei, "model")) : place::kNoPool;
             }
-        } else if (c == "weapon_ammo_spawn") {
-            it.ammo = true;
-            const std::string mdl = ents.value(ei, "model");
-            it.model = model_index(mdl.empty() ? "ammo_stack" : stem_of(mdl), data_dir, filter);  // [Bin] the class's own model
         } else if (c == "weapon_spawn") {
             guns.push_back(static_cast<int>(all.size()));
             if (atoi(ents.value(ei, "spawn_without_director").c_str())) sp.must_exist = true;
-        } else if (c == "weapon_melee_spawn") {
-            it.kind = melee_kind(ents.value(ei, "melee_weapon"));
-        } else if (c == "weapon_scavenge_item_spawn") {
-            it.kind = cat.find("weapon_gascan");
-            it.scavenge = true;
-        } else if (c.size() > 6 && c.compare(c.size() - 6, 6, "_spawn") == 0) {
-            it.kind = cat.find(c.substr(0, c.size() - 6));
-        } else if (const items::Kind* k = cat.find(c)) {
-            it.kind = k;  // a weapon placed as itself
         } else {
-            continue;
-        }
-        if (!it.kind && !it.ammo && !it.box && c != "weapon_spawn") {
-            ++unknown;
-            continue;
+            std::string is;
+            if (!hold(ents, cat, ei, c, &rng, data_dir, filter, &it, &is)) {
+                unknown += spawner(c);
+                continue;
+            }
+            if (is.empty()) {  // v1.0.6 not in this mode
+                it.kind = nullptr;
+                it.ammo = false;
+                it.box = 0;
+                sp.pool = place::kNoPool;
+                ++refused;
+            } else if (is != c) {
+                sp.pool = place::pool_of(is);
+                other = true;
+                ++turned;
+            }
         }
         it.falls = rests || (!prop && (flags & 1));
-        if (rests) it.entity = ents.alive(ei) ? -1 : ei;  // the spawner is gone once it has made its spawn
+        if ((rests || other) && lived(ei) && ents.value(ei, "parentname").empty()) {
+            it.entity = -1;  // the spawner is gone once it has made its spawn
+            it.gone = !ents.alive(ei);  // ... unless a script took it away before
+            spent.push_back(ei);
+        }
         it.rests = rests;
         memcpy(it.pos, sp.pos, sizeof it.pos);
-        if (!ents.alive(ei)) sp.pool = place::kNoPool;  // a template's: not in the world to be thinned yet
+        if (!lived(ei)) sp.pool = place::kNoPool;  // a template's: not in the world to be thinned yet
         all.push_back(it);
         spawns.push_back(sp);
     }
@@ -340,11 +382,17 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
                 Item& it = all[static_cast<size_t>(guns[static_cast<size_t>(m)])];
                 std::vector<const items::Kind*> opts;
                 for (const items::Kind* k : cat.selection(ents.value(it.entity, "weapon_selection")))
-                    if ((!tier || k->tier == tier) && std::find(used.begin(), used.end(), k) == used.end()) opts.push_back(k);
+                    if ((!tier || k->tier == tier) && std::find(used.begin(), used.end(), k) == used.end() && (!round_ || round_->words.allows(k->cls)))
+                        opts.push_back(k);
                 if (opts.empty()) continue;  // nothing it may be: no gun
                 it.kind = opts[next(&rng) % opts.size()];
                 used.push_back(it.kind);
                 if (!tier) tier = it.kind->tier;
+                if (!round_) continue;
+                const std::string is = round_->words.spawned(it.kind->cls);  // v1.0.6 [Bin] 0x102a0b19
+                if (is == it.kind->cls) continue;
+                it.kind = is.empty() ? nullptr : cat.find(is);
+                ++turned;
             }
         }
     }
@@ -356,8 +404,10 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
         if (spawns[i].removed || (!it.kind && !it.ammo && !it.box)) {
             // Not in this round; it keeps its place in the list, so that an index means the
             // same item on every Vita playing together.
-            if (it.carry_prop) ents.kill_entity(it.entity);
-            it.gone = true;
+            // v1.0.6 [Bin] its spawner is gone as well: the scripts, which look at what lies about once this is done, do
+            // not find it.
+            if (it.entity >= 0 && (it.carry_prop || lived(it.entity))) ents.kill_entity(it.entity);
+            it.gone = it.never = true;
             it.full = 0;
             items_.push_back(it);
             ++total;
@@ -378,34 +428,107 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
         else ++hurt;
         it.full = it.count;
         items_.push_back(it);
+        if (it.gone) note_gone(static_cast<int>(items_.size()) - 1);  // the others' scripts may not have taken it
     }
+    base_ = items_.size();  // v1.0.6
+    for (const int e : spent)
+        if (ents.alive(e)) ents.kill_entity(e);
     if (log)
         log("pickups: %d weapons and items, %d carried props, %d ammo piles of %u spawns (%d left out this round, %d with nothing known); %d rest on what is "
             "under them, %d found nothing; %d models",
             hurt, carried, piles, static_cast<unsigned>(all.size()), total, unknown, settled, no_floor, model_count_);
+    if (log && (refused || turned || by_convars))
+        log("pickups: this mode has %d of them taken away, %d are something else%s", refused, turned, by_convars ? ", how many there are is its own" : "");
+}
+
+void Pickups::past(const ent::System& ents, std::vector<Op>* out) const {
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const Item& it = items_[i];
+        if (it.never) continue;
+        Op o;
+        o.index = static_cast<int>(i);
+        int full = it.full;  // how many the other Vita has once it is there
+        if (i >= base_) {
+            const bool made = it.entity >= 0 && !it.has_held && ents.alive(it.entity);  // by add_runtime
+            if (!made && (it.gone || it.live || it.spent >= 0 || it.entity >= 0)) {
+                // What burns, or an empty M60 on its way out, is nobody's to take: nor is it there for one who comes now.
+                o.type = OpType::Blank;
+                out->push_back(o);
+                continue;
+            }
+            if (made) {
+                o.type = OpType::AddRuntime;
+                o.entity = it.entity;
+            } else {
+                o.kind = o.held.kind = it.kind;
+                memcpy(o.pos, it.pos, sizeof o.pos);
+                if (it.box) {
+                    o.box = it.box;
+                    o.vec[1] = it.ang[1];
+                } else if (it.fall.flying && it.has_held) {
+                    o.held = it.held;
+                    o.has_held = o.flying = true;
+                    memcpy(o.vec, it.fall.vel, sizeof o.vec);
+                } else {  // as bring()
+                    o.left = true;
+                    o.has_held = it.has_held;
+                    if (it.has_held) o.held = it.held;
+                    o.held.kind = it.kind;
+                    o.count = full = full > 0 ? full : 1;
+                    o.flags = it.flags;
+                    o.pile = pile_of(it);
+                    memcpy(o.vec, it.ang, sizeof o.vec);
+                }
+            }
+            out->push_back(o);
+            o = Op();
+            o.index = static_cast<int>(i);
+        }
+        if (it.gone) {
+            o.type = OpType::Gone;
+            out->push_back(o);
+            continue;
+        }
+        if (it.turned && (i < base_ || it.entity >= 0)) {
+            o.type = OpType::Turn;
+            o.kind = o.held.kind = it.kind;
+            out->push_back(o);
+        }
+        if (it.count != full && !it.has_held && !it.box && !it.ammo) {
+            o.type = OpType::Count;
+            o.count = it.count;
+            out->push_back(o);
+        }
+    }
 }
 
 void Pickups::add_runtime(ent::System& ents, const items::Catalog& cat, int e, const char* data_dir, render::TexFilter filter) {
     if (blocked()) return;  // v0.62.0 the host's record adds it
     char cls[64];
     const std::string c = lower(ents.classname(e, cls, sizeof cls));
+    if (c.rfind("weapon_", 0) != 0 && c != "upgrade_laser_sight") return;
     Item it;
     it.entity = e;
     const std::string cnt = ents.value(e, "count");
     it.count = cnt.empty() ? 1 : atoi(cnt.c_str());
     if (it.count <= 0) it.count = 1;
-    it.scavenge = c == "weapon_scavenge_item_spawn";
-    if (it.scavenge) it.kind = cat.find("weapon_gascan");
-    else if (c.size() > 6 && c.compare(c.size() - 6, 6, "_spawn") == 0) it.kind = cat.find(c.substr(0, c.size() - 6));
-    else it.kind = cat.find(c);
-    if (!it.kind) {
+    // v1.0.6 as the map's own (a pile of ammunition, a melee weapon, what the mode's script says of it).
+    uint32_t rng = (seed_ ^ (static_cast<uint32_t>(e) * 0x9E3779B9u)) | 1u;
+    std::string is;
+    if (!hold(ents, cat, e, c, &rng, data_dir, filter, &it, &is)) {
         if (log_) log_("pickups: run-time %s: not a pickup we know", c.c_str());
         return;
     }
-    it.model = model_index(it.kind->world, data_dir, filter);
+    if (is.empty()) return;
+    if (it.kind) it.model = model_index(it.kind->world, data_dir, filter);
     sscanf(ents.value(e, "angles").c_str(), "%f %f %f", &it.ang[0], &it.ang[1], &it.ang[2]);
     it.flags = atoi(ents.value(e, "spawnflags").c_str());
     it.full = it.count;
+    if ((it.flags & 1) && world_ && ents.value(e, "parentname").empty()) {
+        float at[3];
+        ents.position(e, at);
+        settle(&it, *world_, at, 1024.f);
+    }
     items_.push_back(it);
     if (record_) {
         Op o;
@@ -418,7 +541,8 @@ void Pickups::add_runtime(ent::System& ents, const items::Catalog& cat, int e, c
 
 void Pickups::fill_cabinet(ent::System& ents, const items::Catalog& cat, int e, bool kits, const float pos[4][3], const float ang[4][3], unsigned ok,
                            uint32_t seed, const char* data_dir, render::TexFilter filter) {
-    const items::Kind* k = cat.find(kits ? "weapon_first_aid_kit" : "weapon_pain_pills");
+    const std::string cls = kits ? "weapon_first_aid_kit" : "weapon_pain_pills";
+    const items::Kind* k = cat.find(round_ ? round_->words.spawned(cls) : cls);  // v1.0.6 [Bin] 0x102c1b6d, 0x102c1ba3
     if (!k) return;
     uint32_t rng = (seed ^ (static_cast<uint32_t>(e) * 0x9E3779B9u)) | 1u;
     int shelf[4] = {0, 1, 2, 3};
@@ -447,6 +571,7 @@ void Pickups::fill_cabinet(ent::System& ents, const items::Catalog& cat, int e, 
         it.front[2] = it.pos[2] + 4.f;
         items_.push_back(it);
     }
+    base_ = items_.size();  // v1.0.6
 }
 
 bool Pickups::present(const Item& it, const ent::System& ents) const {
@@ -465,7 +590,7 @@ void Pickups::list_usable(const ent::System& ents, std::vector<use::Thing>* out,
     const float far = within + 48.f;  // [Ours] no item reaches farther from its middle
     for (size_t i = 0; i < items_.size(); ++i) {
         const Item& it = items_[i];
-        if (it.gone || it.flying || it.live) continue;
+        if (it.gone || it.live || it.spent >= 0) continue;  // (v1.0.6 what still flies or rolls can be caught, as in the game)
         float where_[3];
         where(it, ents, where_);
         if (use::distance2(where_, about) > far * far || !present(it, ents)) continue;
@@ -521,7 +646,7 @@ int with_its_rounds(int had, int most, const items::Held& gun) {
 bool Pickups::take(int i, items::Inventory& inv, ent::System& ents, const char* data_dir, render::TexFilter filter) {
     if (i < 0 || static_cast<size_t>(i) >= items_.size() || blocked()) return false;
     Item it = items_[static_cast<size_t>(i)];
-    if (!present(it, ents) || it.flying || it.live || it.box) return false;
+    if (!present(it, ents) || it.live || it.box || it.spent >= 0) return false;
     if (it.ammo) return inv.refill();
     // v0.62.8 [Bin] the gun the survivor already has: ammo for it, and the spawn keeps its count.
     items::Held dropped;
@@ -582,7 +707,7 @@ bool Pickups::take_for(int i, const items::Held& give_back, bool same_gun, ent::
     *box = 0;
     if (i < 0 || static_cast<size_t>(i) >= items_.size()) return false;
     Item& it = items_[static_cast<size_t>(i)];
-    if (!present(it, ents) || it.flying || it.live) return false;
+    if (!present(it, ents) || it.live || it.spent >= 0) return false;
     if (it.box == kLaserBox) {  // v0.62.8 for everyone: it stays
         *box = it.box;
         return true;
@@ -646,6 +771,17 @@ bool Pickups::apply(const Op& op, ent::System& ents, const items::Catalog& cat, 
             }
             if (op.type == OpType::AddRuntime) {
                 add_runtime(ents, cat, op.entity, data_dir, filter);
+            } else if (op.left) {  // v1.0.6
+                Left l;
+                l.kind = op.held.kind;
+                l.pile = op.pile;
+                l.put_down = op.has_held;
+                l.held = op.held;
+                l.count = op.count;
+                l.flags = op.flags;
+                memcpy(l.pos, op.pos, sizeof l.pos);
+                memcpy(l.ang, op.vec, sizeof l.ang);
+                bring(l, data_dir, filter);
             } else if (op.box) {
                 deploy_box(op.box, op.pos, op.vec[1], data_dir, filter);
             } else if (op.flying) {
@@ -654,6 +790,17 @@ bool Pickups::apply(const Op& op, ent::System& ents, const items::Catalog& cat, 
                 drop(op.held, op.pos, op.vec[1], data_dir, filter);
             }
             ok = ok && items_.size() == n + 1;
+            break;
+        case OpType::Blank: {  // v1.0.6
+            Item it;
+            it.gone = true;
+            items_.push_back(it);
+            ok = static_cast<size_t>(op.index) == n;
+            break;
+        }
+        case OpType::Turn:
+            ok = op.index >= 0 && static_cast<size_t>(op.index) < n && op.held.kind;
+            if (ok) turn(op.index, op.held.kind, data_dir, filter);
             break;
         case OpType::Gone:
         case OpType::Count:
@@ -676,10 +823,139 @@ bool Pickups::apply(const Op& op, ent::System& ents, const items::Catalog& cat, 
     return ok;
 }
 
+namespace {
+// [Data] the shipped maps' piles of ammunition have one of these.
+constexpr const char* kPiles[] = {"ammo_stack", "coffeeammo"};
+}  // namespace
+
+int Pickups::pile_of(const Item& it) const {
+    for (int k = 0; it.ammo && k < static_cast<int>(sizeof kPiles / sizeof kPiles[0]); ++k)
+        if (it.model >= 0 && !strcmp(models_[it.model].body.name, kPiles[k])) return k;
+    return 0;
+}
+
+void Pickups::leftovers(ent::System& ents, const handover::Box& in, std::vector<Left>* out) const {
+    for (const Item& it : items_) {
+        // What is in a cabinet is there whether its doors are open or not. Not an upgrade's box, or what still flies.
+        if (!(it.cabinet >= 0 ? !it.gone : present(it, ents)) || it.box || it.live || it.scavenge || (!it.kind && !it.ammo)) continue;
+        Left l;
+        where(it, ents, l.pos);
+        if (!in.holds(l.pos)) continue;
+        const bool prop = it.kind && (it.carry_prop || (it.kind->slot == items::kCarried && it.kind->cls != "weapon_cola_bottles"));
+        if (prop && !handover::prop_goes_along(it.kind->cls.c_str())) continue;
+        l.kind = it.kind;
+        l.put_down = prop || it.has_held;
+        l.held = it.held;
+        l.held.kind = it.kind;
+        l.held.spawner = -1;
+        l.count = it.count;
+        l.flags = it.flags;
+        memcpy(l.ang, it.ang, sizeof l.ang);
+        l.pile = pile_of(it);
+        out->push_back(l);
+    }
+}
+
+int Pickups::make_room(ent::System& ents, const handover::Box& in) {
+    if (blocked()) return 0;  // the host's record says so
+    int n = 0;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        Item& it = items_[i];
+        if (it.gone || it.carry_prop || it.box || it.has_held || (!it.kind && !it.ammo)) continue;
+        float at[3];
+        where(it, ents, at);
+        if (!in.holds(at)) continue;
+        it.gone = true;
+        it.full = 0;  // nothing is put back into it
+        note_gone(static_cast<int>(i));
+        ++n;
+    }
+    return n;
+}
+
+bool Pickups::nearest_spawn(const ent::System& ents, const float from[3], float out[3]) const {
+    float least = 0;
+    bool found = false;
+    for (const Item& it : items_) {
+        if (!it.kind || it.has_held || it.carry_prop || !present(it, ents)) continue;
+        float at[3], d2 = 0;
+        where(it, ents, at);
+        for (int k = 0; k < 3; ++k) d2 += (at[k] - from[k]) * (at[k] - from[k]);
+        if (found && d2 >= least) continue;
+        found = true, least = d2;
+        memcpy(out, at, sizeof at);
+    }
+    return found;
+}
+
+void Pickups::bring(const Left& l, const char* data_dir, render::TexFilter filter) {
+    if (blocked()) return;
+    if (l.in_hand) {
+        const float still[3] = {0, 0, 0};
+        throw_item(l.held, l.pos, still, false, data_dir, filter);
+        return;
+    }
+    Item it;
+    it.kind = l.kind;
+    it.ammo = !l.kind;
+    memcpy(it.pos, l.pos, sizeof it.pos);
+    memcpy(it.ang, l.ang, sizeof it.ang);
+    if (l.kind) it.model = model_index(l.kind->world, data_dir, filter);
+    else it.model = model_index(kPiles[l.pile > 0 && l.pile < static_cast<int>(sizeof kPiles / sizeof kPiles[0]) ? l.pile : 0], data_dir, filter);
+    it.placed = true;
+    if (l.put_down) {
+        it.held = l.held;
+        it.has_held = true;
+        it.fall.look = true;
+    } else {
+        it.count = it.full = l.count > 0 ? l.count : 1;
+        it.flags = l.flags;
+    }
+    items_.push_back(it);
+    if (!record_) return;
+    Op o;
+    o.type = OpType::Add;
+    o.index = static_cast<int>(items_.size()) - 1;
+    o.left = true;
+    o.kind = l.kind;
+    o.held = l.held;
+    o.held.kind = l.kind;
+    o.has_held = l.put_down;
+    o.count = it.count;
+    o.flags = l.flags;
+    o.pile = l.pile;
+    memcpy(o.pos, l.pos, sizeof o.pos);
+    memcpy(o.vec, l.ang, sizeof o.vec);
+    recorded_.push_back(o);
+}
+
+bool Pickups::lies(int i, const ent::System& ents) const {
+    if (i < 0 || static_cast<size_t>(i) >= items_.size()) return false;
+    const Item& it = items_[static_cast<size_t>(i)];
+    return it.cabinet >= 0 ? !it.gone : present(it, ents);
+}
+
+void Pickups::turn(int i, const items::Kind* k, const char* data_dir, render::TexFilter filter) {
+    if (blocked() || !k || i < 0 || static_cast<size_t>(i) >= items_.size()) return;
+    Item& it = items_[static_cast<size_t>(i)];
+    it.kind = k;
+    it.model = model_index(k->world, data_dir, filter);
+    it.held = items::Held();
+    it.has_held = false;
+    it.count = it.full = 1;
+    it.turned = true;
+    if (!record_) return;
+    Op o;
+    o.type = OpType::Turn;
+    o.index = i;
+    o.kind = o.held.kind = k;
+    recorded_.push_back(o);
+}
+
 bool Pickups::give_back(const items::Held& h, const float at[3]) {
     for (size_t i = 0; i < items_.size(); ++i) {
         Item& it = items_[i];
-        if (!it.full || it.has_held || it.carry_prop || it.ammo || it.box || it.flying || !it.kind) continue;
+        if (!it.full || it.has_held || it.carry_prop || it.ammo || it.box || it.fall.flying || !it.kind) continue;
         const bool any = (it.flags & 4) != 0;
         if (it.kind != h.kind && !any) continue;
         const float d[3] = {it.pos[0] - at[0], it.pos[1] - at[1], it.pos[2] - at[2]};
@@ -711,6 +987,7 @@ void Pickups::drop(const items::Held& h, const float pos[3], float yaw, const ch
     memcpy(it.pos, pos, sizeof it.pos);
     it.ang[1] = yaw;
     it.model = model_index(h.kind->world, data_dir, filter);
+    it.fall.look = true;  // v1.0.6 in the air it falls; on a lift it goes along
     items_.push_back(it);
     if (record_) {
         Op o;
@@ -814,12 +1091,14 @@ int Pickups::throw_item(const items::Held& h, const float from[3], const float v
     it.held = h;
     it.has_held = true;
     memcpy(it.pos, from, sizeof it.pos);
-    memcpy(it.vel, vel, sizeof it.vel);
+    memcpy(it.fall.vel, vel, sizeof it.fall.vel);
     memcpy(it.thrown, vel, sizeof it.thrown);
-    it.flying = true;
+    it.fall.flying = true;
     it.live = live;
+    if (!live && h.kind->spent(h.state)) it.spent = items::Kind::kSpentFor;
     it.spin = live ? 540.f : 180.f;
     it.ang[1] = atan2f(vel[1], vel[0]) * 180.f / 3.14159265f;
+    if (!live && h.kind->slot == items::kCarried && !carry::tossed(h.kind->cls.c_str())) it.spin = it.ang[1] = 0;  // v1.0.6 [Bin] a prop starts upright, and hardly turns
     if (live && h.kind->cls == "weapon_pipe_bomb") {
         it.fuse = 6.f;          // [Bin] pipe_bomb_timer_duration
         it.beep_iv = 0.5f;      // [Bin] pipe_bomb_initial_beep_interval
@@ -857,6 +1136,10 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
     }
     for (Item& it : items_) {
         if (it.gone) continue;
+        if (it.spent >= 0 && (it.spent -= dt) < 0) {  // on every Vita by itself
+            it.gone = true;
+            continue;
+        }
         if (it.fuse >= 0) {
             it.fuse -= dt;
             it.beep -= dt;
@@ -873,15 +1156,27 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
                 continue;
             }
         }
-        if (!it.flying) continue;
+        if (!it.fall.flying) {
+            // v1.0.6 what somebody let go stays with what it lies on.
+            if (it.has_held && !it.fall.flying && (it.fall.look || it.fall.on >= 0)) {
+                const float was[3] = {it.pos[0], it.pos[1], it.pos[2]};
+                if (!tossed::rest(it.fall, it.pos, world)) it.spin = 0;
+                if (memcmp(was, it.pos, sizeof was) != 0) {
+                    it.skin.clear();
+                    it.boxed = false;
+                }
+            }
+            if (!it.fall.flying) continue;
+        }
         const bool grenade = it.live && it.kind->cls == "weapon_grenade_launcher";  // v0.62.8
-        it.vel[2] -= (grenade ? 800.f * 0.4f : 800.f) * dt;  // [SDK] sv_gravity; [Bin] the grenade's gravity 0.4
+        const float gravity = grenade ? 800.f * 0.4f : 800.f;  // [SDK] sv_gravity; [Bin] the grenade's gravity 0.4
         it.ang[1] += it.spin * dt;
-        const float to[3] = {it.pos[0] + it.vel[0] * dt, it.pos[1] + it.vel[1] * dt, it.pos[2] + it.vel[2] * dt};
-        coll::Trace t;
-        world.trace(it.pos, to, mins, maxs, vmapfmt::MASK_SOLID, &t);
         if (grenade) {
             // [Bin] it bursts on whatever it touches.
+            it.fall.vel[2] -= gravity * dt;
+            const float to[3] = {it.pos[0] + it.fall.vel[0] * dt, it.pos[1] + it.fall.vel[1] * dt, it.pos[2] + it.fall.vel[2] * dt};
+            coll::Trace t;
+            world.trace(it.pos, to, mins, maxs, vmapfmt::MASK_SOLID, &t);
             const float bf = body_hit ? body_hit(body_ctx, it.pos, to) : 2.f;
             if (t.start_solid || t.fraction < 1.f || bf <= 1.f) {
                 const float f = t.start_solid ? 0.f : bf < t.fraction ? bf : t.fraction;
@@ -894,36 +1189,51 @@ void Pickups::update(float dt, const coll::World& world, ent::System& ents, std:
             }
             continue;
         }
-        if (t.start_solid) {
-            it.flying = false;
-            continue;
-        }
-        memcpy(it.pos, t.end, sizeof it.pos);
-        if (t.fraction >= 1.f) continue;
         const bool breaks = it.live && (it.kind->cls == "weapon_molotov" || it.kind->cls == "weapon_vomitjar");
+        const tossed::Hit hit = tossed::step(it.fall, it.pos, dt, gravity, !breaks, world);
         if (breaks) {
+            if (!hit.any) continue;
             // v0.66.2 [Bin] 0x103da0f0: what its fire is pushed by: its speed now, the way it was thrown.
             Event e{Event::Burst, it.kind, {it.pos[0], it.pos[1], it.pos[2]}, 0, it.by};
-            memcpy(e.normal, t.normal, sizeof e.normal);
+            memcpy(e.normal, hit.normal, sizeof e.normal);
             float v2 = 0, u2 = 0;
-            for (int k = 0; k < 3; ++k) v2 += it.vel[k] * it.vel[k], u2 += it.thrown[k] * it.thrown[k];
+            for (int k = 0; k < 3; ++k) v2 += it.fall.vel[k] * it.fall.vel[k], u2 += it.thrown[k] * it.thrown[k];
             const float f = u2 > 0 ? sqrtf(v2 / u2) : 0.f;
             for (int k = 0; k < 3; ++k) e.push[k] = it.thrown[k] * f;
             events->push_back(e);
             it.gone = true;
             continue;
         }
-        // [Ours] a bounce: the velocity reflected off the surface, 0.45 of it kept, slowed more along the floor.
-        const float vn = it.vel[0] * t.normal[0] + it.vel[1] * t.normal[1] + it.vel[2] * t.normal[2];
-        for (int k = 0; k < 3; ++k) it.vel[k] = (it.vel[k] - 2.f * vn * t.normal[k]) * 0.45f;
-        const float speed = sqrtf(it.vel[0] * it.vel[0] + it.vel[1] * it.vel[1] + it.vel[2] * it.vel[2]);
-        if (-vn > 60.f) events->push_back({Event::Bounce, it.kind, {it.pos[0], it.pos[1], it.pos[2]}});
-        if (t.normal[2] > 0.7f && speed < 40.f) {
-            it.flying = false;  // at rest: on the floor
+        if (hit.any && hit.into > 60.f) events->push_back({Event::Bounce, it.kind, {it.pos[0], it.pos[1], it.pos[2]}});
+        if (hit.rest && !hit.stuck) {
             it.ang[0] = it.ang[2] = 0;
-            it.pos[2] += 0.f;
+            if (it.model >= 0) {  // v1.0.6 its underside on the floor
+                const int on = it.fall.on;
+                settle(&it, world, it.pos, 8.f);
+                it.fall.on = on;
+            }
             it.skin.clear();
+            it.boxed = false;
         }
+    }
+}
+
+void Pickups::list_loose(std::vector<ent::Loose>* out) const {
+    for (size_t i = 0; i < items_.size(); ++i) {
+        Item& it = const_cast<Item&>(items_[i]);  // (its box is worked out here, once)
+        if (it.gone || it.live || !it.has_held || !it.kind || it.kind->slot != items::kCarried) continue;
+        ent::Loose l;
+        l.id = ent::loose_entity(static_cast<int>(i));
+        memcpy(l.at, it.pos, sizeof l.at);
+        if (!it.boxed && !it.fall.flying && extent(it.model, it.ang, it.box_lo, it.box_hi)) it.boxed = true;
+        if (it.boxed && !it.fall.flying) {
+            memcpy(l.mins, it.box_lo, sizeof l.mins);
+            memcpy(l.maxs, it.box_hi, sizeof l.maxs);
+        }
+        l.model = it.kind->model.c_str();
+        // [Bin] the cola and a can stay weapons; the rest becomes a prop again.
+        l.classname = carry::tossed(it.kind->cls.c_str()) ? it.kind->cls.c_str() : "physics_prop";
+        out->push_back(l);
     }
 }
 

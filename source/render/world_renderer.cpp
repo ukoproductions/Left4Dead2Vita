@@ -326,12 +326,18 @@ const char* kVsVcolMove =
 // the material's and prop's own colour, which vColor holds for the surface's own light.
 #define WR_FS_FLASH_UNI "            uniform sampler2D uCookie, uniform float4 uAtten, uniform float uFlashFar, uniform float4 uFlashTone, uniform float uCut"
 // /*FLCOOKIE*/ is the projected read, or (if that does not compile) the divide as kFsFlash.
-#define WR_FS_FLASH_TERM                                                                                     \
-    "    float dd = dot(vLight, vLight);\n"                                                                 \
-    "    float rd = rsqrt(dd);\n"                                                                           \
-    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                 \
-    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n" \
-    "    float3 flash = uFlashTone.rgb * (/*FLCOOKIE*/.r * step(0.0, vProj.z) * nl * at * (1.0 - vColor.a));\n"
+// v1.0.6 The light is worked out only where some of it arrives: where its picture is not black, in front of it and
+// nearer than its reach (uAtten.w: that squared; at it the fade is 0). Everywhere else the term was 0 as well, after
+// 26 of the 35 instructions, and these programs draw whole chunks and props of which the cone covers a part. The
+// picture is read outside the condition: a read in there would wait for it. The constant and the quadratic term of the
+// attenuation are 0 (render::Flashlight), so they are left out.
+#define WR_FL_WHERE "    float ck = /*FLCOOKIE*/.r;\n    float dd = dot(vLight, vLight);\n    if (ck > 0.0 && vProj.z > 0.0 && dd < uAtten.w) {\n"
+#define WR_FL_AT                                                                                             \
+    "        float rd = rsqrt(dd);\n"                                                                      \
+    "        float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"             \
+    "        float at = saturate(uAtten.y * rd) * saturate(2.5 - dd * rd * uFlashFar);\n"
+#define WR_FS_FLASH_TERM WR_FL_WHERE WR_FL_AT "        light = light + uFlashTone.rgb * (ck * nl * at * (1.0 - vColor.a));\n    }\n"
+static_assert(Flashlight::kConstant == 0.f && Flashlight::kQuadratic == 0.f, "the programs leave these terms out");
 // v0.66.0 the light on a held or hanging survivor (render/flashlight.h `cinematic`): the same light
 // in the surface's own pass, but added in linear light, where the game adds it: the surface's own
 // light (vColor x lit, a display value) and the light's (its cookie, too, read as a display value)
@@ -340,16 +346,10 @@ const char* kVsVcolMove =
 // goes with the cookie.
 #define WR_FS_CINE_UNI WR_FS_FLASH_UNI ", uniform float4 uFlashColor"
 #define WR_FS_CINE_TERM                                                                                      \
-    "    float dd = dot(vLight, vLight);\n"                                                                 \
-    "    float rd = rsqrt(dd);\n"                                                                           \
-    "    float nl = saturate(dot(vNormal, vLight) * rsqrt(dot(vNormal, vNormal)) * rd);\n"                 \
-    "    float at = saturate(uAtten.x + (uAtten.y + uAtten.z * rd) * rd) * saturate(2.5 - dd * rd * uFlashFar);\n" \
-    "    float ck = /*FLCOOKIE*/.r;\n"                                                                      \
-    "    ck = pow(max(ck * (1.0 - vColor.a), 0.0001), 2.2);\n"                                             \
-    "    float3 flash = uFlashColor.rgb * (step(0.0, vProj.z) * nl * at * ck);\n"
-#define WR_SUM_FLASH(own) "(" own " + flash)"
-#define WR_SUM_CINE(own) \
-    "pow(pow(max(" own ", float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) + flash, float3(0.4545455, 0.4545455, 0.4545455))"
+    WR_FL_WHERE WR_FL_AT                                                                                     \
+    "        ck = pow(max(ck * (1.0 - vColor.a), 0.0001), 2.2);\n"                                         \
+    "        light = pow(max(light, float3(0.0001, 0.0001, 0.0001)), float3(2.2, 2.2, 2.2)) + uFlashColor.rgb * (nl * at * ck);\n" \
+    "        light = pow(light, float3(0.4545455, 0.4545455, 0.4545455));\n    }\n"
 #define WR_DISCARD "    if (t.a < uCut) discard;\n"
 const char* kVsFlLit =
     "void main(\n" WR_VS_LIT_IN "    float2 aLightmap,\n    float4 aNormal,\n" WR_VS_FLASH_UNI
@@ -359,15 +359,15 @@ const char* kVsFlLit =
     "{\n"
     "    vColor = uColor;\n    vTex = aTexCoord;\n    vLm = aLightmap;\n" WR_VS_FLASH WR_VS_POS
     "}\n";
-#define WR_FS_FLLIT(cut, uni, term, sum)                                                                              \
+#define WR_FS_FLLIT(cut, uni, term)                                                                                   \
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1, float3 vProj : TEXCOORD2,\n" \
     "            float3 vLight : TEXCOORD3, float3 vNormal : TEXCOORD4/*FOGIN*/, uniform sampler2D uTex, uniform sampler2D uLightmap,\n" \
     uni ") : COLOR\n"                                                                                                \
-    "{\n    float4 t = tex2D(uTex, vTex);\n" cut "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n" term \
-    "    return float4(t.rgb * " sum("vColor.rgb * lit") "/*FOGADD*/, t.a/*FOGA*/);\n}\n"
-const char* kFsFlLit = WR_FS_FLLIT("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
-const char* kFsCiLit[2] = {WR_FS_FLLIT("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
-                           WR_FS_FLLIT(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+    "{\n    float4 t = tex2D(uTex, vTex);\n" cut "    float4 l = tex2D(uLightmap, vLm);\n    float3 light = vColor.rgb * (l.rgb * 2.0);\n" term \
+    "    return float4(t.rgb * light/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlLit = WR_FS_FLLIT("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM);
+const char* kFsCiLit[2] = {WR_FS_FLLIT("", WR_FS_CINE_UNI, WR_FS_CINE_TERM),
+                           WR_FS_FLLIT(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM)};
 const char* kVsFlLitBlend =
     "void main(\n" WR_VS_LIT_IN "    float4 aNormal,\n    float2 aLightmap,\n" WR_VS_FLASH_UNI
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
@@ -376,16 +376,16 @@ const char* kVsFlLitBlend =
     "{\n"
     "    vColor = uColor;\n    vTex = aTexCoord;\n    vBlend = aNormal.w;\n    vLm = aLightmap;\n" WR_VS_FLASH WR_VS_POS
     "}\n";
-#define WR_FS_FLBLEND(cut, uni, term, sum)                                                                            \
+#define WR_FS_FLBLEND(cut, uni, term)                                                                                 \
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vBlend : TEXCOORD1, float2 vLm : TEXCOORD2,\n" \
     "            float3 vProj : TEXCOORD3, float3 vLight : TEXCOORD4, float3 vNormal : TEXCOORD5/*FOGIN*/,\n"          \
     "            uniform sampler2D uTex, uniform sampler2D uTex2, uniform sampler2D uLightmap,\n" uni ") : COLOR\n"   \
     "{\n    float4 t = tex2D(uTex, vTex);\n    float4 t2 = tex2D(uTex2, vTex);\n    t = lerp(t, t2, saturate(vBlend));\n" cut \
-    "    float4 l = tex2D(uLightmap, vLm);\n    float3 lit = l.rgb * 2.0;\n" term                                       \
-    "    return float4(t.rgb * " sum("vColor.rgb * lit") "/*FOGADD*/, t.a/*FOGA*/);\n}\n"
-const char* kFsFlLitBlend = WR_FS_FLBLEND("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
-const char* kFsCiLitBlend[2] = {WR_FS_FLBLEND("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
-                                WR_FS_FLBLEND(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+    "    float4 l = tex2D(uLightmap, vLm);\n    float3 light = vColor.rgb * (l.rgb * 2.0);\n" term                      \
+    "    return float4(t.rgb * light/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlLitBlend = WR_FS_FLBLEND("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM);
+const char* kFsCiLitBlend[2] = {WR_FS_FLBLEND("", WR_FS_CINE_UNI, WR_FS_CINE_TERM),
+                                WR_FS_FLBLEND(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM)};
 const char* kVsFlLitEnv =
     "void main(\n" WR_VS_LIT_IN "    float4 aNormal,\n    float2 aLightmap,\n    uniform float3 uEye,\n    uniform float4 uEnvParams,\n"
     WR_VS_FLASH_UNI
@@ -398,16 +398,17 @@ const char* kVsFlLitEnv =
     "    float fr = 1.0 - saturate(dot(n, -normalize(e)));\n    fr = fr * fr * fr * fr * fr;\n"
     "    vRefl = float4(reflect(e, n), uEnvParams.w + (1.0 - uEnvParams.w) * fr);\n" WR_VS_FLASH WR_VS_POS
     "}\n";
-#define WR_FS_FLENV(cut, uni, term, sum)                                                                              \
+#define WR_FS_FLENV(cut, uni, term)                                                                                   \
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float2 vLm : TEXCOORD1, float4 vRefl : TEXCOORD2,\n" \
     "            float3 vProj : TEXCOORD3, float3 vLight : TEXCOORD4, float3 vNormal : TEXCOORD5/*FOGIN*/,\n"          \
     "            uniform sampler2D uTex, uniform sampler2D uLightmap, uniform samplerCUBE uEnv, uniform sampler2D uEnvMask,\n" \
     "            uniform float4 uEnvTint, uniform float4 uEnvParams,\n" uni ") : COLOR\n"                              \
-    "{\n    float4 t = tex2D(uTex, vTex);\n" cut WR_FS_ENV_REFL term                                                  \
-    "    return float4((t.rgb * " sum("vColor.rgb * lit") " + s * vColor.rgb)/*FOGADD*/, t.a/*FOGA*/);\n}\n"
-const char* kFsFlLitEnv = WR_FS_FLENV("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
-const char* kFsCiLitEnv[2] = {WR_FS_FLENV("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
-                              WR_FS_FLENV(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+    "{\n    float4 t = tex2D(uTex, vTex);\n" cut WR_FS_ENV_REFL                                                       \
+    "    float3 light = vColor.rgb * lit;\n" term                                                                     \
+    "    return float4((t.rgb * light + s * vColor.rgb)/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlLitEnv = WR_FS_FLENV("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM);
+const char* kFsCiLitEnv[2] = {WR_FS_FLENV("", WR_FS_CINE_UNI, WR_FS_CINE_TERM),
+                              WR_FS_FLENV(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM)};
 const char* kVsFlVcol =
     "void main(\n" WR_VS_LIT_IN "    float4 aColor,\n    float4 aNormal,\n" WR_VS_FLASH_UNI
     "    float4 out gl_Position : POSITION,\n    float4 out vColor : COLOR,\n    float2 out vTex : TEXCOORD0,\n"
@@ -415,18 +416,18 @@ const char* kVsFlVcol =
     "{\n"
     "    vColor = float4(uColor.rgb * aColor.rgb * 2.0, uColor.a);\n    vTex = aTexCoord;\n" WR_VS_FLASH WR_VS_POS
     "}\n";
-#define WR_FS_FLVCOL(cut, uni, term, sum)                                                                             \
+#define WR_FS_FLVCOL(cut, uni, term)                                                                                  \
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float3 vProj : TEXCOORD1, float3 vLight : TEXCOORD2,\n" \
     "            float3 vNormal : TEXCOORD3/*FOGIN*/, uniform sampler2D uTex,\n" uni ") : COLOR\n"                     \
-    "{\n    float4 t = tex2D(uTex, vTex);\n" cut term                                                                 \
-    "    return float4(t.rgb * " sum("vColor.rgb") "/*FOGADD*/, t.a/*FOGA*/);\n}\n"
-const char* kFsFlVcol = WR_FS_FLVCOL("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM, WR_SUM_FLASH);
-const char* kFsCiVcol[2] = {WR_FS_FLVCOL("", WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE),
-                            WR_FS_FLVCOL(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM, WR_SUM_CINE)};
+    "{\n    float4 t = tex2D(uTex, vTex);\n" cut "    float3 light = vColor.rgb;\n" term                                \
+    "    return float4(t.rgb * light/*FOGADD*/, t.a/*FOGA*/);\n}\n"
+const char* kFsFlVcol = WR_FS_FLVCOL("", WR_FS_FLASH_UNI, WR_FS_FLASH_TERM);
+const char* kFsCiVcol[2] = {WR_FS_FLVCOL("", WR_FS_CINE_UNI, WR_FS_CINE_TERM),
+                            WR_FS_FLVCOL(WR_DISCARD, WR_FS_CINE_UNI, WR_FS_CINE_TERM)};
 // v0.66.4 a prop painted by its picture's alpha (kFsPaint), with either light.
 #define WR_PAINT "    t.rgb = t.rgb * pow(max(1.0 + uPaint.rgb * t.a, float3(0.0001, 0.0001, 0.0001)), float3(0.4545455, 0.4545455, 0.4545455));\n"
-const char* kFsFlPaint = WR_FS_FLVCOL(WR_PAINT, WR_FS_FLASH_UNI ", uniform float4 uPaint", WR_FS_FLASH_TERM, WR_SUM_FLASH);
-const char* kFsCiPaint = WR_FS_FLVCOL(WR_PAINT, WR_FS_CINE_UNI ", uniform float4 uPaint", WR_FS_CINE_TERM, WR_SUM_CINE);
+const char* kFsFlPaint = WR_FS_FLVCOL(WR_PAINT, WR_FS_FLASH_UNI ", uniform float4 uPaint", WR_FS_FLASH_TERM);
+const char* kFsCiPaint = WR_FS_FLVCOL(WR_PAINT, WR_FS_CINE_UNI ", uniform float4 uPaint", WR_FS_CINE_TERM);
 // The tinted props (kFsTint) in it.
 const char* kFsCiTint =
     "float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float3 vProj : TEXCOORD1, float3 vLight : TEXCOORD2,\n"
@@ -434,16 +435,14 @@ const char* kFsCiTint =
     WR_FS_CINE_UNI ") : COLOR\n"
     "{\n    float4 b = tex2D(uTex, vTex);\n    float u = b.a * uTint.z + uTint.w;\n"
     "    float3 ts = tex2D(uTex2, float2(u, uTint.x)).rgb;\n    float3 tc = tex2D(uTex2, float2(u, uTint.y)).rgb;\n"
-    "    float3 tinted = lerp(tc, ts, b.g);\n" WR_FS_CINE_TERM
-    "    return float4(tinted * " WR_SUM_CINE("vColor.rgb") "/*FOGADD*/, 1.0/*FOGA*/);\n}\n";
+    "    float3 tinted = lerp(tc, ts, b.g);\n    float3 light = vColor.rgb;\n" WR_FS_CINE_TERM
+    "    return float4(tinted * light/*FOGADD*/, 1.0/*FOGA*/);\n}\n";
 #undef WR_FS_FLLIT
 #undef WR_FS_FLBLEND
 #undef WR_FS_FLENV
 #undef WR_FS_FLVCOL
 #undef WR_PAINT
 #undef WR_DISCARD
-#undef WR_SUM_CINE
-#undef WR_SUM_FLASH
 // Marker replacements: off (fog off) and on. The fog programs are only used in the textured
 // view, where uColor is white, so vColor.a (otherwise uColor.a) is free to carry the fog amount
 // and the fragment alpha is the texture's alone.
@@ -802,7 +801,7 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
         return src->get(uint64_t(gpu_off[g]) + byte_off, bytes);
     };
     bool fail = false;
-    fog_ = h.fog;
+    fog_ = map_fog_ = h.fog;
     LOGI("fog: %s, colour %.0f %.0f %.0f, %.0f-%.0f, max density %.2f, far clip %.0f", fog_.enabled ? "on" : "off", fog_.color[0] * 255,
          fog_.color[1] * 255, fog_.color[2] * 255, fog_.start, fog_.end, fog_.max_density, fog_.far_z);
     // One vertex buffer per chunk. With a single shared VBO, each chunk's attribute pointers
@@ -962,6 +961,15 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
         }
         for (uint32_t i = 0; i < pdraw_count_; ++i)
             pdraws_[i] = {v.prop_draws[i].material, v.prop_draws[i].lightmap, v.prop_draws[i].first_index, v.prop_draws[i].index_count};
+        std::vector<uint32_t> shown(pmodel_count_);  // v1.0.6 how many of a model's draws the survivors see: those come first
+        for (uint32_t m = 0; m < pmodel_count_; ++m) {
+            const vmapfmt::PropModel& pm = v.prop_models[m];
+            for (uint32_t k = 0; k < pm.draw_count; ++k) {
+                const DrawInfo d = pdraws_[pm.first_draw + k];
+                if (d.material < material_count_ && only_for_infected(v.str(v.materials[d.material].name))) continue;
+                pdraws_[pm.first_draw + shown[m]++] = d;
+            }
+        }
         glGenBuffers(1, &prop_ibo_);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prop_ibo_);
         {
@@ -988,7 +996,7 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
         for (uint32_t m = 0; m < pmodel_count_; ++m) {
             const vmapfmt::PropModel& pm = v.prop_models[m];
             pmodels_[m].first_draw = pm.first_draw;
-            pmodels_[m].draw_count = pm.draw_count;
+            pmodels_[m].draw_count = shown[m];
             glGenBuffers(1, &pmodels_[m].vbo);
             glBindBuffer(GL_ARRAY_BUFFER, pmodels_[m].vbo);
             const uint8_t* pv = fetch(v.prop_vertices, 2, size_t(pm.first_vertex) * prop_stride_,
@@ -1079,6 +1087,16 @@ bool WorldRenderer::load(const vmapfmt::VmapView& v, plat::FileWindow* src, cons
 bool WorldRenderer::is_mod2x(const char* name) {
     for (const char* k : {"effects/docks_shadow", "decals/bloodstain_002", "decals/bloodstain_101", "lighthouse/graffiti/team/pro_na_gang_black"})
         if (!strcmp(name, k)) return true;
+    return false;
+}
+
+// v1.0.6 [Data] The materials with a "PlayerTeam" 3 on the game's models, all there are: the glow on what only the infected
+// break, and the signs that keep them on their side. [Bin] client.dll 0x10293230: 0, the material's alpha, for everybody
+// else. (The converter leaves such faces of the map itself out, vmt::Material::hidden_from; not these.)
+bool WorldRenderer::only_for_infected(const char* name) {
+    for (const char* k : {"models/effects/tankwall", "effects/tankwall", "effects/tankwall_128scale", "tools/hulkwall", "tools/hulkwallglow",
+                          "models/props_misc/wrongway_sign01", "models/props_misc/wrongway_sign01_optimized", "models/lighthouse/spawn_boundary"})
+        if (!strcasecmp(name, k)) return true;
     return false;
 }
 
@@ -1310,7 +1328,7 @@ void WorldRenderer::prepare(int pi, const Program& p) {
     const Flashlight* fl = g_flashlight;
     glUniformMatrix4fv(p.flash_vp, 1, GL_FALSE, f.flash_tex.m);
     glUniform3f(p.flash_pos, fl->pos[0], fl->pos[1], fl->pos[2]);
-    glUniform4f(p.atten, Flashlight::kConstant, Flashlight::kLinear, Flashlight::kQuadratic, 0.f);
+    glUniform4f(p.atten, Flashlight::kConstant, Flashlight::kLinear, Flashlight::kQuadratic, fl->far_z * fl->far_z);  // v1.0.6 .w
     glUniform1f(p.flash_far, 1.f / (0.4f * fl->far_z));
     glUniform1i(p.cookie, 5);
 }

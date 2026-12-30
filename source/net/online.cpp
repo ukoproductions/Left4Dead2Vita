@@ -36,10 +36,21 @@ DhtId key_of(int topic) {
 void Online::carry(Socket* s) {
     s_ = s;
     if (!s) end();
+    by_second_.clear();
+    second_.reset();
+}
+
+void Online::by_second(const Address& a) {
+    for (const Address& k : by_second_)
+        if (k == a) return;
+    if (by_second_.size() >= 32) by_second_.erase(by_second_.begin());  // [Ours]
+    by_second_.push_back(a);
 }
 
 void Online::begin(Role r, const uint8_t secret[32], bool anywhere, double now) {
     end();
+    by_second_.clear();
+    second_.reset();
     if (!s_ || r == Role::None) return;
     role_ = r;
     anywhere_ = anywhere;
@@ -72,7 +83,11 @@ int Online::recv(Address* from, uint8_t* buf, size_t cap) {
     if (!s_) return -1;
     uint8_t in[1500];  // the table's answers may be longer than our own packets
     for (int budget = 256; budget > 0; --budget) {
-        const int n = s_->recv(from, in, sizeof in);
+        int n = s_->recv(from, in, sizeof in);
+        if (n < 0 && second_) {
+            n = second_->recv(from, in, sizeof in);
+            if (n >= 0 && !from->adhoc) by_second(*from);  // (its answer goes the same way)
+        }
         if (n < 0) return -1;
         if (!from->adhoc && meet_.packet(*from, in, static_cast<size_t>(n), now_)) continue;
         if (!from->adhoc && table_ && dht_.packet(*from, in, static_cast<size_t>(n), now_)) continue;
@@ -95,6 +110,11 @@ void Online::update(double now, Browser* list) {
     now_ = now;
     if (role_ == Role::None || !s_) return;
     meet_.update(now, list);
+    if (meet_.wants_second() && !second_ && make_) {
+        second_.reset(make_(make_ctx_));
+        meet_.second(second_.get());
+    }
+    for (Address a; meet_.goes_by_second(&a);) by_second(a);
     if (meet_.up()) served_ = now;
     if (!table_ && !quiet_ && now - served_ > kFallback) begin_table(now);
     if (!table_) return;

@@ -136,10 +136,14 @@ bool read(Reader& r, ItemMsg* m) {
 
 bool write(Writer& w, const ReadyMsg& m) {
     w.str(m.map, kMapMax);
+    w.u16(m.round);
+    w.u8(m.caught_up ? 1 : 0);
     return w.ok();
 }
 bool read(Reader& r, ReadyMsg* m) {
     r.str(m->map, sizeof m->map, kMapMax);
+    m->round = r.u16();
+    m->caught_up = r.boolean();
     return done(r);
 }
 
@@ -334,12 +338,18 @@ bool write(Writer& w, const MapMsg& m) {
     w.str(m.map, kMapMax);
     w.u8(m.next_chapter ? 1 : 0);
     w.u32(m.seed);
+    w.u16(m.round);
+    w.u8(m.late ? 1 : 0);
+    w.u8(m.brought ? 1 : 0);
     return w.ok();
 }
 bool read(Reader& r, MapMsg* m) {
     r.str(m->map, sizeof m->map, kMapMax);
     m->next_chapter = r.boolean();
     m->seed = r.u32();
+    m->round = r.u16();
+    m->late = r.boolean();
+    m->brought = r.boolean();
     if (!m->map[0]) r.fail();
     return done(r);
 }
@@ -403,7 +413,8 @@ void item_read(Reader& r, NetItem* it) {
     r.str(it->cls, sizeof it->cls, kClsMax);
     pos(r, it->pos);
     velocity(r, it->vec);
-    it->flags = r.u8_max(127);
+    it->flags = r.u8_max(255);
+    if ((it->flags & NetItem::kLeft) && (it->op != ItemOp::Add || it->entity < 0 || it->entity > 15 || (it->flags & (NetItem::kFlying | NetItem::kLive)))) r.fail();
     it->clip = r.i16();
     if (it->clip < -1 || it->clip > 1000) r.fail();
     it->reserve = r.i16();
@@ -617,6 +628,157 @@ bool read(Reader& r, HurtMsg* m) {
     m->kind = r.u8_max(3);
     m->id = r.u32();
     if (m->amount == 0 || (m->kind == 3 ? m->id > 3 : m->kind != 2 && m->id != 0)) r.fail();
+    return done(r);
+}
+
+bool write(Writer& w, const RockMsg& m) {
+    w.u8(m.burst ? 1 : 0);
+    w.u32(m.id);
+    vec(w, m.pos);
+    if (m.burst) return w.ok();
+    w.u32(m.by);
+    w.u8(m.kind);
+    w.f32(m.age);
+    vec(w, m.vel);
+    vec(w, m.ang);
+    w.f32(m.turn[0]);
+    w.f32(m.turn[1]);
+    return w.ok();
+}
+bool read(Reader& r, RockMsg* m) {
+    m->burst = r.u8_max(1) != 0;
+    m->id = r.u32();
+    pos(r, m->pos);
+    if (m->burst) return done(r);
+    m->by = r.u32();
+    m->kind = r.u8_max(1);
+    m->age = r.f32();
+    if (!(m->age >= 0.f && m->age <= kMaxRockAge)) r.fail();
+    velocity(r, m->vel);
+    auto degrees = [&](float* v) {
+        *v = r.f32();
+        if (!(fabsf(*v) <= 360.f)) r.fail();
+    };
+    for (float& v : m->ang) degrees(&v);
+    for (float& v : m->turn) degrees(&v);
+    return done(r);
+}
+
+bool write(Writer& w, const ClosetMsg& m) {
+    w.u8(static_cast<uint8_t>(m.what));
+    w.str(m.who, kCharMax);
+    if (m.what == ClosetWhat::Abandoned) return w.ok();
+    if (m.what == ClosetWhat::Free) w.str(m.by, kCharMax);
+    vec(w, m.pos);
+    w.f32(m.yaw);
+    w.u16(m.entity);
+    return w.ok();
+}
+bool read(Reader& r, ClosetMsg* m) {
+    m->what = static_cast<ClosetWhat>(r.u8_max(static_cast<uint8_t>(ClosetWhat::kCount) - 1));
+    r.str(m->who, sizeof m->who, kCharMax);
+    if (!m->who[0]) r.fail();
+    m->by[0] = 0;
+    if (m->what == ClosetWhat::Abandoned) return done(r);
+    if (m->what == ClosetWhat::Free) r.str(m->by, sizeof m->by, kCharMax);
+    pos(r, m->pos);
+    m->yaw = r.f32();
+    if (!(fabsf(m->yaw) <= 360.f)) r.fail();
+    m->entity = r.u16();
+    return done(r);
+}
+
+bool past_add(PastMsg* m, const PastEntry& e) {
+    if (!e.size || kPastHead + e.size > kPastRoom - m->size) return false;
+    Writer w(m->data + m->size, kPastRoom - m->size);
+    w.u32(e.ms);
+    w.u8(static_cast<uint8_t>(e.what));
+    w.u16(static_cast<uint16_t>(e.size));
+    w.bytes(e.body, e.size);
+    if (!w.ok()) return false;
+    m->size = static_cast<uint16_t>(m->size + w.size());
+    return true;
+}
+bool past_next(const uint8_t* data, size_t size, size_t* at, PastEntry* out) {
+    if (*at >= size) return false;
+    Reader r(data + *at, size - *at);
+    out->ms = r.u32();
+    out->what = static_cast<GameMsg>(r.u8());
+    out->size = r.u16();
+    out->body = r.take(out->size);
+    if (!r.ok()) return false;
+    *at += r.pos();
+    return true;
+}
+bool write(Writer& w, const PastMsg& m) {
+    w.u8(static_cast<uint8_t>(m.step));
+    w.u32(m.now);
+    w.bytes(m.data, m.size);
+    return w.ok();
+}
+bool read(Reader& r, PastMsg* m) {
+    m->size = 0;
+    m->step = static_cast<PastStep>(r.u8_max(static_cast<uint8_t>(PastStep::kCount) - 1));
+    m->now = r.u32();
+    const size_t n = r.left();
+    if (m->now > kMaxMapTime || n > kPastRoom) r.fail();
+    if (!r.ok()) return false;
+    r.bytes(m->data, n);
+    // Its entries: whole ones to the very end, in the order of their times. What is in them is read as it is used.
+    size_t at = 0;
+    uint32_t before = 0;
+    PastEntry e;
+    while (past_next(m->data, n, &at, &e)) {
+        if (!e.size || e.ms < before || e.ms > m->now || (e.what != GameMsg::Inputs && e.what != GameMsg::EntSpawn)) r.fail();
+        before = e.ms;
+    }
+    if (at != n) r.fail();
+    if (!done(r)) return false;
+    m->size = static_cast<uint16_t>(n);
+    return true;
+}
+
+bool write(Writer& w, const CarryMsg& m) {
+    w.str(m.who, kCharMax);
+    w.u8(m.active);
+    w.u8(m.count);
+    for (int i = 0; i < m.count && i <= kNetSlots; ++i) {
+        const NetItem& it = m.item[i];
+        w.u8(static_cast<uint8_t>(it.index));
+        w.str(it.cls, kClsMax);
+        w.u8(it.flags);
+        w.i16(it.entity);
+        w.i16(it.clip);
+        w.i16(it.reserve);
+        w.u8(it.upgrade);
+        w.u16(it.upgrade_left);
+    }
+    return w.ok();
+}
+bool read(Reader& r, CarryMsg* m) {
+    r.str(m->who, sizeof m->who, kCharMax);
+    if (!m->who[0]) r.fail();
+    m->active = r.u8_max(kNetSlots - 1);
+    m->count = r.u8_max(kNetSlots + 1);
+    unsigned there = 0;
+    for (int i = 0; i < m->count && r.ok(); ++i) {
+        NetItem& it = m->item[i] = NetItem();
+        it.index = r.u8_max(kNetSlots);
+        if (there & (1u << it.index)) r.fail();
+        there |= 1u << it.index;
+        r.str(it.cls, sizeof it.cls, kClsMax);
+        if (!it.cls[0]) r.fail();
+        it.flags = r.u8();
+        if (it.flags & ~(NetItem::kDual | NetItem::kLaser | NetItem::kGlows)) r.fail();
+        it.entity = r.i16();
+        if (it.entity < -1) r.fail();
+        it.clip = r.i16();
+        if (it.clip < -1 || it.clip > 1000) r.fail();
+        it.reserve = r.i16();
+        if (it.reserve < -2 || it.reserve > 2000) r.fail();
+        it.upgrade = r.u8_max(2);
+        it.upgrade_left = r.u16_max(1000);
+    }
     return done(r);
 }
 

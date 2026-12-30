@@ -40,6 +40,7 @@ public:
         bool l4d1 = false;           // the first game's survivors
         bool first_chapter = true;   // of its campaign
         bool survival = false, scavenge = false, versus = false;
+        bool late = false;           // v1.0.6 [Ours] this player comes in while the round is on: no start room's piece
     };
     // A round begins: everything stops, and the start room's piece plays.
     void start(const Map& m, double now);

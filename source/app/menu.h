@@ -138,6 +138,8 @@ enum class Action {
     InviteJoin,     // go to the lobby of `invite`
     InviteLater,    // don't
     FrameRate,      // v0.67.0 the player changed lock30()
+    VoiceChat,      // v1.0.6 the player changed voice_on()
+    LobbyMute,      // v1.0.6 the player mutes mute_name(), or hears them again
 };
 // v0.51.6 [SDK] the menu's interface sounds (Alien Swarm's CBaseModPanel::PlayUISound, the
 // same L4D360UI code; [Bin] gameui.dll holds these wave names): focus moved, accepted, back,
@@ -178,27 +180,31 @@ extern const char* const kAccessTips[kAccessCount];
 struct FoundGame {
     std::string host, mode, map;
     int players = 0, max_players = 4, difficulty = 1;
-    bool in_game = false, compatible = true;
+    bool in_game = false, in_finale = false, compatible = true;  // v1.0.6 a game that is on can be joined, but not in its finale
     int ping = 0;  // v0.67.0 milliseconds
     int reach = 0;  // v1.0.1 0 this Vita talks to its host, 1 the way there is being opened, 2 the routers don't let it through
     uint32_t id = 0;  // v1.0.3 another number for each game
     bool have_map = true;
-    bool open() const { return compatible && have_map && !in_game && players < max_players && reach != 2; }
+    bool open() const { return compatible && have_map && !in_finale && players < max_players && reach != 2; }
 };
 // v0.59.0: the lobby as the app sees it (names are PSN names).
 struct LobbyView {
     enum class State { Searching, Joining, Failed, In } state = State::Joining;  // v0.67.0 Searching: Quick Match
     std::string failure;  // why joining failed or the lobby ended
     bool host = false;
+    bool in_game = false;  // v1.0.6 the game is on: this player came late, or looks at it from the pause menu
     int you = -1;  // your slot
     struct Player {
         bool present = false;
         std::string name;
         int character = 4;
         bool ready = false;
+        bool speaks = false, muted = false;  // v1.0.6 voice chat (the app fills them)
     } players[4];
     std::string mode, map, share;  // share: what the host tells friends (Public games), else empty
     int difficulty = 1, access = kAccessLan;
+    // v1.0.6 voice chat: whether anybody here can hear this player, and whether the microphone could not be opened.
+    bool voice_ready = false, voice_failed = false, voice_off = false;  // off: by the options
     // v0.62.8 survivor `c` is another player's (Random, 4, never is).
     bool taken(int c) const {
         if (c >= 4) return false;
@@ -218,14 +224,15 @@ struct Invite {
     uint32_t id = 0;  // another number for each
     std::string from, mode, map;
     int players = 0, max_players = 4, difficulty = 1;
-    bool compatible = true, have_map = true;
-    bool open() const { return compatible && have_map && players < max_players; }
+    bool compatible = true, have_map = true, in_finale = false;
+    bool open() const { return compatible && have_map && !in_finale && players < max_players; }
 };
 
 // v0.59.2 Lobby rows ([Data] gamelobby.res $X360: BtnChangeGameSettings, DrpCharacter,
 // DrpInviteFriends, DrpGameAccess, BtnStartGame; Circle leaves, as the 360 has no Leave row). A
 // joined player's start row is the game's BtnRequestStart, kept as our Ready toggle [Ours].
-enum LobbyRow { kLobbySettings, kLobbyCharacter, kLobbyInvite, kLobbyAccess, kLobbyStart, kLobbyRows };
+// v1.0.6 The last one is the PC's BtnVoiceButton (START VOICE CHAT): the 360 leaves that to its headset.
+enum LobbyRow { kLobbySettings, kLobbyCharacter, kLobbyInvite, kLobbyAccess, kLobbyStart, kLobbyVoice, kLobbyRows };
 // The lobby rows that work. v1.0.0 the settings and the permissions are the leader's, and a LAN game's access stays as it
 // is ([Data] their "disabled" tips). v1.0.3 Inviting: [Data] not in a LAN game, nor when it is full; [Ours] the leader's.
 inline bool lobby_full(const LobbyView& v) {
@@ -235,19 +242,20 @@ inline bool lobby_full(const LobbyView& v) {
 }
 inline bool lobby_row_works(int row, const LobbyView& v) {
     if (row == kLobbyInvite) return v.host && v.access != kAccessLan && !lobby_full(v);
+    if (v.in_game && row != kLobbyVoice) return false;  // v1.0.6
     if (row == kLobbySettings) return v.host;
     if (row == kLobbyAccess) return v.host && v.access != kAccessLan;
+    if (row == kLobbyVoice) return v.voice_ready && !v.voice_off;
     return row == kLobbyCharacter || row == kLobbyStart;
 }
 // v1.0.0 [Data] gamelobby.res: the row's tip, or why it does not work (tokens).
-const char* lobby_row_tip(int row, const LobbyView& v);
+const char* lobby_row_tip(int row, const LobbyView& v, bool voice_open = false);
 // v1.0.0 [Data] DropDownLobbyGameAccess.res: Private, (Friends Only), Public.
 constexpr int kLobbyAccesses = 2;
 constexpr int lobby_access(int item) { return item == 0 ? kAccessPrivate : kAccessPublic; }
 
-// Pause rows ([Data] ingamemainmenu.res; the vote, invite, leaderboard and idle rows are for
-// games with other players and are left out offline).
-enum PauseRow { kRowReturn, kRowPauseAchievements, kRowPauseOptions, kRowExit, kPauseRows };
+// Pause rows ([Data] ingamemainmenu.res; the idle, vote and leaderboard rows are left out). v1.0.6 The invites' row.
+enum PauseRow { kRowReturn, kRowPauseInvite, kRowPauseAchievements, kRowPauseOptions, kRowExit, kPauseRows };
 
 class Menu {
 public:
@@ -328,12 +336,20 @@ public:
     // The question of an invite is on the screen; it comes up over any menu (in a game, over the pause menu).
     bool invited() const { return invite.on && ask_ == Action::None && screen_ != Screen::None; }
     bool leaves() const { return screen_ == Screen::Pause || screen_ == Screen::Lobby || screen_ == Screen::Invite; }  // it means leaving something
+    bool paused() const { return screen_ == Screen::Pause || (screen_ == Screen::Invite && invite_from_ == Screen::Pause); }  // v1.0.6
     const std::string& friend_name() const { return friend_name_; }
     // v0.67.0 [Data] gamelobby.res: right from the lobby's rows are the players, and a player opens a flyout. Of the
     // leader's (DropDownLobbySteamPlayerLeader.res) only Kick Player works here, so only the host goes there.
     int lobby_player() const { return player_; }   // the chosen player's slot; -1: the rows have the focus
     bool kick_open() const { return kick_open_; }  // the flyout of that player
     int kick_slot() const { return kick_slot_; }
+    // v1.0.6 [Data] DropDownLobbySteamPlayer.res, ...Leader.res: "Mute Player", and for the leader "Boot Player" below it.
+    int kick_item() const { return kick_item_; }
+    int kick_items() const { return lobby.host ? 2 : 1; }
+    const std::string& mute_name() const { return mute_name_; }
+    // v1.0.6 the lobby's microphone: open from START VOICE CHAT to STOP VOICE CHAT, or until the lobby is left.
+    bool voice_open() const { return voice_open_ && screen_ == Screen::Lobby && lobby.state == LobbyView::State::In; }
+    void close_voice() { voice_open_ = false; }
     bool online() const { return online_; }    // may go online
     // The lobby was opened by the app (hosting, or joining a game it was asked to).
     void open_lobby() { open(Screen::Lobby); }
@@ -343,11 +359,19 @@ public:
     float notice() const { return notice_; }
     // Whether a main or pause row is one of the placeholders.
     static bool main_row_works(int row) { return row == kRowModes || row == kRowOptions || row == kRowQuit; }
-    static bool pause_row_works(int row) { return row == kRowReturn || row == kRowPauseOptions || row == kRowExit; }
+    bool pause_row_works(int row) const {
+        if (row == kRowPauseInvite) return lobby.state == LobbyView::State::In && lobby_row_works(kLobbyInvite, lobby);  // v1.0.6
+        return row == kRowReturn || row == kRowPauseOptions || row == kRowExit;
+    }
     // v0.67.0 [Ours] by request: the frame rate, up to the screen's 60 or an even 30. The Options rows switch it (the
     // game's own option screens are not here yet).
     bool lock30() const { return lock30_; }
     void set_lock30(bool on) { lock30_ = on; }
+    // v1.0.6 The Options rows open a flyout, as the game's do ([Data] OptionsFlyout.res); [Ours] what is in it.
+    enum Option { kOptFrameRate, kOptVoice, kOptions };
+    int option() const { return option_; }  // the focused one, -1 while the flyout is closed
+    bool voice_on() const { return voice_on_; }
+    void set_voice_on(bool on) { voice_on_ = on; }
 
 private:
     void pick_first_available_chapter();
@@ -358,6 +382,7 @@ private:
     Action update_inner(const Input& in, float dt);
     UISound ui_sound_ = UISound::None;
     Screen screen_ = Screen::None;
+    Screen invite_from_ = Screen::Lobby;  // v1.0.6 where the friends' list was opened
     int focus_ = 0;
     int mode_ = kSinglePlayerMode;
     int campaign_ = 0, chapter_ = 0;
@@ -391,8 +416,12 @@ private:
     float ask_age_ = 0;
     int player_ = -1, kick_slot_ = -1;
     bool kick_open_ = false;
-    std::string kick_name_;
+    int kick_item_ = 0;
+    std::string kick_name_, mute_name_;
     bool lock30_ = false;
+    int option_ = -1;
+    bool voice_on_ = true, voice_open_ = false;
+    Action options(const Input& in, int vert);
 };
 
 }  // namespace menu

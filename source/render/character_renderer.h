@@ -54,6 +54,10 @@ struct CharacterModel {
     bool load(const char* data_dir, const char* name, TexFilter filter, const char* dir = "characters", bool keep_mesh = false);
     void drop_mesh();  // later, after make_face()
     void unload();
+    // v1.0.6 the body with fewer triangles for its outline from some way off (shared/vchr_shell.h). Before drop_mesh().
+    unsigned shell_ibo = 0;
+    uint32_t shell_count = 0;
+    bool make_shell(float cell);
     // v0.63.0 the face: `flexed` (one byte per vertex) marks those a flex moves.
     FaceMesh face;
     bool make_face(const uint8_t* flexed);  // before drop_mesh()
@@ -125,6 +129,10 @@ public:
     // fixed light without one). begin() resets to the fixed light.
     // v0.66.4 `boosted`, `other`: ModelLight::cube_at.
     void light_at(const float p[3], bool boosted = false, const float* other = nullptr);
+    // v1.0.6 The same in two steps: light_cube works it out on any thread (the workers do with the pose), set_light
+    // has the next draws use it.
+    static void light_cube(const float p[3], bool boosted, const float* other, float out[6][3]);
+    void set_light(const float cube[6][3]);
     // v0.66.4 after light_at: the next draws in a prop's own colour (ent::PropState::paint; 0 none), which is the
     // same as that much less light.
     void paint(uint32_t color);
@@ -141,6 +149,10 @@ public:
     // bit 2.
     void outline_begin();
     void outline(const CharacterModel& m, const float* skin, const float rgb[3], CharacterDrawStats* stats);
+    // v1.0.6 the two halves of it, for several who glow at once: all of them marked first, no ring runs across another's
+    // body ([Bin] the game's glow is one picture of all). `coarse`: with its shell, where it has one.
+    void outline_mark(const CharacterModel& m, const float* skin, bool coarse, CharacterDrawStats* stats);
+    void outline_ring(const CharacterModel& m, const float* skin, const float rgb[3], bool coarse, CharacterDrawStats* stats);
     void outline_end();
 
 private:
@@ -164,6 +176,10 @@ private:
     Program prog_;
     Program tint_;  // v0.49: Infected-shader materials coloured from their palette (optional)
     Program outline_;  // v0.50: glow outlines (vp, bones; tint = uColor, pal = uExpand)
+    Program outline_many_;  // v1.0.6 the same for models with more bones (the survivors)
+    bool outline_vp_[2] = {false, false};  // since outline_begin() they have been told the view
+    const Program* outline_for(const CharacterModel& m);
+    void outline_draw(const CharacterModel& m, const float* skin, bool coarse, CharacterDrawStats* stats);
     Program cutp_, cutt_;  // v0.50.2: prog_ and tint_ cutting wounds (optional)
     // v0.64.1 prog_, tint_, cutp_ and cutt_ lit by the flashlight in the same pass (fl_[i] for
     // base(i)); merge_ when each base program that exists has its own.

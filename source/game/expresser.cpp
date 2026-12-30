@@ -39,6 +39,8 @@ int priority(const std::string& c) {
         int prio;
     } k[] = {{"PlayerReloading", 0}, {"TLK_IDLE", 0},         {"TLK_REMARK", 0},       {"PlayerExertionMajor", 0},
              {"PlayerExertionMinor", 0}, {"CallForRescue", 0}, {"PlayerTaunt", 2},      {"PlayerDeath", 3},
+             // v1.0.6 [Bin] 0x1033b52b what "vocalize smartlook" says
+             {"PlayerLook", 2},          {"PlayerLookHere", 2}, {"PlayerSpotWeapon", 2}, {"PlayerIncoming", 2},
              {"PlayerTransition", 3},    {"PlayerPickup", 3},  {"PlayerOutsideCheckpoint", 3}};
     for (const auto& x : k)
         if (same(c, x.concept)) return x.prio;
@@ -203,6 +205,15 @@ void Speech::any(const std::string& concept, const Facts& extra, int issuer, flo
     l.at = now_ + static_cast<double>(delay);
     l.to = To::Any;
     l.issuer = issuer;
+    queue_.push_back(std::move(l));
+}
+
+void Speech::after(int id, const std::string& concept, const Facts& extra, float delay) {
+    Later l;
+    l.concept = concept;
+    l.extra = extra;
+    l.at = now_ + static_cast<double>(delay);
+    l.target = id;
     queue_.push_back(std::move(l));
 }
 

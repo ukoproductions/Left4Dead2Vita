@@ -170,8 +170,16 @@ The hunter's own activities are generic (`ACT_IDLE`, `ACT_WALK`, `ACT_RUN`, `ACT
 
 `source/game/infected.*`, `source/app/infected_crowd.*`, `source/game/uncommon.h`. [Bin] server.dll, addresses in brackets.
 
-- **A hit to the head always kills** a common infected (0x10414ff0). [Bin] Jimmy Gibbs is the exception, and a riot
-  policeman in some of its movements.
+- **A hit to the head always kills** a common infected (0x10414ff0), but not Jimmy Gibbs, and the fallen survivor only
+  while he is calm.
+- **Heavy rounds end a common with one hit** (0x10405e80; 1.0.6): the Magnum always, the hunting and sniper rifles except in
+  Realism and what is based on it, the M60, the mounted guns, the minigun and the chainsaw always. The fallen survivor loses
+  exactly half of his health to a heavy round.
+- **Elsewhere than the head** the damage is taken times the difficulty's factor and `z_non_head_damage_factor_multiplier`;
+  blows are not.
+- **Shoves** (1.0.6): the third to sixth kills a common (0x10414540), but not a riot policeman nor Jimmy Gibbs. The fourth or
+  fifth within ten seconds kills a special infected (0x1032bc10: 250 damage). A Tank and a Witch cannot be shoved, nor can a Charger
+  unless `z_charger_allow_shove` is 1.
 - **Buckshot staggers.** A common that survives a shotgun hit from less than 250 units staggers as from a shove
   (0x10414ff0). It does not count as one of the shoves it can take (0.66.6).
 - **A burning round** sets the common alight for 30 s before its damage is counted (0x10405e80).
@@ -180,8 +188,7 @@ The hunter's own activities are generic (`ACT_IDLE`, `ACT_WALK`, `ACT_RUN`, `ACT
   - burnt or hit again, it turns for 0.3 to 0.6 s, at a rate of its own of up to 40° a second either way;
   - it screams every 1 to 3 s and hits nobody;
   - only a hit to the head ends it earlier.
-- **The uncommon infected in hazmat suits do not catch fire** (0x103fe070). Body type 11 of the uncommon ones; the others'
-  traits (section 7) are not in yet.
+- **The uncommon infected in hazmat suits do not catch fire** (0x103fe070). The others' traits are in section 11.
 
 ## 7. What came later, and what is still missing
 
@@ -193,12 +200,8 @@ This spec covers how the infected notice, chase and strike. Described elsewhere:
 - **climbing:** section 3; bile: the changelog, 0.46.0;
 - **their voices:** `docs/SPEC_sound.md`, section 10.
 
-**The uncommon infected** ([Bin] 0x10402520) differ from the others only by the hazmat ones' fireproof suits so far. Not in:
-the riot police's armour against bullets from the front, road workers who don't hear pipe bombs, what the mud men, the
-fallen survivor, the clown and Jimmy Gibbs do, and the hazmat ones' bile jar.
-
-Still missing (0.66.6): fleeing (the fallen survivor), being blinded by fire, the ambient mobs, a clown's calls, and
-voices and blows as sounds they hear. The special infected still find their way by the older rules of our own.
+Still missing: being blinded by fire, the ambient mobs, a clown's calls, and voices and blows as sounds they hear. The
+special infected still find their way by the older rules of our own; what they do between their attacks is in section 10.
 
 ## 8. The Charger and the survivors it hits (0.66.1)
 
@@ -329,8 +332,7 @@ stand in it from beginning to end costs 116.
 - What the particle engine does for this, and for every other effect, and how bright a sprite is: docs/SPEC_particles.md.
 
 **Ours, or missing:** the pool doesn't burst on a breakable floor by its own rule, and it does on the sky (in the game it vanishes there).
-The picture behind the goo is copied once a frame, before the particles, so it holds no other particles. `$softedges` and a second
-sequence of the sheet (`$dualsequence`) are not drawn.
+The picture behind the goo is copied once a frame, before the particles, so it holds no other particles. `$softedges` is not drawn.
 
 ### In co-op **[Ours]**
 
@@ -338,3 +340,64 @@ The host flies the spit, spreads the acid and hurts the survivors. It sends the 
 `source/net/game_msgs.h`): a spit with its place, speed, tumble and age, its burst, and a pool with the place of each piece. They move and draw
 it by the rules above and hurt nobody. The flames of a molotov are spread by each Vita on its own, from the same place and throw, so they can
 lie a little differently; the host's hurt.
+
+## 9a. The Tank's rock (1.0.6) **[Bin]** CTankRock, 0x10367c70 to 0x1036a300; [Ours] in source/game/rock.h
+
+- He tears it out of the ground and lifts it over his head **in his hands** (his clip's `AE_ATTACK_HIT`); it leaves them at `AE_ATTACK_END`, at 800
+  units a second the way he looks, plus his own speed. If he dies or stumbles before that, it is gone.
+- He aims where the survivor will be: half a second and the flight's time ahead, higher by 0.01 degrees a unit away, 30 at the most. On
+  Easy he does not lead and misses by 100 units.
+- It falls with 0.4 of the world's gravity. Its box grows from 4 to 16 units to each side in half a second; from then on 50 damage break it.
+- It hits a survivor within 100 units of its way (75 on Easy) with nothing between, not in a saferoom. One who is down is hit only when it
+  runs into them, and takes nothing. Infected in its way are hit and don't stop it; nor does what breaks, or a door within 40 units.
+- On earth and grass he throws a tree trunk, anywhere else a lump of concrete **[Data]**.
+
+## 10. The special infected between their attacks (1.0.6) **[Bin]**
+
+`source/game/lurk.*` (server.dll's addresses are in its header), `source/app/infected_crowd.cpp`. Before 1.0.6 every one of them ran straight
+at the survivors from the moment it came.
+
+**Being seen.** One of its middle, feet and head is in the open before a survivor's eyes, nearer than the fog hides. *In view* means that
+survivor also looks that way; *in the open* does not ask that.
+
+**Far ahead.** More than 1500 of the way in front of its victim and in nobody's view, a Hunter, Boomer or Smoker stands still and lets the
+survivors come.
+
+**At a corner.** A Hunter or a Boomer more than 30 from its victim stays where it is while no survivor can see its nav area but the next one on
+its way is one they can see. It strikes from there. Not during a finale or a mob event, nor while its victim is in trouble or
+has already got 500 past it.
+
+| Who | What it does |
+|---|---|
+| **Hunter** | Crouches from 750 on, for a second before he leaps. Hurt by anything but fire, or shoved, he leaps into cover within 750, and comes again from there. Not when a survivor is within 75, or all are more than 1000 away. |
+| **Boomer** | Goes for cover when he has been in view for more than a second and is still more than 250 beyond his reach, or when he is empty and nobody is covered. Hides there 4 to 6 seconds. |
+| **Smoker** | With his tongue ready he looks for a place at least 18 above his victim, the higher the likelier, and shoots as soon as he can. While it comes back he takes cover within 750, or stands still if he is out of the open. |
+| **Charger** | Waits where he came until he is in view or burns, a finale or event is on, the next mob is under 2 seconds away, or his victim has got 500 past him. |
+| **Spitter** | Lies in ambush along the way ahead, for 30 seconds at most: until she is seen, hurt or passed, or somebody comes within 720. After a spit she does it again every other time. |
+| **Jockey** | Only ever attacks. |
+
+- **Cover** is the area that the fewest survivors can see, and of those the farthest from them, with a clear line to its middle.
+- **The moment before a leap or a charge** depends on the difficulty: 0.2 to 0.66 s on Easy, 0.1 to 0.33 s on Normal, 0.1 s above that.
+- **The calm after a peak,** on Easy and Normal and not in a finale: they stay in cover.
+- **Mode scripts:** `cm_AggressiveSpecials` takes the waiting away; `cm_SpecialsRetreatToCover` keeps them in cover.
+- **[Ours]** One special a frame has its being seen looked at. Where the game looks for a place again at once, ours waits a second. On a map
+  without a visibility file, or when lured by a pipe bomb or bile, they don't lie in wait.
+- **Not done:** `SpecialInfectedAssault`; an area's own number that the Spitter also asks for (its meaning was not found).
+
+## 11. The uncommon infected (1.0.6) **[Bin]**
+
+`source/game/uncommon.h`; server.dll 0x10402a94 to 0x10402c32.
+
+| Who | What is different |
+|---|---|
+| **Hazmat suit** | Doesn't burn. One in ten carries a bile jar and drops it. |
+| **Mud man** | Runs on all fours. (The mud his blows throw in your eyes is not done.) |
+| **Road worker** | Doesn't hear pipe bombs. |
+| **Riot police** | Armoured against bullets from the front; shoves don't kill him. Fifteen in a hundred drop a tonfa (three in a hundred of the ordinary police). |
+| **Fallen survivor** | Twenty times the health. Runs away from the survivors when he notices them. Drops what he carries: a molotov, and by chance a pipe bomb, pills and a first aid kit. One at a time, and none for 300 s after one was killed. |
+| **Jimmy Gibbs Jr.** | May come once in the mall's finale, one time in three, 60 to 240 s after it began. Doesn't burn, doesn't hear pipe bombs; twenty times the health from Normal on. |
+
+**Female Boomers** come one time in four (0x1031a7ac), unless the mission forbids it; the four campaigns that have them are Dark Carnival, Swamp
+Fever, The Parish and Cold Stream. They are the same but for their looks and voice.
+
+**Not done:** the things on the fallen survivor's and the hazmat suit's bodies are not drawn.

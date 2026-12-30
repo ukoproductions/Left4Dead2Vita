@@ -48,11 +48,14 @@ void System::clear() {
     changelevels_.clear();
     level_change_.clear();
     changelevel_think_ = 0;
+    needs_gnome_ = gnome_wanted_ = gnome_in_ = false;
+    rescue_trigger_ = -1;
     nav_regions_.clear();
     borders_.clear();
     borders_changed_ = true;
     map_name_.clear();
     recorded_.clear();  // v0.61.0
+    rescue_opened_.clear();
     follower_damage_.clear();
     cars_.clear();
     on_car_ = false;
@@ -484,6 +487,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
         en.max_health = en.health;
         if (en.health > 0 && en.model >= 0 && !en.prop_count) breakables_.push_back(static_cast<int>(e));
     }
+    for (size_t e = 0; e < ents_.size(); ++e) set_only(static_cast<int>(e));  // v1.0.6
 
     // Class set-up.
     for (size_t i = 0; i < ents_.size(); ++i) {
@@ -1540,7 +1544,10 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
         }
         case Cls::Breakable:
             if (ieq(in, "_snap")) {  // v0.65.0 stood on (stand_on)
+                const obst::Only only = en.only;
+                en.only = obst::Only::Anyone;  // v1.0.6 [SDK] BreakTouch: under anybody's weight
                 damage(e, en.health, kDmgAny);
+                ents_[static_cast<size_t>(e)].only = only;
                 return true;
             }
             if (ieq(in, "Break")) {
@@ -1891,13 +1898,39 @@ bool System::take_zombie_borders(std::vector<float>* out) {
     return true;
 }
 
-void System::rescue_spots(std::vector<float>* out) const {
+void System::rescue_spots(std::vector<RescueSpot>* out) const {
     out->clear();
-    for (int e = find_class("info_survivor_rescue"); e >= 0; e = find_class("info_survivor_rescue", e))
-        for (float v : ents_[static_cast<size_t>(e)].origin) out->push_back(v);
+    for (int e = find_class("info_survivor_rescue"); e >= 0; e = find_class("info_survivor_rescue", e)) {
+        RescueSpot s;
+        s.entity = e;
+        memcpy(s.pos, ents_[static_cast<size_t>(e)].origin, sizeof s.pos);
+        float ang[3] = {0, 0, 0};
+        tovec(key(e, "angles"), ang);
+        s.yaw = ang[1];
+        out->push_back(s);
+    }
 }
 
-bool System::door_within(const float lo[3], const float hi[3]) const {
+System::Leaf System::leaf(int door) const {
+    if (door < 0 || static_cast<size_t>(door) >= ents_.size()) return Leaf::Gone;
+    const Entity& d = ents_[static_cast<size_t>(door)];
+    if (d.cls != Cls::PropDoor || !d.spawned || d.killed) return Leaf::Gone;
+    return !d.moving && fabsf(d.angle) < 0.01f && d.target_angle == 0.f ? Leaf::Shut : Leaf::Open;
+}
+
+void System::set_rescue_door(int door) {
+    if (leaf(door) != Leaf::Gone) ents_[static_cast<size_t>(door)].rescue = true;
+}
+
+void System::end_rescue_doors() {
+    for (Entity& d : ents_) d.rescue = false;
+}
+
+void System::shut_door(int door) {
+    if (leaf(door) == Leaf::Open && ents_[static_cast<size_t>(door)].target_angle != 0.f) close_door(door, kWorld);
+}
+
+int System::prop_door(const float lo[3], const float hi[3]) const {
     for (int e : usables_) {
         const Entity& d = ents_[static_cast<size_t>(e)];
         if (d.cls != Cls::PropDoor || d.model < 0 || d.killed || !d.spawned) continue;
@@ -1905,9 +1938,9 @@ bool System::door_within(const float lo[3], const float hi[3]) const {
         const float* b = bm_[d.model].bounds_max;
         bool in = true;
         for (int k = 0; k < 3; ++k) in = in && a[k] + d.world[k] <= hi[k] && b[k] + d.world[k] >= lo[k];
-        if (in) return true;
+        if (in) return e;
     }
-    return false;
+    return -1;
 }
 
 void System::level_changes(std::vector<float>* middles) const {
@@ -2002,7 +2035,7 @@ bool System::passes_filter(int f, const Toucher& t, int depth) const {
     } else if (ieq(fe.classname, "filter_activator_model")) {
         ok = ieq(key(f, "model"), t.model);
     } else if (ieq(fe.classname, "filter_activator_class")) {
-        ok = ieq(key(f, "filterclass"), t.player ? "player" : t.cls == 7 ? "witch" : "infected");
+        ok = ieq(key(f, "filterclass"), t.classname ? t.classname : t.player ? "player" : t.cls == 7 ? "witch" : "infected");
     } else if (ieq(fe.classname, "filter_health")) {  // v0.66.0 [Bin] 0x100cd070: a player, with adrenaline or without
         ok = t.player && t.adrenaline == (keyi(f, "adrenalinepresence", 0) != 0) && t.health >= keyf(f, "healthmin", 0) &&
              t.health <= keyf(f, "healthmax", 100);
@@ -2067,24 +2100,30 @@ void System::open_door(int e, bool forward) {
     const float to = forward ? en.distance : -en.distance;
     if (en.target_angle == to) return;
     record(e, forward ? "_open" : "_openback", std::string());  // v0.61.0
+    if (en.rescue) {  // v1.0.6
+        en.rescue = false;
+        rescue_opened_.push_back({e, opener_});
+    }
     en.target_angle = to;
     en.moving = true;
     move_sound(e, true);
     fire(e, "OnOpen", kWorld);
 }
 
-bool System::bot_open_door(int model, const float from[3]) {
+bool System::bot_open_door(int model, const float from[3], int who) {
     const int e = model_entity(model);
     if (e < 0) return false;
     const Entity& en = ents_[static_cast<size_t>(e)];
     if ((en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating) || !usable(e) || en.locked) return false;
     if (en.target_angle != 0.f || en.angle != 0.f) return false;  // open, or on its way
+    opener_ = who;
     open_away(e, from);
+    opener_ = kWorld;
     say("entities: a bot opens %s", str(en.targetname).c_str());
     return true;
 }
 
-void System::bot_use_door(int model, const float from[3]) {
+void System::bot_use_door(int model, const float from[3], int who) {
     const int e = model_entity(model);
     if (e < 0 || !usable(e)) return;
     Entity& en = ents_[static_cast<size_t>(e)];
@@ -2095,7 +2134,9 @@ void System::bot_use_door(int model, const float from[3]) {
     } else if (en.cls == Cls::Door) {
         if (en.target_frac <= 0.5f) start_move(e, 1.f);
     } else if (en.target_angle == 0.f) {
+        opener_ = who;
         open_away(e, from);
+        opener_ = kWorld;
     }
 }
 
@@ -2197,7 +2238,9 @@ void System::use_on(int best, const float feet[3], int activator) {
                 fire(best, "OnClose", activator);
             }
         } else {
+            opener_ = activator;
             open_away(best, feet);
+            opener_ = kWorld;
         }
     }
 }
@@ -2209,6 +2252,15 @@ void System::open_cabinet(int e) {
     record(e, "_cabinet", std::string());
     emit(e, "Doors.Medkit_Cabinet");  // [Bin]
     anim_cmds_.push_back({AnimCommand::Set, e, "Open"});  // [Data] its ACT_DOOR_OPEN sequence, which holds
+}
+
+void System::cabinet_used(int e) {
+    if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return;
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.cls != Cls::Cabinet || en.opened) return;
+    en.opened = true;
+    record(e, "_cabinet", std::string());
+    anim_cmds_.push_back({AnimCommand::Set, e, "Open"});
 }
 
 std::vector<int> System::cabinets() const {
@@ -2304,14 +2356,15 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
     (void)dt;
     touchers_.clear();
     if (pv.present && pv.alive)
-        touchers_.push_back({kPlayer, pv.feet, pv.mins, pv.maxs, 2, 0, true, pv.incapacitated, pv.model, pv.eye, pv.fwd, pv.health, pv.adrenaline, true});
+        touchers_.push_back({kPlayer, pv.feet, pv.mins, pv.maxs, 2, 0, true, pv.incapacitated, pv.model, pv.eye, pv.fwd, pv.health, pv.adrenaline, true, nullptr,
+                             pv.weapon && ieq(Str{pv.weapon, static_cast<uint32_t>(strlen(pv.weapon))}, "weapon_gnome")});
     static const float kMins[2][3] = {{-16, -16, 0}, {-13, -13, 0}};
     static const float kMaxs[3][3] = {{16, 16, 71}, {13, 13, 71}, {16, 16, 36}};  // the last: crouched
     for (int i = 0; i < pv.other_count; ++i) {
         const Body& b = pv.others[i];
         const bool thin = b.radius < 16.f;
         touchers_.push_back({b.id, b.feet, kMins[thin], kMaxs[thin ? 1 : b.height < 60.f ? 2 : 0], b.team, b.cls, b.player, b.down, b.model, b.eye, b.fwd,
-                             b.health, b.adrenaline, b.human});
+                             b.health, b.adrenaline, b.human, nullptr, b.gnome});
     }
     bool specials = false;
     for (const Toucher& t : touchers_) specials = specials || (t.team == 3 && t.player);
@@ -2325,7 +2378,9 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
         if (en.spawned && !en.killed && en.enabled && world_) {
             const bool infected_too = (en.spawnflags & 66u) || (specials && (en.spawnflags & 1u));
             float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
-            if (!touchers_.empty()) volume_bounds(en, lo, hi);
+            // v1.0.6 [SDK] SF_TRIGGER_ALLOW_PHYSICS 8, and 64 for anything: what a survivor let go.
+            const bool things = pv.loose_count > 0 && (en.spawnflags & 72u) && !en.detect.n;
+            if (!touchers_.empty() || things) volume_bounds(en, lo, hi);
             const bool survivors = en.cls == Cls::TriggerEscape || en.cls == Cls::TriggerLaser;  // v0.66.0
             for (const Toucher& t : touchers_) {
                 if (t.team == 3 && (!infected_too || survivors)) break;  // they come last
@@ -2336,6 +2391,15 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
                 // (c1m2: the cola carried into the gun shop goes, and a new one stands outside).
                 if (en.detect.n && (t.id != kPlayer || !ieq(en.detect, pv.weapon ? pv.weapon : ""))) continue;
                 if (lets_touch(en, t) && in_volume(en, t.feet, t.mins, t.maxs)) in.push_back(t.id);
+            }
+            for (int i = 0; things && !survivors && i < pv.loose_count; ++i) {
+                const Loose& l = pv.loose[i];
+                bool apart = false;
+                for (int a = 0; a < 3; ++a) apart = apart || l.at[a] + l.mins[a] > hi[a] || l.at[a] + l.maxs[a] < lo[a];
+                if (apart) continue;
+                Toucher t{l.id, l.at, l.mins, l.maxs, 0, 0, false, false, l.model};
+                t.classname = l.classname;
+                if (passes_filter(en.filter, t) && in_volume(en, l.at, l.mins, l.maxs)) in.push_back(l.id);
             }
         }
         if (in.empty() && had.empty()) {
@@ -2354,10 +2418,11 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
         }
         const int team = keyi(e, "entireteam", 0);
         const bool with_down = team && keyi(e, "allowincap", 0) != 0;
+        const bool gnome = needs_gnome_ && e == rescue_trigger_;  // v1.0.6 (below)
         auto team_of = [&](int id) {
             for (const Toucher& t : touchers_)
                 if (t.id == id) return static_cast<int>(t.team);
-            return id == kPlayer || is_mate(id) ? 2 : 3;
+            return id == kPlayer || is_mate(id) ? 2 : is_loose(id) ? 0 : 3;
         };
         // Gone. (One switched off, or removed, forgets them without a word.)
         for (size_t i = had.size(); i-- > 0;) {
@@ -2373,7 +2438,7 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
             }
             fire(e, "OnEndTouch", id);
             if (had.empty()) fire(e, "OnEndTouchAll", id);
-            if (all && !whole_team(had, team, with_down)) fire(e, "OnEntireTeamEndTouch", id);
+            if (all && !gnome && !whole_team(had, team, with_down)) fire(e, "OnEntireTeamEndTouch", id);
         }
         // Come in.
         for (const int id : in) {
@@ -2382,7 +2447,7 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
             had.push_back(id);
             fire(e, "OnStartTouch", id);
             if (had.size() == 1) fire(e, "OnStartTouchAll", id);
-            if (ours && !all && whole_team(had, team, with_down)) {
+            if (ours && !all && !gnome && whole_team(had, team, with_down)) {
                 if (log) {
                     char line[160], tn[64];
                     targetname(e, tn, sizeof tn);
@@ -2390,6 +2455,17 @@ void System::touch(float dt, const PlayerView& pv, Effects* fx) {
                     log(line);
                 }
                 fire(e, "OnEntireTeamStartTouch", id);
+            }
+        }
+        if (gnome) {  // v1.0.6 [Bin] 0x10276a72 the rescue: the whole team, and one of them with the gnome in the hands
+            int who = -1;
+            for (const Toucher& t : touchers_)
+                if (t.gnome && std::find(had.begin(), had.end(), t.id) != had.end()) who = t.id;
+            const bool in_now = who != -1 && team && whole_team(had, team, with_down);
+            if (in_now != gnome_in_) {
+                gnome_in_ = in_now;
+                fire(e, in_now ? "OnEntireTeamStartTouch" : "OnEntireTeamEndTouch", in_now ? who : had.empty() ? static_cast<int>(kPlayer) : had[0]);
+                say("the rescue, trigger %d: the team %s", e, in_now ? "is inside, and has the gnome" : "or its gnome is out again");
             }
         }
         en.touching = !had.empty();
@@ -2447,6 +2523,7 @@ void System::hurt_one(int e, int who, const PlayerView& pv, Effects* fx) {
         fx->damage += en.damage * kHurtInterval;
         fx->damage_type |= en.damage_type;
     }
+    if (is_loose(who)) fx->loose_hurt.push_back({who, en.damage * kHurtInterval, en.damage_type});  // v1.0.6
     for (int i = 0; i < pv.other_count && who != kPlayer; ++i) {
         if (pv.others[i].id != who) continue;
         Effects::Other o;
@@ -2544,7 +2621,7 @@ void System::set_up_rides() {
     door_parts_.clear();
     for (int e : movers_) {
         const Entity& en = ents_[static_cast<size_t>(e)];
-        if (en.model < 0 || (en.cls != Cls::Door && en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating)) continue;
+        if (en.model < 0 || (en.cls != Cls::Door && en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating && en.cls != Cls::Elevator)) continue;
         door_parts_.push_back({e, {}});
         hang(e, &door_parts_.back().second);
     }
@@ -2914,6 +2991,59 @@ void System::send_lift(int e, float z) {
     en.moving = true;
 }
 
+// v1.0.6 Those who do not stand on the car. [Bin] server.dll 0x100e4090: a common or a Witch whose box meets the car's,
+// 71 units longer at the top and at the bottom, goes up or down with it as far as it does in this step, when there is
+// room. A player does not: the movement code ("ElevatorPushPlayer", client.dll 0x10103f50) looks at every lift's parts,
+// and one that would run into the player's box takes it along from where they touch. So the ceiling of a car on its way
+// down pushes whoever jumps in it. (Before, it came down through them.)
+void System::take_along(int car, float by, const PlayerView& pv, Effects* fx) {
+    const Entity& en = ents_[static_cast<size_t>(car)];
+    if (!world_ || by == 0 || en.model < 0) return;
+    constexpr float kReach = 71.f;
+    const std::vector<int>& parts = door_parts(car);
+    float lo[3], hi[3];
+    world_->model_bounds(static_cast<uint32_t>(en.model), lo, hi);
+    lo[2] -= kReach;
+    hi[2] += kReach;
+    auto goes = [&](const float f[3], const float mn[3], const float mx[3], int ground, bool player) {
+        if (ground >= 0 && std::find(parts.begin(), parts.end(), ground) != parts.end()) return 0.f;  // carried already (update, model_carry)
+        for (int k = 0; k < 3 && !player; ++k)
+            if (f[k] + mn[k] > hi[k] || f[k] + mx[k] < lo[k]) return 0.f;
+        float dz = player ? 0.f : by;
+        const float back[3] = {f[0], f[1], f[2] - by};  // to the car, they come to it
+        for (size_t k = 0; player && k < parts.size(); ++k) {
+            if (!models_[static_cast<size_t>(parts[k])].solid) continue;
+            float a[3], b[3];
+            world_->model_bounds(static_cast<uint32_t>(parts[k]), a, b);
+            const float reach = fabsf(by) + 1.f;
+            if (f[0] + mn[0] > b[0] || f[0] + mx[0] < a[0] || f[1] + mn[1] > b[1] || f[1] + mx[1] < a[1] || f[2] + mn[2] > b[2] + reach || f[2] + mx[2] < a[2] - reach) continue;
+            coll::Trace t;
+            world_->trace_model(static_cast<uint32_t>(parts[k]), f, back, mn, mx, &t);
+            const float d = t.start_solid ? 0.f : by * (1.f - t.fraction);
+            if (fabsf(d) > fabsf(dz)) dz = d;
+        }
+        if (dz == 0) return 0.f;
+        // Only what does not go along can be in the way.
+        const float to[3] = {f[0], f[1], f[2] + dz};
+        coll::Trace t;
+        for (int m : parts) world_->set_hidden(static_cast<uint32_t>(m), true);
+        world_->trace(player ? f : to, to, mn, mx, player ? vmapfmt::MASK_PLAYERSOLID : vmapfmt::MASK_NPCSOLID, &t);
+        for (int m : parts) world_->set_hidden(static_cast<uint32_t>(m), false);
+        return t.start_solid ? 0.f : player ? t.end[2] - f[2] : dz;
+    };
+    if (pv.present && pv.alive) fx->carry[2] += goes(pv.feet, pv.mins, pv.maxs, pv.ground_model, true);
+    for (int i = 0; i < pv.other_count; ++i) {
+        const Body& b = pv.others[i];
+        const float mn[3] = {-b.radius, -b.radius, 0}, mx[3] = {b.radius, b.radius, b.height};
+        const float dz = goes(b.feet, mn, mx, b.ground, b.player);
+        if (dz == 0) continue;
+        Effects::Other o;
+        o.who = i;
+        o.carry[2] = dz;
+        fx->others.push_back(o);
+    }
+}
+
 void System::step_movers(float dt, const PlayerView& pv, Effects* fx) {
     for (int e : movers_) {
         Entity& en = ents_[static_cast<size_t>(e)];
@@ -2928,6 +3058,7 @@ void System::step_movers(float dt, const PlayerView& pv, Effects* fx) {
                 if (en.there_at < 0) en.there_at = time_;
             }
             const float base = en.world[2] - en.pos[2];  // what it hangs on has moved so far
+            take_along(e, z - en.pos[2], pv, fx);
             en.pos[2] = z;
             if (en.there_at < 0 || time_ < en.there_at + kElevatorMoveDelay) continue;
             // It says so as long after it stands as it waited before it went (0x100e5750).
@@ -3754,6 +3885,20 @@ bool System::open_checkpoint_door_near(const float p[3], float range) const {
     return false;
 }
 
+int System::shut_door_near(const float p[3], float range) const {
+    int best = -1;
+    float bd = range * range;
+    for (size_t m = 0; m < model_entity_.size(); ++m) {
+        const int e = model_entity_[m];
+        if (e < 0) continue;
+        const Entity& d = ents_[static_cast<size_t>(e)];
+        if (d.cls != Cls::PropDoor || d.killed || !d.spawned || !d.solid || d.moving || fabsf(d.angle) > 1.f) continue;
+        const float x = d.origin[0] - p[0], y = d.origin[1] - p[1], z = d.origin[2] - p[2], dd = x * x + y * y + z * z;
+        if (dd < bd) bd = dd, best = static_cast<int>(m);
+    }
+    return best;
+}
+
 int System::open_checkpoint_door(const float p[3], float range, float at[3]) const {
     int best = -1;
     float bd = range * range;
@@ -3805,6 +3950,17 @@ bool System::no_ledges_here(const float feet[3], const float mins[3], const floa
     return false;
 }
 
+// v1.0.6 obstacle.h, Only. ([Bin] a func_breakable goes by its name as well, a prop only by its "breakabletype".)
+void System::set_only(int e) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.cls != Cls::Breakable && !en.prop_count) return;
+    const int type = keyi(e, "breakabletype", 0);
+    en.only = type == 2 ? obst::Only::Tank : type == 1 ? obst::Only::Infected : obst::Only::Anyone;
+    if (en.cls != Cls::Breakable) return;
+    if (ieq(en.targetname, "hulk") || ieq(en.targetname, "tank")) en.only = obst::Only::Tank;
+    if (en.only == obst::Only::Anyone && icontains(en.targetname, "zombie")) en.only = obst::Only::Infected;
+}
+
 // ---- v0.65.0 what blocks the way, and what is done about it (obstacle.h) ----------------------
 bool System::smashable(int e, obst::By by, uint32_t type) const {
     if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return false;
@@ -3818,6 +3974,7 @@ bool System::smashable(int e, obst::By by, uint32_t type) const {
     float k[4];
     scales(e, k);
     if (k[1] <= 0) return false;
+    if (!obst::may_break(en.only, by)) return false;  // v1.0.6
     const Str only = key(e, "_only");  // [Data] game_interactions "only_breakable_by"
     if (ieq(only, "tank") && by != obst::By::Tank) return false;
     if (ieq(only, "mob") && by == obst::By::Survivor) return false;
@@ -3853,7 +4010,10 @@ void System::way_thing(int model, bpath::Thing* out) const {
     const bool car = istarts(c, "prop_car"), prop = car || istarts(c, "prop_dynamic") || istarts(c, "prop_physics");
     out->climb = !door && key(e, "_nowalk").empty();
     out->loose = prop;
-    out->breaks = en.health > 0 && !car && (prop || istarts(c, "func_breakable")) && !(en.spawnflags & 0x3000u);
+    // v1.0.6 the two spawnflags are what the game itself sets for what only a Tank, only the infected break (Only).
+    out->breaks = en.health > 0 && !car && (prop || istarts(c, "func_breakable")) && !(en.spawnflags & 0x3000u) && en.only == obst::Only::Anyone;
+    out->thin = en.health > 0 && en.health <= obst::kThinHealth && en.solid && smashable(e, obst::By::Infected);  // (before 1.0.6 never set)
+    out->guarded = en.only != obst::Only::Anyone;
 }
 
 int System::platform(int model) const {
@@ -3905,11 +4065,18 @@ bool System::blow(int model, obst::Striker who, const float from[3], const char*
     *sound = "";
     obst::Obstacle o;
     using S = obst::Striker;
-    if (!obstacle(model, who == S::Tank ? obst::By::Tank : who == S::RunInto ? obst::By::Survivor : obst::By::Infected, &o)) return false;
+    const obst::By by = who == S::Tank ? obst::By::Tank : who == S::RunInto ? obst::By::Survivor : obst::By::Infected;
+    if (!obstacle(model, by, &o)) return false;
+    struct As {  // v1.0.6 for as long as this blow lasts
+        obst::By& of;
+        const obst::By was;
+        As(obst::By& f, obst::By b) : of(f), was(f) { of = b; }
+        ~As() { of = was; }
+    } as(by_, by);
     const int e = o.entity;
     const Entity& en = ents_[static_cast<size_t>(e)];
     if (who == S::Burst) return o.thin && damage(e, obst::kBurst, kDmgCrush);
-    if (who == S::RunInto) return o.thin && damage(e, obst::kRunInto, kDmgCrush);
+    if (who == S::RunInto || who == S::Dash) return o.thin && damage(e, obst::kRunInto, kDmgCrush);
     if (who == S::Pounce) return o.kind == obst::Kind::PropDoor && !o.checkpoint && damage(e, obst::kPounceDoor, kDmgCrush);
     if (who == S::Charge) {
         if (is_class(e, "prop_door_rotating")) return damage(e, obst::kChargeDoor, kDmgClub);
@@ -4399,8 +4566,19 @@ float System::barrel_share(uint32_t type, float distance) {
     return distance <= full ? 1.f : distance >= none ? 0.f : 1.f - (distance - full) / (none - full);
 }
 
+bool System::damage_by_tank(int e, float amount, uint32_t type, const float* from) {
+    by_ = obst::By::Tank;
+    const bool broke = damage(e, amount, type, from);
+    by_ = obst::By::Survivor;
+    return broke;
+}
+
 bool System::damage(int e, float amount, uint32_t type, const float* from) {
     if (e < 0 || static_cast<size_t>(e) >= ents_.size()) return false;
+    if (const Entity& oe = ents_[static_cast<size_t>(e)]; oe.only != obst::Only::Anyone && !net_applying_) {  // v1.0.6 (a joined player's damage too)
+        if (!obst::may_break(oe.only, by_)) return false;
+        if (oe.prop_count) amount = oe.health * 10.f;  // [Bin] 0x101a6b09: a prop goes with the first blow
+    }
     if (type != kDmgAny && !net_applying_ && ents_[static_cast<size_t>(e)].cls == Cls::FuelBarrel) {  // v0.66.0
         const Entity& b = ents_[static_cast<size_t>(e)];
         float far = -1;
@@ -4457,7 +4635,7 @@ bool System::damage(int e, float amount, uint32_t type, const float* from) {
         const Entity& en = ents_[static_cast<size_t>(e)];
         // v0.62.8 [Bin] CPropDoorRotatingBreakable::OnTakeDamage (0x101a3990): a blast of 40 or more,
         // and any with DMG_BLAST_SURFACE (every grenade's), is the whole door's health; then the scales of the model it is now ([Data] Door.Standard while whole).
-        if (en.unbreakable) return false;
+        if (en.unbreakable || en.rescue) return false;
         if (type != kDmgAny) {
             const DoorStage* d = en.stage ? &door_stages_[en.first_stage + static_cast<uint32_t>(en.stage) - 1] : nullptr;
             if ((type & kDmgBlast) && (amount >= 40.f || (type & kDmgBlastSurface))) amount = en.max_health;
@@ -4854,6 +5032,47 @@ void System::step_pieces(float dt) {
     }
 }
 
+std::string System::landmark_to(const char* map) const {
+    std::string any;
+    for (size_t i = 0; i < ents_.size(); ++i) {
+        if (ents_[i].cls != Cls::ChangeLevel) continue;
+        const Str to = key(static_cast<int>(i), "map"), mark = key(static_cast<int>(i), "landmark");
+        if (!mark.n || !ieq(to, map)) continue;
+        if (!ents_[i].killed) return std::string(mark.p, mark.n);
+        any.assign(mark.p, mark.n);
+    }
+    return any;
+}
+
+bool System::landmark(const char* name, float out[3]) const {
+    if (!name || !*name) return false;
+    for (size_t i = 0; i < ents_.size(); ++i) {
+        if (!ieq(ents_[i].classname, "info_landmark") || !ieq(key(static_cast<int>(i), "targetname"), name)) continue;
+        memcpy(out, ents_[i].origin, 3 * sizeof(float));
+        return true;
+    }
+    return false;
+}
+
+// v1.0.6 [Bin] 0x10275fb0 the rescue's trigger: the trigger_multiple whose box holds `at` in x and y and whose origin is no
+// lower. 0x1027ad80, 0x101f7ea0: what it does once the whole team is in, it does with the first one.
+void System::set_rescue(bool gnome, bool first, const float* at) {
+    needs_gnome_ = gnome;
+    rescue_trigger_ = -1;
+    for (size_t e = 0; at && e < ents_.size() && rescue_trigger_ < 0; ++e) {
+        const Entity& en = ents_[e];
+        if (en.cls != Cls::TriggerMultiple || en.killed || en.model < 0 || en.origin[2] < at[2]) continue;
+        float lo[3], hi[3];
+        volume_bounds(en, lo, hi);
+        if (at[0] >= lo[0] && at[0] <= hi[0] && at[1] >= lo[1] && at[1] <= hi[1]) rescue_trigger_ = static_cast<int>(e);
+    }
+    if (rescue_trigger_ < 0 || (!gnome && !first)) return;
+    int moved = 0;
+    for (Output& o : outputs_)
+        if (first && o.owner == rescue_trigger_ && ieq(o.name, "OnEntireTeamStartTouch")) o.name = Str{"OnStartTouch", 12}, ++moved;
+    say("the rescue leaves by trigger %d%s%s", rescue_trigger_, gnome ? ", with the gnome" : "", moved ? ", with the first one in it" : "");
+}
+
 // The end saferoom. [Data] each chapter's info_changelevel is a volume over the end saferoom
 // naming the next "map" (c1m1: c1m2_streets) and a landmark; spawnflags 1 = it does not fire on
 // touch alone. [Obs] in the game the chapter ends when the survivors are inside and the saferoom
@@ -4905,6 +5124,14 @@ void System::check_level_change(const PlayerView& pv, float dt) {
         }
         const Str mp = key(e, "map");
         if (!mp.n) continue;
+        if (needs_gnome_) {  // v1.0.6 [Bin] 0x10275d90
+            bool there = pv.weapon && !strcmp(pv.weapon, "weapon_gnome");
+            for (int i = 0; i < pv.other_count; ++i) there = there || pv.others[i].gnome;
+            if (!there) {
+                gnome_wanted_ = true;
+                continue;
+            }
+        }
         en.value = 1;  // once
         level_change_.assign(mp.p, mp.n);
         fire(e, "OnChangeLevel", kPlayer);

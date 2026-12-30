@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "vmap_reader.h"
+#include "four.h"
 
 namespace coll {
 
@@ -44,6 +45,9 @@ public:
     // (contents & mask) != 0. mins = maxs = 0 gives a point/ray trace.
     void trace(const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask,
                Trace* tr) const;
+    // v1.0.6 is nothing between the two points? The same as a trace without a size that gets all the way
+    // (fraction 1), but it is over with the first thing it meets. `outside`: nor may it begin in something (start_solid).
+    bool clear(const float start[3], const float end[3], uint32_t mask, bool outside = false) const;
 
     // v0.66.6 many short lines in one small place (the corners of a falling piece): what stands in a box, looked up
     // once, and then lines that stay inside that box against that alone. The same as trace() without a size, but
@@ -125,6 +129,8 @@ public:
     // it (one without a name that nothing breaks)? To the game it is an entity still: bots climb over it.
     bool loose_prop(int b) const { return b >= 0 && static_cast<size_t>(b) < loose_.size() && loose_[static_cast<size_t>(b)]; }
     uint32_t loose_props() const { return loose_count_; }
+    // v1.0.6 How many lines (0), looks (1), boxes (2) and boxes near by (3) thread slot `sl` has swept so far (reports).
+    uint32_t swept(int sl, int kind) const { return swept_[sl][kind]; }
     // Number of brush tests done by the last trace (broadphase effectiveness, for stats).
     uint32_t last_tests() const { return last_tests_[par::slot()]; }
     // v0.63.3: tests only. Line traces normally visit only the cells and brushes the line can
@@ -133,9 +139,32 @@ public:
     void set_reference_broadphase(bool on) { reference_ = on; }
 
 private:
-    // v0.63.3: the grid part of a line trace (mins = maxs = 0). True when it ended all solid.
-    bool scan_line(const float start[3], const float end[3], uint32_t mask, const float lo[3], const float hi[3], const int c0[3],
-                   const int c1[3], Trace* tr) const;
+    // v1.0.6 the grid part of a line trace (mins = maxs = 0); `any`: up to the first thing met.
+    uint32_t next_stamp(int slot) const;
+    void scan_box(const float start[3], const float end[3], const float mins[3], const float maxs[3], const float lo[3], const float hi[3],
+                  uint32_t mask, Trace* tr) const;
+    enum class Line { Done, Solid, Again };  // Again: the plain scan has to say
+    template <bool kBox>  // (a line has no size: mins = maxs = 0)
+    Line walk(int slot, const float start[3], const float end[3], const float mins[3], const float maxs[3], uint32_t mask, bool any, Trace* tr) const;
+    // v1.0.6 what stands round one of the last few places a box was swept at, bounds beside each other.
+    struct Place {
+        float lo[3] = {1, 1, 1}, hi[3] = {0, 0, 0};  // (nothing lies in it)
+        uint32_t used = 0, count = 0;
+        int first[3] = {0, 0, 0};       // the first cell it lies in: a sweep that begins in the same one meets them in this order
+        std::vector<four::Boxes> near;  // (id: the brush; bits: its contents)
+    };
+    static constexpr int kPlaces = 8;
+    const Place& look_round(int slot, const float lo[3], const float hi[3]) const;
+    bool sweep_near(int slot, const float start[3], const float end[3], const float mins[3], const float maxs[3], const float lo[3], const float hi[3],
+                    uint32_t mask, Trace* tr) const;
+    struct Way;  // a sweep, made ready for four planes at a time
+    void test(uint32_t b, const Way& way, Trace* tr) const;  // trace_brush
+    void first_cell(const float lo[3], int c[3]) const;
+    bool take(uint32_t b, const Trace& one, const int* first, Trace* tr) const;
+    bool earlier(uint32_t b, uint32_t a, const int first[3]) const;
+    void in_order(int slot, const int* first, const Way& way, Trace* tr) const;
+    // The cell of axis a that p lies in, for ranges cut to the grid: below its first cell it may say that one.
+    int cell_of(int a, float p) const { return static_cast<int>((p - origin_[a]) * per_cell_); }
     void trace_brush(uint32_t b, const float start[3], const float end[3], const float mins[3], const float maxs[3],
                      Trace* tr) const;
     // v0.66.3 brush b is a triangle of the terrain: the same against its surface alone.
@@ -180,7 +209,7 @@ private:
 
     const vmapfmt::CollisionBrush* brushes_ = nullptr;
     const vmapfmt::Plane* planes_ = nullptr;
-    uint32_t brush_count_ = 0;
+    uint32_t brush_count_ = 0, plane_count_ = 0;
     // v0.66.3 the terrain's triangles among the brushes (one run of them), with their corners.
     struct Triangle { float v[3][3]; };
     std::vector<Triangle> terrain_;
@@ -192,7 +221,7 @@ private:
     std::vector<uint32_t> ladder_sides_;   // their planes only the infected climb
 
     // Uniform grid over brush AABBs: cell -> list of brush indices.
-    float cell_ = 256.f;
+    float cell_ = 256.f, per_cell_ = 1.f / 256.f;
     float origin_[3] = {0, 0, 0};
     int dims_[3] = {0, 0, 0};
     std::vector<uint32_t> cell_start_;  // size cells + 1
@@ -201,8 +230,11 @@ private:
     mutable std::vector<uint32_t> stamp_[par::kSlots];  // per brush: last trace id that tested it
     mutable uint32_t trace_id_[par::kSlots] = {};
     mutable uint32_t last_tests_[par::kSlots] = {};
-    mutable std::vector<uint64_t> found_[par::kSlots];  // v0.63.3: scan_line's brushes, by scan order
-    mutable std::vector<float> slabs_[par::kSlots];     // v0.63.3: scan_line's x columns
+    mutable uint32_t swept_[par::kSlots][4] = {};
+    mutable std::vector<uint32_t> met_[par::kSlots];  // v1.0.6 what a walk or a sweep near by tested
+    mutable Place places_[par::kSlots][kPlaces];
+    mutable uint32_t place_clock_[par::kSlots] = {};
+    std::vector<bool> wide_;  // v1.0.6 per brush: a plane along an axis lies outside its bounds
     bool reference_ = false;
     struct Box {
         vmapfmt::Plane planes[12];  // its sides, and for a turned one those of the box round it

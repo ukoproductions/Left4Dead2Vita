@@ -78,6 +78,9 @@ public:
     const uint8_t* light() const { return sights_.light(); }  // v0.66.3 each area's brightness, 255 = 1; null: not known
     const wander::Population& population() const { return population_; }
     uint8_t take_vistas() { return state_.take_vistas(); }  // the survivors before whom much of the map opened up
+    // v1.0.6 [Bin] 0x1028fa60: does a survivor see `p`, a point in `area` (which way they look, the fog, how far one
+    // sees in that area, and what stands between)?
+    bool watched(const Scene& s, const float p[3], int area, float most = 0) const;  // `most` v1.0.6: from less far away
     // Can anything in area `to` be seen from anywhere in area `from`? -1: this map has no list of that.
     int in_sight(int from, int to);
 

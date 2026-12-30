@@ -5,7 +5,7 @@
 // finds them (search paths, VPKs), into OUTDIR at the same relative path. Task 24b uses it for
 // the game instructor's lessons and the English text the Vita reads at start-up.
 //
-//   gamefile [--game-dir DIR] [--mod left4dead2] [-o OUTDIR] path...
+//   gamefile [--game-dir DIR] [--mod left4dead2] [-o OUTDIR] [--vscripts] [--map-notes] path...
 //
 // (default OUTDIR: <repo>/assets/converted, which is git-ignored).
 #include <cstdio>
@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
     if (game_dir.empty()) game_dir = L4D2CONV_DEFAULT_GAME_DIR;
     std::vector<std::string> paths;
     bool vscripts = false;  // v0.53.1: every scripts/vscripts script, .nuc decrypted to .nut
+    bool map_notes = false;  // v1.0.6: every maps/*_commentary.txt (game/map_notes.h)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -35,9 +36,10 @@ int main(int argc, char** argv) {
         else if (a == "--game-dir") game_dir = next();
         else if (a == "--mod") mod = next();
         else if (a == "--vscripts") vscripts = true;
+        else if (a == "--map-notes") map_notes = true;
         else paths.push_back(a);
     }
-    if (paths.empty() && !vscripts) {
+    if (paths.empty() && !vscripts && !map_notes) {
         std::fprintf(stderr, "usage: gamefile [--game-dir DIR] [--mod NAME] [-o OUTDIR] path...\n");
         return 1;
     }
@@ -77,6 +79,18 @@ int main(int argc, char** argv) {
             ++n;
         }
         std::printf("scripts/vscripts: %zu scripts written (.nuc decrypted)\n", n);
+    }
+    if (map_notes) {
+        std::set<std::string> names;
+        for (size_t m = 0; m < gfs.mounts().size(); ++m) {
+            std::vector<std::string> all;
+            gfs.list(m, &all);
+            const std::string tail = "_commentary.txt";
+            for (const std::string& p : all)
+                if (p.rfind("maps/", 0) == 0 && p.size() > tail.size() && p.compare(p.size() - tail.size(), tail.size(), tail) == 0) names.insert(p);
+        }
+        paths.insert(paths.end(), names.begin(), names.end());
+        std::printf("maps: %zu maps with remarks and later changes\n", names.size());
     }
     for (const std::string& p : paths) {
         std::vector<uint8_t> b;

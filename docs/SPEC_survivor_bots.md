@@ -244,6 +244,8 @@ A bot fires only at what is worth a shot for itself or for any teammate.
   Hunter always, but one on a survivor with a 25 % chance; a Jockey with 25 %; never a Charger, Tank
   or Witch. The look at it is "critical" for 0.5 s. Shoving with more than 3 in view while being
   hurt it calls `SurvivorBotHelpOverwhelmed`.
+- **Melee weapons and chainsaws** (1.0.6; 0x103b5ac0, 0x103b5ebb): drawn for what is near, in the modes that give them to bots. A bot swings
+  at what is within its reach, and with `sb_melee_approach_victim` goes up to it.
 - **A Boomer within 160** that is not vomiting or reeling is ambushed: the bot walks up and shoves it.
 
 ## 7. The head
@@ -284,7 +286,7 @@ Normal, 1 s on Advanced, 0.5 s on Expert and in versus; the rescuer at most 1 s)
 
 Healing (below), then a downed friend no one lifts who has not been hurt for 1.5 s (the rescuer goes to
 a human anyway), then survivors waiting in a rescue closet, then things lying about.
-Not done: rescue closets, which our game does not have.
+Since 1.0.6 a bot goes to whoever waits in a closet and opens its door ([Bin] 0x1039bb09).
 
 ### Getting there **[Bin]**
 
@@ -338,7 +340,8 @@ Every 0.5 to 1 s, the nearest wanted thing within 420 units.
   - any gun without one, or with one out of ammo; a second tier gun over a first tier one; within the
     second tier each has a favourite: shotguns for Coach and Francis, sniper rifles for Ellis and
     Zoey, rifles for the others;
-  - no melee weapons (`sb_max_team_melee_weapons` 0), throwables, defibrillators or upgrade packs.
+  - melee weapons only as many as `sb_max_team_melee_weapons` says (0 but in Flu Season, or where the mode starts with them);
+  - no throwables, defibrillators or upgrade packs.
 - It gives up when a teammate goes down, a Tank comes or it is hurt, except for ammo below 40 %.
 
 **[Ours]** "out of ammo" is our reading of a flag. A kit is left to a human without one; the game has an
@@ -518,7 +521,7 @@ Only these of their own calls have recorded lines: `NoteHumanAttention` (and `Ne
 
 ## 14. Not done
 
-- Rescue closets, mounted guns, looking into the places infected may come from, stepping aside for a clear
+- Mounted guns, looking into the places infected may come from, stepping aside for a clear
   shot, throwing, flashlights.
 - Backing away from a ladder with infected on it (`EscapeLadderAmbush`).
 - Being shoved by a human (`SurvivorBotWasShoved`, 1 to 2 s later) and answering a human's calls.

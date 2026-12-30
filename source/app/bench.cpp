@@ -44,7 +44,10 @@ int parse(const char* text, size_t len, Script* out) {
                 k = Key();
                 const float before = out->key_count ? out->keys[out->key_count - 1].at : 0.f;
                 k.at = at[0] == '+' ? before + static_cast<float>(atof(at + 1)) : static_cast<float>(atof(at));
-                if (char* colon = strchr(what, ':')) {
+                if (strncmp(what, "put=", 4) == 0) {
+                    snprintf(k.put, sizeof k.put, "%s", what + 4);
+                    what[3] = 0;
+                } else if (char* colon = strchr(what, ':')) {
                     *colon = 0;
                     k.seconds = static_cast<float>(atof(colon + 1));
                 }
@@ -118,6 +121,8 @@ int parse(const char* text, size_t len, Script* out) {
                     p.hud = true;
                 } else if (strcmp(tok, "alone=1") == 0) {
                     p.alone = true;
+                } else if (strncmp(tok, "mode=", 5) == 0) {
+                    snprintf(p.mode, sizeof p.mode, "%s", tok + 5);
                 } else if (strncmp(tok, "do=", 3) == 0 && p.do_count < 12) {
                     Play::Do d;
                     if (sscanf(tok + 3, "%f,%39[^,],%23s", &d.at, d.entity, d.input) == 3) p.dos[p.do_count++] = d;

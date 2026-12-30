@@ -19,16 +19,15 @@
   its own renderer (see the 3D skybox entry under Converter).
 
 ## Vita viewer
-- **What has run on a Vita:** 1.0.0, by the logs of several players (No Mercy, The Parish and others, one player). 1.0.2 was tried on a Vita before its release, and works (by word, without a log). What this list says about 1.0.1 and 1.0.2 comes from the code, the PC tests and Vita3K.
+- **What has run on a Vita:** 1.0.0, by the logs of several players (No Mercy, The Parish and others, one player). 1.0.2 was tried on a Vita before its release, and works (by word, without a log). What this list says about 1.0.1, 1.0.2 and **1.0.6** comes from the code, the PC tests and Vita3K: **nothing of 1.0.6 was seen on a Vita before its release**, its speed was only measured on a PC, and the microphone was never tried.
 - **1.0.1: what isn't there yet of the things it repaired:**
   - The Smoker's tongue is not wrapped round the body of the one he holds (the game has a model of its own for that), and its bends round corners are simpler.
-  - The female Boomer doesn't exist here: her model isn't converted, so every Boomer is the male one.
   - The fairground's two songs (`Gallery.Music`, `WAM.Music`) are silent: they are MP3 files, which the converter doesn't read.
   - In the game the Tank keeps walking while he strikes; whether ours does was not looked at.
-  - **The weapon in your hands doesn't move with you** (issue 5): in the game it swings while you walk and lags a little when you turn ([Bin] client.dll `cl_bob`, `cl_viewbob_*`, `cl_wpn_sway_*`, and the models' own `move_x`). Here it stands still but for its own idle movement.
+  - (The weapon in your hands moves with you since 1.0.6; not yet compared side by side with the PC game.)
   - The number of spare rounds stands left of the weapon's box [Ours]; where the game puts it was not looked up. The M60's picture is as wide as the box, so its count stands on top of it.
 - **0.66.6: the common infected's own rules** (docs/SPEC_infected_behaviour.md, sections 2 to 4; seen in Vita3K, not on a Vita). What isn't exact yet:
-  - They don't flee (the fallen survivor), are not blinded by fire, and don't follow a clown's squeaks. Voices and blows are not sounds they hear, only shots and running.
+  - They are not blinded by fire, and don't follow a clown's squeaks. Voices and blows are not sounds they hear, only shots and running.
   - The special infected and the Tank still find their way by older rules of our own (section 5). The Witch has the commons' legs, but not yet the game's speeds while she walks.
   - Whether a common is outdoors is judged by what is above it [Ours]; that only changes how often it sits or lies.
   - Rotors and glass are not lit by the flashlight [Ours].
@@ -51,11 +50,11 @@
   - **Ledges:** no blood under a survivor who lies down. Bots take no way that drops more than 200 units (0.66.3), but one that walks straight to somebody can still step off an edge and hang there.
   - **Breaking things:** the list is in docs/SPEC_breakables.md, section 9. Above all: brush breakables other than glass and wood break without a sound or pieces, and props that burn do not burn on. A joined player's survivor does not stumble in a blast on their own Vita.
   - **Huts' walls and bots:** in c3m3 47 of the 84 walls stand across a way in the nav mesh, as they do in the game. Since 0.66.3 a bot looks at a wall it can break and shoves it, and is put on farther when it stays stuck. Not seen in play.
-  - **Bots:** no rescue closets, no mounted guns, no looking into the places infected may come from (the maps carry which area sees which since 0.66.0, but the bots do not use it yet), no step aside for a clear shot, no throwing, no flashlights, no answers to being shoved or called by a human. At the edge of its range a bot changes between staying close and catching up several times: the game tests the same distance both ways too ([Bin] 0x103c00d0, 0x103be740).
+  - **Bots:** no mounted guns, no looking into the places infected may come from (the maps carry which area sees which since 0.66.0, but the bots do not use it yet), no step aside for a clear shot, no throwing, no flashlights, no answers to being shoved or called by a human. They don't give pills to a player who joined. At the edge of its range a bot changes between staying close and catching up several times: the game tests the same distance for both.
   - **Bots standing still (0.66.3):** the main cause is fixed: terrain was stored as thin wedges whose edges caught everybody who walked over them. Bots now find and walk their way by the game's rules. In a PC test over 18 maps 1055 of 1080 random ways arrive (913 before), with 193 stops in all, about 6 s each. What is left follows the game's own rules: its nav mesh leads through some invisible walls for players and along cars higher than a jump. The game then puts the bot on a little farther, and so do we.
   - **Chargers** (0.66.1; docs/SPEC_infected_behaviour.md, section 8): the barriers that stop a charge (`func_block_charge`, 36 in 8 maps) do nothing, and a Charger does not back off while the survivor it has just pounded gets up.
-  - **Uncommon infected:** the hazmat suits do not burn, road crews ignore pipe bombs, mudmen run on all fours, and riot police take shoves without dying of them (0.66.6). The riot armour against bullets, the fallen survivor's flight and loot, and the clown's squeaks are not in.
-  - **Mutations:** these options do nothing yet: aggressive specials, hurried bots, headshots only, the Tank run, endless fuel, first man out, the healing gnome, no bots, VIP targets, escorting the humans, specials that retreat to cover, the commons' own attack damage, getting up by oneself after a special, no rescues, a single scavenge cluster, and whether kits may become pills. "Temporary health only" works in part.
+  - **Uncommon infected:** the clown's squeaks, the mud man's mud in your eyes, and the things on the bodies of the fallen survivor and the hazmat suits are not in.
+  - **Mutations** (1.0.6; docs/SPEC_modes.md): the Tank run, escorting the humans, a single scavenge cluster and the cans on the survivors' backs do nothing yet. Nightmare's sky does not take the colour of its fog.
   - **Music:** needs `sound/music.txt` and `sound/extra.vsnd` from the new converter; without them there is none. The quiet background pieces are a separate step (1 GB). Horde music has not been heard in a test round yet.
   - **c1m1:** a scripted walk fell into an empty lift shaft near (1598 6448 2656). Whether the lift car should stand there was not checked.
   - **Collision of some large props (1.0.0):** props whose collision is made of several solids have none in the converted maps: the C-130 in Dead Air 4 and 5, the tanker's front in C1M2 and Cold Stream 3, a fence in Blood Harvest 5, the burger signs. The cage doors that never move in The Passing 2 and Cold Stream 2 have theirs a little beside the door.
@@ -63,7 +62,7 @@
   - **Lifts (1.0.0):** loose props in a lift are not woken when it starts.
   - **Vita3K with OpenGL** closes itself in some rounds (its own memory is damaged, 0xc0000374) and now and then draws stray triangles or a frame of one colour. It is its OpenGL renderer: the same rounds with Vulkan were clean and faster (0.66.5 and 0.66.6, December 2026). Choose Vulkan in Configuration > Settings > GPU. Not seen on a Vita.
 - **0.63.0.** What isn't exact yet:
-  - Speech: no manual calls (the look-at-it vocalize lines, PlayerSpotWeapon), nor the bots' answers to them; PlayerWarnHearZombie and PlayerLookOut are not raised. The facts Coughing and OnFire are always 0. The attacker in a bot's pain line is only known while a special holds it; otherwise it counts as a common infected.
+  - Speech: the lower left corner says something about what you look at (1.0.6); the menus of lines to pick from are not in. PlayerWarnHearZombie and PlayerLookOut are not raised. The facts Coughing and OnFire are always 0.
   - Faces: eyes do not turn to a target, and the lids do not follow the gaze. The wrinkle maps are not drawn. How a vertex's "speed" mixes the delayed weight is read from studio.h's comments [Est]. The two scenes with flex animation tracks play without them. The infected have no faces.
   - 14 scenes the rules name are not in the game's scene file, and a few of Louis's expressions are not in his expression file: they are left out, as the data has it.
 - **0.62.9.** What isn't exact yet:
@@ -83,7 +82,7 @@
   - Not counted yet: witch disturbances (0), bots' throws (bots don't throw). Damage taken is what take_damage applied. Special Infected killed leaves out the Tank and the Witch [Est]. A lost round counts as a restart [Est].
   - One player: CROSS returns to the menu after 8 s ("Return to Lobby", the 360's single-player text); with more players everyone has to vote. The button is drawn as our key cap with "X" [Ours], as the instructor hints do; the game's button font isn't converted.
   - RollCredits (the Credits map's Valve names) rolls the stats crawl [Ours].
-- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62. On 2026-12-26 four players, some with 1.0.1 and one with 1.0.2, were in a lobby and then in the game together (by word, without a log); a log of 1.0.3 shows two in different homes playing two chapters. Every Vita needs the same build (protocol 14 since 1.0.1; 1.0.1 to 1.0.4 play together, and the host should have 1.0.4: with an older host, joined players fall out of the map at a chapter change). What is not exact yet:
+- **Multiplayer (0.59.0, in game 0.61.0, 0.62.0):** played on two Vitas over the home network with 0.61 and 0.62. On 2026-12-26 four players, some with 1.0.1 and one with 1.0.2, were in a lobby and then in the game together (by word, without a log); a log of 1.0.3 shows two in different homes playing two chapters. Every Vita needs the same build (protocol 14 since 1.0.1; 1.0.1 to 1.0.5 play together, 1.0.6 only with itself). What is not exact yet:
   - The others' teammate panels on the HUD show their weapon in hand only, not their whole inventory.
   - A thrown item's trail (molotov flame, pipe bomb fuse) shows only on the Vita that threw it when it is the host. On a client, an item thrown by anyone flies without its trail (its beeps and burst still show).
   - A thrown item flies on each Vita with that Vita's frame times. It can land a little apart; the host's place counts.
@@ -97,14 +96,16 @@
   - A survivor held by a special stands in its ordinary pose on the Vitas that joined; only the host shows the hold.
   - The ad hoc link has not been seen working between two Vitas. Its set-up calls (sceNetAdhocInit, then sceNetAdhocctlInit with our title id) are [Est].
   - Ad hoc and Wi-Fi may not work at the same time on the Vita: switching the found games list between LAN and Public changes the socket, not the Vita's network mode.
-  - Joining a game already in progress is refused ("Game in progress" [Ours]: the game has no string for it).
+  - **Joining a running game** (1.0.6): who comes does not hear a long piece of the map's music that already plays, nor see the flames of a molotov that already burns.
+  - **Voice chat** (1.0.6): seen in Vita3K with a melody in place of a voice. **The microphone has never been tried on a real Vita.** The voices are not encrypted, like the rest of the game's packets.
+  - **Versions before 1.0.6 can't play along:** 1.0.6 plays only with itself.
   - Some words are ours, not the game's: "Join by address...", the keyboard's title, "Ready", "Friends join with:", "Game in progress", "Joining..." (Public) and the start-game notice.
 - **Online lobbies (1.0.0, new in 1.0.1):** how they work is in docs/PLAN_multiplayer.md. The way through the message servers was tried in a simulated internet, with two copies of Vita3K that met
   through the real servers and played together, and on a Vita: a log of 1.0.3 (2026-12-26) shows three players who came to a public lobby that way and a game with one of them, about 100 ms away. (A log from a Vita shows that 1.0.0 did reach the real public table, but found no game there.)
   - **The message servers belong to others** (HiveMQ, EMQX, Mosquitto, Eclipse). They are free test servers without any promise: they can be slow, full or gone. The game uses all of them at once, and BitTorrent's table when none answers.
   - **Your internet address can be seen** by those servers and by the players you meet. When the public table is used, anyone can see it there for up to about an hour. The game asks before the first use after each start.
   - **Strict routers:** two players whose routers both show a different port to everybody (some mobile, company and hostel networks) can't meet. There is no relay. The lobby says when your own router is strict.
-  - **Spectating (1.0.5):** through a teammate's eyes the weapon idles and shoots, but reloads and shoves are not shown; the light is the watcher's own; the second line of the bar and the spectator menu are missing (docs/SPEC_spectator.md). Seen in Vita3K, not on a Vita.
+  - **Spectating (1.0.5):** through a teammate's eyes the weapon idles and shoots, but reloads and shoves are not shown; the light is the watcher's own; the spectator menu is missing (docs/SPEC_spectator.md). Seen in Vita3K, not on a Vita.
   - **Invites (1.0.3)** go by the PSN name, through the same message servers, and need 1.0.4 on both Vitas (1.0.3 only heard them in a lobby). Tried in the simulated internet and with two copies of Vita3K, not on a Vita.
     - Nobody checks a name: somebody could call themselves like your friend, and whoever knows your name can find out whether your game is running. The question on the screen says who asks; nothing happens until you press Cross.
     - They need a message server; BitTorrent's table is not used for them. The game only knows names you typed in: the Vita's own friends list can't be read here yet.
@@ -139,14 +140,14 @@
   - The L4D1 survivors on c6m3 (0.58.0):
     - The infected don't go for them; they are not in the horde's victims.
     - They hold a pistol. Their starting weapon is not known yet. [Est]
-    - SetGlowEnabled does nothing (no survivor glows yet). RemoveWeaponUpgrades does nothing.
+    - SetGlowEnabled does nothing for them. RemoveWeaponUpgrades does nothing.
     - The giver is the first of them standing. How server.dll picks the giver is not known yet. [Est]
     - Their intro idles (dlc1_finaleintro_*) are not in the converted animations.
     - The player walks through them.
     - When the chainsaw and M60 stop being offered is [Est].
   - The maps name some scripts the game doesn't ship: c9m2_nobosses and C1M2_reserved_wanderers. The game skips them, and so do we.
-- **Controls (1.0.0):** the buttons are the game's 360 layout. Three of them do nothing yet: the scores (BACK), speaking about what you look at (left stick pressed) and
-  the zoom of the scoped rifles (right stick pressed). The layout can't be changed. The look stick turns evenly with how far it is pushed [Ours]; the 360's curve, acceleration
+- **Controls (1.0.0):** the buttons are the game's 360 layout. One of them does nothing yet: the scores (BACK).
+  The layout can't be changed. The look stick turns evenly with how far it is pushed [Ours]; the 360's curve, acceleration
   and aim assist (`joy_response_look`, `joy_accelscale`, `joy_autoaimdampen`, `sk_autoaim_mode`) are not in. On a PS TV the screen's corners need its touch pointer.
   LB and RB are on the rear touchpad by request (1.0.3), so the hand that holds the Vita can touch them by accident.
 - **In test builds, the full test display costs about 4.2 ms a frame on the PS Vita 1000** (SELECT twice; 5.71 ms against 1.51 ms with the compact one, vsync off). Since 1.0.0 the game starts without it.
@@ -213,7 +214,7 @@
 - **A gap in cpointN takes control point 0's position** [Ours]; control points past 63 are dropped (the game's own limit).
 - **Map effects sleep outside the PVS by control point 0's cluster** (the entity's origin), so a
   fire whose points reach into view while its origin is out of the PVS is not drawn.
-- `$dualsequence` draws only the first sequence; the smoke's "tint" and "Visibility" settings
+- Only the way of `$dualsequence` in which the second picture gives the colour is drawn (1.0.6: mist, clouds); the smoke's "tint" and "Visibility" settings
   are ignored; the cheap fallbacks (`..._cheap`) and cull radii are not used.
 - **The muzzle flash's sparks rarely show at 30 fps**: they live 0.05 s with a random head
   start, as the file says.
@@ -269,7 +270,7 @@
   [Ours]; the game's client code was not read for them.
 - **How props take bullets, blows, blasts and fire** (`dmg.bullets` and the like) needs maps
   converted by 0.65.0's converter; in older ones every factor is 1.
-- **No shell casings, and the scoped rifles do not zoom.** A pane made of a brush (`func_breakable_surf`) vanishes whole, without
+- **No shell casings.** The scope's rim does not bend the picture as the game's does (1.0.6). A pane made of a brush (`func_breakable_surf`) vanishes whole, without
   shards.
 - The `usetitlesafe` inset of the HUD panels is taken as zero on the Vita [Ours].
 

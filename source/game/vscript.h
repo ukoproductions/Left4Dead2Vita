@@ -45,6 +45,10 @@ public:
     // "valid", "health", "dead", "incap", "bot", "origin" (in out[3]); `name` gets the name.
     float (*player_query)(int userid, const char* what, float out[3]) = nullptr;
     const char* (*player_name)(int userid) = nullptr;
+    // v1.0.6 ... and what they change of them: "health", "temp", "revived" (how often), "third" (the last life), "fading".
+    void (*player_set)(int userid, const char* what, float value) = nullptr;
+    // v1.0.6 EmitSoundOnClient / StopSoundOn: a sound only that player hears, on or off.
+    void (*player_sound)(int userid, const char* sound, bool on) = nullptr;
     // v0.53.6: SpawnEntityFromTable for every other class: its keyvalues as entity-lump text
     // ("key" "value" lines). The converter bakes props and decals into the map with it; null
     // at run time, where those classes are already in the map.
@@ -52,6 +56,8 @@ public:
     // v0.53.4: a game event to the scripts' OnGameEvent_<name>(params) handlers; `params` is
     // Squirrel table text such as "{ userid = 1 }" ("" none).
     void fire_event(const char* name, const char* params = "");
+    bool hears(const char* event);  // v1.0.6 does a script wait for it?
+    void begin_mode(const char* mode, const char* map);  // v1.0.6 the mode's own script; after reset_director_scopes
 
     bool init(ent::System* ents);  // a fresh VM with the bindings; false on error (logged)
     void shutdown();
@@ -90,6 +96,11 @@ public:
     // v0.56.1 `parents`: the function may come from the scope's parents too (LocalScript ->
     // MapScript -> DirectorScript), as the game looks up OnBeginCustomFinaleStage.
     bool call_in(const char* table, const char* fn, int nargs = 0, int a = 0, int b = 0, bool parents = false);
+    // v1.0.6 [Bin] server.dll 0x10279e40 to 0x1027a370: what a function of the options in force (all four scopes', as
+    // GetDirectorOptions() stacks them) says about a class of things, or of the special infected, or to a number: true or a
+    // number, a text, or nothing. Only a scripted mode is asked (ScriptMode_Init said so), but for AllowFallenSurvivorItem.
+    enum class Answer { None, Number, Text };
+    Answer ask(const char* fn, const char* about, int number, float* value, std::string* text);
     // Calls function `fn` of entity `e`'s scope (or the root), with no arguments.
     bool call(const char* fn, int e = -1);
 
@@ -97,20 +108,23 @@ public:
     // (mapspawn.nut sets g_BaseMode from GetGameModeBase()).
     void set_mode(const char* mode, const char* base, bool player_controlled_zombies);
     // v0.53: g_MapName and GetDifficulty() (0 easy .. 3 expert).
-    void set_map(const char* map, int difficulty);
-    void set_time(float t) { time_ = t; }
+    // v1.0.6 `begins`: the campaign starts here (Director.IsSessionStartMap()).
+    void set_map(const char* map, int difficulty, bool begins = false);
+    void set_time(float t) { time_ = t; ++frame_; }
     void set_frame_time(float dt) { frame_time_ = dt; }
 
     // For the natives.
     ent::System* ents() const { return ents_; }
     float time() const { return time_; }
     float frame_time() const { return frame_time_; }
+    int frame() const { return frame_; }  // v1.0.6
     void say(const char* fmt, ...) const;
 
 private:
     void* vm_ = nullptr;  // HSQUIRRELVM
     ent::System* ents_ = nullptr;
     float time_ = 0, frame_time_ = 0;
+    int frame_ = 0;
     bool push_scope(int e);  // pushes entity e's scope (made if needed) or the root
 };
 

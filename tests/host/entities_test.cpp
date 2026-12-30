@@ -538,6 +538,23 @@ TEST(door_takes_its_damaged_models_then_breaks) {
         });
     };
     CHECK_EQ(by(obst::Striker::Claw), 3);    // [Bin] 300 a claw
+    {   // v1.0.6 a rescue closet's: nothing breaks it until somebody opens it, or a finale begins.
+        for (const bool opened : {true, false}) {
+            coll::World w2;
+            w2.init(v);
+            ent::System q;
+            CHECK(q.init(v, &w2));
+            tick(q, 0.1f);
+            const char* snd = nullptr;
+            q.set_rescue_door(door);
+            for (int k = 0; k < 20; ++k) q.blow(whole, obst::Striker::Tank, mid, &snd);
+            CHECK(q.alive(door) && q.door_stage(door) == 0);
+            if (opened) CHECK(q.use_entity(door, mid, ent::kPlayerEntity) && q.rescue_opened().size() == 1);
+            else q.end_rescue_doors();
+            q.blow(whole, obst::Striker::Tank, mid, &snd);
+            CHECK(!q.alive(door));
+        }
+    }
     CHECK_EQ(by(obst::Striker::Tank), 1);    // 1200
     CHECK_EQ(by(obst::Striker::Charge), 1);  // z_charger... 1000
     CHECK_EQ(by(obst::Striker::Pounce), 2);  // z_pounce_door_damage 500
@@ -1234,9 +1251,11 @@ TEST(c1m1_elevator_runs_its_script_and_carries_the_player_down) {
     bool pressed = false;
     float z_min = ms.pos[2];
     const float feet_z0 = ms.pos[2];
+    bool jumps = false;
+    float over = 0, under = 0;  // how far a jumper gets out of the car, above and below
     auto step = [&](bool use) {
         ent::PlayerView pv;
-        pv.present = true;
+        pv.present = pv.alive = true;
         std::memcpy(pv.feet, ms.pos, sizeof pv.feet);
         std::memcpy(pv.mins, mp.hull_mins, sizeof pv.mins);
         std::memcpy(pv.maxs, mp.hull_maxs, sizeof pv.maxs);
@@ -1269,8 +1288,11 @@ TEST(c1m1_elevator_runs_its_script_and_carries_the_player_down) {
         s.events().clear();
         for (int a = 0; a < 3; ++a) ms.pos[a] += fx.carry[a];
         move::Input mi;
+        mi.jump = jumps && ms.on_ground;
         move::update(ms, mi, dt, b.world, mp);
         t += dt;
+        const float up = ms.pos[2] - (feet_z0 + s.offset(car)[2]);
+        if (jumps) over = std::max(over, up), under = std::min(under, up);
         if (ms.pos[2] < z_min) z_min = ms.pos[2];
         return fx.used;
     };
@@ -1292,13 +1314,19 @@ TEST(c1m1_elevator_runs_its_script_and_carries_the_player_down) {
     for (int i = 0; i < 60 * 3; ++i) step(false);
     CHECK(s.find("elevator_door_button1") >= 0);  // spawned by the template
     const float car_z0 = s.offset(car)[2];
-    for (int i = 0; i < 60 * 40; ++i) step(false);
+    jumps = true;  // v1.0.6 all the way down
+    for (int i = 0; i < 60 * 38; ++i) step(false);
+    jumps = false;
+    std::printf("  jumping all the way: at most %.1f above the car's floor, %.1f below\n", over, under);
+    CHECK(over > 57.f && over < 80.f);  // [Bin] up to its ceiling, which then takes whoever jumps along
+    CHECK(under > -2.f);  // standing means up to 2 units over the floor
+    for (int i = 0; i < 60 * 2; ++i) step(false);
     const float car_z = s.offset(car)[2];
     std::printf("  t %.1f: car offset z %.1f (was %.1f), player feet z %.1f (lowest %.1f), on ground %d model %d\n", t, car_z, car_z0, ms.pos[2],
                 z_min, ms.on_ground, ms.ground_model);
     // v0.67.0 [Bin] its own origin (z 2460) comes to stand at stop1's (1184), so its floor is 4 above the hotel's.
     CHECK_NEAR(car_z, 1184.f - 2460.f, 0.01f);
-    CHECK_NEAR(ms.pos[2], feet_z0 - 1276.f, 0.1f);
+    CHECK_NEAR(ms.pos[2], feet_z0 - 1276.f, 2.f);
     CHECK(ms.on_ground);
     // OnReachedBottom -> relay: unlocks the bottom button after 4 s and presses it after 60 s,
     // which opens the bottom doors to 0.9 and disables elevator_clip. At 4 s the doors glow and
@@ -2113,15 +2141,17 @@ TEST(maps_mark_areas_borders_and_closets) {
         CHECK_EQ(regions.size(), k.regions);
         for (const ent::System::NavRegion& r : regions) CHECK(r.model >= 0 && r.mins[0] < r.maxs[0] && r.mins[2] < r.maxs[2]);
         CHECK(!s.take_nav_regions(&regions));  // once
-        std::vector<float> spots;
+        std::vector<ent::System::RescueSpot> spots;
         s.rescue_spots(&spots);
         int doors = 0;
-        for (size_t i = 0; i + 2 < spots.size(); i += 3) {
-            const float lo[3] = {spots[i] - 128.f, spots[i + 1] - 128.f, spots[i + 2] - 32.f};
-            const float hi[3] = {spots[i] + 128.f, spots[i + 1] + 128.f, spots[i + 2] + 72.f};
-            doors += s.door_within(lo, hi);
+        for (const ent::System::RescueSpot& r : spots) {
+            const float lo[3] = {r.pos[0] - 128.f, r.pos[1] - 128.f, r.pos[2] - 32.f};
+            const float hi[3] = {r.pos[0] + 128.f, r.pos[1] + 128.f, r.pos[2] + 72.f};
+            const int d = s.prop_door(lo, hi);
+            doors += d >= 0;
+            CHECK(d < 0 || s.leaf(d) == ent::System::Leaf::Shut);
         }
-        std::printf("  %s: %zu volumes, %zu rescue spots, %d of them with a door near\n", k.map, k.regions, spots.size() / 3, doors);
+        std::printf("  %s: %zu volumes, %zu rescue spots, %d of them with a door near\n", k.map, k.regions, spots.size(), doors);
         CHECK(!spots.empty());
         CHECK(doors > 0);
         std::vector<float> b;

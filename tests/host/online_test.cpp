@@ -226,21 +226,44 @@ struct Router : Machine {
     uint32_t ip = 0;
     bool varies = false;  // another port to everybody ("symmetric")
     Filter filter = ByPort;
+    // v1.0.6 As those built on Linux may do: what a stranger sends to a port is kept in the table as a session of its own.
+    // While it stands, what goes out to that stranger can't have that port and gets another one.
+    bool jealous = false;
+    struct Early {
+        net::Address from;
+        uint16_t port;
+        double at;
+    };
+    std::vector<Early> early;
     uint16_t next_port = 40000;
     struct Way {
         uint16_t in, out;
-        net::Address to;  // only if it varies
+        net::Address to;  // only if it varies, or `own`
         double used;
         std::vector<std::pair<net::Address, double>> sent;  // where to, when
+        bool own = false;                                   // to this one alone, because the usual port was not free
     };
     std::vector<Way> ways;
     std::map<uint16_t, std::deque<std::pair<net::Address, std::string>>*> inside;  // by the inner port
     int kept_out = 0;
 
-    void out(uint16_t port, const net::Address& to, const std::string& data) {
+    // `far`: false if the packet ends on its way.
+    void out(uint16_t port, const net::Address& to, const std::string& data, bool far = true) {
         Way* w = nullptr;
         for (Way& k : ways)
-            if (k.in == port && net->now - k.used < 60 && (!varies || k.to == to)) w = &k;
+            if (k.in == port && net->now - k.used < 60 && !k.own && (!varies || k.to == to)) w = &k;
+        for (Way& k : ways)
+            if (k.in == port && net->now - k.used < 60 && k.own && k.to == to) w = &k;
+        if (w && !w->own && jealous) {
+            bool taken = false, before = false;
+            for (const Early& e : early) taken |= e.from == to && e.port == w->out && net->now - e.at < 30;
+            for (const auto& s : w->sent) before |= s.first == to && net->now - s.second < 60;
+            if (taken && !before) {
+                ways.push_back({port, next_port, to, net->now, {}, true});
+                next_port = static_cast<uint16_t>(next_port + 7);
+                w = &ways.back();
+            }
+        }
         if (!w) {
             ways.push_back({port, next_port, to, net->now, {}});
             next_port = static_cast<uint16_t>(next_port + 7);
@@ -251,7 +274,7 @@ struct Router : Machine {
         for (auto& s : w->sent)
             if (s.first == to) s.second = net->now, had = true;
         if (!had) w->sent.push_back({to, net->now});
-        net->put(at(ip, w->out), to, data);
+        if (far) net->put(at(ip, w->out), to, data);
     }
     void take(const net::Address& from, const net::Address& to, const std::string& data) override {
         for (Way& k : ways) {
@@ -261,6 +284,10 @@ struct Router : Machine {
                 if (net->now - s.second < 60 && s.first.ip == from.ip && (filter != ByPort || s.first.port == from.port)) may = true;
             if (!may) {
                 ++kept_out;
+                bool known = false;
+                for (Early& e : early)
+                    if (e.from == from && e.port == to.port) e.at = net->now, known = true;
+                if (jealous && !known) early.push_back({from, to.port, net->now});
                 return;
             }
             auto i = inside.find(k.in);
@@ -277,12 +304,20 @@ struct HomeSocket : net::Socket {
     uint16_t port;
     std::deque<std::pair<net::Address, std::string>> inbox;
     uint64_t sent = 0, sent_bytes = 0;
+    enum Short { Dies, Arrives, Never } shorts = Dies;  // v1.0.6 send_short: as it should; as 1.0.5 sent; not possible
     HomeSocket(Router* router, uint16_t p) : r(router), port(p) { r->inside[p] = &inbox; }
     ~HomeSocket() override { r->inside.erase(port); }
     bool send(const net::Address& to, const uint8_t* data, size_t n) override {
         ++sent;
         sent_bytes += n;
         r->out(port, to, bytes(data, n));
+        return true;
+    }
+    bool send_short(const net::Address& to, const uint8_t* data, size_t n) override {
+        if (shorts == Never) return false;
+        ++sent;
+        sent_bytes += n;
+        r->out(port, to, bytes(data, n), shorts == Arrives);
         return true;
     }
     int recv(net::Address* from, uint8_t* buf, size_t cap) override {
@@ -758,7 +793,8 @@ struct Party {
         net::Host host;
         net::Browser list;
         net::Client client;
-        bool hosting = false, looking = false, joining = false, frozen = false, guided = false;
+        bool hosting = false, looking = false, joining = false, frozen = false, guided = false, playing = false;
+        double online_at = 0;
         net::Meet ear;  // v1.0.3 waits to be invited
         std::vector<net::Meet::Invitation> got;
         // At home behind a router of their own, or behind somebody's.
@@ -769,6 +805,12 @@ struct Party {
             for (auto& m : p.servers) dialer.servers.push_back(m.get());
             onl.carry(&socket);
             onl.dialer(&dialer);
+            onl.maker([](void* c) -> net::Socket* {
+                Player& me = *static_cast<Player*>(c);
+                HomeSocket* s = new HomeSocket(me.r, static_cast<uint16_t>(me.socket.port + 1000));
+                s->shorts = me.socket.shorts;
+                return s;
+            }, this);
         }
         void begin(net::Online::Role role, uint64_t seed) {
             onl.begin(role, Secret(seed).b, false, p.s.net.now);
@@ -790,12 +832,15 @@ struct Party {
         void step() {
             if (frozen) return;
             const double now = p.s.net.now;
-            if (hosting) onl.offer(host.info());
-            if (onl.table() && !guided) {
-                guided = true;
-                for (const net::Address& a : p.s.begin) onl.guide(a);
+            if (now >= online_at) {  // v1.0.6 (ten times a second while the game is on)
+                online_at = playing ? now + 0.1 : 0;
+                if (hosting) onl.offer(host.info());
+                if (onl.table() && !guided) {
+                    guided = true;
+                    for (const net::Address& a : p.s.begin) onl.guide(a);
+                }
+                onl.update(now, looking ? &list : nullptr);
             }
-            onl.update(now, looking ? &list : nullptr);
             if (hosting) host.update(now);
             if (looking) list.update(now);
             if (joining) client.update(now);
@@ -956,7 +1001,7 @@ struct Presser {
         pressed = p.s.net.now;
         q.start(online, rng.next(), pressed);
     }
-    static bool fits(const net::Info& i) { return i.build == kBuild && i.state == net::LobbyState::Lobby && i.players < i.max_players && !strcmp(i.mode, "coop"); }
+    static bool fits(const net::Info& i) { return i.build == kBuild && i.state != net::LobbyState::Finale && i.players < i.max_players && !strcmp(i.mode, "coop"); }
     void step() {
         using Do = net::Quick::Do;
         if (!q.on()) return;
@@ -1355,6 +1400,44 @@ TEST(players_meet_within_seconds_through_every_kind_of_router_that_allows_it) {
     CHECK(worst < 3.5);
 }
 
+// v1.0.6 [Obs] A player could not join somebody who could join them: the host's answer came, and then nothing. A router that
+// keeps an early packet of the host in mind (Router::jealous) does that. Whoever's it is, they come together; also with a
+// host of 1.0.5, who knocks aloud at once, and where a packet's way can't be made short.
+TEST(a_router_that_keeps_an_early_packet_in_mind_is_got_past) {
+    for (int host_minds = 0; host_minds < 2; ++host_minds)
+        for (int seeker_minds = 0; seeker_minds < 2; ++seeker_minds)
+            for (const HomeSocket::Short host_does : {HomeSocket::Dies, HomeSocket::Arrives, HomeSocket::Never}) {
+              double least = 1e9, most = 0;
+              int met = 0;
+              constexpr int kRuns = 6;
+              for (int run = 0; run < kRuns; ++run) {
+                Party p(4, 2, 0, static_cast<uint64_t>(run * 100 + host_minds * 9 + seeker_minds * 3 + host_does + 1));
+                auto& h = p.player(0x50010203u, false, Router::ByPort, 27015);
+                auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 50001);
+                h.r->jealous = host_minds;
+                g.r->jealous = seeker_minds;
+                h.socket.shorts = host_does;
+                h.open_lobby("Zoey", 777, 1);
+                p.run(3);
+                g.open_list(2);
+                const double took = p.until(12, [&] { return !g.list.games().empty(); });
+                CHECK(took >= 0);
+                if (took < 0) continue;
+                ++met;
+                least = std::min(least, took);
+                most = std::max(most, took);
+                CHECK(g.join());
+                p.run(5);
+                CHECK(h.host.lobby().count() == 2 && g.client.state() == net::Client::State::Connected);
+                CHECK(p.errors() == 0);
+              }
+              static const char* const kWhat[] = {"unheard", "aloud (as 1.0.5)", "aloud (no other way)"};
+              std::printf("  %-22s the first knocks go %-22s %d of %d met, after %.1f to %.1f s\n",
+                          host_minds && seeker_minds ? "both routers mind," : host_minds ? "the host's minds," : seeker_minds ? "the seeker's minds," : "neither minds,", kWhat[host_does], met, kRuns,
+                          met ? least : -1., met ? most : -1.);
+            }
+}
+
 TEST(two_players_of_one_home_meet) {
     // (Without the broadcast: a list that asks on another port.)
     House home;  // (first: the players' sockets are in it)
@@ -1604,6 +1687,54 @@ TEST(quick_match_goes_to_a_lobby_that_was_opened_by_hand) {
     }
     std::printf("  %d of %d times\n", went, n);
     CHECK(went == n);
+}
+
+// v1.0.6 A game that is on stays on the lists: people come into it by hand and by Quick Match, whatever their routers, until
+// its finale begins.
+TEST(a_game_that_is_on_is_joined_until_its_finale) {
+    int by_hand = 0, by_button = 0, late = 0;
+    double longest = 0;
+    const int n = 24;
+    for (int i = 0; i < n; ++i) {
+        Party p(3, 2, 0, 7000 + static_cast<uint64_t>(i));
+        auto& h = p.player(0x50010203u, false, i % 3 ? Router::ByPort : Router::Open, 27015);
+        h.open_lobby("Bill", 77, 5);
+        p.run(4);
+        net::Start st;
+        strcpy(st.map, "c8m1_apartment");
+        strcpy(st.mode, "coop");
+        h.host.start_game(st);
+        h.host.let_in(true);
+        h.playing = true;
+        p.run(5);
+        auto& g = p.player(0x5B0A0B0Cu, false, Router::ByPort, 28000);
+        g.open_list(static_cast<uint64_t>(i) + 9);
+        const double t = p.until(30, [&] { return g.list.games().size() == 1; });
+        longest = fmax(longest, t);
+        const bool seen = t >= 0 && g.list.games()[0].info.state == net::LobbyState::InGame;
+        by_hand += seen && g.join();
+        std::vector<std::unique_ptr<Presser>> who;
+        who.push_back(std::make_unique<Presser>(p, 0x5D0A0B0Cu, static_cast<uint64_t>(i) + 50));
+        press_all(p, who, {0});
+        by_button += h.host.lobby().count() == 3 && who[0]->company() == 2 && who[0]->lobbies == 0;
+        // The finale: the lists say so, nobody is let in, and Quick Match opens a lobby of its own.
+        h.host.lobby().state = net::LobbyState::Finale;
+        h.host.lobby_changed();
+        who.push_back(std::make_unique<Presser>(p, 0x5E0A0B0Cu, static_cast<uint64_t>(i) + 90));
+        auto& l = p.player(0x5F0A0B0Cu, false, Router::ByPort, 28001);
+        l.open_list(static_cast<uint64_t>(i) + 19);
+        p.run(6);
+        for (const auto& game : l.list.games()) late += game.info.state != net::LobbyState::Finale;
+        who[1]->press();
+        while (who[1]->q.on() && p.s.net.now < 200) {
+            p.step();
+            who[1]->step();
+        }
+        late += h.host.lobby().count() != 3 || who[1]->lobbies != 1;
+        CHECK(p.errors() == 0);
+    }
+    std::printf("  by hand %d, by Quick Match %d of %d, on the list after %.1f s at most; %d came into a finale\n", by_hand, by_button, n, longest, late);
+    CHECK(by_hand == n && by_button == n && late == 0 && longest < 8);
 }
 
 TEST(quick_match_gives_up_on_one_it_cannot_reach) {

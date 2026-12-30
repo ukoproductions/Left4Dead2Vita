@@ -21,6 +21,7 @@
 #include "../anim/animator.h"
 #include "../game/infected.h"
 #include "../game/items.h"
+#include "../game/mutation.h"
 #include "../game/navmesh.h"
 #include "../game/player.h"
 #include "../game/survivor_bot.h"
@@ -47,13 +48,16 @@ public:
 
     struct Event {
         enum Type : uint8_t { Shot, Reload, Shove, Revived, Defibbed, Incapacitated, Died, ReviveStart, Took, Healed, Pills, Speak, GavePills, Sound, CloseDoor,
-                              LedgeGrab, LedgeRelease, LedgeFall };  // v0.65.0 it caught hold of an edge, stepped down from it, let go of it
+                              LedgeGrab, LedgeRelease, LedgeFall,  // v0.65.0 it caught hold of an edge, stepped down from it, let go of it
+                              Swing,                               // v1.0.6 its melee weapon
+                              Spent };                             // v1.0.6 its M60 is empty and thrown away
         Type type = Shot;
         int bot = 0;      // the bot it happened to (Revived: the reviver; -1 when the player did it)
         int target = -1;  // Revived / ReviveStart / Healed: -1 the player, else the bot helped; CloseDoor: the entity
         float pos[3] = {0, 0, 0};
         const items::Kind* kind = nullptr;  // Shot: the gun; Took: what was taken
         const char* speech = nullptr;       // v0.48 Speak: a response-rule concept
+        int subject = sbot::kNobody;        // v1.0.6 ... about this survivor
         const char* sound = nullptr;        // v0.49 Sound: a sound script from an animation event (valid this frame)
     };
 
@@ -74,6 +78,23 @@ public:
         bool next_difficulty_damage = false;
         float non_head_multiplier = 1.f;
         bool witch_shotgun_bonus = true;  // v0.56.1 [Bin] tune::shotgun_bonus on the Witch
+        bool realism = false;             // v1.0.6 a mode based on it (uncommon::round_takes)
+        // v1.0.6 what the mode changes (game/mutation.h).
+        float claw = 1.f;           // what a common's claw takes before the difficulty
+        bool hurry = false;         // the bots hurry all the time
+        bool fades = false;         // there is only temporary health: pills make them forget how often they were down
+        bool endless_fuel = false;  // a chainsaw burns nothing
+        bool saws = false;          // [Bin] 0x103a4bac they take chainsaws (Chainsaw Massacre)
+        bool approach = false;      // [Bin] sb_melee_approach_victim: with a melee weapon they walk up to what they fight
+        float blind = 5.f;          // [Bin] sb_vomit_blind_time: how long they see nothing in a Boomer's bile
+        bool endless_ammo = false;  // [Bin] sv_infinite_primary_ammo: the first weapon's reserve does not run out
+        int blades = 0;             // [Bin] sb_max_team_melee_weapons: so many of the team may have one before a bot takes one
+        const mutation::Things* words = nullptr;  // the things they leave alone
+        struct ModeWords {
+            bool saws = false, fades = false;
+            int blades = 0;
+            const mutation::Things* words = nullptr;
+        };
         // v0.45: the world's items, for the bots to take.
         Pickups* pickups = nullptr;
         ent::System* ents = nullptr;
@@ -108,6 +129,14 @@ public:
         bool vehicle_comes = false;     // [Bin] 0x103bad80: the finale's stage is its last horde
         bool escaping = false;          // [Bin] 0x10261da0: the rescue is there and has not left
         bool versus = false, scavenge = false, survival = false;  // what the mode is based on
+        // v1.0.6 who waits in a rescue closet (game/rescue.h): their place and its nav area.
+        struct Trapped {
+            int who = -1;  // -1 the player, 0.. a bot
+            float at[3] = {0, 0, 0};
+            int area = -1;
+        };
+        const Trapped* trapped = nullptr;
+        int trapped_count = 0;
     };
 
     bool init();  // the skinning program; false (logged) on error
@@ -121,10 +150,16 @@ public:
     struct Carried {
         char name[16] = {};
         items::Inventory inv;
-        float health = 100;
+        float health = 100, temp_health = 0;
         int incap_count = 0;
-        bool alive = false;
+        bool third = false;                          // v1.0.6 [Bin] 0x102b726a
+        bool alive = false;                          // or down
+        bool down = false, ducked = false;           // v1.0.6
+        float pos[3] = {0, 0, 0}, yaw = 0, pitch = 0;
     };
+    // v1.0.6 [Bin] what a survivor takes along, and what it is given back (game/handover.h); the player's too.
+    static void carry(const char* name, const player::Player& p, const items::Inventory& inv, Carried* out);
+    static void give(const Carried& c, player::Player* p, items::Inventory* inv);
     int carry(Carried* out, int max) const;
     void restore(const Carried* in, int n);
     int count() const { return count_; }
@@ -266,6 +301,37 @@ public:
     void give_laser(int i) { if (i >= 0 && i < count_ && gun(bots_[i]).kind) gun(bots_[i]).state.laser = true; }
     void set_hide_gun(int i, bool on) { if (i >= 0 && i < count_) bots_[i].hide_gun = on; }
     bool shown(int i) const { return i >= 0 && i < count_ && bots_[i].ok && bots_[i].shown; }
+    // v1.0.6 what is drawn of survivor i (-1: the player's own body, when it is seen), for its outline: the body and
+    // what it has in hand (null: nothing). False: it is not drawn at all.
+    struct Drawn {
+        const render::CharacterModel *body = nullptr, *gun = nullptr;
+        const float *skin = nullptr, *gun_skin = nullptr;
+    };
+    bool drawn(int i, Drawn* out) const;
+    // v1.0.6 One of the dead (-1: the player) waits in a rescue closet and stands there for everybody to see, while the
+    // body lies where it fell ([Bin] client.dll 0x10258c50, 0x102541e0: the place draws that survivor's own model, with
+    // ACT_CALL_FOR_RESCUE again and again).
+    // They are put into the closet, and out of it again when they are free (or somewhere else).
+    void wait_at(int who, const float feet[3], float yaw);
+    void wait_over(int who);
+    bool waits(int who, float feet[3] = nullptr, float* yaw = nullptr) const;
+    bool drawn_waiting(int who, Drawn* out) const;
+    // v1.0.6 One of the bots or, on the host, of the other players' survivors is dead: what it had (items::Inventory::die).
+    void lose(int i, std::vector<items::Held>* fall);
+    // ... is out of a rescue closet, with what that leaves it (items::Inventory::rescued). Its health is the caller's.
+    void rescued(int i, const float feet[3], float yaw, bool bare, const coll::World& w);
+    // v1.0.6 A player takes survivor i over, or leaves it to a bot: what it was in the middle of ends; where and how it is,
+    // and what it has, stay ([Bin] server.dll 0x1032b1a0, 0x1032b6f0).
+    void changes_hands(int i);
+    // ... what a survivor has, by the word of whoever plays it (on a joined Vita: the host's).
+    void set_things(int i, const items::Inventory::Whole& w);
+    // ... what it carries in its arms, out of them: a bot carries nothing. False: nothing.
+    bool put_down(int i, items::Held* out);
+    // v1.0.6 as InfectedCrowd::set_visibility.
+    void set_visibility(bool (*in_pvs)(void* ctx, const float mn[3], const float mx[3]), void* ctx) {
+        in_pvs_ = in_pvs;
+        pvs_ctx_ = ctx;
+    }
     void place(int i, const float feet[3], float yaw, bool hide_gun, const coll::World& w);
     // v0.57.1: bot i looks at `at` when it has no threat ([Bin] SurvivorAttractForItemGive
     // "Looking at who I might give an item to"); null = its own glances again.
@@ -365,7 +431,10 @@ public:
     void stop_scene(int i);
     void update_faces(float dt);
     // v0.54.4: the job workers the bots are posed on (the infected's); null: the main thread.
-    void set_jobs(plat::Jobs* jobs) { jobs_ = jobs; }
+    void set_jobs(plat::Jobs* jobs) {
+        settle();
+        jobs_ = jobs;
+    }
 private:
     const face::SceneFile* face_scenes_ = nullptr;
     double phase_ms_[kPhaseCount] = {};
@@ -395,7 +464,7 @@ private:
         float dist = 0;            // from the bot's feet
     };
     // What a bot is doing other than fighting (the names in act_name).
-    enum class Act : uint8_t { None, Help, HealFriend, GivePills, HealSelf, Ambush, Fetch, Flames, Spit };
+    enum class Act : uint8_t { None, Help, HealFriend, GivePills, HealSelf, Ambush, Fetch, Flames, Spit, Closet };
     static const char* act_name(Act a);
     struct Mind {
         Known known[kKnown];
@@ -422,6 +491,7 @@ private:
         float flee_to[3] = {0, 0, 0};
         float reach_until[kMax + 1] = {0, 0, 0, 0};
         bool reach[kMax + 1] = {true, true, true, true};
+        float way_check = 0;      // v1.0.6 Closet: the next look whether there is still a way
         Known* find(uint32_t uid);
     };
     // What the mind wants of the body until the next thought.
@@ -469,6 +539,8 @@ private:
     static int whom_infected(uint32_t uid) { return static_cast<int>((uid & 0x3FFFFFFFu) | 0x40000000u); }
     Survivor team_[kMax + 1];
     int standing_ = 1;
+    int blades_ = 0;                          // v1.0.6 melee weapons the team has
+    Context::ModeWords mode_;                 // ... and what the mode has the bots take
     bool net_lifted_[kMax + 1] = {};
     sbot::Situation sit_;
     bool near_exit_ = false;  // a living teammate within 1500 flow of the end saferoom
@@ -577,6 +649,11 @@ private:
         uint8_t shells = 0;       // a shotgun's reload: 1 beginning, 2 loading shells, 3 ending
         bool shells_stop = false; // ... cut short after this shell, to fire
         float spread = 0;
+        weapon::Stance stance;  // v1.0.6
+        // v1.0.6 its melee weapon: which swing, when it began, when it strikes (0: none is under way); a chainsaw's part of
+        // a second not paid for yet.
+        unsigned combo = 0;
+        float swung_at = -1000.f, strike_at = 0, sawed = 0;
         // v0.65.0 the body under the aim, and what its clips go by.
         sbot::Body body;
         const items::Kind* in_hand = nullptr;
@@ -603,6 +680,7 @@ private:
         int laser_att = -1;       // v0.62.8 the gun's "flashlight" attachment, -1 none
         bool laser_ok = false;    // laser_m holds its place this frame
         float laser_m[12];
+        float cube[6][3] = {};    // v1.0.6 the light on it, worked out with its pose
         const void* back_body = nullptr;  // v1.0.1 back_of: the body its attachment was looked up for
         int back_att = -1;
         bool back_ok = false;
@@ -628,7 +706,7 @@ private:
     const char* ledge_act(int i);  // v0.65.0 hanging, being pulled up, falling after it; null: none of these
     bool net_at(const Bot& b, NetState* out) const;  // v0.62.5 the state at b.net_show  // v0.61.0 Remote: the client's movement, checked
     void place(Bot& b, const float feet[3], float yaw, const coll::World& w);
-    void light_body(const Bot& b, const float feet[3]);  // v0.66.4
+    static void light_body(const render::CharacterModel& m, const float world[12], float yaw, float cube[6][3]);
     items::Held& gun(Bot& b);  // the gun in hand: the primary while it has ammo, else the pistol
     int gun_model(const items::Kind* k);  // index in guns_ (loaded on first use), -1 if none
 public:
@@ -675,6 +753,9 @@ private:
     void act_give(int i, const Context& c, std::vector<Event>* ev, Order* o);
     void act_fetch(int i, float dt, const Context& c, std::vector<Event>* ev, Order* o);
     void act_ambush(int i, const Context& c, Order* o);
+    bool gets_to(int s, const Context::Trapped& t, const Context& c);  // v1.0.6 survivor `s` of team_
+    bool to_closet(int i, const Context& c, std::vector<Event>* ev);
+    void act_closet(int i, const Context& c, Order* o);
     bool escape(int i, const Context& c, Order* o);
     void look_around(int i, const Context& c);
     void aim(int i, const Context& c);
@@ -695,6 +776,18 @@ private:
     std::vector<Foot> feet_;
     void pose_bot(int i, int worker);
     static void pose_job(void* self, int index, int worker);
+    // v1.0.6 who waits in a closet: a second figure of the same model, with a clock of its own.
+    struct Waiting {
+        bool on = false;
+        float feet[3] = {0, 0, 0}, yaw = 0;
+        anim::Animator anim;
+        float world_m[12];
+        float skin[render::kMaxSkinBones * 12];
+        float cube[6][3];
+    };
+    Waiting waiting_[kMax + 1];
+    void advance_waiting(int k, float dt);
+    void pose_waiting(int k, int worker);
     // v0.66.3 the way over the nav mesh.
     void walk_thought(int i, const Context& c, float dt);
     const bpath::Cost& cost_of(int i) {
@@ -720,11 +813,16 @@ private:
     void ran_into(Bot& b, const Context& c);  // v0.65.0
     void track(int i, const Context& c, float dt);  // v0.65.0 the head follows what it looks at
     void forget(Bot& b, float yaw);                 // v0.65.0 a fresh mind, facing `yaw`
-    void work_gun(int i, float dt, const Context& c, std::vector<Event>* ev);  // reloads, spread, shots
+    void idle(Bot& b, float yaw);                   // ... and nothing begun or on its way any more, on the network neither
+    void work_gun(int i, float dt, const Context& c, std::vector<Event>* ev);
+    void swing(int i, float dt, const Context& c, items::Held& g, std::vector<Event>* ev);  // v1.0.6  // reloads, spread, shots
     void fire(int i, const Context& c, items::Held& g, std::vector<Event>* ev);
     void start_reload(int i, items::Held& g, std::vector<Event>* ev);
 
     render::CharacterRenderer renderer_;
+    bool (*in_pvs_)(void*, const float*, const float*) = nullptr;
+    void* pvs_ctx_ = nullptr;
+    bool in_picture(const rmath::Mat4& vp, const float feet[3]) const;  // v1.0.6
     static constexpr int kMaxGuns = 48;  // v1.0.1 16 before: from the 17th kind of thing on, a survivor's hands were drawn empty
     render::CharacterModel guns_[kMaxGuns];
     int gun_count_ = 0;
@@ -770,7 +868,15 @@ private:
     anim::PoseScratch wscratch_[plat::Jobs::kMaxWorkers];
     float wgun_[plat::Jobs::kMaxWorkers][render::kMaxSkinBones * 12];
     double pose_work_ms_[plat::Jobs::kMaxWorkers] = {};
-    int posing_[kMax + 1] = {};
+    int posing_[2 * (kMax + 1)] = {};  // from kMax + 1 on: waiting_
+    // v1.0.6 update() leaves the poses to the workers. Whatever reads them, or changes what they are made of (an
+    // animator, a face, a loaded model), calls this first.
+    mutable bool posing_now_ = false;
+    void settle() const {
+        if (!posing_now_) return;
+        posing_now_ = false;
+        jobs_->finish();
+    }
     // v0.54.4: the first frames posed on the workers are posed again on the calling thread and
     // compared byte for byte (skin and gun skin); the result is logged once.
     int pose_check_left_ = 120;

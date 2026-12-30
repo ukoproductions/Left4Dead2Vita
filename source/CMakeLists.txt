@@ -44,6 +44,7 @@ add_executable(l4d2vita
   platform/file.cpp
   platform/user.cpp
   platform/audio.cpp
+  platform/microphone.cpp
   render/debug_draw.cpp
   render/hud_draw.cpp
   render/shader_cache.cpp
@@ -66,6 +67,7 @@ add_executable(l4d2vita
   game/director_scripts.cpp
   game/campaign_stats.cpp
   game/talker.cpp
+  game/map_notes.cpp
   game/expresser.cpp
   game/face.cpp
   game/vscript.cpp
@@ -79,6 +81,7 @@ add_executable(l4d2vita
   game/bot_path.cpp
   game/zombie_loco.cpp
   game/infected_way.cpp
+  game/lurk.cpp
   game/common_mind.cpp
   game/bot_feet.cpp
   game/survivor_brain.cpp
@@ -86,6 +89,11 @@ add_executable(l4d2vita
   game/hit_marks.cpp
   game/spectator.cpp
   game/inferno.cpp
+  game/rock.cpp
+  game/rescue.cpp
+  game/handover.cpp
+  game/pill_change.cpp
+  game/mutation.cpp
   game/spit.cpp
   game/infected.cpp
   game/ragdoll.cpp
@@ -100,9 +108,12 @@ add_executable(l4d2vita
   game/area_state.cpp
   app/bench.cpp
   app/infected_crowd.cpp
+  app/infected_rocks.cpp
+  app/closets.cpp
   app/spawning.cpp
   app/prop_anims.cpp
   app/map_bodies.cpp
+  app/team_glow.cpp
   app/pickups.cpp
   app/survivor_bots.cpp
   app/survivor_minds.cpp
@@ -111,6 +122,7 @@ add_executable(l4d2vita
   app/hint_draw.cpp
   app/game_music.cpp
   app/viewmodel.cpp
+  app/voice_chat.cpp
   app/health_panel.cpp
   app/game_feed.cpp
   app/menu.cpp
@@ -145,6 +157,7 @@ add_executable(l4d2vita
   net/quick.cpp
   net/mqtt.cpp
   net/seal.cpp
+  net/voice.cpp
   net/game_msgs.cpp
   net/socket_vita.cpp
 )
@@ -166,7 +179,7 @@ endif()
 target_link_libraries(l4d2vita
   squirrel3 vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAppMgr_stub SceCommonDialog_stub SceLibKernel_stub
-  SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAppUtil_stub
+  SceSysmodule_stub SceIofilemgr_stub ScePower_stub SceAudio_stub SceAudioIn_stub SceAppUtil_stub
   # 0.59.2: the menu's background video (platform/menu_video.cpp).
   SceAvPlayer_stub
   # 0.59.0: multiplayer (source/net). Weak, so the game starts even where they never load.

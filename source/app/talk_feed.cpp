@@ -48,6 +48,14 @@ constexpr float kWarnRange = 2000.f;         // shout_max_warn_range
 constexpr float kWarnAgain = 5.f;            // shout_min_special_warn_interval
 constexpr float kGoingToDie = 20.f;          // shout_going_to_die_interval
 constexpr float kFieldOfView = 0.766f;       // [SDK] CBasePlayer's m_flFieldOfView
+// v1.0.6
+constexpr float kFogStops = 0.23f;           // shout_max_fog..: "the percent of the fog end distance that stops vocalizations"
+constexpr float kThreatRange = 500.f;        // shout_threat_range
+constexpr double kThreatAgain = 10.0;        // shout_threat_interval
+constexpr double kMakeWay = 2.0;             // shout_make_way_interval
+constexpr double kStare = 1.0;               // client.dll: survivor_autolook_voc_delay
+constexpr float kUseRadius = 96.f;           // player_use_radius
+constexpr float kCryRange = 2048.f;          // [Bin] 0x10347764: the danger sound a special infected's voice makes
 }  // namespace
 
 std::string TalkFeed::item_name(const items::Kind* k) {
@@ -151,10 +159,7 @@ bool TalkFeed::position(int id, float out[3]) {
 }
 
 bool TalkFeed::sees(const float from[3], const float to[3]) const {
-    const float zero[3] = {0, 0, 0};
-    coll::Trace t;
-    f_.world->trace(from, to, zero, zero, vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE, &t);
-    return t.fraction >= 1.f;
+    return f_.world->clear(from, to, vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE);
 }
 
 uint32_t TalkFeed::attr(const float at[3]) const {
@@ -303,10 +308,21 @@ void TalkFeed::start() {
     now_ = 0;
     think_at_ = near_at_ = 0;
     near_said_ = false;
-    remarks_.clear();
-    remarks_read_ = false;
-    remarked_.clear();
+    spots_.clear();
+    spots_read_ = false;
+    cries_.clear();
+    stare_ = stared_ = instr::kNull;
+    stare_since_ = 0;
+    look_said_ = -10;
+    blocked_since_ = -1;
+    blocked_ok_ = 0;
+    door_at_ = -1;
+    doors_at_ = 0;
+    paces_.clear();
+    paces_at_ = -1;
 }
+
+void TalkFeed::spot(const float at[3], const std::string& about) { spots_.push_back({-1, {at[0], at[1], at[2]}, about, false}); }
 
 void TalkFeed::say(int id, const char* concept, const talker::Facts& extra) {
     if (id == talker::kNobody) return;
@@ -341,7 +357,7 @@ void TalkFeed::fired(int who) {
 }
 
 void TalkFeed::heard(const instr::Event& ev) {
-    if (f_.remote && ev.name != "pills_used" && ev.name != "adrenaline_used") return;
+    if (f_.remote && ev.name != "pills_used" && ev.name != "adrenaline_used" && ev.name != "upgrade_pack_begin") return;
     auto field = [&](const char* k) {
         const instr::Event::Field* f = ev.find(k);
         return f ? static_cast<int>(f->n) : instr::kNull;
@@ -375,6 +391,20 @@ void TalkFeed::heard(const instr::Event& ev) {
         else say(user, critical ? "PlayerReviveFriendCritical" : "PlayerReviveFriend", {{"Subject", who(subject)}});
     } else if (n == "revive_success" && subject != talker::kNobody) {
         say(subject, "RevivedByFriend", {{"Subject", who(user)}, {"ReviveType", field("ledge_hang") > 0 ? "Ledge" : "Incap"}});
+    } else if (n == "revive_end" && subject != talker::kNobody) {
+        // v1.0.6 [Bin] 0x1031f49e: a helper who gives up on them hears of it a moment later.
+        speech.after(subject, "ReviveMeInterrupted", {{"LedgeHang", field("ledge_hang") > 0 ? "1" : "0"}, {"Subject", who(user)}}, 0.2f);
+    } else if (n == "defibrillator_begin") {
+        say(user, "PlayerUsingDefibrillator");  // v1.0.6 [Bin] 0x103d30c0
+    } else if (n == "defibrillator_used" && subject != talker::kNobody) {
+        say(subject, "RevivedByDefibrillator");  // v1.0.6 [Bin] 0x1031f646, 0x1031f693
+        speech.after(subject, "RevivedByDefibrillatorDelayed", {{"Subject", who(user)}}, 1.f);
+    } else if (n == "player_no_longer_it") {
+        say(user, "PlayerVomitExpired");  // v1.0.6 [Bin] 0x103082c7
+    } else if (n == "entered_spit") {
+        say(user, "GooedBySpitter");  // v1.0.6 [Bin] 0x10302117
+    } else if (n == "upgrade_pack_begin") {
+        say(user, "PlayerDeployingUpgradeAmmo");  // v1.0.6 [Bin] 0x103d262d
     } else if (n == "player_now_it") {
         say(user, "PlayerVomitInFace");
     } else if (n == "item_pickup" && user != talker::kNobody) {
@@ -413,16 +443,17 @@ void TalkFeed::heard(const instr::Event& ev) {
 bool TalkFeed::remark(int id) {
     float at[3], fwd[3], to[3];
     if (!f_.ents || !f_.world || !eye(id, at, fwd)) return false;
-    for (const int e : remarks_) {
-        if (remarked_.count(e) || !f_.ents->alive(e)) continue;
-        f_.ents->position(e, to);
+    for (Spot& e : spots_) {
+        if (e.done || (e.entity >= 0 && !f_.ents->alive(e.entity))) continue;
+        if (e.entity >= 0) f_.ents->position(e.entity, to);
+        else memcpy(to, e.at, sizeof to);
         const float d2 = dist2(at, to);
         if (d2 > kRemarkMaxDist * kRemarkMaxDist || d2 < 1.f) continue;
         const float d = sqrtf(d2);
         if (((to[0] - at[0]) * fwd[0] + (to[1] - at[1]) * fwd[1] + (to[2] - at[2]) * fwd[2]) / d < kFieldOfView) continue;
         if (!sees(at, to)) continue;
-        if (speech.say(id, "TLK_REMARK", {{"Subject", f_.ents->value(e, "contextsubject")}, {"Distance", num(d)}}, 0)) {
-            remarked_.insert(e);
+        if (speech.say(id, "TLK_REMARK", {{"Subject", e.about}, {"Distance", num(d)}}, 0)) {
+            e.done = true;
             return true;
         }
     }
@@ -439,23 +470,19 @@ void TalkFeed::think(int s) {
     st_[s].idle_ok = now_ + 8.0 + 4.0 * static_cast<double>(frand());
 }
 
+// v1.0.6 [Bin] CBaseCombatCharacter::GetFogObscuredRatio: how much of something that far off the fog hides.
+float TalkFeed::in_fog(float dist) const {
+    if (!f_.fog || dist <= f_.fog_start) return 0.f;
+    if (dist >= f_.fog_end) return 1.f;
+    const float r = (dist - f_.fog_start) / (f_.fog_end - f_.fog_start);
+    return r < f_.fog_density ? r : f_.fog_density;
+}
+
 // [Bin] 0x103580b0: a look held still on a special infected is called out, "also" by one who
 // sees the special another survivor has called.
-void TalkFeed::warn(int s) {
+bool TalkFeed::warn(int s, const float at[3], const float fwd[3]) {
     State& w = st_[s];
     const int id = id_of(s);
-    float at[3], fwd[3];
-    if (!f_.crowd || !f_.world || !eye(id, at, fwd)) return;
-    const float still = fwd[0] * w.view[0] + fwd[1] * w.view[1] + fwd[2] * w.view[2];
-    memcpy(w.view, fwd, 12);
-    if (still <= 1.f - kWarnStill) {
-        w.still_since = now_;
-        return;
-    }
-    if (w.still_since < 0 || now_ - w.still_since < 0.2 || speech.speaking(id)) return;
-    const player::Player* p = body(id);
-    InfectedCrowd::PinInfo pin;
-    if (!p || p->life != player::Life::Alive || f_.crowd->pin_of(s - 1, &pin)) return;
     int best = -1;
     float bd = kWarnRange * kWarnRange;
     for (int i = 0; i < f_.crowd->count(); ++i) {
@@ -469,17 +496,245 @@ void TalkFeed::warn(int s) {
         best = i;
         bd = d2;
     }
-    if (best < 0) return;
+    if (best < 0 || in_fog(sqrtf(bd)) > kFogStops) return false;  // v1.0.6 [Bin] 0x103585dc: not through fog
     const Class c = f_.crowd->agent(best).cls;
     const int k = class_index(c);
     const uint32_t uid = f_.crowd->uid(best);
-    if (w.warned[k] == uid || (w.warned[k] && now_ - w.warned_at[k] < static_cast<double>(kWarnAgain))) return;
+    if (w.warned[k] == uid || (w.warned[k] && now_ - w.warned_at[k] < static_cast<double>(kWarnAgain))) return false;
     bool also = false;
     for (int o = 0; o < 4; ++o) also = also || (o != s && st_[o].warned[k] == uid);
-    if (speech.say(id, also ? "PlayerAlsoWarnSpecial" : "PlayerWarnSpecial", {{"SpecialType", class_name(c)}})) {
-        w.warned[k] = uid;
-        w.warned_at[k] = now_;
+    if (!speech.say(id, also ? "PlayerAlsoWarnSpecial" : "PlayerWarnSpecial", {{"SpecialType", class_name(c)}})) return false;
+    w.warned[k] = uid;
+    w.warned_at[k] = now_;
+    return true;
+}
+
+// Every 0.2 s, from the way each has come since.
+void TalkFeed::track() {
+    if (!f_.crowd || (paces_at_ >= 0 && now_ < paces_at_ + 0.2)) return;
+    const float back = paces_at_ >= 0 ? 1.f / static_cast<float>(now_ - paces_at_) : 0.f;
+    paces_at_ = now_;
+    paces_next_.clear();
+    for (int i = 0; i < f_.crowd->count(); ++i) {
+        const infected::Agent& a = f_.crowd->agent(i);
+        if (!infected::alive(&a)) continue;
+        const uint32_t uid = f_.crowd->uid(i);
+        Pace n = {uid, {a.pos[0], a.pos[1], a.pos[2]}, {0, 0, 0}};
+        for (const Pace& p : paces_)
+            if (p.uid == uid) {
+                for (int k = 0; k < 3; ++k) n.vel[k] = (a.pos[k] - p.at[k]) * back;
+                break;
+            }
+        paces_next_.push_back(n);
     }
+    paces_.swap(paces_next_);
+}
+
+const float* TalkFeed::pace(uint32_t uid) const {
+    static const float kNone[3] = {0, 0, 0};
+    for (const Pace& p : paces_)
+        if (p.uid == uid) return p.vel;
+    return kNone;
+}
+
+// v1.0.6 [Bin] 0x103586a9, 0x103576c0: the look rests on a friend at whose back an infected comes running.
+bool TalkFeed::look_out(int s, const float at[3], const float fwd[3]) {
+    State& w = st_[s];
+    if (now_ < w.look_out_ok) return false;
+    int mate = -1;
+    float bd = kWarnRange * kWarnRange;
+    for (int o = 0; o < count(); ++o) {
+        const player::Player* q = o == s ? nullptr : body(id_of(o));
+        if (!q || q->life == player::Life::Dead) continue;
+        const float to[3] = {q->mv.pos[0], q->mv.pos[1], q->mv.pos[2] + 48.f};
+        const float d2 = dist2(at, to);
+        if (d2 >= bd || d2 < 1.f) continue;
+        if (((to[0] - at[0]) * fwd[0] + (to[1] - at[1]) * fwd[1] + (to[2] - at[2]) * fwd[2]) / sqrtf(d2) < 1.f - kWarnAim || !sees(at, to)) continue;
+        mate = o;
+        bd = d2;
+    }
+    if (mate < 0) return false;
+    const player::Player* q = body(id_of(mate));
+    float eye_at[3], face[3];
+    if (!eye(id_of(mate), eye_at, face)) return false;
+    bool behind = false;
+    float near2 = kThreatRange * kThreatRange;
+    for (int i = 0; i < f_.crowd->count(); ++i) {
+        const infected::Agent& a = f_.crowd->agent(i);
+        if (!infected::alive(&a)) continue;
+        const float d[3] = {q->mv.pos[0] - a.pos[0], q->mv.pos[1] - a.pos[1], q->mv.pos[2] - a.pos[2]};
+        const float* vel = pace(f_.crowd->uid(i));
+        const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2], v2 = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+        if (d2 > near2 || d2 < 1.f || v2 <= 75.f * 75.f) continue;
+        if ((vel[0] * d[0] + vel[1] * d[1] + vel[2] * d[2]) <= 0.7071f * sqrtf(v2) * sqrtf(d2)) continue;
+        const float chest[3] = {a.pos[0], a.pos[1], a.pos[2] + 48.f};
+        if (!sees(at, chest)) continue;
+        near2 = d2;
+        behind = face[0] * d[0] + face[1] * d[1] + face[2] * d[2] > 0.f;  // (they look the way it runs)
+    }
+    if (!behind || !speech.say(id_of(s), "PlayerLookOut", {})) return false;
+    w.look_out_ok = now_ + kThreatAgain;
+    return true;
+}
+
+// v1.0.6 [Bin] 0x1035876c: every 10 s an ear for the special infected: the nearest one whose voice carries this far.
+void TalkFeed::listen(int s) {
+    State& w = st_[s];
+    if (now_ < w.ears_ok) return;
+    w.ears_ok = now_ + 10.0;
+    const player::Player* p = body(id_of(s));
+    const Cry* best = nullptr;
+    float bd = kCryRange * kCryRange;
+    for (const Cry& c : cries_) {
+        const float d2 = dist2(c.at, p->mv.pos);
+        if (c.until <= now_ || d2 > bd) continue;
+        best = &c;
+        bd = d2;
+    }
+    if (best && best->uid != w.heard && speech.say(id_of(s), "PlayerWarnHearZombie", {{"zombieclass", class_name(best->cls)}})) w.heard = best->uid;
+}
+
+void TalkFeed::cried(uint32_t uid, Class cls, const float at[3]) {
+    if (f_.remote || cls == Class::None) return;
+    for (size_t i = cries_.size(); i-- > 0;)
+        if (cries_[i].until <= now_ || cries_[i].uid == uid) {
+            cries_[i] = cries_.back();
+            cries_.pop_back();
+        }
+    // [Ours] as long as such a cry lasts, about.
+    cries_.push_back({uid, cls, {at[0], at[1], at[2]}, now_ + 2.0});
+}
+
+// v1.0.6 [Bin] 0x10366b78: the survivor nearest to the Spitter, if there is nothing between them.
+void TalkFeed::spits(const float at[3]) {
+    if (f_.remote || !f_.world) return;
+    int best = -1;
+    float bd = 1e16f, e[3], fwd[3];
+    const float from[3] = {at[0], at[1], at[2] + 48.f};
+    for (int s = 0; s < count(); ++s) {
+        if (!alive(id_of(s)) || !eye(id_of(s), e, fwd)) continue;
+        const float d2 = dist2(e, from);
+        if (d2 < bd) bd = d2, best = s;
+    }
+    if (best >= 0 && eye(id_of(best), e, fwd) && sees(from, e)) say(id_of(best), "WarnSpitterIncoming");
+}
+
+// v1.0.6 [Bin] 0x10312210, "vocalize smartlook": what this player's look is about. By hand the talk button, by itself
+// a second's look at one thing within twice the use radius (client.dll 0x1025a66c), each thing once in a row.
+void TalkFeed::look(bool by_hand) {
+    if (now_ < look_said_ + 2.0 || !f_.self || f_.self->life == player::Life::Dead) return;
+    look_said_ = now_;
+    talker::Facts x = {{"smartlooktype", by_hand ? "manual" : "auto"}};
+    const char* concept = "PlayerLook";
+    if (!f_.looked_item.empty() && f_.looked_dist <= 2.f * kUseRadius) {
+        x.push_back({"weaponname", f_.looked_item});
+        say(ent::kPlayerEntity, "PlayerSpotWeapon", x);
+        return;
+    }
+    const float reach = f_.fog ? kFogStops * f_.fog_end : 8192.f;
+    int best = -1;
+    float bd = reach * reach;
+    for (int i = 0; f_.crowd && f_.world && i < f_.crowd->count(); ++i) {
+        const infected::Agent& a = f_.crowd->agent(i);
+        if (!infected::alive(&a)) continue;
+        const float to[3] = {a.pos[0], a.pos[1], a.pos[2] + 48.f};
+        const float d2 = dist2(f_.eye, to);
+        if (d2 >= bd || d2 < 1.f) continue;
+        if (((to[0] - f_.eye[0]) * f_.fwd[0] + (to[1] - f_.eye[1]) * f_.fwd[1] + (to[2] - f_.eye[2]) * f_.fwd[2]) / sqrtf(d2) < 0.7f) continue;
+        if (!sees(f_.eye, to)) continue;
+        best = i;
+        bd = d2;
+    }
+    if (best >= 0) {
+        const infected::Agent& a = f_.crowd->agent(best);
+        const float* vel = pace(f_.crowd->uid(best));
+        const float v2 = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+        if (a.cls != Class::None) {
+            x.push_back({"SpecialType", class_name(a.cls)});
+            concept = "PlayerWarnSpecial";
+        } else if (v2 >= 20000.f && vel[0] * f_.fwd[0] + vel[1] * f_.fwd[1] + vel[2] * f_.fwd[2] < 0.f) {
+            concept = "PlayerIncoming";
+        }
+    }
+    if (!strcmp(concept, "PlayerLook") && f_.world) {
+        const float to[3] = {f_.eye[0] + f_.fwd[0] * 1024.f, f_.eye[1] + f_.fwd[1] * 1024.f, f_.eye[2] + f_.fwd[2] * 1024.f}, zero[3] = {0, 0, 0};
+        coll::Trace t;
+        f_.world->trace(f_.eye, to, zero, zero, vmapfmt::CONTENTS_SOLID | vmapfmt::CONTENTS_MOVEABLE, &t);
+        const int e = f_.ents ? f_.ents->model_entity(t.model) : -1;
+        char cn[64] = "";
+        if (e >= 0) f_.ents->classname(e, cn, sizeof cn);
+        if (!strncasecmp(cn, "func_door", 9) || !strncasecmp(cn, "prop_door", 9)) concept = "PlayerLockTheDoor";  // (no rule answers)
+        else if (t.fraction < 0.2f) concept = "PlayerLookHere";
+    }
+    say(ent::kPlayerEntity, concept, x);
+}
+
+void TalkFeed::looks() {
+    if (f_.looked_at != stare_) {
+        stare_ = f_.looked_at;
+        stare_since_ = now_;
+    }
+    if (f_.speak) {
+        look(true);
+        return;
+    }
+    if (stare_ == instr::kNull || stare_ == stared_ || f_.looked_dist > 2.f * kUseRadius || now_ - stare_since_ <= kStare) return;
+    stared_ = stare_;
+    look(false);
+}
+
+// v1.0.6 [Bin] 0x10358291: a friend stands in this player's way for half a second.
+void TalkFeed::blocked() {
+    const player::Player* p = f_.self;
+    bool in_way = false;
+    if (f_.moves && p->life == player::Life::Alive && p->mv.vel[0] * p->mv.vel[0] + p->mv.vel[1] * p->mv.vel[1] + p->mv.vel[2] * p->mv.vel[2] < 900.f)
+        for (int o = 1; o < count() && !in_way; ++o) {
+            const player::Player* q = body(id_of(o));
+            if (!q || q->life == player::Life::Dead) continue;
+            const float d[3] = {q->mv.pos[0] - p->mv.pos[0], q->mv.pos[1] - p->mv.pos[1], q->mv.pos[2] - p->mv.pos[2]};
+            in_way = fabsf(d[0]) < 34.f && fabsf(d[1]) < 34.f && fabsf(d[2]) < 73.f;  // their boxes touch
+        }
+    if (!in_way) blocked_since_ = -1;
+    else if (blocked_since_ < 0) blocked_since_ = now_;
+    if (blocked_since_ < 0 || now_ - blocked_since_ <= 0.5 || now_ < blocked_ok_) return;
+    const char* concept = f_.back ? "PlayerBackUp" : "PlayerEmphaticGo";
+    if (f_.remote) say(ent::kPlayerEntity, concept);  // (the host is asked)
+    else if (!speech.say(ent::kPlayerEntity, concept, {})) return;
+    blocked_ok_ = now_ + kMakeWay;
+}
+
+// v1.0.6 [Bin] 0x102566b0: in the end saferoom one of those inside calls the ones outside, or for the door to be locked;
+// after 3 s, then every 5 to 8.
+void TalkFeed::door_talk() {
+    if (now_ < doors_at_) return;
+    doors_at_ = now_ + 0.25;
+    int in[4], out[4], n_in = 0, n_out = 0;
+    for (int s = 0; s < count(); ++s) {
+        const player::Player* p = body(id_of(s));
+        if (!p || p->life == player::Life::Dead) continue;
+        const uint32_t here = attr(p->mv.pos);
+        if ((here & navm::kNavCheckpoint) && !(here & navm::kNavPlayerStart) && st_[s].left_checkpoint) in[n_in++] = s;
+        else out[n_out++] = s;
+    }
+    if (n_in == 0) {
+        door_at_ = -1;
+        return;
+    }
+    if (door_at_ < 0) door_at_ = now_ + 3.0;
+    if (now_ < door_at_) return;
+    door_at_ = now_ + 5.0 + static_cast<double>(static_cast<int>(frand() * 4.f));
+    const int s = in[static_cast<int>(frand() * static_cast<float>(n_in)) % n_in];
+    if (n_out == 0) {
+        say(id_of(s), "PlayerLockTheDoorCheckPoint");
+        return;
+    }
+    int near_one = out[0];
+    float bd = 1e16f;
+    for (int k = 0; k < n_out; ++k) {
+        const float d2 = dist2(body(id_of(out[k]))->mv.pos, body(id_of(s))->mv.pos);
+        if (d2 < bd) bd = d2, near_one = out[k];
+    }
+    say(id_of(s), "PlayerGetInsideCheckPoint", {{"Subject", name(id_of(near_one))}, {"Distance", num(sqrtf(bd))}});
 }
 
 void TalkFeed::watch(int s) {
@@ -573,7 +828,18 @@ void TalkFeed::watch(int s) {
     }
     if (now_ >= w.look_ok) {
         w.look_ok = now_ + 0.2;
-        warn(s);
+        {   // [Bin] a view held still: a special infected in it, else what runs at a friend's back (v1.0.6).
+            float at[3], fwd[3];
+            if (f_.crowd && f_.world && p->life == player::Life::Alive && !held && eye(id, at, fwd)) {
+                const float still = fwd[0] * w.view[0] + fwd[1] * w.view[1] + fwd[2] * w.view[2];
+                memcpy(w.view, fwd, 12);
+                if (still <= 1.f - kWarnStill) w.still_since = now_;
+                else if (w.still_since >= 0 && now_ - w.still_since >= 0.2 && !speech.speaking(id) && !warn(s, at, fwd)) look_out(s, at, fwd);
+            }
+        }
+        if (p->life == player::Life::Alive) listen(s);
+        // v1.0.6 [Bin] 0x10358a16: the rescue waits, and this one is not down.
+        if (f_.rescue_here && p->life == player::Life::Alive && now_ >= w.rescue_ok && speech.say(id, "PlayerGetToRescueVehicle", {})) w.rescue_ok = now_ + 5.0;
         // [Bin] 0x102fc5d0: out of a saferoom for the first time; "initial" in a later chapter.
         const int area = f_.nav ? f_.nav->find_area(p->mv.pos) : -1;
         if (area >= 0) {
@@ -595,13 +861,20 @@ void TalkFeed::update(float dt, const Frame& f) {
     f_ = f;
     if (dt <= 0) return;
     now_ += static_cast<double>(dt);
-    if (!remarks_read_ && f_.ents) {
-        remarks_read_ = true;
+    if (!spots_read_ && f_.ents) {
+        spots_read_ = true;
         char b[64];
         for (uint32_t e = 0; e < f_.ents->count(); ++e)
-            if (!strcasecmp(f_.ents->classname(static_cast<int>(e), b, sizeof b), "info_remarkable")) remarks_.push_back(static_cast<int>(e));
+            if (!strcasecmp(f_.ents->classname(static_cast<int>(e), b, sizeof b), "info_remarkable"))
+                spots_.push_back({static_cast<int>(e), {0, 0, 0}, f_.ents->value(static_cast<int>(e), "contextsubject"), false});
+    }
+    if (f_.talk) track();
+    if (f_.self && f_.talk) {  // v1.0.6 (a joined player's too: the host is asked)
+        looks();
+        blocked();
     }
     if (f_.self && f_.talk && !f_.remote) {
+        door_talk();
         for (int s = 0; s < count(); ++s) watch(s);
         if (now_ >= think_at_) {
             think_at_ = now_ + 0.25;

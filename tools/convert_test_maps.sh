@@ -18,7 +18,7 @@ C="$ROOT/build/host/mapconv"
 # v0.43: every common infected scripts/population.txt names.
 "$ROOT/build/host/chrconv" --population models/infected/hunter.mdl models/infected/smoker.mdl models/infected/boomer.mdl \
     models/infected/spitter.mdl models/infected/jockey.mdl models/infected/charger.mdl \
-    models/infected/hulk.mdl models/infected/witch.mdl models/props_debris/concrete_chunk01a.mdl \
+    models/infected/hulk.mdl models/infected/witch.mdl models/props_debris/concrete_chunk01a.mdl models/props_foliage/tree_trunk.mdl \
     models/infected/hulk_l4d1.mdl models/infected/hulk_dlc3.mdl models/infected/witch_bride.mdl \
     models/infected/hunter_l4d1.mdl models/infected/smoker_l4d1.mdl models/infected/boomer_l4d1.mdl
 # v0.45: the eight survivors' models and their gun, incap, revive and death animations (the bots).

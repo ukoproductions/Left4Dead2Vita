@@ -261,20 +261,36 @@ TEST(main_menu_opens_single_player_and_the_rest_are_coming_soon) {
     m.update(press("down"), 0.016f);
     m.update(press("down"), 0.016f);
     CHECK(m.focus() == menu::kRowOptions);
+    // v1.0.6 its flyout: the frame rate, and voice chat below it.
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.option() == menu::Menu::kOptFrameRate && m.ui_sound() == menu::UISound::Accept);
     CHECK(!m.lock30() && m.update(press("x"), 0.016f) == menu::Action::FrameRate && m.lock30());
     CHECK(m.notice() <= 0 && m.screen() == menu::Screen::Main && m.ui_sound() == menu::UISound::Accept);
+    m.update(press("down"), 0.016f);
+    CHECK(m.option() == menu::Menu::kOptVoice && m.focus() == menu::kRowOptions && m.ui_sound() == menu::UISound::Focus);
+    CHECK(m.voice_on() && m.update(press("x"), 0.016f) == menu::Action::VoiceChat && !m.voice_on() && m.lock30());
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::VoiceChat && m.voice_on());
+    m.update(press("down"), 0.016f);
+    CHECK(m.option() == menu::Menu::kOptFrameRate);
+    m.update(press("o"), 0.016f);
+    CHECK(m.option() == -1 && m.screen() == menu::Screen::Main && m.focus() == menu::kRowOptions);
     m.update(press("down"), 0.016f);
     m.update(press("x"), 0.016f);
     CHECK(m.focus() == menu::kRowAddons && m.notice() > 0 && m.lock30());
     m.update(press("up"), 0.016f);
+    m.update(press("x"), 0.016f);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::FrameRate && !m.lock30());
-    {   // The pause menu's row does the same and stays open.
+    m.update(press("o"), 0.016f);
+    {   // The pause menu's row does the same and stays open; START goes back to the game from there too.
         menu::Menu p;
         p.open(menu::Screen::Pause);
-        p.update(press("down"), 0.016f);
-        p.update(press("down"), 0.016f);
-        CHECK(p.focus() == menu::kRowPauseOptions && p.update(press("x"), 0.016f) == menu::Action::FrameRate);
-        CHECK(p.lock30() && p.screen() == menu::Screen::Pause);
+        for (int k = 0; k < 3; ++k) p.update(press("down"), 0.016f);
+        CHECK(p.focus() == menu::kRowPauseOptions && p.update(press("x"), 0.016f) == menu::Action::None && p.option() == 0);
+        CHECK(p.update(press("x"), 0.016f) == menu::Action::FrameRate && p.lock30() && p.screen() == menu::Screen::Pause);
+        CHECK(p.update(press("o"), 0.016f) == menu::Action::None && p.screen() == menu::Screen::Pause && p.option() == -1);
+        p.update(press("x"), 0.016f);
+        CHECK(p.update(press("start"), 0.016f) == menu::Action::Resume && !p.active());
+        p.open(menu::Screen::Pause);
+        CHECK(p.option() == -1);
     }
     m.update(press("up"), 0.016f);
     m.update(press("up"), 0.016f);
@@ -412,6 +428,7 @@ TEST(play_online_creates_a_lobby) {
     CHECK(m.screen() == menu::Screen::Lobby && std::string(m.start_map()) == "b2");
     // The lobby: while it isn't up, only leaving (Circle) works.
     m.lobby.state = menu::LobbyView::State::Joining;
+    m.update(press("up"), 0.016f);  // v1.0.6 the voice chat's row is the last
     m.update(press("up"), 0.016f);
     CHECK(m.focus() == menu::kLobbyStart);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.notice() > 0);
@@ -607,6 +624,11 @@ TEST(the_open_lobbies_are_a_list_to_pick_from) {
     m.open(menu::Screen::Browse);
     menu::FoundGame g = game("Rochelle", 12);
     CHECK(g.open());
+    g.in_game = true;  // v1.0.6 it is on: whoever comes takes a bot's place
+    CHECK(g.open());
+    g.in_finale = true;
+    CHECK(!g.open());
+    g.in_finale = false;
     g.have_map = false;
     CHECK(!g.open());
     m.games.push_back(g);
@@ -756,6 +778,12 @@ TEST(the_host_can_kick_a_player) {
     CHECK(m.kick_open());
     CHECK(m.update(press("o"), 0.016f) == menu::Action::None && !m.kick_open() && m.lobby_player() == 3);
     m.update(press("x"), 0.016f);
+    // v1.0.6 "Mute Player" is the first entry and stays with the player; "Boot Player" is the leader's, below it.
+    CHECK(m.kick_items() == 2 && m.kick_item() == 0);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyMute && m.mute_name() == "Three" && m.lobby_player() == 3 && !m.kick_open());
+    m.update(press("x"), 0.016f);
+    m.update(press("down"), 0.016f);
+    CHECK(m.kick_item() == 1 && m.lobby_player() == 3);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyKick && m.kick_slot() == 3 && m.lobby_player() == -1);
     v.players[3] = menu::LobbyView::Player();
     // Somebody else has taken the place meanwhile: they are not the one that was meant.
@@ -764,14 +792,58 @@ TEST(the_host_can_kick_a_player) {
     CHECK(m.lobby_player() == 1 && m.kick_open());
     v.players[1].name = "Another";
     CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.lobby_player() == -1 && !m.kick_open());
-    // Circle goes back to the rows first, then out of the lobby. A guest never gets there.
+    // Circle goes back to the rows first, then out of the lobby. v1.0.6 a guest can only mute, the leader too.
     m.update(press("right"), 0.016f);
     CHECK(m.update(press("o"), 0.016f) == menu::Action::None && m.lobby_player() == -1 && m.screen() == menu::Screen::Lobby);
     v.host = false;
     v.you = 1;
     m.update(press("right"), 0.016f);
-    CHECK(m.lobby_player() == -1);
+    CHECK(m.lobby_player() == 0);
+    m.update(press("x"), 0.016f);
+    CHECK(m.kick_open() && m.kick_items() == 1);
+    m.update(press("down"), 0.016f);
+    CHECK(m.kick_item() == 0);
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::LobbyMute && m.mute_name() == "Me");
+    m.update(press("o"), 0.016f);
+    CHECK(m.lobby_player() == -1 && m.screen() == menu::Screen::Lobby);
     CHECK(m.update(press("o"), 0.016f) == menu::Action::LeaveLobby);
+}
+
+// v1.0.6 START VOICE CHAT: open until it is stopped, the lobby is left or the app closes it, and only while somebody can hear it.
+TEST(the_lobbys_microphone_is_opened_and_closed) {
+    menu::Menu m;
+    m.campaigns = sample();
+    m.open(menu::Screen::Lobby);
+    menu::LobbyView& v = m.lobby;
+    v.state = menu::LobbyView::State::In;
+    v.host = true;
+    m.update(press("up"), 0.016f);
+    CHECK(m.focus() == menu::kLobbyVoice);
+    CHECK(!menu::lobby_row_works(menu::kLobbyVoice, v) && m.update(press("x"), 0.016f) == menu::Action::None && !m.voice_open() && m.notice() > 0);
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbyVoice, v)) == "#L4D360UI_Lobby_StartVoiceChat_Disabled_Tip");
+    v.voice_ready = true;
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbyVoice, v)) == "#L4D360UI_Lobby_StartVoiceChat_Tip");
+    m.update(press("x"), 0.016f);
+    CHECK(m.voice_open() && m.ui_sound() == menu::UISound::Accept);
+    CHECK(std::string(menu::lobby_row_tip(menu::kLobbyVoice, v, true)) == "#L4D360UI_Lobby_StopVoiceChat_Tip");
+    m.update(press("up"), 0.016f);
+    CHECK(m.voice_open() && m.focus() == menu::kLobbyStart);
+    m.update(press("down"), 0.016f);
+    m.update(press("x"), 0.016f);
+    CHECK(!m.voice_open());
+    m.update(press("x"), 0.016f);
+    m.close_voice();
+    CHECK(!m.voice_open());
+    m.update(press("x"), 0.016f);
+    CHECK(m.voice_open());
+    v.state = menu::LobbyView::State::Failed;
+    CHECK(!m.voice_open());
+    v.state = menu::LobbyView::State::In;
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::LeaveLobby && !m.voice_open());
+    m.open(menu::Screen::Lobby);
+    CHECK(!m.voice_open());
+    v.voice_off = true;
+    CHECK(!menu::lobby_row_works(menu::kLobbyVoice, v));
 }
 
 // v1.0.0 the leader changes the lobby's settings and who may join. A guest does not, nor anybody a LAN game's access.
@@ -906,6 +978,10 @@ TEST(pause_resumes_and_exits_to_the_main_menu) {
     CHECK(m.update(press("o"), 0.016f) == menu::Action::Resume);
     m.open(menu::Screen::Pause);
     m.update(press("down"), 0.016f);
+    CHECK(m.focus() == menu::kRowPauseInvite);
+    m.update(press("x"), 0.016f);
+    CHECK(m.screen() == menu::Screen::Pause && m.notice() > 0 && !m.pause_row_works(menu::kRowPauseInvite));  // alone: nobody can be invited
+    m.update(press("down"), 0.016f);
     m.update(press("x"), 0.016f);
     CHECK(m.active() && m.notice() > 0);  // Achievements: coming soon
     m.update(press("down"), 0.016f);
@@ -913,6 +989,46 @@ TEST(pause_resumes_and_exits_to_the_main_menu) {
     CHECK(m.focus() == menu::kRowExit);
     CHECK(m.update(press("x"), 0.016f) == menu::Action::ExitToMain);
     CHECK(m.screen() == menu::Screen::Main);
+}
+
+// v1.0.6: friends can be invited while the game is on; that leads back to the pause menu, not to a lobby.
+TEST(friends_are_invited_from_the_pause_menu) {
+    menu::Menu m;
+    menu::LobbyView& v = m.lobby;
+    v.state = menu::LobbyView::State::In;
+    v.host = v.in_game = true;
+    v.you = 0;
+    v.access = menu::kAccessPublic;
+    v.players[0].present = true;
+    // The lobby's own rows are not for a game that is on; the invites are.
+    CHECK(menu::lobby_row_works(menu::kLobbyInvite, v) && !menu::lobby_row_works(menu::kLobbySettings, v) && !menu::lobby_row_works(menu::kLobbyCharacter, v) &&
+          !menu::lobby_row_works(menu::kLobbyStart, v));
+    m.open(menu::Screen::Pause);
+    CHECK(m.paused() && m.leaves());
+    m.update(press("down"), 0.016f);
+    CHECK(m.pause_row_works(menu::kRowPauseInvite));
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Invite && m.focus() == 0 && m.paused());
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.asking());  // that needs the internet
+    CHECK(m.update(press("x"), 1.f) == menu::Action::InviteType && m.online());
+    CHECK(m.update(press("o"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Pause && m.focus() == menu::kRowPauseInvite);
+    // The game ends for this player meanwhile: back too.
+    m.update(press("x"), 0.016f);
+    CHECK(m.screen() == menu::Screen::Invite);
+    v.state = menu::LobbyView::State::Failed;
+    m.update(press(""), 0.016f);
+    CHECK(m.screen() == menu::Screen::Pause && !m.pause_row_works(menu::kRowPauseInvite));
+    // Who has joined, a full game, a LAN game: not.
+    v.state = menu::LobbyView::State::In;
+    v.host = false;
+    CHECK(!m.pause_row_works(menu::kRowPauseInvite));
+    v.host = true;
+    v.access = menu::kAccessLan;
+    CHECK(!m.pause_row_works(menu::kRowPauseInvite));
+    v.access = menu::kAccessPrivate;
+    CHECK(m.pause_row_works(menu::kRowPauseInvite));
+    for (auto& p : v.players) p.present = true;
+    CHECK(!m.pause_row_works(menu::kRowPauseInvite));
+    CHECK(m.update(press("x"), 0.016f) == menu::Action::None && m.screen() == menu::Screen::Pause && m.notice() > 0);
 }
 
 TEST_MAIN()

@@ -28,7 +28,7 @@ struct V {
 struct Batch {
     unsigned tex;
     int first, count;
-    bool added;  // v1.0.3 drawn by adding ($additive)
+    enum Kind : uint8_t { Over, Added, Glass } kind;  // v1.0.3 Added: $additive; v1.0.6 Glass: hud_image_glass
 };
 constexpr int kMaxVerts = 6 * 2000;
 V g_v[kMaxVerts];
@@ -169,11 +169,11 @@ void hud_begin(int screen_w, int screen_h) {
 
 namespace {
 // Room for one more quad of `tex`, in the last batch or a new one.
-bool batch_for(unsigned tex, bool added) {
+bool batch_for(unsigned tex, Batch::Kind kind) {
     if (!tex || g_n + 6 > kMaxVerts) return false;
-    if (g_nb && g_b[g_nb - 1].tex == tex && g_b[g_nb - 1].added == added) return true;
+    if (g_nb && g_b[g_nb - 1].tex == tex && g_b[g_nb - 1].kind == kind) return true;
     if (g_nb == static_cast<int>(sizeof g_b / sizeof g_b[0])) return false;
-    g_b[g_nb++] = {tex, g_n, 0, added};
+    g_b[g_nb++] = {tex, g_n, 0, kind};
     return true;
 }
 
@@ -199,11 +199,23 @@ void put(float x, float y, float w, float h, float u0, float v0, float u1, float
 }  // namespace
 
 void hud_image(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
-    if (batch_for(tex, false)) put(x, y, w, h, u0, v0, u1, v1, c, angle);
+    if (batch_for(tex, Batch::Over)) put(x, y, w, h, u0, v0, u1, v1, c, angle);
 }
 
 void hud_image_added(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
-    if (batch_for(tex, true)) put(x, y, w, h, u0, v0, u1, v1, c, angle);
+    if (batch_for(tex, Batch::Added)) put(x, y, w, h, u0, v0, u1, v1, c, angle);
+}
+
+void hud_image_glass(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1) {
+    if (batch_for(tex, Batch::Glass)) put(x, y, w, h, u0, v0, u1, v1, 0xFFFFFFFFu, 0);
+}
+
+void hud_cover_around(float cx, float cy, float radius) {
+    for (int y = 0; y < 34; ++y)
+        for (int x = 0; x < 60; ++x) {
+            const float dx = static_cast<float>(x * 16 + 8) - cx, dy = static_cast<float>(y * 16 + 8) - cy;
+            if (dx * dx + dy * dy > radius * radius) g_cover[y] |= 1ull << x;
+        }
 }
 
 namespace {
@@ -226,7 +238,7 @@ void hud_rect(float x, float y, float w, float h, uint32_t c) { hud_image(white_
 
 void hud_rect_fade(float x, float y, float w, float h, uint32_t rgb, int a0, int a1, bool horizontal) {
     const unsigned tex = white_texture();
-    if (!batch_for(tex, false)) return;
+    if (!batch_for(tex, Batch::Over)) return;
     const float xs[4] = {x, x + w, x + w, x}, ys[4] = {y, y, y + h, y + h};
     // Corners 0..3 clockwise from top left: horizontal fades start on the left (0, 3).
     const int al[4] = {a0, horizontal ? a1 : a0, a1, horizontal ? a0 : a1};
@@ -282,7 +294,10 @@ float hud_text(const HudFont& f, float x, float y, uint32_t c, const char* s, bo
 namespace {
 // Which squares the frame's quads lie over. What can hardly be seen (a fade that is just beginning) does not count.
 void mark_cover() {
+    int batch = 0;
     for (int q = 0; q + 6 <= g_n; q += 6) {
+        while (batch + 1 < g_nb && q >= g_b[batch + 1].first) ++batch;
+        if (g_b[batch].kind == Batch::Glass) continue;  // hud_cover_around says it
         const V* v = g_v + q;
         float x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
         int alpha = 0;
@@ -317,9 +332,10 @@ void hud_end() {
         glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(V), &g_v[0].c[0]);
         for (int b = 0; b < g_nb; ++b) {
             glBindTexture(GL_TEXTURE_2D, g_b[b].tex);
-            if (g_b[b].added) glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            if (g_b[b].kind == Batch::Added) glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            if (g_b[b].kind == Batch::Glass) glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
             glDrawArrays(GL_TRIANGLES, g_b[b].first, g_b[b].count);
-            if (g_b[b].added) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            if (g_b[b].kind != Batch::Over) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
         glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);

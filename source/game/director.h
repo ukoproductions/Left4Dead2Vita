@@ -53,6 +53,8 @@ struct Tuning {
     float mob_min_interval[4] = {120.f, 90.f, 90.f, 90.f};    // z_mob_spawn_min_interval_*
     float mob_max_interval[4] = {240.f, 180.f, 180.f, 180.f}; // z_mob_spawn_max_interval_*
     int mob_min_size = 10, mob_max_size = 30;                 // z_mob_spawn_min/max_size
+    float wander_density = 0.03f;  // v1.0.6 [Bin] 0x10265ef0 z_wandering_density
+    bool no_mobs = false;                    // v1.0.6 director_no_mobs: none that come by the clock
     float mob_recharge_rate = 0.0025f;       // z_mob_recharge_rate
     int mobs_behind_chance = 75;             // z_spawn_mobs_behind_chance (percent)
     int mob_notify = 10;                     // z_mob_min_notify_count: a mob the survivors hear of
@@ -145,6 +147,7 @@ struct Events {
     bool in_combat = false;      // a survivor is fighting (sbot::Combat)
     bool one_in_arena = false;   // a living survivor stands in a FINALE or BATTLEFIELD area ...
     bool all_in_arena = false;   // ... every one does
+    bool all_in_finale = false;  // v1.0.6 every one stands in a FINALE area
     bool biled = false;          // a living survivor is covered in a Boomer's bile
     int tanks_awake = 0;         // living Tanks that are not calm
     // v0.50: living special infected by class, and those that died this step.
@@ -208,6 +211,8 @@ public:
     Phase phase() const { return phase_; }
     float phase_time() const { return phase_t_; }
     float mob_timer() const { return mob_timer_; }
+    // v1.0.6 [Bin] 0x10425ee0: the calm after a peak, in which the special infected keep out of sight.
+    bool calm() const { return difficulty_ <= 1 && (phase_ == Phase::PeakFade || phase_ == Phase::Relax) && !(tanks_awake_ > 0 && tank_bypassed()); }
     int mob_size() const;                     // of the next mob
     // v0.66.0 [Bin] a chapter's mob timer goes on in the next one: what was left of it, at least
     // 30 s, counts from the moment the survivors leave the saferoom. After start().
@@ -300,7 +305,7 @@ public:
     Threat threat_card(bool finale_area);
     void threat_placed(Threat t, bool ok);    // the card was used; false: there was no place for it
     // WanderingZombieDensityModifier: wanderers a unit of the map's route.
-    float wander_density() const { return option(kWanderingZombieDensityModifier, 0.03f); }
+    float wander_density() const { return option(kWanderingZombieDensityModifier, tune.wander_density); }
     // v0.51 [Bin] the boss plan, once per map, of the modes based on versus: whether this map gets a
     // Tank and a Witch and where along its flow (versus_boss_* and versus_tank/witch_chance*). `kind`:
     // 0 the campaign's first map, 1 a middle one, 2 its finale. max_flow: the nav mesh's.
@@ -324,6 +329,8 @@ public:
     void take_fires(std::vector<Fire>* out) { out->insert(out->end(), fires_.begin(), fires_.end()); fires_.clear(); }
 
     PanicStage panic_stage() const { return panic_.stage; }
+    bool arena_panic() const { return panic_.battlefield && panic_.stage != PanicStage::Done; }  // v1.0.6 one goes on
+    bool arena_done() const { return arena_done_; }                                              // ... has begun this round
     // The finale's state (None: no finale).
     FinaleStage finale_stage() const { return won_ ? FinaleStage::Won : in_finale() ? state_ : FinaleStage::None; }
     bool in_finale() const { return event_ != Event::None && event_ != Event::ScriptedPanic; }
@@ -340,6 +347,8 @@ public:
     // A DirectorOptions value as the director sees it now (every layer).
     float option(Key k, float def) const;
     int common_limit() const;
+    // v1.0.6 [Bin] (0x10264ba0) special infected may come now.
+    bool specials_allowed() const;
     Tuning tune;
 
 private:
@@ -353,7 +362,7 @@ private:
     float flow_ = -1;             // the furthest living survivor's
     float reached_ = -1;          // the furthest any has been
     int living_ = 0;              // commons
-    bool in_combat_ = false, one_in_arena_ = false, all_in_arena_ = false, biled_ = false;
+    bool in_combat_ = false, one_in_arena_ = false, all_in_arena_ = false, all_in_finale_ = false, biled_ = false;
     float speed_avg_ = 0;
     // [Bin] a countdown as the game's: one that is stopped counts as up.
     struct Timer {

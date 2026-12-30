@@ -47,9 +47,13 @@ enum Key : uint8_t {
     // v0.66.0 [Bin] a special infected's slot after its death, and how many of a class at most when
     // no <Class>Limit says.
     kSpecialSlotCountdown, kBaseSpecialLimit,
+    // v1.0.6 [Bin] no mobs by the clock (0x1026cd11), specials in the calm and with a Tank about (0x10264c02), a Tank's
+    // health (0x1026636f). (PreTankMobMax is read for a stage only that no finale of the game ever enters.)
+    kNoMobSpawns, kShouldAllowSpecialsWithTank, kZombieTankHealth,
+    kAggressiveSpecials, kSpecialsRetreat,  // [Bin] 0x10275aff, 0x10275b2f (game/lurk.h)
     kKeyCount
 };
-static_assert(kKeyCount <= 64, "Options keeps one bit a key in 64");
+static_assert(kKeyCount <= 128, "Options keeps one bit a key in 128");
 const char* key_name(Key k);
 // v0.66.0 [Bin] (0x10275700 on) some keys have a second name, with "cm_" before it, for a mutation: set in
 // any of the scripts it comes before the plain one, a survival round's and an event's own number. Null: none.
@@ -72,16 +76,16 @@ struct Opt {
 // One layer of DirectorOptions.
 class Options {
 public:
-    void clear() { set_ = 0; }
-    void set(Key k, float v) { v_[k] = v; set_ |= 1ull << k; }
-    void erase(Key k) { set_ &= ~(1ull << k); }
+    void clear() { set_[0] = set_[1] = 0; }
+    void set(Key k, float v) { v_[k] = v; set_[k >> 6] |= 1ull << (k & 63); }
+    void erase(Key k) { set_[k >> 6] &= ~(1ull << (k & 63)); }
     void apply(const std::vector<Opt>& o) { for (const Opt& x : o) set(x.key, x.value); }
-    bool has(Key k) const { return (set_ >> k) & 1; }
+    bool has(Key k) const { return (set_[k >> 6] >> (k & 63)) & 1; }
     float get(Key k, float def) const { return has(k) ? v_[k] : def; }
 
 private:
     float v_[kKeyCount] = {};
-    uint64_t set_ = 0;
+    uint64_t set_[2] = {};
 };
 
 // A custom finale stage (A_CustomFinale<n> / A_CustomFinaleValue<n>).

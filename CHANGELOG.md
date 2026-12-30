@@ -4450,6 +4450,83 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.0.6 — voices, joining a running game, the modes' rules, and a lot less work a frame
+
+**To use it:** run the new converter with the same output folder; it does only what is new (the particle effects, the HUD's pictures and fonts, one small sound file, the game's texts, a few models). Copy the `l4d2vita` folder to
+the Vita again and install `l4d2vita-1.0.6.vpk`.
+
+**1.0.6 plays only with 1.0.6.** What the Vitas tell each other had to change, so everybody who plays together needs it.
+
+### Playing together
+
+- **Voice chat**, in the lobby and in the game: hold the lower left corner of the screen and speak. The lobby also has START VOICE CHAT, which keeps the microphone open. Whoever speaks has the game's symbol in their panel. Each player can be
+  muted in the lobby, and all voices in the options. The microphone is open only while you speak; nothing is recorded or kept.
+- **Join a game that is already running**, from the lists, by Quick Match or by an invite, and invite friends from the pause menu. You take over a bot with its place, health and things. If you leave, a bot goes on with your survivor; if you come back, you
+  get them back. Once its finale has started a game can't be joined, as in the original.
+- **Joining a friend whose router got in the way** (a log of 2026-12-27: the friend could join, but not be joined). Some routers take a knock that comes too early for a connection of its own. Both sides now open their own router first without reaching
+  the other one, and a second way is tried when the first stays shut.
+- **Special infected that looked like common infected** to players who joined: what each one looks like was lost when it was told while the player was still loading, or when they had been in another game before.
+- Last Man on Earth and Lone Gunman are for one player, as in the original.
+
+### The survivors
+
+- **They are outlined through walls**, trucks and whatever else is in between: blue, orange when hurt, held or down.
+- **The dead come back in rescue closets.** Whoever has been dead for a minute waits behind a door ahead and calls; open it and they are back with 50 health. Before, only a defibrillator or the next chapter brought them back.
+- **They talk more in single player**: the lines the maps ask for by a survivor's name, answers to each other, what they say about things, places and infected. In one test round 28 lines were said where it had been 13.
+- **The rifles with a scope zoom** (lower right corner of the screen), and every weapon's shots spread by the game's own numbers.
+- **The weapon moves** as you walk, run, turn and stand (issue 5).
+- **The next chapter begins with what you left**: health, temporary health, how often you were down, weapons with their rounds, and the things that lay in the saferoom. After a lost round the team has again what it came in with.
+- **On the last life** you hear your heart, and it is kept into the next chapter.
+- Pills ahead may become a first aid kit or a defibrillator when the team needs one, as in the game.
+
+### The infected
+
+- **The special infected lie in wait.** Until now each of them ran straight at you. Now they stand still out of sight and let you come, Hunters crouch before they leap and leap away when they are hurt or shoved, Boomers hide until you are near, Smokers look for a
+  high place and hide while the tongue comes back, Chargers wait until you find them, and Spitters lie in ambush along the way.
+- **They no longer come** in the calm after a big fight or while a Tank is after you.
+- **The Tank's rock** stays in his hands until he throws it. Before, it was gone at the start of the movement. It can be shot to pieces, and in the green he throws a tree trunk.
+- **The Boomer has his voice.** His groans, his warning and his cries were never heard. **Female Boomers** come in Dark Carnival, Swamp Fever, The Parish and Cold Stream.
+- **The uncommon infected have their ways**: hazmat suits may drop a bile jar and police a tonfa; road workers don't hear pipe bombs; the fallen survivor runs away and drops what he carries; Jimmy Gibbs Jr. may come in the mall's finale.
+- **Four or five shoves** within ten seconds kill a Boomer, Hunter, Smoker, Spitter or Jockey.
+- **The Magnum, the hunting and sniper rifles, the M60, the mounted guns and the chainsaw** end a common infected with one hit on every difficulty (the rifles not in Realism).
+- **Walls that only the infected can break** can't be broken by survivors any more, and survivors don't see the green marks on them.
+
+### The modes
+
+- The rules of the mutations: headshots only, health that drains, the healing gnome, the gnome to be carried, first man out, no bots, endless fuel, getting up by yourself, and what everybody starts with. Bots fight with melee weapons and chainsaws where the mode gives them some.
+- Survival and Scavenge start with two pistols, a first aid kit and pills. Iron Man ends for good when it is lost. Nightmare has its fog.
+- docs/SPEC_modes.md has them all, and what is still missing: playing as the infected, and Scavenge's score.
+
+### Repaired
+
+- **Jumping in a lift** no longer takes you through its ceiling.
+- **The cola** no longer falls through the floor, and can be handed over at its hatch. Gas cans, propane and all else that is thrown or put down stay on the floor too.
+- **The mist over the water** in The Sacrifice 1 is white, not orange.
+- **Rain, storm, streams, birds and creaking metal** were silent in many places (above all Hard Rain): 63 sounds whose names are written with backslashes were not found, and eight were never converted.
+
+### Speed
+
+All of this is the same picture. It was measured on a PC; how much it gives on a Vita has to be measured there.
+
+- **The flashlight**: its lit surfaces cost much less of the graphics chip, and nothing is worked out for what the beam can't reach.
+- **Bile on the screen, the Spitter's goo and fire**: only the pixels that change something are drawn. The empty border of every smoke, fire and goo picture is cut away.
+- **The infected think on the second and third core** while the first draws the world; so do the bots' movements. This is what kept the game at 60 frames a second in Last Man on Earth, where neither of them exists.
+- **Collisions, sight and sounds**: boxes and lines are tested four at a time with NEON (the same answers in 60,000 tests on each of six maps), and starting a sound looks its rules up once instead of searching all of them (22.6 to 0.07 millionths of a second).
+
+### The converter
+
+- **One program.** `L4D2VitaConverter.exe` now does everything itself; until 1.0.5 it started seven hidden programs, unsigned and without a name, out of a ZIP in a ZIP. That is what virus scanners don't like (issue 6). It says its name and version now. It is still not signed: that needs a
+  certificate the project doesn't have.
+
+### Checks
+
+- All 81 groups of PC tests pass, 11 of them new: what goes along into the next chapter, how the special infected wait, pills that change, rescue closets, the Tank's rock, the sprites' shapes, the outlines, the hull they are drawn with, the weapon's movement,
+  things that are carried, and the voices. Voices and joining a running game are also in the tests that feed broken messages to the network code.
+- Vita3K, one player: the special infected's new ways on two maps, a chapter change from inside the saferoom, five mutations, scopes, a rescue closet, bile, goo, the flashlight.
+- Vita3K, two players: voices in the lobby and in the game (with a made-up melody, not a microphone), joining a running game, leaving and joining again, the looks of the special infected, the Tank's rock, and a dead player who waits in a closet and is let out by the host.
+- The simulated internet: a player behind a router that remembers early knocks gets into a friend's lobby, through the second socket too.
+- **Not checked:** anything on a Vita, above all the speed, the microphone, and whether a friend's lobby that could not be joined can be joined now. Which virus scanner complained about 1.0.5 is not known, and the new converter was not shown to one.
+
 ## 1.0.5 — who is dead watches the others
 
 - **Spectating.** Whoever dies sees their own body for 6 seconds and then watches a teammate, as in the original: R next, L previous, Cross changes between the view from behind and the view through their eyes, the right stick looks around. "YOU ARE DEAD" stands at the top. It works alone with the bots, for the host and for players who joined; nobody else needs 1.0.5 for it. The rules: docs/SPEC_spectator.md.

@@ -198,6 +198,10 @@ int main(int argc, char** argv) {
         }
         // [Data] and the cry of a survivor falling to their death, in each one's own voice.
         all.push_back("Player.Fall");
+        // v1.0.6 [Data] the storm's gusts and debris (Hard Rain's soundscapes): their "rndwave" names two waves in a line, of which
+        // [SDK] the second counts; the first bank was made of the keys called "wave" alone.
+        for (const char* w : {"stereo_gust_02", "stereo_gust_04", "stereo_gust_06", "mono_gust_02", "mono_gust_04", "debris_02", "debris_04", "debris_08"})
+            all.push_back(std::string("ambient/ambience/rainscapes/rain/") + w + ".wav");
         std::set<std::string> seen;
         // v1.0.1 [Data] whole files that no bank had: the M60 and the golf club (they made no sound at all), what falls
         // and hits something (the dying infected's animations ask for "Flesh.ImpactHard"), the fairground's games.
@@ -360,7 +364,7 @@ int main(int argc, char** argv) {
             }
             std::function<void(const kv::Node&)> waves = [&](const kv::Node& b) {
                 for (const kv::Node& c : b.children) {
-                    if (kv::iequals(c.key, "wave") && !c.value.empty()) names.emplace_back(c.value);
+                    if ((kv::iequals(c.key, "wave") || (kv::iequals(b.key, "rndwave") && !c.is_block)) && !c.value.empty()) names.emplace_back(c.value);
                     else if (c.is_block) waves(c);
                 }
             };

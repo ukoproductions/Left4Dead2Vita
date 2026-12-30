@@ -8,6 +8,7 @@
 #include <cctype>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -366,6 +367,30 @@ void GameFS::list_vpk(size_t mi, std::vector<std::string>* paths) const {
     paths->clear();
     if (mi >= mounts_.size() || !mounts_[mi].vpk) return;
     mounts_[mi].vpk->for_each([&](const std::string& p, const vpk::Entry&) { paths->push_back(p); });
+}
+
+std::vector<std::string> GameFS::map_names() const {
+    // Loose maps from each search path's maps/ folder (not a walk of the whole tree) and
+    // the maps inside its VPK.
+    std::set<std::string> names;
+    auto add = [&](const std::string& p) {
+        if (p.size() > 9 && p.compare(0, 5, "maps/") == 0 && p.find('/', 5) == std::string::npos && p.compare(p.size() - 4, 4, ".bsp") == 0)
+            names.insert(p.substr(5, p.size() - 9));
+    };
+    const std::vector<MountInfo> mi = mounts();
+    std::vector<std::string> paths;
+    for (size_t m = 0; m < mi.size(); ++m) {
+        std::error_code ec;
+        if (!mi[m].dir.empty())
+            for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(mi[m].dir) / "maps", ec)) {
+                const auto u = e.path().filename().u8string();  // v0.53.1: never throws
+                add("maps/" + vpk::normalize_path(std::string(u.begin(), u.end())));
+            }
+        if (!mi[m].has_vpk) continue;
+        list_vpk(m, &paths);
+        for (const std::string& p : paths) add(p);
+    }
+    return std::vector<std::string>(names.begin(), names.end());
 }
 
 void GameFS::list(size_t mi, std::vector<std::string>* paths, std::vector<bool>* in_vpk) const {

@@ -199,10 +199,18 @@ line cuts off the one before it. [Data] `scripts/game_sounds_infected_common.txt
 | runs on fire | `Zombie.IgniteScream` | every 1–3 s |
 | dies | `Zombie.Die`; from a hit to the head `Zombie.HeadlessCough`; one that burned nothing | |
 
-## 11. Not done
+## 11. Names and voices found late (1.0.6)
+
+- **A backslash is an ordinary character** in the game's text files: [SDK] KeyValues reads no escapes unless told to. Our parser swallowed
+  it, so 63 of the soundscapes' waves that are written `ambient\...` (rain, storm, streams, birds, metal) were never found.
+- **A `rndwave` block plays every value in it,** whatever the key is called ([SDK] CSoundscapeSystem). Eight gusts were lost to that.
+- **Special infected's lines may exist per gender only:** `BoomerZombie.*` stands in the scripts as `...@male` and `...@female`, the plain
+  name does not exist. A name is tried with its speaker's gender first, then plain.
+
+## 12. Not done
 
 - What starts `info_ambient_mob` (six maps, `Event.AmbientMob`) is not traced; it never plays.
-- After death the game lets one hear the music of the survivor one watches; ours has no such camera.
+- After death the game lets one hear the music of the survivor one watches; ours does not, though it has the camera since 1.0.5.
 - The room effects (dsp), the occlusion of sounds behind walls (about −2.7 dB, engine 0x10010da0, not fully
   read), the special infected's own side of versus.
 - The sound of a Blinded common; the Witch's burning cries.

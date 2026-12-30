@@ -51,10 +51,13 @@ bool seen_by(const Survivor& s, bool obscured, float fog_end, const Host& h, con
 
 }  // namespace
 
-bool seen(const navm::NavMesh& nav, const Team& t, const Host& h, const float p[3], int area, bool look) {
+bool seen(const navm::NavMesh& nav, const Team& t, const Host& h, const float p[3], int area, bool look, float most) {
     const bool obscured = area >= 0 && (nav.spawn_attr(area) & navm::kNavObscured);
-    for (int i = 0; i < t.n; ++i)
+    for (int i = 0; i < t.n; ++i) {
+        const float d[3] = {p[0] - t.s[i].eye[0], p[1] - t.s[i].eye[1], p[2] - t.s[i].eye[2]};
+        if (most > 0 && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >= most * most) continue;
         if (seen_by(t.s[i], obscured, t.fog_end, h, p, look)) return true;
+    }
     return false;
 }
 

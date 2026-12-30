@@ -3,7 +3,7 @@
 
 // v1.0.2 Quick Match's decisions: which game to go to, and when to open a lobby instead. [Ours]
 // [Data] "#L4D360UI_QuickMatch_Tip": "Join a game online that best matches your experience level". There are no levels
-// here: the fullest game, then the nearest.
+// here: the fullest game, then (v1.0.6) one that hasn't begun before one that is on, then the nearest.
 //
 // It looks for a time drawn by lot and then opens a lobby of its own. For two who press the button at about the same
 // moment the lot is not enough: a new lobby takes a second or so to get onto the other one's list, and who gives up

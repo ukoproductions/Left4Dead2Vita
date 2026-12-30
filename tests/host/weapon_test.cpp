@@ -12,6 +12,7 @@
 #include "mounted_gun.h"
 #include "test.h"
 #include "weapon.h"
+#include "zoom.h"
 
 namespace {
 
@@ -81,6 +82,92 @@ TEST(pistol_fires_once_per_press_no_faster_than_its_cycle_then_reloads) {
     CHECK(!weapon::reloading(s) && s.clip == w.clip_size);
 }
 
+// v1.0.6 [Bin] server.dll 0x103e8f30, against the same sum done step by step at the game's 30 a second.
+TEST(the_spread_follows_the_stance) {
+    const weapon::Script w = pistol_script();
+    weapon::Stance s;
+    CHECK(std::fabs(weapon::wanted_spread(w, s) - w.min_standing) < 1e-6f);
+    s.speed = 220.f;  // running: three quarters of the way to MaxMovementSpread
+    CHECK(std::fabs(weapon::wanted_spread(w, s) - (w.min_standing + (w.max_movement - w.min_standing) * 0.75f)) < 1e-5f);
+    s.speed = 500.f;  // no faster counts
+    CHECK(std::fabs(weapon::wanted_spread(w, s) - (w.min_standing + (w.max_movement - w.min_standing) * 0.75f)) < 1e-5f);
+    s.speed = 75.f, s.ducked = true;
+    CHECK(std::fabs(weapon::wanted_spread(w, s) - (w.min_ducking + (w.max_movement - w.min_ducking) * 0.5f * 75.f / 220.f)) < 1e-5f);
+    s = weapon::Stance();
+    s.on_ground = false;
+    CHECK(std::fabs(weapon::wanted_spread(w, s) - w.max_movement) < 1e-5f);
+    s.laser = true;
+    CHECK(std::fabs(weapon::wanted_spread(w, s) - w.max_movement * 0.4f) < 1e-5f);
+    s = weapon::Stance();
+    s.dragged = true;
+    CHECK(std::fabs(weapon::wanted_spread(w, s) - (w.min_standing + 1.33f)) < 1e-5f);
+    s.view = 1.f / 3.f;  // through a scope
+    CHECK(weapon::wanted_spread(w, s) == 0.f);
+
+    s = weapon::Stance();
+    s.speed = 150.f;
+    float game = 12.f, at60 = 12.f, at20 = 12.f;
+    const float to = weapon::wanted_spread(w, s);
+    for (int i = 0; i < 30; ++i) game -= w.spread_decay / 30.f * (game - to);  // a second
+    for (int i = 0; i < 60; ++i) weapon::settle_spread(&at60, w, s, 1.f / 60.f);
+    for (int i = 0; i < 20; ++i) weapon::settle_spread(&at20, w, s, 1.f / 20.f);
+    std::printf("    from 12 degrees, a second later: the game's %.4f, at 60 frames %.4f, at 20 frames %.4f\n", game, at60, at20);
+    CHECK(std::fabs(at60 - game) < 1e-3f && std::fabs(at20 - game) < 1e-3f);
+    float up = 0.f;
+    for (int i = 0; i < 90; ++i) weapon::settle_spread(&up, w, s, 1.f / 30.f);
+    CHECK(std::fabs(up - to) < 0.01f);  // it grows as gradually
+
+    s.view = 1.f / 3.f;
+    float shot = 0.f;
+    weapon::widen_by_shot(&shot, w, s);
+    CHECK(std::fabs(shot - w.spread_per_shot / 3.f) < 1e-5f);
+    s.view = 1.f;
+    for (int i = 0; i < 200; ++i) weapon::widen_by_shot(&shot, w, s);
+    CHECK(shot == w.max_spread);
+}
+
+// v1.0.6 The scoped rifles (game/zoom.h).
+TEST(a_scope_narrows_the_view_and_what_ends_it) {
+    CHECK(zoom::scope_of("weapon_hunting_rifle").angle == 30.f && zoom::scope_of("weapon_sniper_military").glass);
+    CHECK(zoom::scope_of("weapon_sniper_awp").angle == 40.f && zoom::scope_of("weapon_sniper_scout").angle == 40.f);
+    CHECK(zoom::scope_of("weapon_rifle_sg552").angle == 55.f && !zoom::scope_of("weapon_rifle_sg552").glass);
+    CHECK(zoom::scope_of("weapon_rifle").angle == 0.f && zoom::scope_of(nullptr).angle == 0.f);
+    const zoom::Scope hunting = zoom::scope_of("weapon_hunting_rifle");
+    const float dt = 1.f / 60.f;
+    zoom::Sight v;
+    CHECK(!v.narrowed() && v.share() == 1.f);
+    CHECK(!v.update(dt, zoom::Scope(), true, false) && !v.narrowed());  // no scope: nothing, not even a click
+    CHECK(!v.update(dt, hunting, true, true) && !v.narrowed());         // in the air
+    CHECK(v.update(dt, hunting, true, false));
+    float before = v.angle();
+    int frames = 0;
+    for (; v.angle() > 30.f && frames < 100; ++frames) {
+        CHECK(!v.update(dt, hunting, false, false));
+        CHECK(v.angle() <= before);
+        before = v.angle();
+        if (frames == 5) CHECK(v.update(0.f, hunting, true, false) && v.narrowed());  // on the way: a click, no more
+    }
+    std::printf("    narrowed after %d frames of 60 a second\n", frames);
+    CHECK(frames >= 17 && frames <= 19);
+    CHECK(v.update(dt, hunting, true, false));  // and back
+    for (frames = 0; v.narrowed() && frames < 100; ++frames) v.update(dt, hunting, false, false);
+    CHECK(frames >= 5 && frames <= 7 && v.angle() == 90.f);
+    CHECK(v.update(dt, hunting, true, false));
+    for (int i = 0; i < 30; ++i) v.update(dt, hunting, false, false);
+    CHECK(v.angle() == 30.f);
+    int clicks = 0;
+    for (int i = 0; i < 12; ++i) clicks += v.update(dt, hunting, false, true);  // a jump
+    CHECK(clicks == 1 && !v.narrowed());
+    v.update(dt, hunting, true, false);
+    for (int i = 0; i < 30; ++i) v.update(dt, hunting, false, false);
+    v.end();  // another weapon: without a click
+    for (int i = 0; i < 12; ++i) CHECK(!v.update(dt, zoom::Scope(), false, false));
+    CHECK(!v.narrowed());
+    CHECK(zoom::hands_angle(51.f, 90.f) == 51.f && zoom::hands_angle(51.f, 55.f) == 16.f && zoom::hands_angle(51.f, 30.f) == 5.f);
+    const zoom::Glass g = zoom::glass(960, 544);
+    CHECK(g.x0 == 120 && g.x1 == 840 && g.y0 == -88 && g.y1 == 632 && g.cx == 480 && g.cy == 272);
+}
+
 TEST(shove_waits_its_interval_and_spread_grows_and_decays) {
     const weapon::Script w = pistol_script();
     const weapon::ShoveTuning st;
@@ -99,7 +186,10 @@ TEST(shove_waits_its_interval_and_spread_grows_and_decays) {
     std::printf("    %d shoves in 2 s of mashing\n", shoves);
     CHECK(shoves == 3);  // z_gun_swing_interval 0.7
     in.shove = false;
+    CHECK(s.spread > w.min_standing + 0.1f);  // v1.0.6 each shove widens it by MinInAirSpread
+    for (int i = 0; i < 600; ++i) weapon::update(&s, w, st, in, dt, &ev);
     const float rest = s.spread;
+    CHECK(std::fabs(rest - w.min_standing) < 1e-3f);
     in.fire = true;
     weapon::update(&s, w, st, in, dt, &ev);
     CHECK(ev.shots == 1 && std::fabs(ev.spread - rest) < 1e-3f);
@@ -124,7 +214,7 @@ TEST(a_downed_survivor_shoots_and_reloads_slower_and_wider) {
         weapon::Input in;
         in.down = down != 0;
         in.ducking = down != 0;  // counts for nothing on the ground
-        for (int i = 0; i < 60; ++i) weapon::update(&s, w, st, in, dt, &ev);
+        for (int i = 0; i < 240; ++i) weapon::update(&s, w, st, in, dt, &ev);
         rest[down] = s.spread;
         float first = -1, last = -1;
         int shots = 0;

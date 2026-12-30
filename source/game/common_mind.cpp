@@ -88,7 +88,7 @@ bool acts(Do d) { return d == Do::Change || d == Do::Suspend || d == Do::Done; }
 
 // An event ([SDK] INextBotEventResponder).
 struct Event {
-    enum What : uint8_t { Contact, Ended, Cut, Sound, Lure, Shoved, Hurt, Told, OthersDeath, Strikes } what;
+    enum What : uint8_t { Contact, Ended, Cut, Sound, Lure, Shoved, Hurt, Told, OthersDeath, Strikes, Stuck } what;
     enum With : uint8_t { World, Thing, Survivor, Another } with = World;  // Contact
     int slot = -1;                 // the survivor
     int model = -1;                // the thing
@@ -202,6 +202,11 @@ struct Run {
     Result chase(int i);
     Result chase_contact(int i, const Event& e);
     Result punch(int i);
+    Result flee(int i);
+    bool runs_away() const { return m.traits & uncommon::kFallen; }
+    Result after_shove(const Action& s, uint8_t prio) {
+        return s.s.away ? to(a_(Act::Flee), prio) : s.flag ? to(alerted(s.s.then, false), prio) : done(prio);
+    }
     bool shoved(const float from[3]);
     void blow(const Prey& p);
     Prey& victim(int i) { return m.act[m.act[i].parent].s.prey; }
@@ -275,6 +280,7 @@ Run::Run(Agent* agent, const Context* ctx, const Tuning& tuning)
     way.who = c ? static_cast<int>(c->self % 2048u) + 1 : 1;
     scene.way = &way;
     scene.bodies = bodies;
+    scene.calm = m.arousal == 0;  // v1.0.6
     for (int i = 0; i < c->team_n && i < 4; ++i) {
         const Context::Body& b = c->team[i];
         if (!b.alive) continue;
@@ -987,7 +993,7 @@ Result Run::what_next(int i) {
 // [Bin] InfectedWander::OnContact (0x1041a310), InfectedAlert::OnContact (0x1040f410).
 Result Run::calm_contact(int i, const Event& e) {
     Action& s = m.act[i];
-    if (e.with == Event::Survivor) return to(after(Prey::survivor(e.slot)), 1);
+    if (e.with == Event::Survivor) return to(runs_away() ? a_(Act::Flee) : after(Prey::survivor(e.slot)), 1);
     if (e.with != Event::Another || !e.other) return go(1);
     if (e.other->special) return first_do(pushed(e.other->feet), 1);
     if (s.act == Act::Alert) return go(1);
@@ -1241,6 +1247,46 @@ void Run::blow(const Prey& p) {
     }
 }
 
+// v1.0.6 [Bin] InfectedFlee::Update (0x10417920): along the map's main route, 1500 to 3000 further on, or back when a
+// survivor is ahead of it or the end is near; a new place as soon as it is within 500 of the last.
+Result Run::flee(int i) {
+    Action& s = m.act[i];
+    zloco::Legs& l = m.legs;
+    const navm::NavMesh* nav = way.nav;
+    if (nav && nav->ok() && !nav->route().empty() && s.t[kOver].over(m.now) && (!s.flag || apart2(l.feet, s.s.at) < 500.f * 500.f)) {
+        const float here = nav->flow(m.area), all = nav->route_length();
+        float first = -1e30f;
+        for (int k = 0; c && k < c->team_n; ++k)
+            if (alive(k) && c->team[k].up) first = fmaxf(first, c->team[k].flow);
+        const float share = all > 0 ? here / all : 0.f, on = rnd(1500.f, 3000.f);
+        const float want = share > 0.1f && (share > 0.9f || first > here) ? here - on : here + on;
+        int to_area = nav->route().back();
+        for (const int k : nav->route())
+            if (nav->flow(k) >= want) {
+                to_area = k;
+                break;
+            }
+        iway::Away toll;
+        toll.nav = nav;
+        toll.areas = w ? w->areas : nullptr;
+        toll.climb = shape.jump;
+        nav->middle(to_area, s.s.at);
+        bpath::Route r;
+        ++m.ways;
+        s.flag = bpath::plan(way, shape, toll, l.feet, m.area, s.s.at, to_area, &r, false);
+        if (s.flag) m.walker.set(std::move(r));
+        else m.walker.drop(), s.t[kOver].start(m.now, 1.f);  // [Ours] the game would stand there for good
+    }
+    l.want = l.run;
+    follow();
+    m.has_way = m.walker.has_route();
+    avoid(1e9f);
+    if (l.busy || l.ladder >= 0 || !l.on_ground) return go();
+    const Clip k = !m.has_way ? Clip::IdleAlert : is(Posture::Stand) ? Clip::Run : Clip::CrouchRun;
+    if (m.clip != k) play(k, k == Clip::IdleAlert ? kMovesLevel : 0);
+    return go();
+}
+
 // [Bin] 0x1040e4f0: staggered by somebody at `from`. False: it is not in a state to.
 bool Run::shoved(const float from[3]) {
     zloco::Legs& l = m.legs;
@@ -1352,8 +1398,13 @@ Result Run::on_start(int i) {
             return go();
         case Act::Shoved:  // [Bin] 0x1040ebd0
             m.knock_n = m.knock_told = 0;
-            if (l.ladder >= 0 || !shoved(s.s.at)) return s.flag ? to(alerted(s.s.then, false)) : done();
+            if (l.ladder >= 0 || !shoved(s.s.at)) return after_shove(s, 0);
             return go();
+        case Act::Flee:  // [Bin] 0x10416bf0
+            m.walker.drop();
+            m.way_to = Prey();
+            s.flag = false;
+            return low ? first_do(pose(Posture::Stand)) : go();
     }
     return go();
 }
@@ -1401,6 +1452,7 @@ Result Run::on_update(int i) {
             if (!m.changing) posture(s.s.pose);
             return go();
         case Act::Chase: return chase(i);
+        case Act::Flee: return flee(i);
         case Act::Punch: return punch(i);
         case Act::Lost: return m.clip != Clip::RunToStand || s.t[kOver].over(m.now) ? done() : go();
     }
@@ -1442,6 +1494,8 @@ Result Run::on_event(int i, const Event& e) {
             if (s.act == Act::Attack || s.act == Act::Punch) return sustain();
             if (s.act == Act::Chase) return chase_contact(i, e);
             if (s.act == Act::Lost) return done(1);
+            if (s.act == Act::Flee)  // [Bin] 0x10416c30: who stands in its way is attacked
+                return e.with == Event::Survivor && m.has_way && alive(e.slot) ? to(after(Prey::survivor(e.slot)), 1) : sustain();
             if (s.act == Act::Stagger) {  // [Bin] 0x10419230
                 if (e.start_solid) return go(1);
                 if (e.with == Event::Survivor) {
@@ -1485,7 +1539,7 @@ Result Run::on_event(int i, const Event& e) {
                 if (e.clip == Clip::RunToStand) return done(1);
             } else if (s.act == Act::Shoved) {  // [Bin] 0x1040e900. [Ours] any other clip's end ends it too.
                 if (e.clip >= Clip::SitShovedBackward && e.clip <= Clip::SitShovedLeft) posture(Posture::Stand);
-                return s.flag ? to(alerted(s.s.then, false), 1) : done(1);
+                return after_shove(s, 1);
             }
             return go(1);
         case Event::Sound:
@@ -1510,9 +1564,11 @@ Result Run::on_event(int i, const Event& e) {
                 staggers = shoved(e.at);
                 return sustain();
             }
-            if (s.act == Act::Attack) {
+            if (s.act == Act::Attack || s.act == Act::Flee) {
                 staggers = true;
-                return first_do(pushed(e.at), 2);
+                Start n = pushed(e.at);
+                n.away = e.by_survivor && runs_away();  // v1.0.6 [Bin] 0x1040ebd7
+                return first_do(n, 2);
             }
             if (calm) {
                 float d[2] = {e.at[0] - l.feet[0], e.at[1] - l.feet[1]}, f[2];
@@ -1521,11 +1577,12 @@ Result Run::on_event(int i, const Event& e) {
                 const float ahead = dot2(f, d);
                 const bool lies = s.act == Act::Wander && is(Posture::Lie);
                 if (e.by_survivor && (lies || ahead < (s.act == Act::Wander ? -0.7071f : -0.3f))) {  // [Bin] 0x104006d0
-                    dies = true;
+                    dies = !runs_away();  // v1.0.6 it leaves him cold
                     return go(1);
                 }
                 if (lies) return go(1);
                 Start n = pushed(e.at);
+                n.away = e.by_survivor && runs_away();
                 n.flag = s.act == Act::Wander;
                 memcpy(n.then, e.at, sizeof n.then);
                 staggers = true;
@@ -1533,8 +1590,10 @@ Result Run::on_event(int i, const Event& e) {
             }
             return go(1);
         case Event::Hurt:
+            if (s.act == Act::Attack && runs_away()) return to(a_(Act::Flee), 1);  // v1.0.6 [Bin] 0x10412606
             if (s.act == Act::Attack || s.act == Act::Shoved) return sustain();
             if (calm && e.uid) return to(after(Prey::infected(e.uid)), 1);
+            if (calm && runs_away()) return to(a_(Act::Flee), 1);  // [Bin] 0x1040f389, 0x1041a20d
             if (s.act == Act::Wander) return to(alerted(e.at, true), 1);
             return go(1);
         case Event::Told: {
@@ -1566,6 +1625,10 @@ Result Run::on_event(int i, const Event& e) {
             blow(s.s.prey);
             return sustain();
         case Event::Cut: return go(1);
+        case Event::Stuck:  // [Bin] 0x10416cf0
+            if (s.act != Act::Flee) return go(1);
+            s.flag = false;
+            return sustain();
     }
     return go(1);
 }
@@ -1711,6 +1774,7 @@ void Run::step() {
     bool stuck = false;
     const zloco::Legs::Rung r = l.step(scene, k, mobile, &m.walker, &stuck);
     m.stucks = static_cast<uint16_t>(m.stucks + stuck);
+    if (stuck) tell(Event{Event::Stuck});
     if (r == zloco::Legs::Rung::Climb) {
         const Clip rung = l.ladder_up ? Clip::ClimbUp : Clip::ClimbDown;
         if (m.clip != rung) play(rung, kMovesUp);
@@ -1734,7 +1798,8 @@ infected::State state_of(const Mind& m) {
         case Act::Lie: return S::Lie;
         case Act::Alert: return S::React;
         case Act::Attack:
-        case Act::Chase: return S::Chase;
+        case Act::Chase:
+        case Act::Flee: return S::Chase;
         case Act::Punch: return m.act[i].s.prey.kind == Prey::Thing ? S::Smash : S::Attack;
         case Act::Lost: return S::Lost;
         case Act::Shoved: return S::Shoved;
@@ -1767,7 +1832,7 @@ const char* clip_activity(Clip k) { return k < Clip::kCount ? kActivity[static_c
 
 const char* act_name(Act a) {
     static const char* const names[] = {"none",     "behavior", "wander", "alert",   "attack", "dazed", "stagger", "standing",
-                                        "lean",     "sit",      "lie",    "posture", "chase",  "punch", "lost",    "shoved"};
+                                        "lean",     "sit",      "lie",    "posture", "chase",  "punch", "lost",    "shoved",  "flee"};
     return names[static_cast<size_t>(a)];
 }
 
@@ -1850,13 +1915,21 @@ Shove shove(Agent* a, const float from[3], bool survivor, const Tuning& t) {
     Mind& m = a->mind;
     if (m.top < 0) return Shove::Nothing;
     if (m.shoves >= 0) --m.shoves;
-    if (m.shoves < 0 && survivor && !(m.traits & uncommon::kArmoured)) return Shove::Dies;
+    // v1.0.6 nor Jimmy Gibbs Jr. (0x1041456c), and a fallen survivor never dies of a shove (0x104006f6).
+    if (m.shoves < 0 && survivor && !(m.traits & (uncommon::kArmoured | uncommon::kJimmyGibbs | uncommon::kFallen))) return Shove::Dies;
     Run r(a, nullptr, t);
     Event e{Event::Shoved};
     memcpy(e.at, from, sizeof e.at);
     e.by_survivor = survivor;
     r.tell(e);
     return r.dies ? Shove::Dies : r.staggers ? Shove::Staggers : Shove::Nothing;
+}
+
+bool dies_by_the_head(const Mind& m) {
+    if (m.traits & uncommon::kJimmyGibbs) return false;
+    if (!(m.traits & uncommon::kFallen)) return true;
+    // ACT_TERROR_IDLE_NEUTRAL, _IDLE_ALERT_AHEAD, _WALK_NEUTRAL, _CROUCH_IDLE_NEUTRAL, _SIT_IDLE
+    return m.clip == Clip::IdleNeutral || m.clip == Clip::Ahead || m.clip == Clip::Walk || m.clip == Clip::SitIdle;
 }
 
 // [Bin] InfectedBehavior::OnInjured (0x10414ff0).

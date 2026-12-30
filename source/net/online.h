@@ -27,6 +27,7 @@
 
 #include <stdint.h>
 
+#include <memory>
 #include <vector>
 
 #include "dht.h"
@@ -47,6 +48,8 @@ public:
     void carry(Socket* s);
     // v1.0.1 makes the connections to the message servers (null: the table is all there is).
     void dialer(Dialer* d) { dial_ = d; }
+    // v1.0.6 makes another socket like the one carried, on any free port, for a second try at a host (net/meet.h).
+    void maker(Socket* (*make)(void*), void* ctx) { make_ = make, make_ctx_ = ctx; }
     // Begins to list this lobby, or to look for the others'. `secret`: 32 random bytes, new each time.
     void begin(Role r, const uint8_t secret[32], bool anywhere, double now);
     void server(const Address& a) { meet_.server(a); }  // (after begin)
@@ -70,7 +73,10 @@ public:
     int knocks() const { return knocks_; }
 
     // Socket
-    bool send(const Address& to, const uint8_t* data, size_t n) override { return s_ && s_->send(to, data, n); }
+    bool send(const Address& to, const uint8_t* data, size_t n) override {
+        Socket* s = way(to);
+        return s && s->send(to, data, n);
+    }
     int recv(Address* from, uint8_t* buf, size_t cap) override;
     bool broadcast(uint16_t port, const uint8_t* data, size_t n) override { return s_ && s_->broadcast(port, data, n); }
     Address local() const override { return s_ ? s_->local() : Address(); }
@@ -82,7 +88,19 @@ private:
         int knocked = 0;
     };
     void begin_table(double now);
+    Socket* way(const Address& to) const {
+        if (second_)
+            for (const Address& a : by_second_)
+                if (a == to) return second_.get();
+        return s_;
+    }
+    void by_second(const Address& a);
     Socket* s_ = nullptr;
+    // v1.0.6 stays while the game that was reached through it is played.
+    Socket* (*make_)(void*) = nullptr;
+    void* make_ctx_ = nullptr;
+    std::unique_ptr<Socket> second_;
+    std::vector<Address> by_second_;
     Dialer* dial_ = nullptr;
     Meet meet_;
     Dht dht_;

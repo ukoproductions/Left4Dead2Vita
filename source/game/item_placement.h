@@ -45,6 +45,22 @@ struct Params {
     int finale_clusters = 3;             // "FinaleItemClusterCount"
     Params();
     void set(const std::string& key, float v);  // an info_map_parameters key; others are ignored
+    // v1.0.6 [Bin] 0x102aa020: with director_scavenge_item_override the convars count in place of the map's keys.
+    // `of(name, the default)` is what a convar is set to.
+    template <class Of> void from_convars(const Of& of) {
+        static const struct {
+            const char* name;
+            Pool pool;
+        } kAll[] = {{"director_pain_pill_density", kPills}, {"director_molotov_density", kMolotov}, {"director_ammo_density", kAmmo},
+                    {"director_pipe_bomb_density", kPipeBomb}, {"director_pistol_density", kPistol}, {"director_gas_can_density", kGasCan},
+                    {"director_oxygen_tank_density", kOxygen}, {"director_propane_tank_density", kPropane},
+                    {"director_melee_weapon_density", kMelee}, {"director_adrenaline_density", kAdrenaline},
+                    {"director_defibrillator_density", kDefib}, {"director_vomitjar_density", kVomitJar},
+                    {"director_upgradepack_density", kUpgradePack}, {"director_configurable_weapon_spawn_density", kWeapon},
+                    {"director_magnum_spawn_density", kMagnum}};
+        for (const auto& k : kAll) density[k.pool] = of(k.name, density[k.pool]);
+        super_density = of("director_super_weapon_density", super_density);
+    }
 };
 
 struct Spawn {

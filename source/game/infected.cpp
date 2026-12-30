@@ -3,6 +3,8 @@
 
 #include "infected.h"
 
+#include "rock.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -47,7 +49,7 @@ const char* const kShovedRight[] = {"ACT_TERROR_SHOVED_RIGHTWARD", "ACT_TERROR_S
 // (app/infected_crowd.cpp) spell; read_ahead_test compares them.
 const char* const kActivities[] = {
     "ACT_CLIMB_DOWN", "ACT_CLIMB_UP", "ACT_CROUCHIDLE", "ACT_DIESIMPLE", "ACT_HULK_ATTACK_LOW", "ACT_HULK_THROW", "ACT_IDLE", "ACT_JOCKEY_POUNCE",
-    "ACT_JUMP", "ACT_RUN", "ACT_SECONDARYATTACK", "ACT_TANK_OVERHEAD_THROW", "ACT_TERROR_ABOUT_FACE_NEUTRAL", "ACT_TERROR_ALERT_TO_NEUTRAL",
+    "ACT_JUMP", "ACT_RUN", "ACT_RUN_CROUCH", "ACT_SECONDARYATTACK", "ACT_TANK_OVERHEAD_THROW", "ACT_TERROR_ABOUT_FACE_NEUTRAL", "ACT_TERROR_ALERT_TO_NEUTRAL",
     "ACT_TERROR_ATTACK", "ACT_TERROR_ATTACK_CONTINUOUSLY", "ACT_TERROR_ATTACK_DOOR_CONTINUOUSLY", "ACT_TERROR_ATTACK_LOW_CONTINUOUSLY",
     "ACT_TERROR_CHARGER_CHARGE", "ACT_TERROR_CHARGER_POUND*", "ACT_TERROR_CLIMB", "ACT_TERROR_CLIMB_*",
     "ACT_TERROR_CRAWL_RUN", "ACT_TERROR_CROUCH_RUN_INTENSE", "ACT_TERROR_DIE_FROM_STAND", "ACT_TERROR_DIE_WHILE_RUNNING",
@@ -308,7 +310,7 @@ Met meet(Agent* a, float speed, const Context& ctx, const Tuning&) {
     obst::Obstacle o;
     if (!ctx.obstacle(a->hit_model, a->cls == C::Tank ? obst::By::Tank : obst::By::Infected, &o)) return Met::Nothing;
     if (o.thin && (bot || speed > obst::kRunSpeed)) {
-        strike(a, a->hit_model, bot ? obst::Striker::Burst : obst::Striker::RunInto);
+        strike(a, a->hit_model, bot ? obst::Striker::Burst : obst::Striker::Dash);
         return Met::Through;
     }
     if (a->cls == C::None) {
@@ -350,7 +352,7 @@ bool fly_through(Agent* a, float speed, const Context& ctx) {
     obst::Obstacle o;
     if (!ctx.obstacle(a->hit_model, obst::By::Infected, &o)) return false;
     if (o.thin && speed > obst::kRunSpeed) {
-        strike(a, a->hit_model, obst::Striker::RunInto);
+        strike(a, a->hit_model, obst::Striker::Dash);
         return true;
     }
     if (a->cls == special::Class::Hunter && o.kind == obst::Kind::PropDoor && a->smash < 0) {
@@ -411,7 +413,7 @@ float move_speed(Agent* a, const Tuning& t) {
     }
     if (a->state == State::Chase && (strcmp(a->activity, kChase[0]) == 0 || a->cls != special::Class::None) && g > 1.f) {
         // v0.50: a special runs at its class's speed ([Bin] z_<class>_speed).
-        const float v = a->cls != special::Class::None ? t.sp.speed[static_cast<int>(a->cls)] : t.run_speed * a->speed_scale;
+        const float v = a->cls != special::Class::None ? (a->lurk.crouched ? lurk::kCrouchSpeed : t.sp.speed[static_cast<int>(a->cls)]) : t.run_speed * a->speed_scale;
         a->anim.set_rate(v / g);
         return v;
     }
@@ -713,10 +715,7 @@ bool line_of_sight(const Agent* a, const Context& ctx, const Tuning& t) {
     const bool down = a->state == State::Sit || a->state == State::Lie;
     const float eye[3] = {a->pos[0], a->pos[1], a->pos[2] + (down ? 24.f : t.eye_height)};
     const float target[3] = {ctx.player[0], ctx.player[1], ctx.player[2] + ctx.player_eye_height};
-    const float zero[3] = {0, 0, 0};
-    coll::Trace tr;
-    ctx.world->trace(eye, target, zero, zero, kMaskSight, &tr);
-    return !tr.start_solid && tr.fraction >= 1.f;
+    return ctx.world->clear(eye, target, kMaskSight, true);
 }
 
 // Spec section 3: near, heard running, or seen.
@@ -788,9 +787,11 @@ const char* const kJockeyLeap[] = {"ACT_JOCKEY_POUNCE", "ACT_JUMP", nullptr};
 const char* const kJockeyRide[] = {"ACT_TERROR_JOCKEY_RIDE", nullptr};
 const char* const kChargerCharge[] = {"ACT_TERROR_CHARGER_CHARGE", "ACT_RUN", nullptr};
 const char* const kSpecialIdle[] = {"ACT_IDLE", nullptr};
+const char* const kLowIdle[] = {"ACT_CROUCHIDLE", "ACT_IDLE", nullptr};
+const char* const kCrouchedRun[] = {"ACT_RUN_CROUCH", "ACT_RUN", nullptr};
 // v0.51 [Data] anim_hulk: the punch (AE_ATTACK_HIT at 0.51), the low punch at a survivor on the
-// ground, and the throws (AE_ATTACK_HIT: the rock leaves the hand; [Bin] tank_rock_overhead_percent
-// 100: always overhead).
+// ground, and the throws (AE_ATTACK_HIT: the rock is in his hands; AE_ATTACK_END: it leaves them; [Bin]
+// tank_rock_overhead_percent 100: always overhead).
 const char* const kTankPunchLow[] = {"ACT_HULK_ATTACK_LOW", nullptr};
 const char* const kTankThrow[] = {"ACT_TANK_OVERHEAD_THROW", "ACT_HULK_THROW", nullptr};
 // [Data] anim_witch.
@@ -855,6 +856,10 @@ void end_ability(Agent* a, float cooldown, const Tuning& t) {
     a->cooldown = cooldown;
     a->fly[0] = a->fly[1] = a->fly[2] = 0;
     a->state = State::Idle;
+    a->lurk.act = lurk::Act::Fight;
+    a->lurk.strikes = true;
+    a->lurk.leaving = false;
+    a->lurk.ready_for = a->lurk.left = a->lurk.think_in = 0;
     enter(a, State::Chase, t);
 }
 
@@ -1048,7 +1053,7 @@ bool charge_through(Agent* a, int model, const Context& ctx) {
     obst::Obstacle o;
     if (model < 0 || model == a->smash || !ctx.obstacle || !ctx.obstacle(model, obst::By::Infected, &o)) return false;
     if (o.kind != obst::Kind::Smashable && (o.kind != obst::Kind::PropDoor || o.checkpoint)) return false;
-    strike(a, model, o.thin ? obst::Striker::RunInto : obst::Striker::Charge);
+    strike(a, model, o.thin ? obst::Striker::Dash : obst::Striker::Charge);
     a->smash = model;
     return true;
 }
@@ -1212,34 +1217,50 @@ void pound_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     for (; a->pending_hits > 0; --a->pending_hits) a->pin_damage += t.sp.pound_damage;
 }
 
+// It no longer runs, but has the speed it ran at.
+void coast(Agent* a, const Tuning& t) {
+    const float v = a->lurk.act == lurk::Act::Still ? 0.f : move_speed(a, t), yr = a->yaw_deg * kPi / 180.f;
+    a->fly[0] = cosf(yr) * v;
+    a->fly[1] = sinf(yr) * v;
+    a->fly[2] = 0;
+}
+
 // From the chase: true when the special starts its ability now.
 bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
     const Tuning::Special& sp = t.sp;
     if (a->cls == special::Class::Tank && ctx.player) {
         // v0.51 [Bin] a punch at a survivor within tank_attack_range (pinned or down too), once
         // the last swing's interval is over; a throw at one farther than tank_throw_allow_range in
-        // sight, every z_tank_throw_interval.
+        // sight and not down (v1.0.6), every tank_throw_min_interval.
         if (a->swing_in <= 0 && hull_range(a, ctx, t) <= sp.tank_attack_range) {
             punch(a, ctx.player_down);
             a->smash = -1;
             return true;
         }
         const float dx = ctx.player[0] - a->pos[0], dy = ctx.player[1] - a->pos[1], dz = ctx.player[2] - a->pos[2];
-        if (a->cooldown <= 0 && dx * dx + dy * dy + dz * dz > sp.tank_throw_range * sp.tank_throw_range && line_of_sight(a, ctx, t)) {
+        if (a->cooldown <= 0 && !ctx.player_down && dx * dx + dy * dy + dz * dz > sp.tank_throw_range * sp.tank_throw_range &&
+            line_of_sight(a, ctx, t)) {
             enter_phase(a, Phase::Throw, kTankThrow);
-            a->rock_out = false;
+            a->cooldown = sp.tank_throw_interval;
+            a->lets_go = a->rock_kind = 0;
+            a->rock_miss = sp.tank_misses ? urand(a, -kPi, kPi) * 0.5f : rock::kNoMiss;
+            add_sfx(a, "HulkZombie.Throw.Pickup");
             return true;
         }
         return false;
     }
     if (a->cooldown > 0 || !ctx.player || ctx.player_pinned) return false;
+    if (a->cls == special::Class::Charger && ctx.player_spared) return false;  // v1.0.6 [Bin] 0x1043b393
     const float d = dist2d(a->pos, ctx.player), dz = ctx.player[2] - a->pos[2];
     const float d3 = sqrtf(d * d + dz * dz);
     switch (a->cls) {
         case special::Class::Hunter:
-            // [Bin] hunter_pounce_ready_range; [Ours] not at a survivor already down.
-            if (d3 > sp.pounce_ready_range || d3 < 48.f || ctx.player_down || !line_of_sight(a, ctx, t)) return false;
+            // [Bin] v1.0.6 z_hunter_lunge_distance; [Ours] not at a survivor already down.
+            if (d3 > sp.pounce_range || d3 < 48.f || ctx.player_down || !line_of_sight(a, ctx, t)) return false;
             enter_phase(a, Phase::Windup, kHunterCrouch);
+            // Crouched for z_pounce_crouch_delay (he may be already), and a moment more by the difficulty.
+            a->tick = fmaxf(0.f, sp.pounce_crouch - a->lurk.ready_for) + urand(a, sp.charge_react[0], sp.charge_react[1]);
+            a->lurk.leaving = false;
             return true;
         case special::Class::Smoker:
             if (d3 > sp.tongue_range || d3 < 64.f || !line_of_sight(a, ctx, t)) return false;
@@ -1257,28 +1278,23 @@ bool try_ability(Agent* a, const Context& ctx, const Tuning& t) {
             return true;
         case special::Class::Jockey:
             if (d3 > sp.leap_range || ctx.player_down || !line_of_sight(a, ctx, t)) return false;
-            enter_phase(a, Phase::Fly, kJockeyLeap);
-            {
-                float c[3];
-                victim_centre(ctx, c);
-                launch(a, c, sp.leap_speed, 45.f, t);  // [Bin] jockey_pounce_max_loft_angle 45
-            }
+            coast(a, t);
+            enter_phase(a, Phase::Windup, kSpecialIdle);
+            a->tick = urand(a, sp.charge_react[0], sp.charge_react[1]);  // v1.0.6
             return true;
         case special::Class::Charger:
             if (ctx.player_down || !sees_a_charge(a, ctx, t)) return false;
-            {
-                const float v = move_speed(a, t), yr = a->yaw_deg * kPi / 180.f;
-                a->fly[0] = cosf(yr) * v;
-                a->fly[1] = sinf(yr) * v;
-                a->fly[2] = 0;
-            }
+            coast(a, t);
             enter_phase(a, Phase::Windup, kSpecialIdle);
+            a->lurk.waits = false;
             a->tick = urand(a, sp.charge_react[0], sp.charge_react[1]);
             return true;
         default:
             return false;
     }
 }
+
+void look_about(Agent* a, float dt, const Context& ctx, const Tuning& t);
 
 void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     const Tuning::Special& sp = t.sp;
@@ -1296,7 +1312,19 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         case special::Class::Hunter:
             if (a->phase == Phase::Windup) {
                 turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
-                if (a->phase_t >= sp.pounce_crouch) {  // [Bin] z_pounce_crouch_delay
+                if (a->lurk.flee) {  // v1.0.6 hurt while he gets ready: away, if there is a place
+                    a->lurk.think_in = 0;
+                    look_about(a, dt, ctx, t);
+                    a->lurk.flee = false;
+                    if (a->lurk.act == lurk::Act::Leap) {
+                        a->phase = Phase::None;
+                        a->state = State::Idle;
+                        enter(a, State::Chase, t);
+                        break;
+                    }
+                    a->lurk.act = lurk::Act::Fight;
+                }
+                if (a->phase_t >= a->tick) {
                     if (!line_of_sight(a, ctx, t) || ctx.player_pinned) {
                         end_ability(a, 0.5f, t);
                         break;
@@ -1316,7 +1344,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 }
             } else if (a->phase == Phase::Fly) {
                 moved_by_us = true;
-                if (!ctx.player_pinned && !ctx.player_down && touches(a, ctx, 40.f)) {
+                if (!a->lurk.leaving && !ctx.player_pinned && !ctx.player_down && touches(a, ctx, 40.f)) {
                     enter_phase(a, Phase::Pin, kHunterPounce);
                     a->pin = Pin::Pounce;
                     add_sfx(a, "HunterZombie.Pounce.Hit");  // v0.59.1 [Bin]
@@ -1328,7 +1356,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 if (a->anim.finished()) play_first(a, kHunterFall);
                 const int r = fly_step(a, dt, ctx, t);
                 if (r == 1) {  // v0.59.1 [Bin] landed with no one under it
-                    add_sfx(a, "HunterZombie.Pounce.Miss");
+                    if (!a->lurk.leaving) add_sfx(a, "HunterZombie.Pounce.Miss");
                     add_sfx(a, "HunterZombie.LungeLand");
                 }
                 if (r != 0 || a->phase_t > 3.f) {
@@ -1351,7 +1379,18 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             }
             break;
         case special::Class::Jockey:
-            if (a->phase == Phase::Fly) {
+            if (a->phase == Phase::Windup) {
+                react(a, dt, ctx, t);
+                if ((a->tick -= dt) > 0) break;
+                if (ctx.player_pinned || ctx.player_down || !line_of_sight(a, ctx, t)) {
+                    end_ability(a, 0, t);
+                    break;
+                }
+                enter_phase(a, Phase::Fly, kJockeyLeap);
+                float c[3];
+                victim_centre(ctx, c);
+                launch(a, c, sp.leap_speed, 45.f, t);  // [Bin] jockey_pounce_max_loft_angle 45
+            } else if (a->phase == Phase::Fly) {
                 moved_by_us = true;
                 if (!ctx.player_pinned && !ctx.player_down && touches(a, ctx, 40.f)) {
                     enter_phase(a, Phase::Pin, kJockeyRide);
@@ -1381,7 +1420,7 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             const float d = dist2d(a->pos, ctx.player);
             if (a->phase == Phase::Windup) {
                 turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
-                if (a->anim.finished() || a->phase_t > 1.5f) {
+                if (a->phase_t >= sp.tongue_aim) {  // v1.0.6 [Bin] (until now the clip's end, if that was sooner)
                     if (!sees || ctx.player_pinned) {
                         end_ability(a, 1.f, t);
                         break;
@@ -1468,7 +1507,10 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 a->shots |= 1;
                 say_line(a, "SpitterZombie.Spit", -1);  // v0.59.1 [Bin] the spit ability used
             }
-            if (a->phase == Phase::Recover && (a->anim.finished() || a->phase_t > 2.f)) end_ability(a, sp.spit_interval, t);
+            if (a->phase == Phase::Recover && (a->anim.finished() || a->phase_t > 2.f)) {
+                end_ability(a, sp.spit_interval, t);
+                lurk::spat(&a->lurk, &a->rng);
+            }
             break;
         case special::Class::Charger:
             // v0.66.1 [Bin] the whole charge by the game's rules (until now the range, the start, the speed, the
@@ -1516,36 +1558,20 @@ void special_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                     a->tick = 1;  // remembered until the clip ends
                 }
             } else {
-                if (a->pending_hits > 0 && !a->rock_out) {
-                    // [Bin] z_tank_throw_force, aimed where the survivor will be (tank_throw_lead_time_factor
-                    // of the flight time ahead), lofted at most tank_throw_max_loft_angle. [Ours] the
-                    // release point above the head, and gravity as for players.
-                    const float yr = a->yaw_deg * kPi / 180.f;
-                    a->rock_from[0] = a->pos[0] + cosf(yr) * 24.f;
-                    a->rock_from[1] = a->pos[1] + sinf(yr) * 24.f;
-                    a->rock_from[2] = a->pos[2] + 96.f;
+                // v1.0.6 [Bin] the rock is in his hands from AE_ATTACK_HIT (holds_rock) and leaves them at
+                // AE_ATTACK_END, where he looks ([Ours] his eyes are there at once).
+                a->pending_hits = 0;
+                if (a->lets_go) {
+                    a->lets_go = 0;
                     float to[3];
                     victim_centre(ctx, to);
-                    float d = dist2d(a->rock_from, to);
-                    float time = d / sp.tank_throw_force;
-                    if (ctx.player_vel)
-                        for (int k = 0; k < 2; ++k) to[k] += ctx.player_vel[k] * time * sp.tank_throw_lead;
-                    d = dist2d(a->rock_from, to);
-                    time = d > 1.f ? d / sp.tank_throw_force : 0.1f;
-                    float vz = (to[2] - a->rock_from[2] + 0.5f * sp.gravity * time * time) / time;
-                    const float cap = sp.tank_throw_force * tanf(sp.tank_throw_loft_max * kPi / 180.f);
-                    if (vz > cap) vz = cap;
-                    a->rock_vel[0] = d > 1.f ? (to[0] - a->rock_from[0]) / d * sp.tank_throw_force : 0.f;
-                    a->rock_vel[1] = d > 1.f ? (to[1] - a->rock_from[1]) / d * sp.tank_throw_force : 0.f;
-                    a->rock_vel[2] = vz;
-                    a->rock_out = true;
-                    a->shots |= 16;  // the crowd takes the rock
+                    const float eye[3] = {a->pos[0], a->pos[1], a->pos[2] + t.eye_height}, still[3] = {0, 0, 0};
+                    const float d[3] = {ctx.player[0] - a->pos[0], ctx.player[1] - a->pos[1], ctx.player[2] - a->pos[2]};
+                    rock::aim(eye, to, ctx.player_vel ? ctx.player_vel : still, sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), a->rock_miss, a->rock_at);
+                    a->shots |= 16;
+                    add_sfx(a, "HulkZombie.Throw");
                 }
-                a->pending_hits = 0;
-                if (a->anim.finished()) {
-                    a->rock_out = false;
-                    end_ability(a, sp.tank_throw_interval, t);
-                }
+                if (a->anim.finished()) end_ability(a, a->cooldown, t);
             }
             break;
         }
@@ -2051,6 +2077,20 @@ bool catch_fire(Agent* a, const Tuning& t) {
     return true;
 }
 
+namespace {
+// v0.59.1 [Bin] 0x10306950 at most every 0.7 s: PainShort for bullets, clubs and shoves, else Pain (the Charger has Pain only);
+// the voice to the line's end.
+void cry(Agent* a, bool short_pain) {
+    if (a->pain_in > 0) return;
+    a->pain_in = 0.7f;
+    static const char* const kPain[] = {nullptr, "SmokerZombie.Pain", "BoomerZombie.Pain", "HunterZombie.Pain",
+                                        "SpitterZombie.Pain", "JockeyZombie.Pain", "ChargerZombie.Pain"};
+    static const char* const kShort[] = {nullptr, "SmokerZombie.PainShort", "BoomerZombie.PainShort", "HunterZombie.PainShort",
+                                         "SpitterZombie.PainShort", "JockeyZombie.PainShort", "ChargerZombie.Pain"};
+    say_line(a, (short_pain ? kShort : kPain)[static_cast<int>(a->cls)], 0);
+}
+}  // namespace
+
 bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tuning& t, int group, bool short_pain, uint32_t by_infected) {
     if (a->state == State::Dead) {
         // [Bin] 0x10414ed0: one that runs on fire falls to a hit in the head and to nothing else.
@@ -2072,6 +2112,8 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
         headshot = false;
         if (a->cls == special::Class::Witch) a->startled = true;  // [Obs] hurting her makes her attack
         if (a->pin != Pin::None) a->hurt_in_pin += amount;
+    } else if (headshot && !cmind::dies_by_the_head(a->mind)) {
+        headshot = false;  // v1.0.6
     }
     a->health -= amount;
     if (six(a)) {
@@ -2085,15 +2127,11 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
             if (a->cls == C::Smoker) add_sfx(a, "SmokerZombie.Explode");
             if (a->cls == C::Boomer) add_sfx(a, "BoomerZombie.Detonate");
             a->loop = nullptr;
-        } else if (a->pain_in <= 0) {
-            // v0.59.1 [Bin] at most every 0.7 s: PainShort for bullets and clubs, else Pain (the
-            // Charger has Pain only); the voice to the line's end.
-            a->pain_in = 0.7f;
-            static const char* const kPain[] = {nullptr, "SmokerZombie.Pain", "BoomerZombie.Pain", "HunterZombie.Pain",
-                                                "SpitterZombie.Pain", "JockeyZombie.Pain", "ChargerZombie.Pain"};
-            static const char* const kShort[] = {nullptr, "SmokerZombie.PainShort", "BoomerZombie.PainShort", "HunterZombie.PainShort",
-                                                 "SpitterZombie.PainShort", "JockeyZombie.PainShort", "ChargerZombie.Pain"};
-            say_line(a, (short_pain ? kShort : kPain)[static_cast<int>(a->cls)], 0);
+        } else {
+            cry(a, short_pain);
+            a->lurk.hurt = true;
+            // v1.0.6 [Bin] 0x104455c0 hurt, a Hunter makes off; not by fire.
+            if (a->cls == C::Hunter && (a->state == State::Chase || a->phase == Phase::Windup) && a->lurk.act != lurk::Act::Leap && (short_pain || !a->burning)) a->lurk.flee = true;
         }
     }
     if (!headshot && a->health > 0.f) {
@@ -2132,21 +2170,61 @@ bool damage(Agent* a, float amount, bool headshot, const float from[3], const Tu
     return true;
 }
 
-void shove(Agent* a, const float from[3], const Tuning& t, bool blast) {
-    if (a->state == State::Dead || a->state == State::Climb) return;
+namespace {
+bool counts_shoves(special::Class c) { return c != special::Class::None && c != special::Class::Tank && c != special::Class::Witch; }
+
+int draw_shoves(Agent* a, const Tuning& t) {
+    const int lo = t.sp.shove_min, hi = t.sp.shove_max > lo ? t.sp.shove_max : lo;
+    const int n = lo + static_cast<int>(frand(&a->rng) * static_cast<float>(hi - lo + 1));
+    return n > hi ? hi : n < 1 ? 1 : n > 250 ? 250 : n;
+}
+
+void forget_shoves(Agent* a, float dt, const Tuning& t) {
+    if (!a->shove_n) return;
+    for (int k = 0; k < a->shove_n; ++k) a->shove_left[k] -= dt;
+    int old = 0;
+    while (old < a->shove_n && a->shove_left[old] <= 0) ++old;
+    if (!old) return;
+    a->shove_n = static_cast<uint8_t>(a->shove_n - old);
+    memmove(a->shove_left, a->shove_left + old, a->shove_n * sizeof a->shove_left[0]);
+    if (!a->shove_n) a->shove_most = static_cast<uint8_t>(draw_shoves(a, t));
+}
+
+bool note_shove(Agent* a, const Tuning& t) {
+    if (!counts_shoves(a->cls)) return false;
+    constexpr int kMost = static_cast<int>(sizeof a->shove_left / sizeof a->shove_left[0]);
+    if (!a->shove_most) a->shove_most = static_cast<uint8_t>(draw_shoves(a, t));
+    if (a->shove_n == kMost) memmove(a->shove_left, a->shove_left + 1, --a->shove_n * sizeof a->shove_left[0]);
+    a->shove_left[a->shove_n++] = t.sp.shove_interval;
+    return a->shove_n >= a->shove_most;
+}
+}  // namespace
+
+bool almost_shoved_dead(const Agent& a) {
+    return (a.cls == special::Class::Boomer || a.cls == special::Class::Smoker || a.cls == special::Class::Hunter) && a.shove_most && a.shove_n + 1 >= a.shove_most;
+}
+
+bool shove(Agent* a, const float from[3], const Tuning& t, bool blast) {
+    if (a->state == State::Dead || a->state == State::Climb) return false;
     if (a->cls == special::Class::None) {  // v0.66.6 a survivor's shove may be its last; a blast only staggers it
         if (blast) cmind::stagger(a, from, t);
         else if (cmind::shove(a, from, true, t) == cmind::Shove::Dies) damage(a, a->health + 1.f, false, from, t);
-        return;
+        return false;
     }
     // v0.50 [Bin] z_charger_allow_shove 0: the Charger shrugs shoves off. A special holding a
     // survivor is knocked off them (release); one flying cannot be reached.
-    if (!blast && (a->cls == special::Class::Charger || a->cls == special::Class::Tank)) return;  // v0.51 [Obs] nor the Tank
-    if (a->cls == special::Class::Witch) a->startled = true;  // [Ours] a shove startles her
-    if (a->state == State::Ability && a->phase == Phase::Fly && a->cls != special::Class::Smoker) return;
+    if (!blast && ((a->cls == special::Class::Charger && !t.sp.charger_shoved) || a->cls == special::Class::Tank)) return false;  // v0.51 [Obs] nor the Tank
+    if (a->cls == special::Class::Witch) {  // v1.0.6 [Bin] 0x103ee2e4 she does not stagger; [Ours] it startles her
+        a->startled = true;
+        return false;
+    }
+    if (a->state == State::Ability && a->phase == Phase::Fly && a->cls != special::Class::Smoker) return false;
+    const bool enough = note_shove(a, t);
+    if (!enough && six(a)) cry(a, true);  // v1.0.6 [Bin] 0x1032c395
+    if (a->cls == special::Class::Hunter) a->lurk.flee = true;  // [Bin] 0x104456a0
     if (a->state == State::Ability) {
         release(a, true, t);
-        if (a->state == State::Ability) return;  // the knock-off clip plays
+        if (a->state == State::Ability) return enough;  // the knock-off clip plays
     }
     float dx = a->pos[0] - from[0], dy = a->pos[1] - from[1];
     const float len = sqrtf(dx * dx + dy * dy);
@@ -2159,11 +2237,12 @@ void shove(Agent* a, const float from[3], const Tuning& t, bool blast) {
     const float along = dx * fx + dy * fy, side = dx * -fy + dy * fx;  // side > 0: pushed to its left
     const char* const* names = fabsf(along) >= fabsf(side) ? (along < 0 ? kShovedBack : kShovedFwd) : (side > 0 ? kShovedLeft : kShovedRight);
     a->anim.stop_gesture();
-    if (!play_first(a, names)) return;  // no shove clips (the hunter): unaffected
+    if (!play_first(a, names)) return enough;  // no shove clips (the hunter): unaffected
     a->state = State::Shoved;
     a->timer = 0;
     a->pending_hits = a->hits_on_player = 0;  // a swing in progress is cut off
     clear_path(a);
+    return enough;
 }
 
 void Agent::on_event(const char* name, int32_t id, const char* options) {
@@ -2175,6 +2254,11 @@ void Agent::on_event(const char* name, int32_t id, const char* options) {
         if (options && options[0]) add_sfx(this, options);
         return;
     }
+    if (name && strcmp(name, "AE_CL_CREATE_PARTICLE_EFFECT") == 0) {  // v1.0.6
+        if (options && options[0] && clip_fx_n < 4) clip_fx[clip_fx_n++] = options;
+        return;
+    }
+    if (name && strcmp(name, "AE_ATTACK_END") == 0) lets_go = 1;
     if (name && strcmp(name, "AE_CHARGER_POUND_IMPACT") == 0) add_sfx(this, "ChargerZombie.Pummel");
     if (name && strcmp(name, "AE_CHARGER_POUND_VOCALIZE") == 0) say_line(this, "ChargerZombie.VocalizePummel", -1);
     if (strstr(name, "FOOTSTEP")) {
@@ -2200,7 +2284,7 @@ bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, u
     a->vz = 0;
     a->on_ground = true;
     a->say = nullptr;  // v0.59.1: no sounds left from the slot's last occupant
-    a->sfx_n = 0;
+    a->sfx_n = a->clip_fx_n = 0;
     a->loop = nullptr;
     a->events = a->footsteps = 0;
     a->steps = 0;
@@ -2400,6 +2484,167 @@ void consume_sounds(Agent* a, bool busy) {
     a->voice_busy = busy;
 }
 
+namespace {
+// Where the clip has its two moments (-1: it does not).
+void rock_moments(const Agent& a, float* hit, float* end) {
+    *hit = *end = -1.f;
+    const anim::SeqRef r = a.anim.current();
+    if (a.cls != special::Class::Tank || a.state == State::Dead || !a.rig || !r.valid()) return;
+    const vchrfmt::VanmView& v = *a.rig->lib[r.lib];
+    const vchrfmt::VanmSequence& q = v.sequences[r.seq];
+    for (uint32_t k = 0; k < q.event_count; ++k) {
+        const char* n = v.str(v.events[q.event_first + k].name);
+        if (strcmp(n, "AE_ATTACK_HIT") == 0) *hit = v.events[q.event_first + k].cycle;
+        else if (strcmp(n, "AE_ATTACK_END") == 0) *end = v.events[q.event_first + k].cycle;
+    }
+}
+}  // namespace
+
+bool throwing(const Agent& a) {
+    float hit, end;
+    rock_moments(a, &hit, &end);
+    return hit >= 0 && end >= 0;
+}
+
+bool holds_rock(const Agent& a) {
+    float hit, end;
+    rock_moments(a, &hit, &end);
+    return hit >= 0 && a.anim.cycle() >= hit && a.anim.cycle() < end;
+}
+
+namespace {
+// v1.0.6 a special between its attacks (lurk.h): what it sees of its situation, ten times a second.
+void look_about(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    lurk::Mind& m = a->lurk;
+    if (!ctx.around || !ctx.around->areas || !ctx.around->areas->lists() || !ctx.nav || !ctx.nav->ok() || !ctx.team || ctx.baited || m.area < 0 ||
+        ctx.slot >= ctx.team_n) {
+        m.act = lurk::Act::Fight;
+        m.strikes = true;
+        m.crouched = m.flee = false;
+        return;
+    }
+    if ((m.think_in -= dt) > 0) return;
+    m.think_in = lurk::kEvery;
+    lurk::Facts f;
+    f.cls = a->cls;
+    f.nav = ctx.nav;
+    f.areas = ctx.around->areas;
+    f.scene = ctx.around->specials;
+    memcpy(f.at, a->pos, sizeof f.at);
+    float team[areas::kMaxSlots][3];
+    for (int k = 0; k < ctx.team_n && k < areas::kMaxSlots; ++k) {
+        const Context::Body& b = ctx.team[k];
+        if (!b.alive) continue;
+        memcpy(team[f.team_n++], b.feet, sizeof team[0]);
+        f.biled = f.biled || b.biled;
+        if (b.up && !b.held) {
+            const float e[3] = {b.feet[0] - a->pos[0], b.feet[1] - a->pos[1], b.feet[2] - a->pos[2]};
+            f.near_free = fminf(f.near_free, sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]));
+        }
+        if (f.first < 0 || b.flow > f.first_flow) f.first = k, f.first_flow = b.flow, f.first_area = b.area;
+    }
+    f.team = team;
+    const Context::Body& v = ctx.team[ctx.slot];
+    memcpy(f.victim, ctx.player, sizeof f.victim);
+    f.slot = ctx.slot;
+    f.their = v.area;
+    f.victim_flow = v.flow;
+    const float d[3] = {f.victim[0] - a->pos[0], f.victim[1] - a->pos[1], f.victim[2] - a->pos[2]};
+    f.range = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    f.ready = a->cooldown <= 0;
+    f.sees = line_of_sight(a, ctx, t);
+    f.burning = a->burning;
+    f.trouble = v.held || v.hurt_ago < 3.f;  // [Bin] 0x10308ae0
+    f.spared = ctx.player_spared;
+    f.rng = &a->rng;
+    // The next area its way leads into (our ways have no list of them: looked at every 40 units).
+    const float* from = a->pos;
+    for (int n = a->path_next, looks = 0; n < a->path.count && f.next < 0; from = a->path.pts[n++]) {
+        const float* const p = a->path.pts[n];
+        const float l = dist2d(from, p);
+        for (float s = fminf(40.f, l); looks < 16 && f.next < 0; s = fminf(s + 40.f, l)) {
+            const float k = l > 1.f ? s / l : 1.f;
+            const float q[3] = {from[0] + (p[0] - from[0]) * k, from[1] + (p[1] - from[1]) * k, from[2] + (p[2] - from[2]) * k};
+            const int at = ctx.nav->find_area(q);
+            if (at >= 0 && at != m.area) f.next = at;
+            ++looks;
+            if (s >= l) break;
+        }
+    }
+    const float speed = t.sp.speed[static_cast<int>(a->cls)];
+    if (a->stuck) f.stuck = a->stuck_for - 100.f / (0.1f * speed + 0.1f);  // [SDK] since it counts as stuck
+    f.clear = [&](const float p[3]) {
+        const float eye[3] = {a->pos[0], a->pos[1], a->pos[2] + t.eye_height};
+        return ctx.world->clear(eye, p, kMaskSight, true);
+    };
+    const lurk::Act was = m.act;
+    lurk::think(&m, f);
+    m.hurt = false;
+    if ((m.act != was && !(m.act == lurk::Act::Still && m.strikes)) || m.fresh) {
+        a->repath_in = 0;
+        a->direct = false;
+        a->progress_wp = -1;
+        a->no_path_for = a->progress_for = a->blocked_for = 0;
+        clear_path(a);
+        unstuck(a);
+    }
+}
+
+// Its body, for what it is at: a clip that is not that one yet.
+void pose_for(Agent* a, const char* const* names) {
+    for (int i = 0; names[i]; ++i) {
+        if (strcmp(a->activity, names[i]) == 0) return;
+        if (anim::count_activity(*a->rig, names[i]) > 0) break;
+    }
+    play_first(a, names);
+}
+
+// True: it is not on its way anywhere this step. (A Hunter leaves at once.)
+bool lurking(Agent* a, float dt, const Context& ctx, const Tuning& t) {
+    lurk::Mind& m = a->lurk;
+    m.ready_for = m.crouched ? m.ready_for + dt : 0.f;
+    if (m.act == lurk::Act::Leap) {
+        const float d = dist2d(a->pos, m.to);
+        turn_toward(a, yaw_to(a->pos, m.to), t.yaw_rate, dt);
+        pose_for(a, kHunterCrouch);
+        clear_path(a);
+        if (a->on_ground && a->cooldown <= 0 && (m.leap_in += dt) >= 0.2f) {
+            // [Bin] aimed above the place by hunter_pounce_loft_rate for each unit of the way, at most 45 degrees.
+            const float up = tanf(fminf(d * 0.035f, 45.f) * kPi / 180.f) * d;
+            const float to[3] = {m.to[0], m.to[1], m.to[2] + up};
+            enter_phase(a, Phase::Fly, kHunterLunge);
+            say_line(a, "HunterZombie.Lunge", -1);
+            launch(a, to, t.sp.pounce_speed, t.sp.pounce_max_loft, t);
+            m.leaving = true;
+            m.leap_in = 0;
+        } else if (m.leap_in > 2.f) {
+            m.act = lurk::Act::Fight;
+        }
+        return true;
+    }
+    m.leap_in = 0;
+    if (!lurk::stays(m) && !(lurk::goes(m) && (m.there || m.goal < 0))) {
+        pose_for(a, m.crouched ? kCrouchedRun : kChase);
+        return false;
+    }
+    if (ctx.player) turn_toward(a, yaw_to(a->pos, ctx.player), t.yaw_rate, dt);
+    const bool low = m.crouched || m.act == lurk::Act::Hide || m.act == lurk::Act::Ambush;
+    pose_for(a, low ? kLowIdle : kSpecialIdle);
+    unstuck(a);
+    if (m.act == lurk::Act::Still && m.strikes) {  // in ambush: it keeps the way in mind that it would go
+        if (ctx.player && ((a->repath_in -= dt) <= 0 || a->path.count == 0)) {
+            a->repath_in = t.repath_period;
+            a->direct = false;
+            plan(a, ctx.player, ctx, t, true);
+        }
+    } else {
+        clear_path(a);
+    }
+    return true;
+}
+
+}  // namespace
+
 const char* const* activities(int* count) {
     *count = static_cast<int>(sizeof kActivities / sizeof kActivities[0]);
     return kActivities;
@@ -2432,6 +2677,7 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         }
     }
     if (a->cls != special::Class::None) {
+        forget_shoves(a, dt, t);  // v1.0.6
         a->pin_damage = 0;
         a->shots = 0;
         a->struck_n = 0;
@@ -2540,8 +2786,15 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             // attack_min_range; swipe on the run within attack_on_the_run_range, once per
             // attack_interval.
             // v0.50: a special's ability.
-            if (a->cls != special::Class::None && try_ability(a, ctx, t)) break;
-            const float range = hull_range(a, ctx, t);
+            const bool lurks = six(a) && a->cls != special::Class::Jockey;
+            if (lurks) look_about(a, dt, ctx, t);
+            if (a->cls != special::Class::None && (!lurks || a->lurk.strikes) && try_ability(a, ctx, t)) break;
+            // v1.0.6 on its way somewhere else than to its victim, or staying where it is (lurk.h).
+            const bool elsewhere = lurks && lurk::goes(a->lurk);
+            const bool busy = elsewhere || (lurks && lurk::stays(a->lurk) && !a->lurk.strikes) || (lurks && a->lurk.act == lurk::Act::Leap);
+            if (busy && lurking(a, dt, ctx, t)) break;
+            const float* const goal = elsewhere ? a->lurk.to : ctx.player;
+            const float range = elsewhere ? 1e9f : hull_range(a, ctx, t);
             const bool tank = a->cls == special::Class::Tank;  // v0.51: punches only through its ability
             if (!tank && range < t.attack_min_range && player_speed(ctx) < t.victim_still_speed) {
                 enter(a, State::Attack, t);
@@ -2553,11 +2806,12 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 if (g.valid()) a->anim.play_gesture(g);
                 a->attack_in = t.attack_interval;
             }
+            if (lurks && !busy && lurking(a, dt, ctx, t)) break;
             // v0.62.9 straight at them when the way is clear, else along a path.
             if ((a->direct_in -= dt) <= 0) {
                 a->direct_in = 0.1f;
                 const bool was = a->direct;
-                a->direct = direct_chase(a, ctx, t);
+                a->direct = !elsewhere && direct_chase(a, ctx, t);
                 if (a->direct != was) a->progress_wp = -1;
                 if (was && !a->direct) a->repath_in = 0;  // off the old path: a new one at once
             }
@@ -2577,8 +2831,15 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                                    dist2d(a->pos, a->path.pts[a->path.count - 1]) < 8.f && a->repath_in < t.repath_period - 0.1f;
                 if (a->repath_in <= 0 || ended || a->path_next >= a->path.count) {
                     a->repath_in = t.repath_period;
-                    if (plan(a, ctx.player, ctx, t, true)) a->no_path_for = 0;
+                    if (elsewhere) a->repath_in *= 4.f;  // [Ours] the place does not move
+                    if (plan(a, goal, ctx, t, true)) a->no_path_for = 0;
+                    else if (elsewhere) a->lurk.lost = true;
+                    a->lurk.fresh = false;
                 }
+            }
+            if (elsewhere && a->lurk.lost) {
+                clear_path(a);
+                break;
             }
             if (a->path.count == 0) {
                 a->no_path_for += dt;
@@ -2591,8 +2852,12 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             }
             stuck_monitor(a, dt, t.run_speed * a->speed_scale);
             if (a->claw_in > 0) a->claw_in -= dt;
-            follow(a, dt, t.yaw_rate, ctx, t);
+            const bool more = follow(a, dt, t.yaw_rate, ctx, t);
             if (a->state != State::Chase) break;  // v0.65.0 it beats on what is in its way
+            if (elsewhere && (!more || dist2d(a->pos, goal) < 16.f)) {
+                a->lurk.there = true;
+                break;
+            }
             if (a->cls != special::Class::None) {
                 claw_step(a, dt, ctx, t);
                 if (a->state != State::Chase) break;
@@ -2618,8 +2883,9 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
                 if (a->progress_for > 3.f) {  // re-plan from here; nothing better: Lost
                     a->progress_for = 0;
                     a->progress_wp = -1;
-                    if (!plan(a, ctx.player, ctx, t, true) || a->path.count <= 1) {
-                        enter(a, State::Lost, t);
+                    if (!plan(a, goal, ctx, t, true) || a->path.count <= 1) {
+                        if (elsewhere) a->lurk.lost = true;
+                        else enter(a, State::Lost, t);
                         break;
                     }
                 }
@@ -2642,7 +2908,8 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             if (a->blocked) {
                 if ((a->blocked_for += dt) > t.blocked_give_up) {
                     a->blocked_for = 0;
-                    enter(a, State::Lost, t);
+                    if (elsewhere) a->lurk.lost = true;
+                    else enter(a, State::Lost, t);
                 }
             } else {
                 a->blocked_for = 0;
@@ -2758,7 +3025,11 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
             case State::Lost: play_first(a, kLost); break;  // after "unable to reach": alert idles
             case State::Idle: play_first(a, kIdle); break;
             case State::Wander: play_first(a, kWander); break;
-            case State::Chase: play_first(a, kChase); break;
+            case State::Chase: {
+                const char* const again[] = {a->cls != special::Class::None ? a->activity : kChase[0], "ACT_RUN", nullptr};  // v1.0.6 it may stand (lurk.h)
+                play_first(a, again);
+                break;
+            }
             case State::Attack:
                 if (!play_first(a, kAttack)) play_first(a, kLost);
                 break;
@@ -2865,13 +3136,15 @@ Mood mood(const Agent& a, const Tuning& t) {
 
 void make_special(Agent* a, special::Class c, const Tuning& t) {
     a->mind = cmind::Mind();
+    a->lurk = lurk::Mind();
     a->cls = c;
     a->health = t.sp.health[static_cast<int>(c)];
     if (c == special::Class::Tank) a->health *= t.sp.tank_health_scale;
+    a->shove_most = 0, a->shove_n = 0;
     a->anger = 0;
     a->startled = a->retreating = false;
     a->swing_in = 0;
-    a->rock_out = false;
+    a->lets_go = 0;
     // v0.59.1: the sounds start afresh (the spawn's Alert line first).
     a->say = nullptr;
     a->sfx_n = 0;
@@ -2943,10 +3216,7 @@ bool hear_noise(Agent* a, const float src[3], const coll::World& w, const Tuning
     if (d > t.force_attack_sound_range) return false;
     if (d > t.hear_gunfire_range) {
         const float ear[3] = {a->pos[0], a->pos[1], a->pos[2] + t.eye_height};
-        const float zero[3] = {0, 0, 0};
-        coll::Trace tr;
-        w.trace(ear, src, zero, zero, kMaskSight, &tr);
-        if (tr.start_solid || tr.fraction < 1.f) return false;
+        if (!w.clear(ear, src, kMaskSight, true)) return false;
     }
     enter_react(a, d, t);
     a->alert_close = true;  // [Bin] z_force_attack_from_sound_range: a gunshot forces the attack
