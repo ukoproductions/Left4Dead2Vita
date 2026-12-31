@@ -15,6 +15,10 @@
 
 #include "vchr_reader.h"
 
+namespace jiggle {
+struct Body;
+}
+
 namespace anim {
 
 constexpr uint32_t kMaxBones = 128;  // body or library skeleton
@@ -70,7 +74,9 @@ void accumulate(const vchrfmt::VanmView& lib, int seq, float cycle, float weight
 
 // World-space skinning matrices: model (3x4: the character's placement) * forward
 // kinematics of `pose` * the bone's poseToBone. out: 12 floats per body bone.
-void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out, PoseScratch* scratch = nullptr);
+// v1.1.0 `swing`: what its bones that swing by themselves do (anim/jiggle.h), a step further to swing->now; null: they stay as posed.
+void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out, PoseScratch* scratch = nullptr,
+                   jiggle::Body* swing = nullptr);
 
 // Work done by the posing functions (task 14d profiling; cheap counters).
 struct PoseCounters {

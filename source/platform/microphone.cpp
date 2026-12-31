@@ -33,7 +33,8 @@ void Microphone::listen() {
         sceKernelDelayThread(16000);
         int16_t b[kBlock];
         static const float kTune[4] = {220.f, 277.f, 330.f, 440.f};
-        const float hz = kTune[(n / 16) & 3], loud = n % 16 < 12 ? 9000.f : 0.f;
+        // Six seconds of it, two of silence: who talks takes a breath, and voice::Gate learns from that.
+        const float hz = kTune[(n / 16) & 3], loud = n % 16 < 12 && n % 500 < 375 ? 9000.f : 0.f;
         for (int16_t& s : b) {
             at += hz / 16000.f;
             if (at >= 1.f) at -= 1.f;

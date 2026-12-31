@@ -86,11 +86,17 @@ void TeamGlow::update(const Frame& f) {
             using F = music::Fate;
             m.held = f.fate[k].held != F::Free && f.fate[k].held != F::Carried;
             m.biled = f.fate[k].biled;
-            one(team_[k], m, rgb);
+            if (f.loud && !waits) {  // v1.1.0
+                team_[k].by_noise(f.by, m, f.loud[k]);
+                team_[k].health_color(m, sglow::health_level(m.down || m.hanging, p->third, p->health + p->temp_health, 100.f),
+                                      p->temp_health > 0, f.now, rgb);
+            } else {
+                one(team_[k], m, rgb);
+            }
             shown_ += lit(rgb);
         }
         // Whoever has hold of a teammate shows itself.
-        if (k < f.team && k != f.whose && f.fate[k].held != music::Fate::Free) {
+        if (!f.loud && k < f.team && k != f.whose && f.fate[k].held != music::Fate::Free) {
             const int i = holder(*f.crowd, k - 1, f.fate[k]);
             if (i >= 0 && specials_ < 8) {
                 special_[specials_].agent = i;
@@ -116,6 +122,53 @@ void TeamGlow::update(const Frame& f) {
         if (there) continue;
         special_[specials_].agent = i;
         memcpy(special_[specials_++].rgb, sglow::kInfectedBile, sizeof sglow::kInfectedBile);
+    }
+    if (f.loud) {  // v1.1.0 [Bin] 0x10257da0: the special infected find each other as the survivors do, in the colour of the infected
+        bool had[8] = {};
+        for (int i = 0; i < f.crowd->count() && specials_ < 8; ++i) {
+            const infected::Agent& a = f.crowd->agent(i);
+            const uint32_t uid = f.crowd->uid(i);
+            if (a.cls == special::Class::None || a.cls == special::Class::Witch || uid == f.own || !infected::alive(&a)) continue;
+            bool there = false;
+            for (int k = 0; k < specials_; ++k) there = there || special_[k].agent == i;
+            if (there) continue;
+            int at = -1;
+            for (int k = 0; k < 8 && at < 0; ++k)
+                if (fellow_[k].uid == uid) at = k;
+            for (int k = 0; k < 8 && at < 0; ++k)
+                if (!fellow_[k].uid) at = k, fellow_[k].glow.clear(), fellow_[k].uid = uid;
+            if (at < 0) continue;
+            had[at] = true;
+            sglow::Mate m;
+            m.eye[0] = a.pos[0], m.eye[1] = a.pos[1], m.eye[2] = a.pos[2] + 60.f;
+            fellow_[at].glow.update(f.by, m, free(m.eye), f.dt);
+            if (fellow_[at].glow.strength() <= 0.f) continue;
+            special_[specials_].agent = i;
+            for (int c = 0; c < 3; ++c) special_[specials_].rgb[c] = sglow::kInfected[c] * fellow_[at].glow.strength();
+            ++specials_;
+        }
+        // ... and the other players' ghosts among them ([Bin] cl_glow_ghost_infected: the same colour).
+        for (int g = 0; g < f.crowd->ghosts() && specials_ < 8; ++g) {
+            if (f.crowd->ghost_slot(g) < 0) continue;
+            const uint32_t uid = 0xFFFFFF00u + static_cast<uint32_t>(f.crowd->ghost_slot(g));
+            int at = -1;
+            for (int k = 0; k < 8 && at < 0; ++k)
+                if (fellow_[k].uid == uid) at = k;
+            for (int k = 0; k < 8 && at < 0; ++k)
+                if (!fellow_[k].uid) at = k, fellow_[k].glow.clear(), fellow_[k].uid = uid;
+            if (at < 0) continue;
+            had[at] = true;
+            const float* p = f.crowd->ghost_pos(g);
+            sglow::Mate m;
+            m.eye[0] = p[0], m.eye[1] = p[1], m.eye[2] = p[2] + 60.f;
+            fellow_[at].glow.update(f.by, m, free(m.eye), f.dt);
+            if (fellow_[at].glow.strength() <= 0.f) continue;
+            special_[specials_].agent = -2 - g;
+            for (int c = 0; c < 3; ++c) special_[specials_].rgb[c] = sglow::kInfected[c] * fellow_[at].glow.strength();
+            ++specials_;
+        }
+        for (int k = 0; k < 8; ++k)
+            if (!had[k]) fellow_[k].uid = 0;
     }
     int through[8];
     for (int k = 0; k < specials_; ++k) through[k] = special_[k].agent;
@@ -153,7 +206,8 @@ void TeamGlow::draw(const rmath::Mat4& vp, const Frame& f, render::CharacterDraw
         for (int k = 0; f.guests && k < kGuests && k < f.guests->count(); ++k) survivor(*f.guests, k, f.guests->body(k).mv.pos, guest_rgb_[k]);
         for (int k = 0; k < specials_; ++k) {
             const float* skin = nullptr;
-            const render::CharacterModel* m = f.crowd->posed_body(special_[k].agent, &skin);
+            const int of = special_[k].agent;
+            const render::CharacterModel* m = of <= -2 ? f.crowd->ghost_body(-2 - of, &skin) : f.crowd->posed_body(of, &skin);
             one(m, skin, special_[k].rgb, false);
         }
     }

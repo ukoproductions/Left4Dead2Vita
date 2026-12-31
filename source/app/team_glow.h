@@ -37,6 +37,10 @@ public:
         const player::Player* self = nullptr;
         const music::Fate* fate = nullptr;  // the team's, by number: who holds them, whether they are covered in bile
         int team = 1;                       // how many
+        // v1.1.0 one of the infected looks: how loud each survivor is (noise::Level::outline), and which infected that one is.
+        const float* loud = nullptr;
+        uint32_t own = 0;
+        float now = 0;
     };
     void update(const Frame& f);
     // After all of the world and before the weapon in the hands. `eye`: where the picture is taken from.
@@ -57,6 +61,11 @@ private:
         float rgb[3] = {0, 0, 0};
     };
     Special special_[8];
+    struct Fellow {                          // for one of the infected: the others
+        uint32_t uid = 0;
+        sglow::Glow glow;
+    };
+    Fellow fellow_[8];
     int specials_ = 0, shown_ = 0;
 };
 

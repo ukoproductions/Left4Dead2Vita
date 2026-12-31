@@ -49,18 +49,19 @@ struct Doer {
     bool self = false;      // the one it hits
     bool bot = false;
     bool launcher = false;  // a grenade launcher's grenade
+    bool round = false;     // v1.1.0 an explosive round's: 0x800000 in its damage type
 };
 
 constexpr uint32_t kMelee = 1u << 21;
 
 // Times what a survivor takes of a survivor's damage (survivor_friendly_fire_factor_<difficulty> 0, 0.1, 0.3,
 // 0.5; grenadelauncher_ff_scale and _self 0.12; sb_friendlyfire 0). One's own bombs hurt in full. Below Expert
-// everything but a blast counts for 0.35 more. Burning has its own factors (player::take_damage).
+// everything but a blast counts for 0.35 more; v1.1.0 an explosive round's burst is a bullet's in this, for oneself too. Burning has its own factors (player::take_damage).
 inline float friendly(tune::Difficulty d, uint32_t type, const Doer& by) {
-    if (!by.survivor || (by.self && !by.launcher)) return 1.f;
+    if (!by.survivor || (by.self && !by.launcher && !by.round)) return 1.f;
     if (by.bot && !by.self) return 0.f;
     static const float kFactor[4] = {0.f, 0.1f, 0.3f, 0.5f};
-    float s = d == tune::Difficulty::Impossible || (type & dmg::kBlast) ? 1.f : 0.35f;
+    float s = d == tune::Difficulty::Impossible || ((type & dmg::kBlast) && !by.round) ? 1.f : 0.35f;
     s *= (type & kMelee) ? kFactor[d == tune::Difficulty::Easy ? 0 : 1] : kFactor[static_cast<int>(d)];
     return by.launcher ? s * 0.12f : s;
 }
@@ -84,6 +85,7 @@ inline bool aimed_at(const float eye[3], const float fwd[3], const float feet[3]
 inline bool stumbles(float took, float full, float health, bool down, const Doer& by, int special) {
     if (!by.survivor || down || took <= 0 || health <= took) return false;
     if (by.launcher && (special ? special == 6 || special == 8 : !by.self)) return false;
+    if (by.round && special == 8) return false;  // v1.1.0 [Bin] 0x10331bce
     return took / (full + 0.001f) > 0.5f;
 }
 

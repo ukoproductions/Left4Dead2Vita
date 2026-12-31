@@ -166,6 +166,29 @@ TEST(the_common_infecteds_animations_with_a_few_reads) {
     CHECK(r.idle());
 }
 
+// v1.1.0 a scene's gestures by their names: their own animations, not the ones that always play; a name nobody has: none.
+TEST(gestures_by_their_names) {
+    Split l;
+    CHECK(l.make(library("models/survivors/gestures_coach.mdl")));
+    if (!l.view.header) return;
+    const char* name = nullptr;
+    uint32_t seq = 0;
+    for (uint32_t s = 0; s < l.view.header->sequences.count && !name; ++s)
+        if (strstr(l.view.str(l.view.sequences[s].label), "gesture") && !(l.view.sequences[s].flags & vchrfmt::VANMS_AUTOPLAY)) name = l.view.str(l.view.sequences[seq = s].label);
+    CHECK(name != nullptr);
+    if (!name) return;
+    std::vector<uint8_t> want, none;
+    anim::reach_labels(l.view, &name, 1, &want);
+    const vchrfmt::VanmSequence& q = l.view.sequences[seq];
+    const uint32_t marked = static_cast<uint32_t>(std::count(want.begin(), want.end(), 1));
+    CHECK(marked > 0 && marked <= (q.group[0] * q.group[1]) + 8u * q.layer_count);
+    CHECK(want[l.view.grid(q)[0]] == 1);
+    const char* const nobody = "no_such_gesture";
+    anim::reach_labels(l.view, &nobody, 1, &none);
+    CHECK(none.size() == want.size() && std::count(none.begin(), none.end(), 1) == 0);
+    std::printf("  %s: %u animations\n", name, marked);
+}
+
 TEST(a_thread_reads_while_others_take_and_libraries_go) {
     anim::ReadAhead r;
     std::atomic<bool> stop{false};

@@ -369,6 +369,41 @@ TEST(cross_fade_starts_from_the_old_pose_and_ends_on_the_new) {
     CHECK(pose_delta(after, pure, nb) < 1e-5f);
 }
 
+// v1.1.0 What a moving prop was drawn with may be used again while it "poses as" it did: never when a bone would be elsewhere.
+TEST(a_prop_that_stands_still_keeps_its_pose) {
+    if (!have_game()) return;
+    const char* bridge = "models/c5m3_bridge_overpass_debris/bridgedebris_set_a.mdl";
+    Character* all[2] = {&load_character(bridge, bridge), &commons()};
+    int kept[2] = {0, 0}, steps[2] = {0, 0};
+    for (int k = 0; k < 2; ++k) {
+        Character& c = *all[k];
+        CHECK(c.ok);
+        if (!c.ok) return;
+        const uint32_t nb = c.body.header->bones.count, n = c.lib.header->sequences.count;
+        const std::vector<uint8_t> used = c.used;  // a later test looks at what the infected themselves showed
+        for (uint32_t s = 0; s < n; s += k ? 23 : 1) {
+            anim::Animator a;
+            a.reset(&c.rig);
+            a.play({0, static_cast<int16_t>(s)});
+            for (int t = 0; t < 30; ++t) {
+                const anim::Animator was = a;
+                static anim::Pose before, after;
+                a.pose(&before);
+                a.advance(0.031f, nullptr);
+                if (t == 20) a.play({0, static_cast<int16_t>((s + 1) % n)});  // and into another one
+                a.pose(&after);
+                ++steps[k];
+                if (!a.poses_as(was)) continue;
+                ++kept[k];
+                CHECK(pose_delta(before, after, nb) < 1e-5f);
+            }
+        }
+        std::copy(used.begin(), used.end(), c.used.begin());
+    }
+    std::printf("    the bridge's pieces keep their pose in %d of %d steps, the commons in %d of %d\n", kept[0], steps[0], kept[1], steps[1]);
+    CHECK(kept[0] > steps[0] / 4 && kept[0] < steps[0]);
+}
+
 TEST(events_fire_once_per_pass) {
     if (!have_game()) return;
     Character& c = commons();
@@ -594,7 +629,7 @@ TEST(paths_and_traces_from_four_threads_match_one) {
     par::set_slot_fn(test_slot);
     std::atomic<int> bad{0};
     std::vector<std::thread> th;
-    for (int k = 0; k < par::kSlots; ++k)
+    for (int k = 0; k < par::kWays; ++k)
         th.emplace_back([&, k] {
             t_slot = k;
             for (int r = 0; r < 3000; ++r) {
@@ -911,6 +946,31 @@ TEST(punching_commons_land_claw_hits_about_once_a_second) {
     CHECK(tune::common_claw_damage(tune::Difficulty::Easy, true) == 10.f);
 }
 
+// v1.1.0 One of a mob is never one that stands around, not even before its first thought: the director looks at it in the same
+// step, and takes away who stands around while no wanderers are allowed (survival).
+TEST(one_of_a_mob_never_stands_around) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = commons();
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    infected::Agent a;
+    const float start[3] = {-450, 100, 0}, player[3] = {200, 100, 0};
+    CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+    CHECK(infected::stands_around(a));  // a wanderer
+    infected::rush(&a, t);
+    CHECK(infected::is_calm(a.state) && !infected::stands_around(a));
+    infected::Context ctx;
+    ctx.world = &w.world;
+    ctx.player = player;
+    for (int i = 0; i < 15 && infected::mood(a, t) != infected::Mood::Enraged; ++i) {
+        CHECK(!infected::stands_around(a));
+        tick(&a, 1.f / 30.f, ctx, t);
+    }
+    CHECK(infected::mood(a, t) == infected::Mood::Enraged && !infected::stands_around(a));
+}
+
 // v0.62.9: nobody outruns a common ([Bin] z_speed 250 against survivor_speed 210). A survivor
 // runs laps of the pen; one behind them closes in and lands hits, whoever the survivor is (their
 // velocity is given), without giving the chase up.
@@ -1016,6 +1076,29 @@ TEST(shots_find_the_head_and_body_hitboxes_and_kill) {
         const float from[3] = {a.pos[0] + 200, a.pos[1] + 60, a.pos[2] + 40}, d[3] = {-400, 0, 0};
         CHECK(infected::ray_hitboxes(c.body, skin, from, d, 1.f, nullptr) < 0);
     }
+    // v1.1.0 a swept box meets them no later than the ray through its middle, as a ray when it has no size, and where one
+    // of its own points does at the first moment (its corners' and sides' rays, against the boxes).
+    for (int z = 0; z <= 84; z += 3)
+        for (int turn = 0; turn < 6; ++turn) {
+            const float w = static_cast<float>(turn) * 1.05f, cx = cosf(w), sx = sinf(w);
+            const float from[3] = {a.pos[0] + 70.f * cx, a.pos[1] + 70.f * sx, a.pos[2] + static_cast<float>(z)}, d[3] = {-70.f * cx, -70.f * sx, 0.f};
+            int g0 = -1, g1 = -1, b0 = -1, b1 = -1;
+            const float ray = infected::ray_hitboxes(c.body, skin, from, d, 1.f, &g0, &b0), thin = infected::sweep_hitboxes(c.body, skin, from, d, 0.f, 1.f, &g1, &b1);
+            CHECK((ray >= 0) == (thin >= 0));
+            if (ray >= 0) CHECK_NEAR(ray, thin, 2e-3f);
+            const float half = 4.f, wide = infected::sweep_hitboxes(c.body, skin, from, d, half, 1.f, &g1, &b1);
+            if (ray >= 0) CHECK(wide >= 0 && wide <= ray + 2e-3f);
+            float first = 2.f;
+            for (int k = 0; k < 125; ++k) {
+                const float o[3] = {from[0] + half * (static_cast<float>(k % 5) * 0.5f - 1.f), from[1] + half * (static_cast<float>(k / 5 % 5) * 0.5f - 1.f),
+                                    from[2] + half * (static_cast<float>(k / 25) * 0.5f - 1.f)};
+                const float t1 = infected::ray_hitboxes(c.body, skin, o, d, 1.f, nullptr);
+                if (t1 >= 0) first = std::min(first, t1);
+            }
+            if (first <= 1.f) CHECK(wide >= 0 && wide <= first + 2e-3f);
+            // ... and not much sooner than they do: a box between the points is at most a point's distance away.
+            if (wide >= 0 && first <= 1.f) CHECK(first - wide < 0.1f);
+        }
     // Damage: two pistol body shots at close range on Normal (36 each) kill; one headshot does.
     const float shooter[3] = {a.pos[0] + 200, a.pos[1], a.pos[2]};
     CHECK(!infected::damage(&a, 36.f * tune::non_head_damage_factor(tune::Difficulty::Normal), false, shooter, t));
@@ -1914,6 +1997,137 @@ TEST(jockey_rides_and_charger_carries_then_pounds) {
     CHECK(j.damage >= 4.f);
     CHECK(c.first_pin == infected::Pin::Carry && c.last_pin == infected::Pin::Pound);
     CHECK(c.damage >= 15.f);
+}
+
+// v1.1.0 infected that a player is: they stay where the player has them, claw who is in reach and in front, and an
+// ability goes the way the player looks, moves the body by itself, and takes hold of whoever it meets.
+TEST(infected_that_a_player_is) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    const float dt = 1.f / 30.f;
+    struct Case { const char* name; special::Class cls; float from, pitch; infected::Pin pin; };
+    for (const Case& k : {Case{"hunter", special::Class::Hunter, -100.f, -12.f, infected::Pin::Pounce}, Case{"jockey", special::Class::Jockey, 60.f, -8.f, infected::Pin::Ride},
+                          Case{"charger", special::Class::Charger, -200.f, 0.f, infected::Pin::Carry}, Case{"smoker", special::Class::Smoker, -200.f, 0.f, infected::Pin::Tongue}}) {
+        const std::string mdl = std::string("models/infected/") + k.name + ".mdl", lib = std::string("models/infected/anim_") + k.name + ".mdl";
+        Character& c = load_character(mdl.c_str(), lib.c_str());
+        if (!c.ok) continue;
+        infected::Tuning t;
+        t.ambient_chance = 0;
+        infected::Agent a;
+        const float start[3] = {k.from, 0, 0}, player[3] = {200, 0, 0};
+        CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+        infected::make_special(&a, k.cls, t);
+        a.driver = 1;
+        infected::Context ctx;
+        ctx.world = &w.world;
+        ctx.player = player;
+        infected::Context::Body team[1];
+        std::memcpy(team[0].feet, player, sizeof team[0].feet);
+        team[0].up = team[0].alive = true;
+        ctx.team = team;
+        ctx.team_n = 1;
+        infected::Drive d;
+        std::memcpy(d.pos, start, sizeof d.pos);
+        d.pitch = k.pitch;
+        // Nothing pressed: it stays, however near the survivor is.
+        for (int i = 0; i < 60; ++i) {
+            d.low = k.cls == special::Class::Hunter && i > 10;
+            infected::drive(&a, dt, d, ctx, t);
+            CHECK(a.state != infected::State::Ability);
+            CHECK(std::hypot(a.pos[0] - d.pos[0], a.pos[1] - d.pos[1]) < 0.01f);
+        }
+        CHECK(infected::ready(a, t));
+        float seconds = 0, far = 0;
+        bool moved = false;
+        d.attack = true;
+        for (int i = 0; i < 150 && a.pin == infected::Pin::None; ++i, seconds += dt) {
+            infected::drive(&a, dt, d, ctx, t);
+            d.attack = false;
+            if (infected::drives_itself(a)) std::memcpy(d.pos, a.pos, sizeof d.pos), moved = true;
+            far = std::fmax(far, a.pos[0]);
+        }
+        std::printf("    a player's %s: held them after %.1f s, from %.0f to %.0f (pin %d)\n", k.name, seconds, k.from, far, int(a.pin));
+        CHECK(a.pin == k.pin);
+        CHECK(a.victim == -1);
+        CHECK(moved || k.cls == special::Class::Smoker);
+    }
+}
+
+// v1.1.0 [Bin] CLunge 0x10365030, 0x10365620: a Hunter that met a wall in its flight leaps again, away from it, for half a second.
+TEST(a_players_hunter_leaps_off_a_wall) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/hunter.mdl", "models/infected/anim_hunter.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    for (const int look : {0, 1, 2}) {  // away from the wall; into it; away, but too late
+        infected::Agent a;
+        const float start[3] = {-200, 0, 0};
+        CHECK(infected::spawn(&a, &c.rig, start, 0.f, 11, t));
+        infected::make_special(&a, special::Class::Hunter, t);
+        a.driver = 1;
+        infected::Context ctx;
+        ctx.world = &w.world;
+        const float far_off[3] = {0, 0, 2000};
+        ctx.player = far_off;
+        infected::Drive d;
+        std::memcpy(d.pos, start, sizeof d.pos);
+        d.yaw = 180.f, d.pitch = -30.f, d.low = true;  // the pen's wall at x -512
+        const float dt = 1.f / 60.f;
+        for (int i = 0; i < 90; ++i) infected::drive(&a, dt, d, ctx, t);
+        d.attack = true;
+        infected::drive(&a, dt, d, ctx, t);
+        d.attack = false;
+        int met = 0;
+        for (; met < 120 && a.wall_for <= 0; ++met) infected::drive(&a, dt, d, ctx, t);
+        CHECK(a.wall_for > 0.f && a.phase == infected::Phase::Fly);
+        const float at = a.pos[0];
+        if (look != 1) d.yaw = 0.f;
+        for (int i = 0; look == 2 && i < 33; ++i) infected::drive(&a, dt, d, ctx, t);
+        d.attack = true;
+        infected::drive(&a, dt, d, ctx, t);
+        d.attack = false;
+        const float vx = a.fly[0];
+        for (int i = 0; i < 20; ++i) infected::drive(&a, dt, d, ctx, t);
+        std::printf("    a Hunter at the wall after %d steps, x %.0f; look %d: speed %.0f, 20 steps on x %.0f\n", met, at, look, vx, a.pos[0]);
+        if (look == 0) CHECK(vx > 400.f && a.pos[0] > at + 80.f);
+        else CHECK(a.pos[0] < at + 20.f);
+    }
+}
+
+TEST(a_players_claws_reach_who_is_in_front) {
+    if (!have_game()) return;
+    TestWorld& w = pen();
+    Character& c = load_character("models/infected/boomer.mdl", "models/infected/anim_boomer.mdl");
+    if (!c.ok) return;
+    infected::Tuning t;
+    t.ambient_chance = 0;
+    for (const bool behind : {false, true}) {
+        infected::Agent a;
+        const float start[3] = {0, 0, 0}, player[3] = {45, 0, 0};
+        CHECK(infected::spawn(&a, &c.rig, start, behind ? 180.f : 0.f, 11, t));
+        infected::make_special(&a, special::Class::Boomer, t);
+        a.driver = 1;
+        infected::Context ctx;
+        ctx.world = &w.world;
+        ctx.player = player;
+        infected::Context::Body team[1];
+        std::memcpy(team[0].feet, player, sizeof team[0].feet);
+        team[0].up = team[0].alive = true;
+        ctx.team = team;
+        ctx.team_n = 1;
+        infected::Drive d;
+        d.yaw = behind ? 180.f : 0.f;
+        int hits = 0;
+        for (int i = 0; i < 90; ++i) {
+            d.attack2 = true;
+            infected::drive(&a, 1.f / 30.f, d, ctx, t);
+            hits += a.claw_at == -1 ? a.hits_on_player : 0;
+            a.hits_on_player = 0;  // (the crowd takes them)
+        }
+        std::printf("    claws in 3 s, the survivor %s: %d hits\n", behind ? "behind" : "in front", hits);
+        CHECK(behind ? hits == 0 : hits >= 2 && hits <= 4);
+    }
 }
 
 // v0.66.1 the Charger ([Bin] docs/SPEC_infected_behaviour.md section 8): whole charges at a team whose

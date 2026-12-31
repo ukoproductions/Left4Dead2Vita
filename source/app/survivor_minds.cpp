@@ -88,7 +88,7 @@ sbot::GunType gun_type(const items::Kind* k) {
 
 const char* SurvivorBots::act_name(Act a) {
     static const char* const k[] = {"nothing", "helping", "healing a friend", "giving pills", "healing itself", "ambushing a Boomer", "collecting", "leaving a fire", "leaving spit",
-                                   "freeing a friend"};
+                                   "freeing a friend", "pressing a button"};
     return k[static_cast<int>(a)];
 }
 
@@ -562,6 +562,13 @@ void SurvivorBots::finish(int i, const char* why) {
     b.moving = false;
 }
 
+// v1.1.0 [Bin] 0x103a45ed (sb_use_upgrades 1): a box of special rounds, as a pile of ammunition; once each.
+bool SurvivorBots::wants_box(int i, const Context& c, int item) const {
+    const int box = c.pickups->box_type(item);
+    const items::Held& pr = bots_[i].inv.slot(items::kPrimary);
+    return (box == 1 || box == 2) && pr.kind && pr.kind->gun.clip_size > 0 && !c.pickups->box_had(item, i + 1);
+}
+
 // What the bot wants of the things lying about ([Bin] the test its scavenging makes).
 bool SurvivorBots::wants(const Bot& b, const items::Kind* kd, bool ammo) const {
     const items::Held& pr = b.inv.slot(items::kPrimary);
@@ -629,10 +636,11 @@ void SurvivorBots::scavenge(int i, const Context& c) {
     int pick = -1;
     for (int k = 0; k < c.pickups->count(); ++k) {
         float at[3];
-        bool skip = c.pickups->box_type(k) != 0;
+        const bool box = wants_box(i, c, k);
+        bool skip = c.pickups->box_type(k) != 0 && !box;
         for (int g = 0; g < 4 && !skip; ++g) skip = b.given_up[g] == k && clock_ < b.given_up_until[g];
         for (int o = 0; o < count_ && !skip; ++o) skip = o != i && bots_[o].fetch == k;  // [Ours] one bot for each
-        if (skip || !wants(b, c.pickups->kind(k), c.pickups->is_ammo(k)) || !c.pickups->position(k, *c.ents, at, true)) continue;
+        if (skip || (!box && !wants(b, c.pickups->kind(k), c.pickups->is_ammo(k))) || !c.pickups->position(k, *c.ents, at, true)) continue;
         const float d = dist3(me.feet, at);
         if (d >= best) continue;
         const int ar = nav ? c.nav->find_area(at) : -1;
@@ -1039,7 +1047,8 @@ void SurvivorBots::act_fetch(int i, float dt, const Context& c, std::vector<Even
     const bool ammo = c.pickups->is_ammo(b.fetch);
     const items::Kind* kd = c.pickups->kind(b.fetch);
     float at[3];
-    if (!c.pickups->position(b.fetch, *c.ents, at, true) || !wants(b, kd, ammo)) return finish(i, "gone, or no longer wanted");
+    const bool box = wants_box(i, c, b.fetch);
+    if (!c.pickups->position(b.fetch, *c.ents, at, true) || (!box && !wants(b, kd, ammo))) return finish(i, "gone, or no longer wanted");
     // [Bin] a friend in need, a Tank or a wound within 2 s: later, unless it is an ammo pile and
     // the bot has under 40 % left.
     const items::Held& pr = b.inv.slot(items::kPrimary);
@@ -1058,7 +1067,20 @@ void SurvivorBots::act_fetch(int i, float dt, const Context& c, std::vector<Even
     // v0.66.0 [Bin] (server.dll 0x1029dda0) what is in a cabinet: the bot opens it as it takes it.
     const int cab = c.pickups->cabinet(b.fetch);
     if (cab >= 0 && !c.ents->cabinet_open(cab)) c.ents->use_entity(cab, me.feet);
-    if (c.pickups->take(b.fetch, b.inv, *c.ents, c.data_dir, c.filter)) {
+    if (box) {  // v1.1.0
+        items::Held& g = b.inv.slot(items::kPrimary);
+        const items::Kind* gk = g.kind;
+        if (g.state.clip < 0) g.state.clip = weapon::clip_cap(g.state, gk->gun);
+        weapon::take_upgrade(&g.state, c.pickups->box_type(b.fetch), gk->gun.clip_size, items::ammo_max(gk->ammo), gk->cls == "weapon_rifle_m60");
+        c.pickups->box_used(b.fetch, i + 1);
+        b.reload_left = -1;
+        Event e;
+        e.type = Event::Took;
+        e.bot = i;
+        e.sound = "Player.AwardUpgrade";
+        memcpy(e.pos, at, 12);
+        ev->push_back(e);
+    } else if (c.pickups->take(b.fetch, b.inv, *c.ents, c.data_dir, c.filter)) {
         items::Held& g = gun(b);
         if (g.kind && g.state.clip < 0) g.state.clip = weapon::clip_cap(g.state, g.kind->gun);
         b.reload_left = -1;
@@ -1070,6 +1092,118 @@ void SurvivorBots::act_fetch(int i, float dt, const Context& c, std::vector<Even
         ev->push_back(e);
     }
     finish(i, nullptr);
+}
+
+// ---- v1.1.0 a team of nothing but bots, and the map's buttons ----
+
+namespace {
+constexpr float kNoWayFor = 8.f, kAgainAfter = 45.f, kTeamAt = 350.f, kWaitForTeam = 20.f, kPressFrom = 75.f, kFurther = 60.f, kNear = 3500.f;
+}
+
+// [Ours] Where a team of bots goes while there is no way to the map's end (a lift that waits for its button, a door the map
+// opens later): the last place along the main route that can be reached. The way's own answer, the reachable place nearest
+// to the end as the crow flies, was a room 5000 units below it.
+int SurvivorBots::as_far_as(int i, const Context& c) {
+    Bot& b = bots_[i];
+    const int here = team_[i + 1].area;
+    if (here < 0) return b.far_end >= 0 ? b.far_end : goal_area_;
+    if (clock_ < b.far_end_look) return b.far_end >= 0 ? b.far_end : goal_area_;
+    b.far_end_look = clock_ + 0.5f;
+    b.far_end = goal_area_;
+    float at[3];
+    auto can = [&](int area) {
+        c.nav->middle(area, at);
+        return c.nav->reachable(here, area, at, cost_of(i), navm::NavMesh::kSurvivors);
+    };
+    if (can(goal_area_)) return goal_area_;
+    const std::vector<int>& route = c.nav->route();
+    for (size_t k = route.size(); k-- > 0;)
+        if (can(route[k])) return b.far_end = route[k];
+    return goal_area_;
+}
+
+void SurvivorBots::press_on(int i, const Context& c) {
+    if (!c.bots_only || c.stationed || c.survival || c.scavenge || c.escaping || !c.ents || !c.nav || !c.nav->ok() || clock_ < press_look_) return;
+    press_look_ = clock_ + 0.5f;
+    constexpr float kNone = navm::NavMesh::kNoFlow;
+    float far = kNone;
+    for (int s = 1; s <= count_; ++s) {
+        if (!team_[s].here) continue;
+        if (bots_[s - 1].mind.act == Act::Press || team_[s].down || team_[s].by != special::Class::None) return;  // somebody does, or needs help first
+        if (team_[s].flow > kNone && (far <= kNone || team_[s].flow > far)) far = team_[s].flow;
+    }
+    if (far <= kNone) return;
+    if (!c.left_safe || far_flow_ <= kNone || far > far_flow_ + kFurther) {
+        far_flow_ = far, far_at_ = clock_;
+        return;
+    }
+    if (far < far_flow_ - 1500.f) far_flow_ = far;  // another way round
+    if (clock_ - far_at_ < kNoWayFor || sit_.tanks > 0) return;
+    static std::vector<ent::System::Press> all;
+    all.clear();
+    c.ents->list_presses(&all);
+    const Survivor& me = team_[i + 1];
+    int pick = -1;
+    float best = kNear;
+    for (size_t k = 0; k < all.size(); ++k) {
+        bool again = false;
+        for (const Tried& t : tried_) again = again || (t.entity == all[k].entity && clock_ - t.at < kAgainAfter);
+        const int area = again ? -1 : c.nav->nearest_area(all[k].at, 160.f);
+        if (area < 0) continue;
+        const float f = c.nav->flow(area), off = f > kNone ? fabsf(f - far) : dist3(me.feet, all[k].at);
+        if (off >= best || !c.nav->reachable(me.area, area, all[k].at, cost_of(i), navm::NavMesh::kSurvivors)) continue;
+        best = off, pick = static_cast<int>(k);
+    }
+    if (pick < 0) return;
+    Bot& b = bots_[i];
+    begin(i, Act::Press, sbot::kNobody, nullptr);
+    b.button = all[static_cast<size_t>(pick)].entity;
+    memcpy(b.button_at, all[static_cast<size_t>(pick)].at, sizeof b.button_at);
+    b.button_for = -1;
+    b.button_held = false;
+    int slot = 0;
+    for (int k = 1; k < 12; ++k)
+        if (tried_[k].at < tried_[slot].at) slot = k;
+    for (int k = 0; k < 12; ++k)
+        if (tried_[k].entity == b.button) slot = k;
+    tried_[slot] = {b.button, clock_};
+    LOGI("bots: the team gets no further than flow %.0f: %s goes to the button %d", far, b.name, b.button);
+}
+
+void SurvivorBots::act_press(int i, const Context& c, Order* o) {
+    Bot& b = bots_[i];
+    const Survivor& me = team_[i + 1];
+    auto over = [&](const char* why) {
+        for (Tried& t : tried_)
+            if (t.entity == b.button) t.at = clock_;
+        far_at_ = clock_;
+        b.button = -1;
+        b.button_held = false;
+        finish(i, why);
+    };
+    if (!c.ents || !c.bots_only || b.button < 0) return over("not its business");
+    for (int s = 1; s <= count_; ++s)
+        if (s != i + 1 && team_[s].here && (team_[s].down || team_[s].by != special::Class::None)) return over("a more pressing matter");
+    if (b.button_held) {
+        if (c.ents->held_button(ent::mate_entity(i), nullptr) != b.button) return over("done with the button");
+        b.mind.head.look(b.button_at, sbot::Head::Mandatory, 1.f, clock_);
+        return;
+    }
+    if (clock_ - b.mind.act_at > 60.f) return over("out of reach");
+    if (!use_at(i, b.button_at, kPressFrom, o)) return;
+    if (b.button_for < 0) b.button_for = clock_;
+    // For the others, as a lift leaves without them.
+    for (int s = 1; s <= count_; ++s)
+        if (s != i + 1 && team_[s].here && !team_[s].down && dist3(team_[s].feet, me.feet) > kTeamAt && clock_ - b.button_for < kWaitForTeam) return;
+    std::vector<ent::System::Press> now;
+    c.ents->list_presses(&now);
+    bool there = false, timed = false;
+    for (const ent::System::Press& p : now)
+        if (p.entity == b.button) there = true, timed = p.timed;
+    if (!there || !c.ents->use_entity(b.button, me.feet, ent::mate_entity(i))) return over("no longer to be pressed");
+    LOGI("bots: %s presses the button %d", b.name, b.button);
+    if (timed) b.button_held = true;
+    else over(nullptr);
 }
 
 // ---- v1.0.6 a friend in a rescue closet ----
@@ -1616,6 +1750,7 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
     s.near_exit = near_exit_;
     s.scavenge = c.scavenge;
     s.versus = c.versus;
+    s.bots_only = c.bots_only;  // v1.1.0
     s.tank = sit_.tanks > 0;
     s.escorting = s.lead_human >= 0 && (c.event || c.versus);
     s.vehicle_comes = c.vehicle_comes;
@@ -1624,6 +1759,10 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
         s.goal = true;
         s.goal_area = goal_area_;
         memcpy(s.goal_pos, goal_pos_, sizeof s.goal_pos);
+        if (c.bots_only && !c.escaping) {
+            const int to = as_far_as(i, c);
+            if (to != goal_area_ && to >= 0) s.goal_area = to, c.nav->middle(to, s.goal_pos);
+        }
     }
     if (nav && rescue_area_ >= 0) {
         s.rescue = true;
@@ -1740,6 +1879,9 @@ void SurvivorBots::move_legs(int i, const Context& c, std::vector<Event>* ev, Or
         case sbot::Legs::Regroup:
         case sbot::Legs::CoverOrphan:
         case sbot::Legs::CoverFriendInCombat: o->way.ahead = tune_.path_lookahead; break;
+        case sbot::Legs::StayClose:
+            if (c.bots_only) o->way.ahead = tune_.path_lookahead;
+            break;
         default: break;
     }
 }
@@ -1835,6 +1977,7 @@ void SurvivorBots::decide_all(int i, float dt, const Context& c, std::vector<Eve
         }
         if (m.act == Act::None && b.closing < 0 && !waiting && minds) {
             decide(i, c, ev, !b.riding);
+            if (m.act == Act::None && !b.riding && free_to_help(i)) press_on(i, c);  // v1.1.0
             // [Bin] before leaving, below 75 health and not on Expert, it heals itself.
             const items::Held& kit = b.inv.slot(items::kKit);
             if (m.act == Act::None && b.leaving == 1 && b.p.health < 75.f && c.difficulty != tune::Difficulty::Impossible && kit.kind &&
@@ -1849,6 +1992,7 @@ void SurvivorBots::decide_all(int i, float dt, const Context& c, std::vector<Eve
             case Act::Ambush: act_ambush(i, c, &o); break;
             case Act::Fetch: act_fetch(i, dt, c, ev, &o), o.stuck = Order::GiveUp; break;
             case Act::Closet: act_closet(i, c, &o), o.stuck = Order::GiveUp; break;
+            case Act::Press: act_press(i, c, &o), o.stuck = Order::GiveUp; break;
             default: break;
         }
         if (m.act == Act::None && !waiting && !close_door(i, c, ev, &o)) {

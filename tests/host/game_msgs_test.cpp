@@ -79,17 +79,75 @@ TEST(cmd_round_trip) {
     CHECK(!decode(buf, encode(c, buf, sizeof buf), &o));
 }
 
+// v1.1.0 what struck, and the blood of it.
+TEST(blow_and_gore) {
+    HitsMsg h;
+    h.count = 2;
+    h.h[0].uid = 5, h.h[0].amount = 50.f, h.h[0].group = 1;
+    blow::Blow& b = h.h[0].blow;
+    b.kind = blow::Kind::Swing, b.flags = blow::kSlash | blow::kHeads, b.hitbox = 14;
+    b.from = swing::Side::E, b.to = swing::Side::W, b.yaw = -30.f, b.amount = 50.f;
+    b.at[0] = 100.f, b.at[1] = -20.f, b.at[2] = 64.f;
+    b.dir[0] = 0.6f, b.dir[1] = -0.8f;
+    b.push[2] = -1.f;
+    h.h[1].uid = 6, h.h[1].amount = 1.f;
+    uint8_t buf[kMaxMessage];
+    HitsMsg o;
+    CHECK(decode(buf, encode(h, buf, sizeof buf), &o));
+    const blow::Blow& r = o.h[0].blow;
+    CHECK(r.kind == b.kind && r.flags == b.flags && r.hitbox == 14 && r.from == b.from && r.to == b.to && blow::stains(r.amount) == 4);
+    CHECK_NEAR(r.yaw, 330.f, 0.02f);
+    CHECK_NEAR(r.dir[0], 0.6f, 1e-3f);
+    CHECK_NEAR(r.dir[1], -0.8f, 1e-3f);
+    CHECK_NEAR(r.push[2], -1.f, 1e-3f);
+    CHECK(r.at[1] == -20.f && o.h[1].blow.kind == blow::Kind::None);
+    CHECK(strict(h));
+    auto bad = [&](void (*spoil)(blow::Blow&)) {
+        HitsMsg x = h;
+        spoil(x.h[0].blow);
+        return !decode(buf, encode(x, buf, sizeof buf), &o);
+    };
+    CHECK(bad([](blow::Blow& x) { x.kind = blow::Kind::kCount; }) && bad([](blow::Blow& x) { x.flags = 32; }));
+    CHECK(bad([](blow::Blow& x) { x.hitbox = 63; }) && bad([](blow::Blow& x) { x.from = static_cast<swing::Side>(9); }));
+    CHECK(bad([](blow::Blow& x) { x.at[2] = NAN; }) && bad([](blow::Blow& x) { x.at[0] = 1e6f; }));
+    // The most of them fit in a message.
+    h.count = kNetMaxHits;
+    for (HitMsg& m : h.h) m = h.h[0];
+    CHECK(encode(h, buf, sizeof buf) > 0);
+    CHECK(decode(buf, encode(h, buf, sizeof buf), &o) && o.count == kNetMaxHits);
+
+    GoreMsg g, q;
+    g.count = 2;
+    g.b[0].uid = 9, g.b[0].by = 2, g.b[0].kind = blow::Kind::Bullet, g.b[0].buckshot = true, g.b[0].burst = true;
+    g.b[0].stains = 4, g.b[0].group = 7, g.b[0].at[0] = 5.f, g.b[0].dir[0] = 1.f;
+    g.b[1].uid = 10, g.b[1].by = -2, g.b[1].wound = 34, g.b[1].wounds[0] = 3, g.b[1].wounds[1] = 34, g.b[1].push[2] = 1.f;
+    CHECK(decode(buf, encode(g, buf, sizeof buf), &q));
+    CHECK(q.b[0].by == 2 && q.b[0].buckshot && q.b[0].burst && q.b[0].stains == 4 && q.b[0].group == 7 && q.b[0].wound == -1);
+    CHECK(q.b[1].by == -2 && q.b[1].wound == 34 && q.b[1].wounds[0] == 3 && q.b[1].wounds[1] == 34 && q.b[1].kind == blow::Kind::None);
+    CHECK(strict(g));
+    auto wrong = [&](void (*spoil)(GoreMsg&)) {
+        GoreMsg x = g;
+        spoil(x);
+        return !decode(buf, encode(x, buf, sizeof buf), &q);
+    };
+    CHECK(wrong([](GoreMsg& x) { x.b[1].wound = 5; }) && wrong([](GoreMsg& x) { x.b[1].wound = 200; }) && wrong([](GoreMsg& x) { x.b[0].by = 4; }));
+    CHECK(wrong([](GoreMsg& x) { x.b[0].by = -1; }) && wrong([](GoreMsg& x) { x.b[0].at[1] = INFINITY; }) && wrong([](GoreMsg& x) { x.b[0].stains = 5; }));
+    g.count = kNetMaxBleeds;
+    for (blow::Bleed& x : g.b) x = g.b[1];
+    CHECK(decode(buf, encode(g, buf, sizeof buf), &q) && q.count == kNetMaxBleeds);
+}
+
 TEST(hits_bounds) {
     HitsMsg h;
     h.count = 2;
-    h.h[0].uid = 5, h.h[0].amount = 20.f, h.h[0].headshot = true, h.h[0].round = 5;
+    h.h[0].uid = 5, h.h[0].amount = 20.f, h.h[0].headshot = true, h.h[0].round = 13;
     h.h[1].uid = 9, h.h[1].amount = 4000.f;
     uint8_t buf[kMaxMessage];
     size_t n = encode(h, buf, sizeof buf);
     HitsMsg o;
     CHECK(decode(buf, n, &o));
     CHECK_EQ(o.count, 2);
-    CHECK(o.h[0].headshot && o.h[0].round == 5 && !o.h[1].headshot && o.h[1].round == 0);
+    CHECK(o.h[0].headshot && o.h[0].round == 13 && !o.h[1].headshot && o.h[1].round == 0);
     CHECK(strict(h));
     // Damage out of range, none at all, and an empty batch are refused.
     h.h[1].amount = 1e9f;
@@ -206,7 +264,14 @@ TEST(inputs_map_spawn) {
     CHECK(strict(m));
     n = encode(m, buf, sizeof buf);
     MapMsg m2;
-    CHECK(decode(buf, n, &m2) && m2.round == 65535 && m2.late && m2.next_chapter && m2.brought);
+    CHECK(decode(buf, n, &m2) && m2.round == 65535 && m2.late && m2.next_chapter && m2.brought && !m2.infected);
+    m.infected = 10;
+    CHECK(strict(m));
+    n = encode(m, buf, sizeof buf);
+    CHECK(decode(buf, n, &m2) && m2.infected == 10);
+    m.infected = 16;  // there are four places
+    n = encode(m, buf, sizeof buf);
+    CHECK(!decode(buf, n, &m2));
 }
 
 // v1.0.6 what the map has been through, for one who comes in late.
@@ -336,7 +401,15 @@ TEST(fuzz) {
         CmdMsg c;
         if (decode(buf, n, &c)) CHECK(isfinite(c.pos[0]) && fabsf(c.pos[0]) <= kMaxCoord);
         HitsMsg h;
-        if (decode(buf, n, &h)) CHECK(h.count <= kNetMaxHits);
+        if (decode(buf, n, &h)) {
+            CHECK(h.count <= kNetMaxHits);
+            for (int k = 0; k < h.count; ++k) CHECK(h.h[k].blow.hitbox <= blow::kMaxHitbox && isfinite(h.h[k].blow.at[0]) && isfinite(h.h[k].blow.dir[1]));
+        }
+        GoreMsg go;
+        if (decode(buf, n, &go)) {
+            CHECK(go.count <= kNetMaxBleeds);
+            for (int k = 0; k < go.count; ++k) CHECK(go.b[k].wound <= kMaxWound && go.b[k].wounds[0] <= kMaxWound && go.b[k].stains <= 4 && fabsf(go.b[k].at[2]) <= kMaxCoord);
+        }
         InfectedMsg im;
         if (decode(buf, n, &im)) CHECK(im.count <= kNetMaxInfected);
         SurvivorsMsg sm;
@@ -518,6 +591,34 @@ TEST(v062_messages) {
     EntDamageMsg ed;
     ed.entity = 12, ed.amount = 50.f;
     CHECK(strict(ed));
+    {   // v1.1.0 the physics props
+        PropsMsg p, q;
+        p.time_ms = 77, p.count = kNetMaxProps;
+        for (int i = 0; i < p.count; ++i) p.p[i].entity = static_cast<uint16_t>(i * 7), p.p[i].pos[1] = static_cast<float>(i) * -31.5f, p.p[i].rests = i & 1;
+        p.p[3].q[0] = 0.6f, p.p[3].q[1] = -0.8f, p.p[3].q[3] = 0;
+        CHECK(strict(p));
+        CHECK((n = encode(p, buf, sizeof buf)) > 0 && n <= kMaxMessage && decode(buf, n, &q));
+        CHECK(q.count == p.count && q.time_ms == 77 && q.p[3].entity == 21 && q.p[3].rests && !q.p[2].rests);
+        CHECK_NEAR(q.p[3].q[1], -0.8, 1e-4);
+        CHECK_NEAR(q.p[31].pos[1], 31 * -31.5, 1e-3);
+        auto wrong = [&](void (*spoil)(PropsMsg&)) {
+            PropsMsg x = p;
+            spoil(x);
+            const size_t k = encode(x, buf, sizeof buf);
+            return k == 0 || !decode(buf, k, &q);
+        };
+        CHECK(wrong([](PropsMsg& x) { x.p[0].pos[2] = NAN; }) && wrong([](PropsMsg& x) { x.p[4].q[3] = 0; }) && wrong([](PropsMsg& x) { x.count = 0; }));
+        CHECK(wrong([](PropsMsg& x) { x.p[1].pos[0] = 1e6f; }) && wrong([](PropsMsg& x) { x.p[1].q[0] = x.p[1].q[1] = 1; }));
+        PropPushMsg u, v;
+        u.entity = 9, u.impulse[0] = 2400, u.at[2] = -12;
+        CHECK(strict(u));
+        u.middle = true, u.at[2] = 0;
+        CHECK(strict(u));
+        u.impulse[1] = kMaxPush * 2;
+        CHECK((n = encode(u, buf, sizeof buf)) == 0 || !decode(buf, n, &v));
+        u.impulse[1] = NAN;
+        CHECK((n = encode(u, buf, sizeof buf)) == 0 || !decode(buf, n, &v));
+    }
     EntOutputMsg eo;
     eo.output = EntOutputName::UseFinished;
     CHECK(strict(eo));
@@ -675,6 +776,160 @@ TEST(fuzz_of_who_is_held) {
     CHECK(read > 1000);  // the changes do reach the numbers
 }
 
+// v1.1.0 the modes' rounds and the players' infected: read back as they were, and nothing out of bounds gets through.
+static net::RoundMsg a_round(RoundKind kind) {
+    RoundMsg m;
+    m.kind = kind;
+    m.phase = 2, m.second = true, m.survivors = 1, m.team[1] = 1, m.team[3] = 1, m.clock = 61.5f;
+    if (kind == RoundKind::Survival) m.best[0] = 240.f, m.team_best = 500.f, m.to_beat = 12.f, m.kills[0] = 900, m.kills[7] = 3;
+    if (kind == RoundKind::Scavenge) m.rounds = 3, m.round = 1, m.half[0][0].cans = 7, m.half[0][0].time = 99.f, m.half[0][0].played = true, m.winner[0] = 2, m.half[1][1].cans = 1, m.left = 12, m.wiped = true;
+    if (kind == RoundKind::Versus) m.campaign[0] = 1200, m.chapter[1] = 340, m.way[2] = 100, m.tiebreak = true, m.bonus[1] = 75, m.damage[0] = 300, m.defibs[1] = 2;
+    return m;
+}
+static bool in_bounds(const RoundMsg& m) {
+    bool ok = m.kind < RoundKind::kCount && m.phase < kNetRoundPhases && m.survivors <= 1 && m.rounds >= 1 && m.rounds <= kNetRounds && m.round < m.rounds;
+    auto time = [&](float t) { ok &= t >= 0.f && t <= kMaxRoundTime; };
+    time(m.clock), time(m.team_best), time(m.to_beat);
+    for (const float b : m.best) time(b);
+    for (const uint8_t t : m.team) ok &= t <= 1;
+    for (int r = 0; r < kNetRounds; ++r) ok &= m.winner[r] <= 3, time(m.half[r][0].time), time(m.half[r][1].time);
+    for (int t = 0; t < 2; ++t) ok &= m.campaign[t] <= kMaxPoints && m.chapter[t] <= kMaxPoints;
+    for (const uint8_t v : m.way) ok &= v <= 100;
+    return ok;
+}
+
+TEST(the_rounds_of_the_modes) {
+    uint8_t buf[kMaxMessage];
+    for (int k = 0; k < static_cast<int>(RoundKind::kCount); ++k) {
+        const RoundMsg m = a_round(static_cast<RoundKind>(k));
+        CHECK(strict(m));
+        RoundMsg o;
+        const size_t n = encode(m, buf, sizeof buf);
+        CHECK(n > 0 && n < 200 && decode(buf, n, &o));
+        CHECK(o.kind == m.kind && o.phase == 2 && o.second && o.survivors == 1 && o.team[1] == 1 && !o.team[2] && o.clock == 61.5f);
+        CHECK(o.best[0] == m.best[0] && o.team_best == m.team_best && o.to_beat == m.to_beat && o.kills[0] == m.kills[0] && o.kills[7] == m.kills[7]);
+        CHECK(o.rounds == m.rounds && o.round == m.round && o.half[0][0].cans == m.half[0][0].cans && o.half[0][0].time == m.half[0][0].time && o.winner[0] == m.winner[0]);
+        CHECK(o.campaign[0] == m.campaign[0] && o.chapter[1] == m.chapter[1] && o.way[2] == m.way[2] && o.tiebreak == m.tiebreak);
+        CHECK(o.left == m.left && o.wiped == m.wiped && o.bonus[1] == m.bonus[1] && o.damage[0] == m.damage[0] && o.defibs[1] == m.defibs[1]);
+    }
+    auto bad = [&](RoundKind kind, auto spoil) {
+        RoundMsg x = a_round(kind), o;
+        spoil(x);
+        return !decode(buf, encode(x, buf, sizeof buf), &o);
+    };
+    CHECK(bad(RoundKind::None, [](RoundMsg& x) { x.phase = kNetRoundPhases; }) && bad(RoundKind::None, [](RoundMsg& x) { x.team[0] = 2; }));
+    CHECK(bad(RoundKind::None, [](RoundMsg& x) { x.clock = -1.f; }) && bad(RoundKind::Survival, [](RoundMsg& x) { x.best[2] = NAN; }));
+    CHECK(bad(RoundKind::Scavenge, [](RoundMsg& x) { x.rounds = 0; }) && bad(RoundKind::Scavenge, [](RoundMsg& x) { x.round = 3; }));
+    CHECK(bad(RoundKind::Scavenge, [](RoundMsg& x) { x.winner[1] = 4; }) && bad(RoundKind::Scavenge, [](RoundMsg& x) { x.half[2][0].time = 1e9f; }));
+    CHECK(bad(RoundKind::Versus, [](RoundMsg& x) { x.way[0] = 101; }) && bad(RoundKind::Versus, [](RoundMsg& x) { x.campaign[1] = kMaxPoints + 1; }));
+    RoundAskMsg a, ao;
+    a.best = 300.f, a.team = 1;
+    CHECK(strict(a) && decode(buf, encode(a, buf, sizeof buf), &ao) && ao.best == 300.f && ao.team == 1);
+    a.team = 3;
+    CHECK(!decode(buf, encode(a, buf, sizeof buf), &ao));
+    a.team = 0, a.best = INFINITY;
+    CHECK(!decode(buf, encode(a, buf, sizeof buf), &ao));
+}
+
+TEST(a_player_who_is_infected) {
+    uint8_t buf[kMaxMessage];
+    PzActMsg a, ao;
+    a.what = PzDo::Claw, a.yaw = -170.f, a.pitch = 30.f;
+    CHECK(strict(a) && decode(buf, encode(a, buf, sizeof buf), &ao) && ao.what == PzDo::Claw && ao.yaw == -170.f && ao.pitch == 30.f);
+    a.pitch = 91.f;
+    CHECK(!decode(buf, encode(a, buf, sizeof buf), &ao));
+    a.pitch = 0, a.what = PzDo::kCount;
+    CHECK(!decode(buf, encode(a, buf, sizeof buf), &ao));
+    PzSelfMsg s, so;
+    CHECK(strict(s) && encode(s, buf, sizeof buf) == 1);
+    s.state = PzState::Ghost, s.cls = 6, s.blocks = 0x401, s.placed = 7, s.pos[1] = -500.f, s.yaw = 90.f, s.wait = 3.f, s.health = 600, s.max_health = 600;
+    s.uid = 44, s.control = 20, s.ready = 12.f, s.busy = PzSelfMsg::kMoves | PzSelfMsg::kOutside;
+    CHECK(strict(s) && decode(buf, encode(s, buf, sizeof buf), &so) && so.state == PzState::Ghost && so.cls == 6 && so.blocks == 0x401 && so.placed == 7);
+    CHECK(so.pos[1] == -500.f && so.yaw == 90.f && so.wait == 3.f && so.health == 600 && so.max_health == 600 && so.uid == 44 && so.control == 20 && so.ready == 12.f && so.busy == 5);
+    auto bad = [&](auto spoil) {
+        PzSelfMsg x = s;
+        spoil(x);
+        return !decode(buf, encode(x, buf, sizeof buf), &so);
+    };
+    CHECK(bad([](PzSelfMsg& x) { x.cls = 8; }) && bad([](PzSelfMsg& x) { x.blocks = 0x800; }) && bad([](PzSelfMsg& x) { x.control = 101; }));
+    CHECK(bad([](PzSelfMsg& x) { x.wait = -1.f; }) && bad([](PzSelfMsg& x) { x.pos[0] = NAN; }) && bad([](PzSelfMsg& x) { x.yaw = 400.f; }) && bad([](PzSelfMsg& x) { x.state = PzState::kCount; }));
+}
+
+TEST(ghosts_and_the_score_table) {  // v1.1.0
+    uint8_t buf[kMaxMessage];
+    GhostsMsg g, o;
+    CHECK(strict(g) && encode(g, buf, sizeof buf) == 1);
+    g.n = 2;
+    g.who[0].slot = 3, g.who[0].cls = 7, g.who[0].low = true, g.who[0].on_ground = false, g.who[0].pos[2] = -70.f, g.who[0].vel[0] = 450.f, g.who[0].yaw = -170.f;
+    g.who[1].slot = 1, g.who[1].cls = 1;
+    CHECK(strict(g) && decode(buf, encode(g, buf, sizeof buf), &o) && o.n == 2 && o.who[0].slot == 3 && o.who[0].cls == 7 && o.who[0].low && !o.who[0].on_ground);
+    CHECK(o.who[0].pos[2] == -70.f && o.who[0].vel[0] == 450.f && o.who[0].yaw == -170.f && o.who[1].slot == 1 && o.who[1].on_ground && !o.who[1].low);
+    auto bad = [&](auto spoil) {
+        GhostsMsg x = g;
+        spoil(x);
+        return !decode(buf, encode(x, buf, sizeof buf), &o);
+    };
+    CHECK(bad([](GhostsMsg& x) { x.who[1].slot = 3; }) && bad([](GhostsMsg& x) { x.who[0].slot = 4; }));  // twice the same; no such place
+    CHECK(bad([](GhostsMsg& x) { x.who[0].cls = 0; }) && bad([](GhostsMsg& x) { x.who[0].cls = 8; }));
+    CHECK(bad([](GhostsMsg& x) { x.who[0].pos[0] = NAN; }) && bad([](GhostsMsg& x) { x.who[0].vel[1] = 5000.f; }) && bad([](GhostsMsg& x) { x.who[0].yaw = 361.f; }));
+    BoardMsg b, bo;
+    b.who[2].state = PzState::Alive, b.who[2].cls = 5, b.who[2].score = 1234, b.who[2].ping = 88;
+    CHECK(strict(b) && decode(buf, encode(b, buf, sizeof buf), &bo) && bo.who[2].state == PzState::Alive && bo.who[2].cls == 5 && bo.who[2].score == 1234 && bo.who[2].ping == 88);
+    b.who[2].cls = 8;
+    CHECK(!decode(buf, encode(b, buf, sizeof buf), &bo));
+    b.who[2].cls = 0, b.who[0].state = PzState::kCount;
+    CHECK(!decode(buf, encode(b, buf, sizeof buf), &bo));
+    // Whatever comes in: within bounds or refused.
+    b = BoardMsg();
+    uint8_t good[2][kMaxMessage];
+    const size_t n[2] = {encode(g, good[0], sizeof good[0]), encode(b, good[1], sizeof good[1])};
+    int got = 0;
+    for (int round = 0; round < 100000; ++round) {
+        const int k = static_cast<int>(next() % 2);
+        memcpy(buf, good[k], n[k]);
+        for (int c = 1 + static_cast<int>(next() % 3); c > 0; --c) buf[next() % n[k]] = static_cast<uint8_t>(next());
+        const size_t size = next() % 4 ? n[k] : next() % n[k];
+        if (k == 0 && decode(buf, size, &o)) {
+            ++got;
+            CHECK(o.n < kMaxPlayers);
+            for (int i = 0; i < o.n; ++i) CHECK(o.who[i].slot < kMaxPlayers && o.who[i].cls >= 1 && o.who[i].cls <= 7 && fabsf(o.who[i].pos[1]) <= kMaxCoord && fabsf(o.who[i].yaw) <= 360.f);
+        }
+        if (k == 1 && decode(buf, size, &bo)) {
+            ++got;
+            for (const BoardMsg::One& i : bo.who) CHECK(i.state < PzState::kCount && i.cls <= 7);
+        }
+    }
+    CHECK(got > 500);
+}
+
+TEST(fuzz_of_rounds_and_infected_players) {
+    uint8_t good[4][kMaxMessage], buf[kMaxMessage];
+    size_t n[4];
+    for (int k = 0; k < 3; ++k) n[k] = encode(a_round(static_cast<RoundKind>(k + 1)), good[k], sizeof good[k]);
+    PzSelfMsg s;
+    s.state = PzState::Alive, s.cls = 7, s.health = 6000, s.max_health = 6000;
+    n[3] = encode(s, good[3], sizeof good[3]);
+    int got = 0;
+    for (int round = 0; round < 200000; ++round) {
+        const int k = static_cast<int>(next() % 4);
+        memcpy(buf, good[k], n[k]);
+        for (int c = 1 + static_cast<int>(next() % 3); c > 0; --c) buf[next() % n[k]] = static_cast<uint8_t>(next());
+        const size_t size = next() % 4 ? n[k] : next() % n[k];
+        RoundMsg r;
+        if (k < 3 && decode(buf, size, &r)) {
+            ++got;
+            CHECK(in_bounds(r));
+        }
+        PzSelfMsg p;
+        if (k == 3 && decode(buf, size, &p)) {
+            ++got;
+            CHECK(p.state < PzState::kCount && p.cls <= 7 && p.control <= 100 && p.wait >= 0.f && p.ready >= 0.f && !(p.blocks & ~kNetPzBlocks));
+            CHECK(fabsf(p.pos[0]) <= kMaxCoord && fabsf(p.yaw) <= 360.f);
+        }
+    }
+    CHECK(got > 1000);
+}
+
 TEST(a_rock_and_where_it_burst) {  // v1.0.6
     uint8_t buf[kMaxMessage];
     RockMsg m, o;
@@ -764,6 +1019,13 @@ TEST(v062_fuzz) {
         if (decode(buf, n, &hm)) CHECK(static_cast<int>(hm.kind) < static_cast<int>(HelpKind::kCount));
         EntDamageMsg ed;
         if (decode(buf, n, &ed)) CHECK(ed.amount > 0.f && ed.amount <= kMaxDamage);
+        PropsMsg pr;
+        if (decode(buf, n, &pr)) {
+            CHECK(pr.count > 0 && pr.count <= kNetMaxProps);
+            for (int k = 0; k < pr.count; ++k) CHECK(fabsf(pr.p[k].pos[0]) <= kMaxCoord && fabsf(pr.p[k].q[0]) <= 1.01f);
+        }
+        PropPushMsg pu;
+        if (decode(buf, n, &pu)) CHECK(fabsf(pu.impulse[0]) <= kMaxPush && fabsf(pu.impulse[2]) <= kMaxPush);
     }
 }
 

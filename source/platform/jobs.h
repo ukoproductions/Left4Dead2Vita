@@ -11,7 +11,12 @@
 #include <psp2/types.h>
 #include <stdint.h>
 
+#include "job_slots.h"
+
 namespace plat {
+
+// v1.1.0 The calling thread is the physics': par::kPhysics from now on.
+void claim_physics_slot();
 
 class Jobs {
 public:
@@ -56,18 +61,25 @@ public:
 
     // v1.0.6 The same without the caller: the workers begin, the caller goes on with something else (it issues
     // draw calls, which only it can), and finish() helps with what is left and waits for the rest. One such batch at
-    // a time: start() and parallel_for() finish the one before. What the items use is not to be touched in between.
+    // a time: start() finishes the one before. What the items use is not to be touched in between.
     // Without a worker finish() does it all.
+    // v1.1.0 parallel_for() leaves it running: the workers put it aside after the item they are at and help with the urgent
+    // one first (job_slots.h). Before, parallel_for() waited for all of it.
     void start(int n, Fn fn, void* ctx);
     void finish();
-    bool started() const { return waiting_ >= 0; }
+    bool started() const { return aside_; }
 
 private:
     static int entry(SceSize args, void* argp);
+    friend class JobSlots;
     void run(int worker);
-    int wake(int n, Fn fn, void* ctx, int most);  // how many workers were woken
+    void wake(int most);
     void count(int n);
-    int waiting_ = -1;  // start(): the workers it woke, until finish()
+    void close(JobSlots::Lane l);
+    void wait(JobSlots::Lane l);  // for JobSlots
+    void signal(JobSlots::Lane l);
+    JobSlots slots_;
+    bool aside_ = false;  // start(), until finish()
 
     SceUID thread_[kMaxWorkers - 1] = {-1, -1, -1};
     SceUID start_[kMaxWorkers - 1] = {-1, -1, -1};
@@ -76,13 +88,9 @@ private:
     const char* core3_note_ = "not requested";
     volatile int cpu_[kMaxWorkers] = {-1, -1, -1, -1};
     Stats stats_;
-    SceUID done_ = -1;
+    SceUID done_[JobSlots::kLanes] = {-1, -1};
     int thread_count_ = 0;
     volatile bool stop_ = false;
-    Fn fn_ = nullptr;
-    void* ctx_ = nullptr;
-    int n_ = 0;
-    int next_ = 0;  // shared item counter (atomic access)
 };
 
 }  // namespace plat

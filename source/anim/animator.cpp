@@ -418,6 +418,26 @@ void Animator::pose(Pose* out, PoseScratch* scratch) const {
         accumulate(*rig_->lib[scene_.ref.lib], scene_.ref.seq, scene_.cycle, scene_weight_, params_[scene_.ref.lib], rig_->map[scene_.ref.lib], nb, out, scratch);
 }
 
+bool Animator::poses_as(const Animator& o) const {
+    if (!rig_ || rig_ != o.rig_) return false;
+    auto still = [&](SeqRef r) {
+        const vchrfmt::VanmView& v = *rig_->lib[r.lib];
+        const vchrfmt::VanmSequence& s = v.sequences[r.seq];
+        if (s.layer_count) return false;
+        for (uint32_t k = 0; k < s.group[0] * s.group[1]; ++k) {
+            const vchrfmt::VanmAnim& a = v.anims[v.grid(s)[k]];
+            if (a.frames > 1 && a.frame_stride) return false;
+        }
+        return true;
+    };
+    auto same = [&](const Slot& a, const Slot& b) {
+        return a.ref == b.ref && (!a.ref.valid() || a.cycle == b.cycle || still(a.ref));
+    };
+    if (!same(prev_, o.prev_) || !same(cur_, o.cur_) || !same(aside_, o.aside_) || !same(gest_, o.gest_) || !same(scene_, o.scene_)) return false;
+    if ((prev_.ref.valid() && fade() != o.fade()) || (scene_.ref.valid() && scene_weight_ != o.scene_weight_)) return false;
+    return memcmp(params_, o.params_, sizeof params_[0] * static_cast<size_t>(rig_->lib_count)) == 0;
+}
+
 bool Animator::movement(float dt, float delta[3], float* turn) const {
     delta[0] = delta[1] = delta[2] = *turn = 0;
     if (!rig_ || !cur_.ref.valid()) return false;

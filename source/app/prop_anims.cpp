@@ -190,6 +190,15 @@ void PropAnims::setup(ent::System& ents, const char* data_dir, render::TexFilter
         p.anim.play(default_clip(ents, e, models_[mi].rig));
         hang(p, stem);
     }
+    // v1.1.0 What the map can have them play is read now, not when it does (a user's log: 2.2 MB in one step as the bridge of
+    // c5m3 was hit, 0.28 s). [Ours] It is needed for certain, so it may take more of the heap than what is only likely.
+    std::vector<std::string> named{"idle"};
+    for (const char* in : {"SetAnimation", "SetAnimationNoReset", "SetDefaultAnimation"}) ents.asked_of(in, &named);
+    for (int i = 0; i < prop_count_; ++i) named.push_back(ents.value(props_[i].entity, "DefaultAnim"));
+    std::vector<const char*> labels;
+    for (const std::string& n : named)
+        if (!n.empty()) labels.push_back(n.c_str());
+    for (int i = 0; i < lib_count_; ++i) libs_[i].want_labels(labels.data(), static_cast<int>(labels.size()), 8u << 20);
     if (log && prop_count_) log("animated props: %d (%d models)", prop_count_, model_count_);
 }
 
@@ -275,17 +284,22 @@ void PropAnims::draw(const rmath::Mat4& vp, const float fog[3], const float fog_
         if (strncasecmp(m.body.name, "ghostanim", 9) == 0) continue;
         float world[12];
         anim::mul34(ents.transform(p.entity).m, p.place, world);
-        p.anim.pose(&pose_, &scratch_);
-        anim::skin_matrices(m.body.view, pose_, world, skin_, &scratch_);
-        // v0.66.0 no vertex is farther from its bones than `reach`: a box round them holds the mesh.
-        float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
-        for (size_t b = 0; b < m.reach.size(); ++b)
-            for (int a = 0; a < 3; ++a) {
-                const float o = scratch_.world[b * 12 + static_cast<size_t>(a) * 4 + 3];
-                mn[a] = fminf(mn[a], o - m.reach[b]);
-                mx[a] = fmaxf(mx[a], o + m.reach[b]);
-            }
-        if (rmath::aabb_outside(fr, mn, mx) || (in_pvs && !in_pvs(ctx, mn, mx))) continue;
+        if (p.skin.empty() || memcmp(world, p.shown_at, sizeof world) != 0 || !p.anim.poses_as(p.shown)) {
+            p.skin.resize(m.reach.size() * 12);
+            p.anim.pose(&pose_, &scratch_);
+            anim::skin_matrices(m.body.view, pose_, world, p.skin.data(), &scratch_);
+            // v0.66.0 no vertex is farther from its bones than `reach`: a box round them holds the mesh.
+            for (int a = 0; a < 3; ++a) p.mn[a] = 1e30f, p.mx[a] = -1e30f;
+            for (size_t b = 0; b < m.reach.size(); ++b)
+                for (int a = 0; a < 3; ++a) {
+                    const float o = scratch_.world[b * 12 + static_cast<size_t>(a) * 4 + 3];
+                    p.mn[a] = fminf(p.mn[a], o - m.reach[b]);
+                    p.mx[a] = fmaxf(p.mx[a], o + m.reach[b]);
+                }
+            p.shown = p.anim;
+            memcpy(p.shown_at, world, sizeof world);
+        }
+        if (rmath::aabb_outside(fr, p.mn, p.mx) || (in_pvs && !in_pvs(ctx, p.mn, p.mx))) continue;
         if (!begun) {
             renderer_.begin(vp, fog, fog_color);
             begun = true;
@@ -293,7 +307,7 @@ void PropAnims::draw(const rmath::Mat4& vp, const float fog[3], const float fog_
         const float at[3] = {world[3], world[7], world[11]};  // v0.50: lit at its origin
         renderer_.light_at(p.lit_at ? p.light : at);
         renderer_.paint(p.paint);
-        renderer_.draw(m.body, skin_, 0, stats);
+        renderer_.draw(m.body, p.skin.data(), 0, stats);
     }
     if (begun) renderer_.end();
 }

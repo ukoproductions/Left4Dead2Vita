@@ -16,6 +16,7 @@
 #include <vitaGL.h>
 
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../platform/log.h"
@@ -2105,6 +2106,167 @@ void WorldRenderer::check_precull(const rmath::Frustum& fr) {
     }
 }
 
+// v1.1.0 The looks over the chunks and over the props, each a part of them (chunks; words of 32 instances) with its own
+// stretch of the lists, so that the job workers can do them at the same time; joined afterwards in the same order as one
+// look over all of them gives.
+void WorldRenderer::cull_chunks(const CullView& v, CullPart& p) {
+    for (uint32_t c = p.from; c < p.to; ++c) {
+        const ChunkInfo& ch = chunks_[c];
+        // Task 24: hidden brush models are skipped, moved ones tested where they are now.
+        if (ch.model >= 0 && mstate_ && static_cast<uint32_t>(ch.model) < mstate_n_ && !mstate_[ch.model].visible) continue;
+        float mn[3], mx[3];
+        xf_box(chunk_xf(c), ch.mn, ch.mx, mn, mx);
+        if (box_outside(*v.f4, mn, mx)) continue;
+        if (!vmapfmt::vis_chunk_visible(vis_, ch.vis, v.pvs)) { ++p.pvs_culled; continue; }
+        float d2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float e = v.eye[a] < mn[a] ? mn[a] - v.eye[a] : (v.eye[a] > mx[a] ? v.eye[a] - mx[a] : 0.f);
+            d2 += e * e;
+        }
+        if (v.far > 0 && d2 > v.far * v.far) continue;  // wholly beyond the far clip
+        // v0.62.8 [SDK] C_FuncAreaPortalWindow::GetDistanceBlend: the distance from the eye to
+        // the window's box (0 inside; times the FOV distance factor, 1 at the default FOV, and
+        // there is no zoom), RemapValClamped onto TranslucencyLimit..1. A blend of 0 draws
+        // nothing.
+        calpha_[c] = 1.f;
+        if (ch.model >= 0 && mstate_ && static_cast<uint32_t>(ch.model) < mstate_n_ && mstate_[ch.model].window) {
+            const ent::ModelState& ms = mstate_[ch.model];
+            float w2 = 0;
+            for (int a = 0; a < 3; ++a) {
+                const float e = v.eye[a] < ms.box_mn[a] ? ms.box_mn[a] - v.eye[a] : (v.eye[a] > ms.box_mx[a] ? v.eye[a] - ms.box_mx[a] : 0.f);
+                w2 += e * e;
+            }
+            const float dist = sqrtf(w2);
+            float t;
+            if (ms.fade_end == ms.fade_start) t = dist >= ms.fade_end ? 1.f : 0.f;
+            else t = fminf(fmaxf((dist - ms.fade_start) / (ms.fade_end - ms.fade_start), 0.f), 1.f);
+            const float blend = ms.fade_limit + (1.f - ms.fade_limit) * t;
+            if (blend <= 0.f) continue;
+            calpha_[c] = blend;
+            if (blend < 1.f) ++p.fading;
+        }
+        visible_dist_[p.from + p.count] = d2;
+        visible_[p.from + p.count++] = c;
+    }
+}
+
+void WorldRenderer::cull_props(const CullView& v, CullPart& p) {
+    const uint32_t w0 = p.from * 32;
+    // v0.63.3: the candidates in instance order, so everything below runs as it did on every one.
+    for (uint32_t w = p.from; w < p.to; ++w)
+    for (uint32_t bits = pcand_ ? pcand_[w] : ~0u; bits; bits &= bits - 1) {
+        const uint32_t i = w * 32 + static_cast<uint32_t>(__builtin_ctz(bits));
+        if (i >= pinst_count_) break;
+        ++p.looked;
+        const PropInstInfo& in = pinst_[i];
+        // Task 24: entity props can be hidden or moved (then their spawn clusters no longer
+        // apply, so only the frustum culls them).
+        const ent::Xf* off = nullptr;
+        if (pstate_ && i < pstate_n_) {
+            if (!pstate_[i].visible) continue;
+            if (!pstate_[i].xf.identity()) off = &pstate_[i].xf;
+        }
+        float mn[3], mx[3];
+        xf_box(off, in.mn, in.mx, mn, mx);
+        if (box_outside(*v.f4, mn, mx)) continue;
+        float d2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float e = v.eye[a] < mn[a] ? mn[a] - v.eye[a] : (v.eye[a] > mx[a] ? v.eye[a] - mx[a] : 0.f);
+            d2 += e * e;
+        }
+        if (v.far > 0 && d2 > v.far * v.far) continue;
+        if (!off && !vmapfmt::vis_clusters_visible(vis_, in.first_cluster, in.cluster_count, v.pvs)) { ++p.pvs_culled; continue; }
+        // 0.55.12: [Bin] the client leaf system's fades (render/prop_fade.h): the distance fade,
+        // then the screen-size fade with the level's range and with the view's (cpu_level "2":
+        // 0, 0, which returns before measuring anything, so it is not called); the render alpha
+        // (break pieces fading out: below 1) times the fade, as a byte. 0 is not drawn; under
+        // 255 is drawn blended in the translucent pass.
+        float fade = propfade::distance(d2, pf_fov_sq_, in.fade, v.zfar_sq);
+        if (fade > 0.f && level_fade_min_ > 0.f && in.fade.scale > 0.f)
+            fade = propfade::screen(fade, propfade::sphere_pixels(*v.vp, pf_up_, pf_viewport_h_, mn, mx), in.fade.scale, level_fade_min_,
+                                    level_fade_max_);
+        // The render alpha: a static prop's alpha modulation (0.55.13), times a break piece's
+        // fade-out.
+        const float render_alpha = static_cast<float>(vmapfmt::prop_render_alpha(in.flags)) * (pstate_ && i < pstate_n_ ? pstate_[i].alpha : 1.f);
+        const int ab = propfade::alpha(render_alpha, fade);
+        if (ab <= 0) {
+            if (fade < 1.f) ++p.faded_out;
+            continue;
+        }
+        palpha_[i] = static_cast<float>(ab) / 255.f;
+        const bool fading = ab < 255;
+        if (fading && fade < 1.f) ++p.fading;
+        if (!fading) pvis_[w0 + p.count++] = (in.model_index << 16) | i;
+        if ((in.flags & vmapfmt::PROP_TRANSLUCENT) || fading) {
+            ptrans_dist_[w0 + p.trans] = d2;
+            ptrans_[w0 + p.trans++] = i;
+        }
+    }
+}
+
+void WorldRenderer::cull(const CullView& v, bool props, uint32_t n, uint32_t least) {
+    cull_view_ = &v;
+    cull_props_ = props;
+    cull_parts_ = jobs_ && n >= least * 2 ? (n / least < kCullParts ? n / least : kCullParts) : 1;
+    for (uint32_t k = 0; k < cull_parts_; ++k) {
+        cull_part_[k] = CullPart();
+        cull_part_[k].from = n * k / cull_parts_;
+        cull_part_[k].to = n * (k + 1) / cull_parts_;
+    }
+    const plat::Jobs::Fn one = [](void* ctx, int i, int) {
+        WorldRenderer& w = *static_cast<WorldRenderer*>(ctx);
+        if (w.cull_props_) w.cull_props(*w.cull_view_, w.cull_part_[i]);
+        else w.cull_chunks(*w.cull_view_, w.cull_part_[i]);
+    };
+    if (cull_parts_ > 1) jobs_->parallel_for(static_cast<int>(cull_parts_), one, this);
+    else one(this, 0, 0);
+}
+
+#ifdef L4D2VITA_ONLINE_TEST
+// Test programs, every tenth frame: the joined lists against one look over everything by this thread alone.
+void WorldRenderer::check_cull(const CullView& v) {
+    static uint32_t frame = 0, looks = 0, wrong = 0, shared = 0;
+    static std::vector<uint32_t> list[3];
+    static std::vector<float> num[4];
+    if (frame++ % 10) return;
+    shared += cull_parts_ > 1;
+    list[0].assign(visible_, visible_ + visible_count_), num[0].assign(visible_dist_, visible_dist_ + visible_count_);
+    list[1].assign(pvis_, pvis_ + pvis_count_);
+    list[2].assign(ptrans_, ptrans_ + ptrans_count_), num[1].assign(ptrans_dist_, ptrans_dist_ + ptrans_count_);
+    for (uint32_t c : list[0]) num[2].push_back(calpha_[c]);
+    for (uint32_t p : list[1]) num[3].push_back(palpha_[p & 0xffffu]);
+    for (uint32_t p : list[2]) num[3].push_back(palpha_[p]);
+    plat::Jobs* const j = jobs_;
+    jobs_ = nullptr;
+    cull(v, true, (pinst_count_ + 31) / 32, 12);
+    const CullPart p = cull_part_[0];
+    bool same = p.count == list[1].size() && p.trans == list[2].size() && !memcmp(pvis_, list[1].data(), p.count * sizeof pvis_[0]) &&
+                !memcmp(ptrans_, list[2].data(), p.trans * sizeof ptrans_[0]) && !memcmp(ptrans_dist_, num[1].data(), p.trans * sizeof ptrans_dist_[0]);
+    size_t k = 0;
+    for (uint32_t i : list[1]) same = same && palpha_[i & 0xffffu] == num[3][k++];
+    for (uint32_t i : list[2]) same = same && palpha_[i] == num[3][k++];
+    cull(v, false, chunk_count_, 96);
+    const CullPart c = cull_part_[0];
+    // (the frame's list is sorted by distance by now: the same sort here)
+    if (tweaks_.front_to_back)
+        for (uint32_t i = 1; i < c.count; ++i)
+            for (uint32_t q = i; q > 0 && visible_dist_[q - 1] > visible_dist_[q]; --q) {
+                std::swap(visible_[q], visible_[q - 1]);
+                std::swap(visible_dist_[q], visible_dist_[q - 1]);
+            }
+    same = same && c.count == list[0].size() && !memcmp(visible_, list[0].data(), c.count * sizeof visible_[0]) &&
+           !memcmp(visible_dist_, num[0].data(), c.count * sizeof visible_dist_[0]);
+    k = 0;
+    for (uint32_t i : list[0]) same = same && calpha_[i] == num[2][k++];
+    jobs_ = j;
+    for (auto& n : num) n.clear();
+    wrong += !same;
+    if (++looks % 60 == 0 || !same)
+        LOGI("cull check: %u looks (%u with the props shared), %u differ; now %u chunks, %u props, %u blended", unsigned(looks), unsigned(shared),
+             unsigned(wrong), unsigned(visible_count_), unsigned(pvis_count_), unsigned(ptrans_count_));
+}
+#endif
+
 void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mode, const TextureCache& tex, DrawStats* st) {
     DrawStats s;
     s.chunks_total = chunk_count_;
@@ -2141,43 +2303,22 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
         if (cl != pvs_cluster_) pvs_cluster_ = vmapfmt::vis_pvs_row(vis_, cl, pvs_bits_) ? cl : -1;
         if (pvs_cluster_ >= 0) pvs = pvs_bits_;
     }
-    for (uint32_t c = 0; c < chunk_count_; ++c) {
-        const ChunkInfo& ch = chunks_[c];
-        // Task 24: hidden brush models are skipped, moved ones tested where they are now.
-        if (ch.model >= 0 && mstate_ && static_cast<uint32_t>(ch.model) < mstate_n_ && !mstate_[ch.model].visible) continue;
-        float mn[3], mx[3];
-        xf_box(chunk_xf(c), ch.mn, ch.mx, mn, mx);
-        if (box_outside(f4, mn, mx)) continue;
-        if (!vmapfmt::vis_chunk_visible(vis_, ch.vis, pvs)) { ++s.chunks_pvs_culled; continue; }
-        float d2 = 0;
-        for (int a = 0; a < 3; ++a) {
-            const float v = eye[a] < mn[a] ? mn[a] - eye[a] : (eye[a] > mx[a] ? eye[a] - mx[a] : 0.f);
-            d2 += v * v;
+    CullView cv;
+    cv.vp = &vp;
+    cv.f4 = &f4;
+    cv.eye = eye;
+    cv.pvs = pvs;
+    cv.far = far;
+    cull(cv, false, chunk_count_, 96);
+    for (uint32_t k = 0; k < cull_parts_; ++k) {
+        const CullPart& p = cull_part_[k];
+        if (p.from != visible_count_ && p.count) {
+            memmove(visible_ + visible_count_, visible_ + p.from, p.count * sizeof visible_[0]);
+            memmove(visible_dist_ + visible_count_, visible_dist_ + p.from, p.count * sizeof visible_dist_[0]);
         }
-        if (far > 0 && d2 > far * far) continue;  // wholly beyond the far clip
-        // v0.62.8 [SDK] C_FuncAreaPortalWindow::GetDistanceBlend: the distance from the eye to
-        // the window's box (0 inside; times the FOV distance factor, 1 at the default FOV, and
-        // there is no zoom), RemapValClamped onto TranslucencyLimit..1. A blend of 0 draws
-        // nothing.
-        calpha_[c] = 1.f;
-        if (ch.model >= 0 && mstate_ && static_cast<uint32_t>(ch.model) < mstate_n_ && mstate_[ch.model].window) {
-            const ent::ModelState& ms = mstate_[ch.model];
-            float w2 = 0;
-            for (int a = 0; a < 3; ++a) {
-                const float v = eye[a] < ms.box_mn[a] ? ms.box_mn[a] - eye[a] : (eye[a] > ms.box_mx[a] ? eye[a] - ms.box_mx[a] : 0.f);
-                w2 += v * v;
-            }
-            const float dist = sqrtf(w2);
-            float t;
-            if (ms.fade_end == ms.fade_start) t = dist >= ms.fade_end ? 1.f : 0.f;
-            else t = fminf(fmaxf((dist - ms.fade_start) / (ms.fade_end - ms.fade_start), 0.f), 1.f);
-            const float blend = ms.fade_limit + (1.f - ms.fade_limit) * t;
-            if (blend <= 0.f) continue;
-            calpha_[c] = blend;
-            if (blend < 1.f) ++fading_chunks_;
-        }
-        visible_dist_[visible_count_] = d2;
-        visible_[visible_count_++] = c;
+        visible_count_ += p.count;
+        s.chunks_pvs_culled += p.pvs_culled;
+        fading_chunks_ += p.fading;
     }
     if (tweaks_.front_to_back)
         for (uint32_t i = 1; i < visible_count_; ++i) {  // insertion sort: tens of chunks
@@ -2201,58 +2342,28 @@ void WorldRenderer::draw(const rmath::Mat4& vp, const float eye[3], ShadeMode mo
     const float zfar_view = propfade::zfar(fog_.far_z);  // the view's zFar ([Bin]; the fog farz, else the extents)
     const float zfar_sq = zfar_view * zfar_view;
     precull_props(fr, f4);
-    // v0.63.3: the candidates in instance order, so everything below runs as it did on every one.
     uint32_t looked = 0;
-    for (uint32_t w = 0, words = (pinst_count_ + 31) / 32; w < words; ++w)
-    for (uint32_t bits = pcand_ ? pcand_[w] : ~0u; bits; bits &= bits - 1) {
-        const uint32_t i = w * 32 + static_cast<uint32_t>(__builtin_ctz(bits));
-        if (i >= pinst_count_) break;
-        ++looked;
-        const PropInstInfo& in = pinst_[i];
-        // Task 24: entity props can be hidden or moved (then their spawn clusters no longer
-        // apply, so only the frustum culls them).
-        const ent::Xf* off = nullptr;
-        if (pstate_ && i < pstate_n_) {
-            if (!pstate_[i].visible) continue;
-            if (!pstate_[i].xf.identity()) off = &pstate_[i].xf;
+    cv.zfar_sq = zfar_sq;
+    cull(cv, true, (pinst_count_ + 31) / 32, 12);
+    for (uint32_t k = 0; k < cull_parts_; ++k) {
+        const CullPart& p = cull_part_[k];
+        const uint32_t at = p.from * 32;
+        if (p.count && at != pvis_count_) memmove(pvis_ + pvis_count_, pvis_ + at, p.count * sizeof pvis_[0]);
+        if (p.trans && at != ptrans_count_) {
+            memmove(ptrans_ + ptrans_count_, ptrans_ + at, p.trans * sizeof ptrans_[0]);
+            memmove(ptrans_dist_ + ptrans_count_, ptrans_dist_ + at, p.trans * sizeof ptrans_dist_[0]);
         }
-        float mn[3], mx[3];
-        xf_box(off, in.mn, in.mx, mn, mx);
-        if (box_outside(f4, mn, mx)) continue;
-        float d2 = 0;
-        for (int a = 0; a < 3; ++a) {
-            const float v = eye[a] < mn[a] ? mn[a] - eye[a] : (eye[a] > mx[a] ? eye[a] - mx[a] : 0.f);
-            d2 += v * v;
-        }
-        if (far > 0 && d2 > far * far) continue;
-        if (!off && !vmapfmt::vis_clusters_visible(vis_, in.first_cluster, in.cluster_count, pvs)) { ++s.props_pvs_culled; continue; }
-        // 0.55.12: [Bin] the client leaf system's fades (render/prop_fade.h): the distance fade,
-        // then the screen-size fade with the level's range and with the view's (cpu_level "2":
-        // 0, 0, which returns before measuring anything, so it is not called); the render alpha
-        // (break pieces fading out: below 1) times the fade, as a byte. 0 is not drawn; under
-        // 255 is drawn blended in the translucent pass.
-        float fade = propfade::distance(d2, pf_fov_sq_, in.fade, zfar_sq);
-        if (fade > 0.f && level_fade_min_ > 0.f && in.fade.scale > 0.f)
-            fade = propfade::screen(fade, propfade::sphere_pixels(vp, pf_up_, pf_viewport_h_, mn, mx), in.fade.scale, level_fade_min_,
-                                    level_fade_max_);
-        // The render alpha: a static prop's alpha modulation (0.55.13), times a break piece's
-        // fade-out.
-        const float render_alpha = static_cast<float>(vmapfmt::prop_render_alpha(in.flags)) * (pstate_ && i < pstate_n_ ? pstate_[i].alpha : 1.f);
-        const int ab = propfade::alpha(render_alpha, fade);
-        if (ab <= 0) {
-            if (fade < 1.f) ++s.props_faded_out;
-            continue;
-        }
-        palpha_[i] = static_cast<float>(ab) / 255.f;
-        const bool fading = ab < 255;
-        if (fading && fade < 1.f) ++s.props_fading;
-        if (!fading) pvis_[pvis_count_++] = (in.model_index << 16) | i;
-        if ((in.flags & vmapfmt::PROP_TRANSLUCENT) || fading) {
-            ptrans_dist_[ptrans_count_] = d2;
-            ptrans_[ptrans_count_++] = i;
-        }
+        pvis_count_ += p.count;
+        ptrans_count_ += p.trans;
+        looked += p.looked;
+        s.props_pvs_culled += p.pvs_culled;
+        s.props_faded_out += p.faded_out;
+        s.props_fading += p.fading;
     }
     props_looked_ = looked;
+#ifdef L4D2VITA_ONLINE_TEST
+    check_cull(cv);
+#endif
     mark(kPartPropCull);
     if (pvis_count_) {
         qsort(pvis_, pvis_count_, sizeof(uint32_t), [](const void* a, const void* b) {

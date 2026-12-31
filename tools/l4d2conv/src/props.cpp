@@ -355,12 +355,32 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
     for (const vmf::Entity& e : map.entities)
         for (const char* k : {"attach1", "attach2"})
             if (!e.get(k).empty()) held.insert(std::string(e.get(k)));
+    // v1.1.0 [Bin] server.dll's type records: the alarm cars and the fuel barrels are CPhysicsProps as well.
+    auto is_physics = [](const vmf::Entity& e) {
+        return e.classname.rfind("prop_physics", 0) == 0 || e.classname == "prop_car_alarm" || e.classname == "prop_fuel_barrel";
+    };
     auto pass_of = [&](const vmf::Entity& e) {
-        if (e.classname.rfind("prop_physics", 0) != 0) return 0;
+        if (!is_physics(e)) return 0;
         const int f = static_cast<int>(number(e, "spawnflags"));
         const bool stays = (f & (1 | 8)) || number(e, "damagetoenablemotion") > 0 || number(e, "forcetoenablemotion") > 0 ||
                            !e.get("parentname").empty() || held.count(std::string(e.get("targetname")));
         return stays ? 1 : 2;
+    };
+    // v1.1.0 what hangs on a physics prop goes along with it and is never in its way ([SDK] PhysicsEntitySolver, a
+    // thing and its move parent don't collide): a car's own windows held it up in the air.
+    std::map<std::string, const vmf::Entity*> movers;
+    for (const vmf::Entity& e : map.entities)
+        if (!e.get("targetname").empty()) movers.emplace(std::string(e.get("targetname")), &e);
+    auto rides = [&](const vmf::Entity& e) {
+        const vmf::Entity* at = &e;
+        for (int k = 0; k < 8 && !at->get("parentname").empty(); ++k) {
+            std::string up(at->get("parentname"));
+            const auto it = movers.find(up.substr(0, up.find(',')));
+            if (it == movers.end()) return false;
+            at = it->second;
+            if (pass_of(*at) == 2) return true;
+        }
+        return false;
     };
     std::vector<std::pair<int, const vmf::Entity*>> todo;
     for (const vmf::Entity& e : map.entities)
@@ -449,6 +469,9 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     const settle::Result res = settle::settle(*opt.solids, bi->second.second, debris, r, &at);
                     if (res == settle::Result::Embedded || res == settle::Result::Fell) {
                         ++st.settle_left;
+                        if (std::getenv("PROPS_DEBUG"))
+                            std::printf("  left alone (%s) %s at %.0f %.0f %.0f (flags %d)\n", res == settle::Result::Fell ? "nothing below" : "inside something", model.c_str(),
+                                        o.x, o.y, o.z, static_cast<int>(number(e, "spawnflags")));
                     } else {
                         if (res == settle::Result::Restless) ++st.settle_restless;
                         ++st.settled;
@@ -607,6 +630,8 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             const uint32_t parent_index = static_cast<uint32_t>(I.list.size());
             I.list.push_back(std::move(in));
             ++st.instanced;
+            if (opt.bodies && physics && !ent_index.empty() && load_phy(model, c))  // v1.1.0
+                opt.bodies->add(std::atoi(std::string(ent_index).c_str()), parent_index, model, c.phy, 0);
             // v11: the pieces it breaks into ([Data] its .phy "break" blocks), each placed like
             // the prop itself ([SDK] PropBreakableCreateAll: the prop's angles, its origin plus
             // the piece's "offset"), hidden until the break.
@@ -711,6 +736,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     if (load_phy(pc.model, gc)) {
                         const std::string sp = breakmodels::surfaceprop(gc.phy);
                         if (!sp.empty()) ps = surfaces.get(sp);
+                        if (opt.bodies) opt.bodies->add(I.list[parent].entity, br.piece, pc.model, gc.phy, vphysfmt::kPiece);  // v1.1.0
                     }
                     br.elasticity = ps.elasticity;
                     br.friction = ps.friction;
@@ -742,6 +768,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                     br.fade_time = 0;  // it stays
                     br.fuel = k == 0 ? 1 : 2;
                     const breakmodels::Surface ps = load_phy(path, gc) ? surfaces.get(breakmodels::surfaceprop(gc.phy)) : of;
+                    if (opt.bodies && gc.phy_ok) opt.bodies->add(I.list[parent_index].entity, br.piece, path, gc.phy, vphysfmt::kPiece);  // v1.1.0
                     br.elasticity = ps.elasticity;
                     br.friction = ps.friction;
                     br.break_sound = of.break_sound;
@@ -831,7 +858,7 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
             // Task 24b: doors collide now, as entity hulls that turn with the door.
             const bool door = e.classname.rfind("prop_door", 0) == 0;
             const bool ghost = orator && (static_cast<int>(number(e, "spawnflags")) & 1);  // v0.66.0 "not solid"
-            if ((door && (ent_index.empty() || !opt.instances)) || e.get("solid") == "0" || ghost) {
+            if ((door && (ent_index.empty() || !opt.instances)) || (e.get("solid") == "0" && !cabinet) || ghost) {  // v1.1.0 [Bin] 0x102c1680: a cabinet always is
                 ++st.coll_not_solid;
                 continue;
             }
@@ -879,13 +906,14 @@ void add_props(const vmf::Map& map, const gamefs::GameFS& fs, const Options& opt
                 // (c1m2: the store's stand-in doors are killed when the real ones open; the
                 // wrecked tanker starts with DisableCollision). Others stay in the static grid.
                 const bool addressable = !e.get("targetname").empty() || !e.get("parentname").empty();
-                if ((door || breakable_entity || addressable) && !ent_index.empty() && opt.instances) {
+                // v1.1.0 and what the physics moves.
+                if ((door || breakable_entity || addressable || (physics && opt.bodies)) && !ent_index.empty() && opt.instances) {
                     ch.entity = std::atoi(std::string(ent_index).c_str());
                     ch.origin = o;
                 }
                 if (!phy::hull_planes(wp, h.tris, ch.planes)) { ++st.coll_bad_hulls; continue; }
                 for (const vmf::Vec3& p : wp) ch.bounds.add(p);
-                if (opt.solids && !physics) opt.solids->add(ch.planes, false, &wp);  // props come to rest on it
+                if (opt.solids && !physics && !rides(e)) opt.solids->add(ch.planes, false, &wp);  // props come to rest on it
                 placed_hulls.push_back(std::move(ch));
                 ++added;
             }

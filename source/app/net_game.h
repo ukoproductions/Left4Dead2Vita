@@ -40,6 +40,7 @@ namespace ent { class System; }
 namespace cstats { class Campaign; }
 class SurvivorBots;
 class Pickups;
+namespace demo { class PhysicsFeed; }
 
 namespace demo {
 
@@ -62,8 +63,10 @@ public:
         const char* const* who = nullptr;        // the four talker names of this map's survivor set
         Pickups* pickups = nullptr;               // v0.62.0 the world items
         const char* data_dir = "";
+        PhysicsFeed* physics = nullptr;           // v1.1.0
         net::BodyAction self_action = net::BodyAction::None;  // v0.62.8
         bool self_laser = false;
+        uint8_t self_upgrade = 0;  // v1.1.0 the rounds in it (net::CmdMsg)
         // v0.62.8 the host: a survivor's numbers this chapter (end_screens.h kChapterStats).
         std::function<void(const char* character, int32_t out[net::kNetChapterStats])> chapter;
     };
@@ -93,6 +96,8 @@ public:
         std::function<void(const items::Kind* kind, const float pos[3])> go_off;
         // The host: a client shot world item `index` (an explosive: it goes off, or whines first).
         std::function<void(int index)> shoot_item;
+        // v1.1.0 the host: a joined player's explosive round burst here (that of teammate `by`; `spare`: the infected it hit).
+        std::function<void(const float at[3], float damage, bool world, uint32_t spare, int by)> round_burst;
         // A client: an item the host gave it (TakeOk), a line, a kill feed line, the outro skip.
         std::function<void(const net::NetItem& got, const items::Kind* kind)> took;
         std::function<void(const char* character, const char* sound)> speak;
@@ -102,6 +107,15 @@ public:
         std::function<void(const net::ClosetMsg& m)> closet;        // v1.0.6 a client: of the rescue closets
         // v0.63.0 the host: a client's survivor has something to say (game/asks.h).
         std::function<void(const char* character, const char* concept, const talker::Facts& facts)> ask;
+        // v1.1.0 the round of a mode with rounds (app/round_play.h): a client hears it, the host what a client asks for. The
+        // infected a player is (app/play_infected.h): the host hears what they do and where they are, a client what became of it.
+        std::function<void(const net::RoundMsg& m)> round;
+        std::function<void(int slot, const net::RoundAskMsg& m)> round_ask;
+        std::function<void(int slot, const net::PzActMsg& m)> pz_act;
+        std::function<void(int slot, const net::CmdMsg& m, double t)> pz_moves;
+        std::function<void(const net::PzSelfMsg& m)> pz_self;
+        std::function<void(const net::GhostsMsg& m)> ghosts;
+        std::function<void(const net::BoardMsg& m)> board;
         // Both: another survivor fired (its gun's sound at its place).
         std::function<void(const char* character, const items::Kind* weapon, const float pos[3])> gunfire;
     };
@@ -177,6 +191,18 @@ public:
     // The outro's vote ([Bin] COuttroStats: it ends when the skips reach the players). This
     // Vita's own vote; true once everyone has voted (the host's word on a client).
     void vote_skip();
+    // v1.1.0 the host: the round, to everybody when it changed and twice a second; to one player, the infected they are.
+    void round(const net::RoundMsg& m, double now);
+    void pz_self(int slot, const net::PzSelfMsg& m);
+    void ghosts(int slot, const net::GhostsMsg& m);
+    void board(net::BoardMsg m);  // (the pings are added here)
+    // A client: its best time and its team; what its infected does. While it plays the infected (`on`) its Cmd says where that is.
+    void round_ask(const net::RoundAskMsg& m);
+    void pz_act(const net::PzActMsg& m);
+    void pz_moves(bool on, const net::CmdMsg& m) { pz_on_ = on, pz_cmd_ = m; }
+    // The host: the player in `slot` plays the infected, so their survivor is a bot's.
+    void set_infected(int slot, bool on) { if (slot >= 0 && slot < net::kMaxPlayers) pz_slot_[slot] = on; }
+    uint8_t pz_places() const { uint8_t m = 0; for (int s = 0; s < net::kMaxPlayers; ++s) m = static_cast<uint8_t>(m | (pz_slot_[s] ? 1u << s : 0u)); return m; }
     bool skip_now();
     int players_in_game() const;
     // v0.62.8 a client: the host's word on a survivor's numbers this chapter.
@@ -251,6 +277,8 @@ private:
     void host_spits();
     std::vector<uint32_t> sent_rocks_;  // v1.0.6 the rocks they have in the air
     void host_rocks();
+    void host_gore();                 // v1.1.0
+    std::vector<blow::Bleed> gore_;   // ... the hits since the last
     // v0.62.0 each client's reliable messages in order (inputs, spawns, items, lines, ...),
     // sent as its queue has room.
     struct Queued {
@@ -302,6 +330,10 @@ private:
     bool told_rise_[4] = {};
     float told_stumble_[4] = {};
     bool self_placed_ = false;
+    net::RoundMsg round_told_;    // v1.1.0
+    double round_at_ = -10;
+    bool pz_on_ = false, pz_slot_[net::kMaxPlayers] = {};
+    net::CmdMsg pz_cmd_;
     double self_back_until_ = 0;  // v1.0.6 (self_back)
     // v0.62.5 the senders' clocks (net/interp.h): the host's, here on a client; each player's on
     // the host. now_ the time this update began.

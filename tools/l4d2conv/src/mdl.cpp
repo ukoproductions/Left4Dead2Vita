@@ -160,6 +160,9 @@ bool parse_bones(const std::vector<uint8_t>& mdl_bytes, std::vector<Bone>* out, 
             for (int c = 0; c < 4; ++c) bn.pose_to_bone[r][c] = h.f32(o + 96 + static_cast<size_t>(r * 4 + c) * 4);
         bn.flags = static_cast<uint32_t>(h.i32(o + 160));
         bn.proc_type = h.i32(o + 164);
+        size_t jo = 0;  // v1.1.0 [SDK] studio.h: STUDIO_PROC_JIGGLE 5, on a bone that is BONE_ALWAYS_PROCEDURAL (4)
+        if (bn.proc_type == 5 && (bn.flags & 4u) && rel(o, h.i32(o + 168), mdl_bytes.size(), &jo) && jo + 120 <= mdl_bytes.size())
+            for (size_t k = 0; k < 30; ++k) bn.jiggle.push_back(static_cast<uint32_t>(h.i32(jo + k * 4)));
         out->push_back(std::move(bn));
     }
     if (!h.ok) return fail("bone data out of range");

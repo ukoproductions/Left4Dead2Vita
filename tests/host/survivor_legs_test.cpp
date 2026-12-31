@@ -305,6 +305,39 @@ TEST(legs_moving_on_far_from_the_exit_do_not_run_ahead) {
 }
 
 // v0.66.3 the team leader stands on a lift or a ferry: they join them there ([Bin] 0x103bf440).
+// v1.1.0 [Bin] on a team of nothing but bots (everybody plays the infected) StayClose contains MoveOn: they set off by
+// themselves once the round is on, wait for one that is left behind, and still back away from what is dangerous.
+TEST(legs_of_a_team_of_bots_alone_go_on_by_themselves) {
+    Bot k;
+    sbot::LegsSense s;
+    s.flow = 1000.f;
+    s.versus = true;
+    s.goal = true;
+    s.goal_pos[0] = 5000.f;
+    s.goal_area = 77;
+    add(&s, 1, false, 90.f, 1050.f);
+    s.leader = 0;
+    s.now = 1.f;
+    CHECK(k.run(s) == Legs::StayClose);
+    CHECK(k.o.move == LegsOut::Stand);  // with a person among them it would wait for that one
+    s.bots_only = true;
+    s.begun = false;
+    k.run(s);
+    CHECK(k.o.move == LegsOut::Stand && k.o.paused);
+    s.begun = true;
+    CHECK(k.run(s) == Legs::StayClose);
+    CHECK(k.o.move == LegsOut::To && k.o.area == 77);
+    s.mate[0].dist = 650.f, s.mate[0].flow = 300.f;
+    k.run(s);
+    CHECK(k.o.move == LegsOut::Stand && k.o.paused);
+    s.mate[0].dist = 90.f, s.mate[0].flow = 1050.f;
+    s.threat = s.threat_dangerous = s.threat_visible = true;
+    s.threat_id = 5;
+    s.threat_dist = 100.f;
+    s.danger_range = 300.f;
+    CHECK(k.run(s) == Legs::Retreat);
+}
+
 TEST(legs_join_the_leader_on_a_platform) {
     Bot k;
     sbot::LegsSense s = near_human(150.f);

@@ -78,7 +78,9 @@ struct Tuning {
     float gauntlet_kite = 3000.f;
     // v0.50: special infected (coop).
     int max_specials = 3;                    // z_minion_limit: living specials at once
-    int class_limit = 1;                     // z_smoker_limit .. z_charger_limit (all 1)
+    int class_limit[special::kClassCount] = {1, 1, 1, 1, 1, 1, 1, 1, 1};  // z_smoker_limit .. z_charger_limit, by special::Class (v1.1.0 each its own)
+    int team_specials = 4;                   // v1.1.0 z_max_player_zombies: in the modes with teams, instead of MaxSpecials
+    float team_respawn = 20.f;               // ... and versus_special_respawn_interval
     float special_initial_min = 30.f;        // director_special_initial_spawn_delay_min
     float special_initial_max = 60.f;        // director_special_initial_spawn_delay_max
     float special_respawn = 45.f;            // director_special_respawn_interval: a class after its last one died
@@ -309,7 +311,8 @@ public:
     // v0.51 [Bin] the boss plan, once per map, of the modes based on versus: whether this map gets a
     // Tank and a Witch and where along its flow (versus_boss_* and versus_tank/witch_chance*). `kind`:
     // 0 the campaign's first map, 1 a middle one, 2 its finale. max_flow: the nav mesh's.
-    void plan_bosses(int kind, float max_flow);
+    void plan_bosses(int kind, float max_flow, const float* chapter = nullptr);  // v1.1.0 `chapter`: [Data] its versus_boss_spawning (5 numbers, -1: the convar's)
+    void same_bosses(float max_flow);  // v1.1.0 [Bin] the second half has them where the first had
     // Orders::boss was placed (false: no hidden spot there; tried again further on). `none`: the
     // class cannot be placed at all (no model): given up.
     void boss_placed(special::Class c, bool ok, bool none = false);
@@ -324,6 +327,13 @@ public:
     // count the campaign's chapters (0: not in a campaign).
     void set_progress(int chapter_index, int chapter_count);
     int max_specials_now() const { return max_specials(); }
+    // v1.1.0 [Bin] 0x10265750, 0x10290550: a mode in which two teams play (all that is based on versus or scavenge, or lets
+    // players be infected). How many of each class there may be, by special::Class.
+    void set_teams(bool on) { teams_ = on; }
+    // v1.1.0 [Bin] 0x1027444e: the Tank run in a mode with teams has no infected but its players' (director_allow_infected_bots is not
+    // asked there).
+    void set_no_infected_bots(bool on) { no_bots_ = on; }
+    void class_limits(int out[special::kClassCount]) const;
     float special_respawn_now() const { return special_respawn(); }
     // EntFire calls the scripts made since the last call.
     void take_fires(std::vector<Fire>* out) { out->insert(out->end(), fires_.begin(), fires_.end()); fires_.clear(); }
@@ -504,7 +514,7 @@ private:
     int card_ = 0;
     bool threat_tank_ = false;    // one has come
     void shuffle_deck(Threat last);
-    bool class_started_ = false;
+    bool class_started_ = false, teams_ = false, no_bots_ = false;
     float class_t_[special::kClassCount] = {};
     float since_death_[special::kClassCount] = {};
     int progress_ = 0;
@@ -524,6 +534,8 @@ private:
     // Tanks still to place, those alive.
     bool boss_on_[2] = {false, false};
     float boss_frac_[2] = {0, 0};
+    bool kept_on_[2] = {false, false};  // v1.1.0 (same_bosses)
+    float kept_frac_[2] = {0, 0};
     float max_flow_ = 0;
     float boss_retry_t_ = 0;
     int tanks_left_ = 0;

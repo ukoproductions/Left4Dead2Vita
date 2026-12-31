@@ -86,6 +86,12 @@ void GameMusic::cue(const net::MusicMsg& m, double now) {
         case net::Cue::SurvivalStart: player_.survival_start(deck_); break;
         case net::Cue::Won: player_.won(deck_); break;
         case net::Cue::Lost: player_.lost(deck_); break;
+        case net::Cue::ScavengeStart: player_.scavenge(deck_, music::Scavenge::Start); break;  // v1.1.0
+        case net::Cue::ScavengeHalf: player_.scavenge(deck_, music::Scavenge::Half); break;
+        case net::Cue::ScavengeEnd: player_.scavenge(deck_, music::Scavenge::End); break;
+        case net::Cue::ScavengeOvertime: player_.scavenge(deck_, music::Scavenge::Overtime); break;
+        case net::Cue::ScavengeOvertimeEnd: player_.scavenge(deck_, music::Scavenge::OvertimeEnd); break;
+        case net::Cue::ScavengeLevel: player_.scavenge(deck_, music::Scavenge::Level, static_cast<int>(m.piece)); break;
         case net::Cue::State:
         case net::Cue::MegaMob:
         case net::Cue::kCount: break;

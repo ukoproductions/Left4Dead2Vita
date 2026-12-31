@@ -6,7 +6,7 @@ It is built with VitaSDK and vitaGL, in its own code, and reads the data of your
 - the campaigns from the main menu, chapter by chapter, with the game's director, scripts and finales;
 - the survivors, played alone with bots or together with up to three others, over the internet or in the same room;
 - the common infected and all eight special infected, weapons, items, hints, speech, sound and music;
-- the other modes start as well; in Versus and Scavenge the infected stay computer-controlled.
+- the other modes with their own rules: Survival with its medals, Scavenge with its rounds, Versus with both teams (you can play the infected), and the mutations.
 
 `CHANGELOG.md` and `KNOWN_ISSUES.md` give the current state. 1.0.0 to 1.0.5 have run on real Vitas; much of the game was only looked at closely on a PC, in the Vita3K emulator.
 In Vita3K, choose the Vulkan renderer: with OpenGL it crashes and draws stray triangles.
@@ -18,8 +18,8 @@ This is a fan project. It is not made, supported or endorsed by Valve. Left 4 De
 
 ## Installing
 
-1. Download `Left4Dead2Vita-1.0.7.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it.
-2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.0.7.vpk`.
+1. Download `Left4Dead2Vita-1.1.0.zip` from the [releases](https://github.com/ukoproductions/Left4Dead2Vita/releases) and unzip it.
+2. Run `L4D2VitaConverter.exe` on the PC that has the game, as described below. It writes a folder `l4d2vita` and the app, `l4d2vita-1.1.0.vpk`.
 3. Copy the folder to `ux0:data/` on the Vita. Copy the `.vpk` over too and install it with VitaShell (press Cross on it).
 4. The Vita needs `libshacccg.suprx` in `ur0:data/`, Sony's shader compiler (see below). Many homebrew games need it, so it may be there already.
 
@@ -43,7 +43,7 @@ The same steps from WSL or Linux are the tools in `build/host` (see Host tools b
 
 ## Playing together
 
-Every player needs 1.0.6 or newer, best the same version (older ones can't play along), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
+Every player needs 1.1.0 (older versions can't play along), and the campaign that is played, converted from their own copy of the game. The Vitas must be on Wi-Fi.
 
 - **Find a lobby:** Campaign (or another mode) > **Play Online** lists every open lobby, whatever its mode, with its campaign, its players and the ping. Pick one and press Cross to join. **Play With Friends** lists the ones of that
   mode only. Left and right switch between public and LAN games. **Join by address** takes a host's address.
@@ -55,6 +55,8 @@ Every player needs 1.0.6 or newer, best the same version (older ones can't play 
 - **In the lobby** the leader starts the game. **Edit Game Settings** changes the campaign, chapter and difficulty. **Permissions** makes the lobby private (on nobody's list; for those you invite) or public again. To send a
   player away, the leader presses right, chooses them and presses Cross twice.
 
+- **Play the infected:** in the lobby of a mode with two teams (Versus, Realism Versus, Versus Survival, Scavenge and some mutations), Choose Character has a row "Infected". Bots fill both teams. As a ghost, R brings you to life where that is
+  allowed, and SQUARE puts you beside the next survivor. Alive, R is what your class can do (pounce, tongue, vomit, spit, ride, charge, throw) and L the claws; the upper left corner of the rear touchpad crouches. After each half the teams change sides.
 - **Join a running game** the same ways: the lists show running games too ("In Game"). You take over a bot, with its health and things. Once the finale has started nobody can join any more. To invite somebody into your running game, press START and choose Invite Friends.
 - **Talk to each other:** hold the lower left corner of the screen and speak, in the lobby and in the game. START VOICE CHAT in the lobby keeps the microphone open, in the game too, until you stop it there or under Options > Microphone (also in the pause menu). Whoever speaks has a symbol in their panel. To mute somebody, press right in the
   lobby's list and choose Mute Player; Options turns all voices off. The microphone is closed unless you hold the corner or opened it yourself, and nothing is recorded or kept. An open one sends only while somebody speaks. The voices are not encrypted on their way.
@@ -172,7 +174,7 @@ The layout is the game's own for the Xbox 360 controller (`cfg/360controller.cfg
 | Screen, lower left corner | Left stick pressed | Touch: speak about what you look at. Hold: talk to the other players |
 | Screen, lower right corner | Right stick pressed | Zoom of the scoped rifles |
 | START | START | Pause menu |
-| SELECT | BACK | Scores (not in yet) |
+| SELECT (held) | BACK | Score table |
 
 The Vita has no LB and RB, and its sticks can't be pressed, so its touchpads stand in for those four. The lower half of the rear touchpad does nothing: the fingers that hold the Vita can rest there. A PS TV has no rear touchpad; there the
 screen's upper corners are LB and RB.

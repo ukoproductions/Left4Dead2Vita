@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <cstring>
+#include <thread>
 
 #include "gamefs.h"
 #include "particles.h"
@@ -433,7 +435,8 @@ const particles::Instance* instance_of(const particles::System& s, const char* n
     return nullptr;
 }
 // A floor at height 0, except where x > 60: there it falls away.
-float floor_trace(void*, const float a[3], const float b[3], bool) {
+float floor_trace(void*, const float a[3], const float b[3], bool, float n[3]) {
+    if (n) n[0] = n[1] = 0.f, n[2] = 1.f;
     if (a[0] > 60.f || a[2] < 0.f || b[2] >= 0.f) return 1.f;
     return a[2] / (a[2] - b[2]);
 }
@@ -807,6 +810,216 @@ TEST(files_of_the_version_before_still_load) {
         CHECK(finite_particles(s));
     }
     CHECK(s.particle_count() > 0);
+}
+
+// v1.1.0 Many effects at once, stepped one after another and by three threads: the same particles, to the last bit.
+namespace {
+void run_on_threads(void*, int n, void (*fn)(void*, int, int), void* arg) {
+    std::atomic<int> next{0};
+    auto work = [&](int w) {
+        for (int i; (i = next++) < n;) fn(arg, i, w);
+    };
+    std::thread a(work, 1), b(work, 2);
+    work(0);
+    a.join();
+    b.join();
+}
+}  // namespace
+
+TEST(side_by_side_as_one_after_another) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    const std::vector<std::string> names = {"gas_explosion_main", "fire_window_hotel2", "spitter_areaofdenial", "boomer_explode", "blood_impact_infected_01", "molotov_explosion",
+                                            "weapon_muzzle_flash_pistol_FP", "smoke_gib_01", "tank_rock_throw_ground"};
+    pcfc::Result file;
+    std::vector<std::string> have;
+    for (const std::string& n : names) {
+        pcfc::Result one;
+        if (pcfc::convert(fs, {n}, &one, &err)) have.push_back(n);
+    }
+    std::printf("    %zu of %zu effects are in this game\n", have.size(), names.size());
+    CHECK(have.size() >= 4);
+    CHECK(pcfc::convert(fs, have, &file, &err));
+    particles::System s[2];
+    const char* e = nullptr;
+    for (particles::System& x : s) CHECK(x.load(file.vpcf.data(), file.vpcf.size(), &e));
+    s[1].set_parallel(run_on_threads, nullptr);
+    size_t most = 0, steps = 0;
+    for (int f = 0; f < 240; ++f) {
+        if (f % 6 == 0 && f < 150)
+            for (particles::System& x : s) {
+                particles::ControlPoint cp;
+                cp.pos[0] = static_cast<float>(f * 3), cp.pos[1] = static_cast<float>((f * 7) % 100);
+                x.start(have[static_cast<size_t>(f / 6) % have.size()].c_str(), cp);
+            }
+        for (particles::System& x : s) {
+            x.update(1.f / 40.f);
+            x.drawn();
+        }
+        CHECK_EQ(s[0].instances().size(), s[1].instances().size());
+        for (size_t i = 0; i < s[0].instances().size() && i < s[1].instances().size(); ++i) {
+            const particles::Instance &a = s[0].instances()[i], &b = s[1].instances()[i];
+            bool same = a.def == b.def && a.rng == b.rng && a.p.size() == b.p.size();
+            for (size_t k = 0; same && k < a.p.size(); ++k)
+                same = std::memcmp(a.p[k].pos, b.p[k].pos, 12) == 0 && std::memcmp(a.p[k].vel, b.p[k].vel, 12) == 0 && a.p[k].alpha == b.p[k].alpha &&
+                       a.p[k].radius == b.p[k].radius && a.p[k].rot == b.p[k].rot && a.p[k].id == b.p[k].id;
+            CHECK(same);
+            steps += a.p.size();
+        }
+        most = std::max(most, static_cast<size_t>(s[0].particle_count()));
+    }
+    std::printf("    at most %zu particles in %zu steps of one, all the same\n", most, steps);
+    CHECK(most > 200);
+}
+
+// v1.1.0 the blood on the picture: every spot lies where a particle of its parent was, none in the middle; and it all ends.
+TEST(blood_on_the_picture) {
+    gamefs::GameFS fs;
+    std::string err;
+    pcfc::Result r;
+    if (!fs.mount_gameinfo(L4D2_GAME_DIR, "left4dead2", &err)) return;
+    CHECK(pcfc::convert(fs, {"screen_blood_splatter", "screen_blood_splatter_melee", "screen_blood_splatter_melee_blunt", "screen_mud_splatter",
+                             "blood_chainsaw_constant_fp", "gore_wound_arterial_spray_1", "gore_wound_fullbody_1"}, &r, &err));
+    for (const std::string& w : r.warnings) CHECK(w.find("control points from particle positions\" (") == std::string::npos);
+    particles::System s;
+    const char* e = nullptr;
+    CHECK(s.load(r.vpcf.data(), r.vpcf.size(), &e));
+    for (const char* name : {"screen_blood_splatter", "screen_blood_splatter_melee", "screen_blood_splatter_melee_blunt", "screen_mud_splatter"}) {
+        int seen = 0, middle = 0, first = -1, most = 0;
+        float t = 0, far = 0;
+        for (int run = 0; run < 20; ++run) {
+            const int id = s.start(name, particles::ControlPoint());
+            CHECK(id > 0);
+            t = 0;
+            for (int f = 0; f < 900 && s.alive(id); ++f, t += 1.f / 60.f) {
+                s.update(1.f / 60.f);
+                int n = 0;
+                for (const particles::Instance& in : s.instances()) {
+                    if (!particles::draw_op(s.view(), s.view().systems[in.def])) continue;
+                    for (const particles::Particle& p : in.p) {
+                        ++n;
+                        const float d = std::sqrt(p.pos[0] * p.pos[0] + p.pos[1] * p.pos[1]);
+                        far = std::max(far, d);
+                        if (f == 30 || p.age < 0.02f) ++seen, middle += d < 5.f;
+                    }
+                }
+                most = std::max(most, n);
+                if (n && first < 0) first = f;
+                CHECK(finite_particles(s));
+            }
+            CHECK(!s.alive(id));
+        }
+        std::printf("    %s: first in frame %d, at most %d spots, %d of %d in the middle, %.0f out, over after %.1f s\n", name, first, most, middle, seen, far, t);
+        CHECK(first >= 0 && first <= 3);
+        CHECK(seen > 40 && middle * 10 < seen && far > 60.f && far < 260.f);
+    }
+    // The chainsaw's spray and a wound's go on until they are stopped, and turn about their axis without flying off.
+    const int saw = s.start("blood_chainsaw_constant_fp", particles::ControlPoint());
+    for (int f = 0; f < 240; ++f) s.update(1.f / 60.f);
+    CHECK(s.alive(saw) && s.particle_count() > 30 && finite_particles(s));
+    s.stop(saw);
+    for (int f = 0; f < 400; ++f) s.update(1.f / 60.f);
+    CHECK(!s.alive(saw));
+}
+
+// v1.1.0 what a pipe bomb throws about: pushed off the ground it lies on, and bouncing off it.
+TEST(the_sparks_of_a_bomb_leave_the_ground) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    pcfc::Result r;
+    CHECK(pcfc::convert(fs, {"weapon_pipebomb", "weapon_pipebomb_blinking_light"}, &r, &err));
+    for (const std::string& w : r.warnings) CHECK(w.find("not supported") == std::string::npos);
+    particles::System s;
+    const char* e = nullptr;
+    CHECK(s.load(r.vpcf.data(), r.vpcf.size(), &e));
+    // The floor of floor_trace at 0, everywhere.
+    s.set_world([](void*, const float a[3], const float b[3], bool, float n[3]) {
+        if (n) n[0] = n[1] = 0.f, n[2] = 1.f;
+        if (a[2] < 0.f) return 0.f;
+        return b[2] >= 0.f ? 1.f : a[2] / (a[2] - b[2]);
+    }, nullptr);
+    particles::ControlPoint cp;
+    cp.pos[2] = 2.f;
+    CHECK(s.start("weapon_pipebomb", cp) > 0);
+    float highest = 0.f, lowest = 1e9f, widest = 0.f;
+    int most = 0, told = 0;
+    float t = 0.f;
+    for (; t < 12.f && !s.instances().empty(); t += 1.f / 60.f) {
+        s.update(1.f / 60.f);
+        s.drawn();
+        most = std::max(most, s.particle_count());
+        CHECK(finite_particles(s));
+        for (const auto& in : s.instances()) {
+            const std::string name = s.view().str(s.view().systems[in.def].name);
+            // Control point 1 is 10 above the bomb, 11 and 12 the push from the ground: up, by the share of the 90 it feels for.
+            if (in.parent && in.cp_count > 12 && name == "weapon_pipebomb_child_shrapnel") {
+                ++told;
+                CHECK_NEAR(in.cp[1].pos[2], 12.f, 1e-3f);
+                CHECK_NEAR(in.cp[11].pos[2], 1.f - 12.f / 90.f, 1e-3f);
+                CHECK_NEAR(in.cp[12].pos[0], 1.f - 12.f / 90.f, 1e-3f);
+            }
+            if (name.find("spark") == std::string::npos && name.find("shrapnel") == std::string::npos) continue;
+            for (const auto& p : in.p) {
+                highest = std::max(highest, p.pos[2]);
+                lowest = std::min(lowest, p.pos[2]);
+                widest = std::max(widest, std::sqrt(p.pos[0] * p.pos[0] + p.pos[1] * p.pos[1]));
+            }
+        }
+    }
+    std::printf("  a pipe bomb: up to %d particles, %.1f s, sparks up to %.0f high and %.0f wide, the lowest at %.1f\n", most, t, highest, widest, lowest);
+    CHECK(told > 0);
+    CHECK(highest > 40.f && widest > 60.f);
+    CHECK(t < 10.f);           // it ends by itself
+    CHECK(s.endless("weapon_pipebomb_blinking_light"));  // that one doesn't: whoever starts it has to stop it
+    CHECK(!s.endless("weapon_pipebomb"));
+}
+
+// v1.1.0 what a bullet draws: one spark from the muzzle to where it hit, and gone when it is there. And nothing of the
+// bomb's flash that the game keeps at the world's origin is drawn on the bomb.
+TEST(a_tracer_flies_from_the_muzzle_to_the_hit) {
+    std::string dir = L4D2_GAME_DIR, err;
+    if (const char* e = std::getenv("L4D2_GAME_DIR")) dir = e;
+    gamefs::GameFS fs;
+    if (!fs.mount_gameinfo(dir, "left4dead2", &err)) return;
+    pcfc::Result r;
+    CHECK(pcfc::convert(fs, {"weapon_tracers", "weapon_tracers_incendiary", "weapon_tracers_explosive", "weapon_pipebomb"}, &r, &err));
+    // (the one that isn't: which way the wake behind an explosive one faces)
+    for (const std::string& w : r.warnings) CHECK(w.find("not supported") == std::string::npos || w.find("Normal Align to CP") != std::string::npos);
+    particles::System s;
+    const char* e = nullptr;
+    CHECK(s.load(r.vpcf.data(), r.vpcf.size(), &e));
+    particles::ControlPoint cp[2];
+    cp[0].pos[0] = 100.f;
+    cp[1].pos[0] = 100.f;
+    cp[1].pos[1] = 2000.f;
+    CHECK(s.start("weapon_tracers", cp, 2) > 0);
+    float far = 0.f, t = 0.f;
+    int seen = 0;
+    for (; t < 2.f && !s.instances().empty(); t += 1.f / 60.f) {
+        s.update(1.f / 60.f);
+        for (const auto& in : s.instances())
+            for (const auto& p : in.p) {
+                ++seen;
+                CHECK_NEAR(p.pos[0], 100.f, 0.1f);
+                far = std::max(far, p.pos[1]);
+            }
+    }
+    std::printf("  a tracer: %.2f s, as far as %.0f\n", t, far);
+    CHECK(seen > 0 && far > 1000.f && far < 2010.f);
+    CHECK(t > 2000.f / 9000.f - 0.05f && t < 2000.f / 7000.f + 0.2f);
+    cp[0].pos[0] = cp[0].pos[1] = 5000.f;
+    CHECK(s.start("weapon_pipebomb", cp[0]) > 0);
+    for (t = 0.f; t < 0.3f; t += 1.f / 60.f) {
+        s.update(1.f / 60.f);
+        for (const auto& in : s.instances()) {
+            if (std::string(s.view().str(s.view().systems[in.def].name)) != "weapon_pipebomb_child_flash_screen") continue;
+            for (const auto& p : in.p) CHECK(std::fabs(p.pos[0]) < 3.f && std::fabs(p.pos[1]) < 3.f);
+        }
+    }
 }
 
 TEST_MAIN()

@@ -45,7 +45,8 @@ constexpr float kDeadEye = 14.f;  // [Bin] client.dll's view heights: a dead pla
 class Spectator {
 public:
     // Each frame, with whether one's own survivor is dead and where the player looks (yaw, pitch), which the view starts from.
-    void update(bool dead, const float look[2], const Input& in, const Target* t, int n, float dt);
+    // v1.1.0 `at_once`: who plays the infected has no body to look at first.
+    void update(bool dead, const float look[2], const Input& in, const Target* t, int n, float dt, bool at_once = false);
     View view() const { return view_; }
     int target() const { return view_ == View::Chase || view_ == View::Eyes ? target_ : -1; }  // -1: nobody
     float dead_for() const { return dead_for_; }

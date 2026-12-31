@@ -319,6 +319,7 @@ void Face::attach(const SceneFile* scenes, const Model* model) {
     now_.assign(model->h->desc_count, 0.f);
     for (uint32_t k = 0; k < model->h->controllers.count; ++k) ctl_[k] = clampf(0.f, model->ctl[k].min, model->ctl[k].max);
     model->run(ctl_.data(), now_.data());
+    ran_ = ctl_;
     slow_ = now_;
     blink_in_ = random(1.5f, 4.f);
 }
@@ -429,7 +430,11 @@ void Face::update(float dt) {
             if (e.actor == actor_ && e.kind == EV_SPEAK) speak(e);
         if (time_ > length_) scene_ = Scene();
     }
-    model_->run(ctl_.data(), now_.data());
+    // v1.1.0 the rules read nothing else: with the same controllers (a face at rest) they give the same weights again.
+    if (ran_.size() != ctl_.size() || memcmp(ran_.data(), ctl_.data(), ctl_.size() * sizeof(float)) != 0) {
+        model_->run(ctl_.data(), now_.data());
+        ran_ = ctl_;
+    }
     // [SDK] the delayed weights: ExponentialDecay(0.8, 0.033, dt).
     const float d = dt > 0 ? expf(logf(0.8f) / 0.033f * dt) : 1.f;
     moved_ = false;

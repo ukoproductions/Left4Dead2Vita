@@ -81,6 +81,12 @@ private:
         float hung[12] = {};
         bool lit_at = false;   // v0.62.9 "lightingorigin": lit where that entity stands
         float light[3] = {0, 0, 0};
+        // v1.1.0 as it was drawn or looked at last: its bones, the box round them, and what they were worked out from. Most of
+        // them stand still nearly all the time (c5m3's bridge until it is hit: 1.0 to 1.7 ms a frame for nothing).
+        anim::Animator shown;
+        float shown_at[12] = {};
+        float mn[3] = {}, mx[3] = {};
+        std::vector<float> skin;  // empty: not yet
     };
     int model_index(const char* stem, const char* data_dir, render::TexFilter filter, void (*log)(const char*, ...));
     int lib_index(const char* name, const char* data_dir);

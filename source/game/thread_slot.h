@@ -9,7 +9,8 @@
 
 namespace par {
 
-constexpr int kSlots = 4;
+// v1.1.0 4: the thread of the physics (it asks the coll::World alone, never the ways: those have kWays sets).
+constexpr int kWays = 4, kPhysics = 4, kSlots = 5;
 using SlotFn = int (*)();
 inline SlotFn g_slot_fn = nullptr;
 

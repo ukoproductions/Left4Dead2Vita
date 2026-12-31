@@ -4,6 +4,7 @@
 // pcfconv (task 25): the game's particle systems to <out>/particles/effects.vpcf, and their
 // materials' textures to <out>/textures/. Always the systems the viewer itself starts; with
 // --map, also every effect_name of the map's info_particle_system entities.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "../../../source/game/cutouts.h"
 #include "bsp.h"
 #include "gamefs.h"
 #include "kv.h"
@@ -126,7 +128,21 @@ int main(int argc, char** argv) {
                           "weapon_grenadelauncher_water", "weapon_grenadelauncher_water_splash",
                           // the mounted guns
                           "weapon_muzzle_flash_50cal", "weapon_tracers_50cal", "weapon_shell_casing_50cal",
-                          "weapon_muzzle_flash_minigun", "weapon_tracers_minigun", "weapon_shell_casing_minigun"})
+                          "weapon_muzzle_flash_minigun", "weapon_shell_casing_minigun", "minigun_overheat_smoke",
+                          // v1.1.0 what every bullet draws (client.dll 0x10016190), what the special rounds do where they hit
+                          // (0x102f35b0), a pipe bomb on soft ground and in water (server.dll 0x103de18d)
+                          "weapon_tracers", "weapon_tracers_incendiary", "weapon_tracers_explosive", "impact_incendiary_generic",
+                          "impact_explosive_ammo_world", "impact_explosive_ammo_small", "impact_explosive_ammo_large",
+                          "weapon_pipebomb_dirt", "weapon_pipebomb_water", "weapon_pipebomb_water_splash",
+                          // [Data] the casings that the clips of the guns in one's own hands throw out (AE_CL_CREATE_PARTICLE_BRASS)
+                          "weapon_shell_casing_9mm_L4D2_fp", "weapon_shell_casing_9mm_fp", "weapon_shell_casing_desert_eagle_fp",
+                          "weapon_shell_casing_rifle_L4D2_fp", "weapon_shell_casing_rifle_M60_fp", "weapon_shell_casing_rifle_fp",
+                          "weapon_shell_casing_shotgun_L4D2_Orange_fp", "weapon_shell_casing_shotgun_L4D2_Red_fp"})
+        names.push_back(n);
+    // v1.1.0 [Bin] buckshot's blood (server.dll 0x103fee00); the blood and mud on the picture (client.dll 0x102bf810), the
+    // chainsaw's as it cuts (0x102f7ff0).
+    for (const char* n : {"blood_impact_infected_01_shotgun", "screen_blood_splatter", "screen_blood_splatter_melee",
+                          "screen_blood_splatter_melee_blunt", "screen_mud_splatter", "blood_chainsaw_constant_fp"})
         names.push_back(n);
     gamefs::GameFS fs;
     std::string err;
@@ -148,11 +164,22 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> b;
             if (!fs.read(p, b)) continue;
             const std::string t(b.begin(), b.end());
-            const size_t k = t.find("\"MuzzleFlashEffect_1stPerson\"");
-            if (k == std::string::npos) continue;
-            const size_t q0 = t.find('"', k + 30), q1 = q0 == std::string::npos ? q0 : t.find('"', q0 + 1);
-            if (q1 != std::string::npos && q1 > q0 + 1) names.push_back(t.substr(q0 + 1, q1 - q0 - 1));
+            for (const std::string key : {"\"MuzzleFlashEffect_1stPerson\"", "\"MuzzleFlashEffect_3rdPerson\"", "\"EjectBrassEffect\""}) {  // v1.1.0 the last two
+                const size_t k = t.find(key);
+                if (k == std::string::npos) continue;
+                const size_t q0 = t.find('"', k + key.size()), q1 = q0 == std::string::npos ? q0 : t.find('"', q0 + 1);
+                if (q1 != std::string::npos && q1 > q0 + 1) names.push_back(t.substr(q0 + 1, q1 - q0 - 1));
+            }
         }
+    }
+    // v1.1.0 every wound's own blood ([Data] scripts/damagecutout*.txt, "ParticleEffect"): until now none of them was here.
+    for (int l = 0; l < cutout::kListCount; ++l) {
+        std::vector<uint8_t> b;
+        std::vector<cutout::Cutout> set;
+        if (!fs.read(cutout::list_file(l), b) || !cutout::parse(reinterpret_cast<const char*>(b.data()), b.size(), &set)) continue;
+        for (const cutout::Cutout& c : set)
+            for (const std::string& p : c.particles)
+                if (std::find(names.begin(), names.end(), p) == names.end()) names.push_back(p);
     }
     // The maps' info_particle_system effects (the entity lump with the map's lump files, as
     // mapconv reads it).

@@ -53,6 +53,8 @@ struct Chapter {
     std::string map, name, image;  // name: string token; image: under materials/vgui/
     bool available = false;        // its .vmap is on the memory card
     std::string variants;          // v0.51.1 [Data] "Tank=hulk_l4d1,Witch=witch_bride" (missions *Variant)
+    int versus_points = 0;         // v1.1.0 [Data] VersusCompletionScore; 0: not known (data from before 1.1.0)
+    float boss[5] = {-1, -1, -1, -1, -1};  // [Data] versus_boss_spawning: from, to, Tank's and Witch's chance, both near each other; -1: the convar's
 };
 struct Campaign {
     std::string title, image;
@@ -102,6 +104,7 @@ constexpr int kChallengeMode = 1;  // v0.57.1: Mutation, its mode chosen from Me
 // v0.57.1 [Data] a mutation of gamemodes.txt (not "hidden"): its mp_gamemode name and base.
 struct Mutation {
     std::string name, base;
+    bool sides = false;  // v1.1.0 [Data] "playercontrolledzombies": players play the infected too
 };
 
 // [Data] dropdowndifficulty.res and dropdowncharacters.res.
@@ -113,6 +116,9 @@ extern const char* const kCharacters[kCharacterCount];  // tokens: Nick, Rochell
 extern const char* const kCharacterPortraits[kCharacterCount];  // vgui/s_panel_*, "" for Random
 extern const char* const kCharactersL4D1[kCharacterCount];       // v0.46: Bill, Zoey, Louis, Francis, Random
 extern const char* const kCharacterPortraitsL4D1[kCharacterCount];
+constexpr int kAnyCharacter = 4;       // Random
+constexpr int kInfectedCharacter = 5;  // v1.1.0 [Data] dropdownversuscharacters.res: Infected, before Random; in modes with two teams
+constexpr int kRoundLimits[3] = {1, 3, 5};  // v1.1.0 [Data] dropdownroundlimit.res: Scavenge's
 
 // v0.59.0: Browse is the found games list ([Data] FoundGames.res), Lobby the game lobby
 // ([Data] gamelobby.res).
@@ -203,6 +209,7 @@ struct LobbyView {
     } players[4];
     std::string mode, map, share;  // share: what the host tells friends (Public games), else empty
     int difficulty = 1, access = kAccessLan;
+    bool sides = false;  // v1.1.0 a mode with two teams: Infected can be chosen
     // v1.0.6 voice chat: whether anybody here can hear this player, and whether the microphone could not be opened.
     bool voice_ready = false, voice_failed = false, voice_off = false;  // off: by the options
     // v0.62.8 survivor `c` is another player's (Random, 4, never is).
@@ -293,15 +300,29 @@ public:
     // v0.57.1: mode i's base mode ([Data] gamemodes.txt "base"; the app sets it).
     void set_mode_base(int i, const std::string& base) { if (i >= 0 && i < kModeCount) base_[i] = base; }
     const std::string& mode_base(int i) const { return base_[i]; }
+    // v1.1.0 modes with two teams, by the app; whether the chosen one is such a mode (in the lobby: the lobby's).
+    void set_mode_sides(int i, bool on) { if (i >= 0 && i < kModeCount) sides_[i] = on; }
+    bool two_sides() const;
+    std::string chosen_base() const;
+    // [Data] only Co-op's and Realism's settings have a difficulty (gamesettings_*create.res, L4D360UI_Difficulty_*); [Data] texts for
+    // a round limit are Scavenge's, [Ours] in the difficulty's place.
+    bool has_difficulty() const;
+    bool has_rounds() const { return chosen_base() == "scavenge"; }
+    int rounds() const { return kRoundLimits[rounds_]; }
+    int rounds_item() const { return rounds_; }
+    // The list of characters: what its line i stands for, and where a character is in it.
+    int character_count() const { return kCharacterCount + (two_sides() ? 1 : 0); }
+    int character_at(int i) const { return !two_sides() || i < kAnyCharacter ? i : i == kAnyCharacter ? kInfectedCharacter : kAnyCharacter; }
+    int character_line(int c) const { return c < kAnyCharacter ? c : !two_sides() ? kAnyCharacter : c == kInfectedCharacter ? kAnyCharacter : kAnyCharacter + 1; }
     // v0.57.1: each campaign's chapters become the mode's own list (the missions' "modes"
     // section of the mode, else of its base; realism plays coop's). Call after a mode change.
     void use_mode_list();
     std::string list_name() const;
     int campaign() const { return campaign_; }
     int chapter() const { return chapter_; }
-    int difficulty() const { return difficulty_; }
+    int difficulty() const { return has_difficulty() ? difficulty_ : 1; }  // v1.1.0 the others are played on Normal
     void set_difficulty(int d) { difficulty_ = d < 0 ? 0 : d > 3 ? 3 : d; }  // v0.61.0 the host's, on a client
-    int character() const { return character_; }
+    int character() const { return character_ == kInfectedCharacter && !two_sides() ? kAnyCharacter : character_; }
     // v0.46: the character list's name token and portrait for the selected campaign's
     // [Data] "survivor_set" (1: Bill, Zoey, Louis, Francis in Nick's .. Ellis's places).
     const char* character_token(int i) const;
@@ -395,6 +416,8 @@ private:
     float notice_ = 0;
     bool available_[kModeCount] = {true, true, true, true, true, true, true, true, true};
     std::string base_[kModeCount];
+    bool sides_[kModeCount] = {};
+    int rounds_ = 1;  // [Ours] best of three at first
     int mutation_ = 0;
     std::string list_ = "coop";
     bool mode_fly_ = false;

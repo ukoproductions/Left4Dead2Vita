@@ -85,13 +85,15 @@ struct AnimLibrary {
     void unload();
     // v1.0.1 Reads what these activities can show (anim::reach) before it is needed, off the main thread
     // (anim/read_ahead.h). Nothing happens for a library that is whole in memory.
-    void want(const char* const* activities, int count);
+    // `spare`: what the heap must have left besides ([Ours]).
+    void want(const char* const* activities, int count, size_t spare = 16u << 20);
+    void want_labels(const char* const* labels, int count, size_t spare = 16u << 20);  // v1.1.0 sequences by their own names
     void want_all();  // every animation of it; its file is closed once it has them
     // Sequence index by label (-1 if absent).
     int find_sequence(const char* label) const;
 
   private:
-    void ask(std::vector<uint8_t>& marked);
+    void ask(std::vector<uint8_t>& marked, size_t spare);
     uint32_t left = 0;  // animations not in memory yet
     void close_when_whole();
     bool load_file(const char* data_dir, const char* name, const char* dir);

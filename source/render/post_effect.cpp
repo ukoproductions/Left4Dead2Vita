@@ -4,6 +4,7 @@
 // See post_effect.h.
 #include "post_effect.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <vitaGL.h>
@@ -161,6 +162,49 @@ half4 main(float2 vUv : TEXCOORD0, float2 vAt : TEXCOORD1, uniform sampler2D uFr
 }
 )";
 
+// v1.1.0 The colour table and nothing else.
+const char* kFsTable = R"(
+float4 main(float2 vUv : TEXCOORD0, uniform sampler2D uFrame, uniform sampler2D uLut) : COLOR
+{
+    float3 c = tex2D(uFrame, vUv).rgb;
+    float z = c.b * 31.0;
+    float zf = frac(z);
+    float2 q = float2((c.r * 31.0 + 0.5 + (z - zf) * 32.0) / 1024.0, (c.g * 31.0 + 0.5) / 32.0);
+    float3 l0 = tex2D(uLut, q).rgb;
+    float3 l1 = tex2D(uLut, q + float2(0.03125, 0.0)).rgb;
+    return float4(l0 + (l1 - l0) * zf, 1.0);
+}
+)";
+
+constexpr size_t kTableBytes = 32 * 32 * 32 * 3;
+// A table of the game's: red fastest, blue slowest, three bytes an entry.
+bool read_table(const char* dir, const char* name, std::vector<uint8_t>* raw) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/textures/effects/%s.raw", dir, name);
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    raw->resize(kTableBytes);
+    const bool read = fread(raw->data(), 1, raw->size(), f) == raw->size();
+    fclose(f);
+    if (!read) raw->clear();
+    return read;
+}
+void table_texture(unsigned* tex, const uint8_t* px) {
+    const bool made = *tex != 0;
+    if (!made) glGenTextures(1, tex);
+    glBindTexture(GL_TEXTURE_2D, *tex);
+    if (made) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, 32, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1024, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
 unsigned link(unsigned vs, unsigned fs, const char* what) {
     if (!vs || !fs) return 0;
     const GLuint p = glCreateProgram();
@@ -237,6 +281,10 @@ bool PostEffect::init(const char* data_dir) {
         p.k = glGetUniformLocation(p.id, "uK");
         p.push = glGetUniformLocation(p.id, "uPush");
     }
+    if (Prog& p = table_only_; (p.id = link(flat, compile_shader(GL_CG_FRAGMENT_SHADER_EXT, kFsTable, "colour table fragment"), "colour table")) != 0) {
+        p.frame = glGetUniformLocation(p.id, "uFrame");
+        p.lut = glGetUniformLocation(p.id, "uLut");
+    }
     // x, y and what is read there. The small passes: the frame, and the rows past its top edge,
     // which read what the last row reads. Then the grid. `top_`: how far up the frame reaches in
     // the targets.
@@ -269,29 +317,17 @@ bool PostEffect::init(const char* data_dir) {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
     // The colour table: red fastest, blue slowest, three bytes an entry.
-    char path[256];
-    snprintf(path, sizeof path, "%s/textures/effects/thirdstrike.raw", data_dir);
-    if (FILE* f = fopen(path, "rb")) {
-        std::vector<uint8_t> raw(32 * 32 * 32 * 3), px(1024 * 32 * 4);
-        const bool read = fread(raw.data(), 1, raw.size(), f) == raw.size();
-        fclose(f);
-        if (read) {
-            for (int b = 0; b < 32; ++b)
-                for (int g = 0; g < 32; ++g)
-                    for (int r = 0; r < 32; ++r) {
-                        uint8_t* o = &px[static_cast<size_t>((g * 1024 + b * 32 + r) * 4)];
-                        memcpy(o, &raw[static_cast<size_t>((r + 32 * (g + 32 * b)) * 3)], 3);
-                        o[3] = 255;
-                    }
-            glGenTextures(1, &lut_);
-            glBindTexture(GL_TEXTURE_2D, lut_);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1024, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glBindTexture(GL_TEXTURE_2D, 0);
-        }
+    snprintf(dir_, sizeof dir_, "%s", data_dir);
+    if (std::vector<uint8_t> raw; read_table(data_dir, "thirdstrike", &raw)) {
+        std::vector<uint8_t> px(1024 * 32 * 4);
+        for (int b = 0; b < 32; ++b)
+            for (int g = 0; g < 32; ++g)
+                for (int r = 0; r < 32; ++r) {
+                    uint8_t* o = &px[static_cast<size_t>((g * 1024 + b * 32 + r) * 4)];
+                    memcpy(o, &raw[static_cast<size_t>((r + 32 * (g + 32 * b)) * 3)], 3);
+                    o[3] = 255;
+                }
+        table_texture(&lut_, px.data());
     }
     ready_ = true;
     LOGI("screen effects: ready; the last life's colours %s", lut_ ? "loaded" : "missing (textures/effects/thirdstrike.raw: run the converter's menu and HUD step again)");
@@ -359,6 +395,76 @@ unsigned PostEffect::scene(int w, int h, float* top) {
     return full_.tex;
 }
 
+void PostEffect::see_as(Sight s) {
+    const float to[2] = {s == Sight::Infected ? 1.f : 0.f, s == Sight::Ghost ? 1.f : 0.f};
+    if (s != Sight::Survivors && !sight_read_) {
+        sight_read_ = true;
+        const bool a = read_table(dir_, "infected", &sight_[0]), b = read_table(dir_, "ghost", &sight_[1]);
+        LOGI("screen effects: the infected's colours %s, a ghost's %s%s", a ? "loaded" : "missing", b ? "loaded" : "missing",
+             a && b ? "" : " (run the converter's menu and HUD step again)");
+    }
+    for (int k = 0; k < 2; ++k) {
+        float& w = sight_w_[k];
+        if (sight_[k].empty() || !ready_ || !table_only_.id) w = 0;
+        else if (w < to[k]) w = fminf(w + 0.1f, 1.f);
+        else if (w > to[k]) w = fmaxf(w - 0.1f, 0.f);
+        if (w < 0.001f) w = 0;
+        if (w > 0.999f) w = 1;
+    }
+    if (!coloured() || (mixed_w_[0] == sight_w_[0] && mixed_w_[1] == sight_w_[1])) return;
+    memcpy(mixed_w_, sight_w_, sizeof mixed_w_);
+    const int wa = static_cast<int>(sight_w_[0] * 256.f + 0.5f), wb = static_cast<int>(sight_w_[1] * 256.f + 0.5f), own = 256 - wa - wb;
+    static const uint8_t none[kTableBytes] = {};
+    const uint8_t* const ta = sight_[0].empty() ? none : sight_[0].data();
+    const uint8_t* const tb = sight_[1].empty() ? none : sight_[1].data();
+    std::vector<uint8_t> px(1024 * 32 * 4);
+    for (int b = 0; b < 32; ++b)
+        for (int g = 0; g < 32; ++g)
+            for (int r = 0; r < 32; ++r) {
+                uint8_t* o = &px[static_cast<size_t>((g * 1024 + b * 32 + r) * 4)];
+                const size_t at = static_cast<size_t>((r + 32 * (g + 32 * b)) * 3);
+                const int c[3] = {r * 255 / 31, g * 255 / 31, b * 255 / 31};
+                for (int k = 0; k < 3; ++k) {
+                    const int m = (c[k] * own + ta[at + static_cast<size_t>(k)] * wa + tb[at + static_cast<size_t>(k)] * wb + 128) >> 8;
+                    o[k] = static_cast<uint8_t>(m < 0 ? 0 : m > 255 ? 255 : m);
+                }
+                o[3] = 255;
+            }
+    table_texture(&mix_, px.data());
+}
+
+void PostEffect::apply_colours(int w, int h) {
+    if (!ready_ || !coloured() || !mix_ || !targets(w, h)) return;
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    copy(w, h);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, w, h);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, nullptr);
+    glUseProgram(table_only_.id);
+    glUniform1i(table_only_.frame, 0);
+    glUniform1i(table_only_.lut, 1);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, mix_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, full_.tex);
+    glDrawElements(GL_TRIANGLES, indices_ - kFlatIndices, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(static_cast<uintptr_t>(kFlatIndices * 2)));
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisableVertexAttribArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glDepthMask(GL_TRUE);
+    glUseProgram(0);
+}
+
 void PostEffect::apply(const screenfx::Values& v, float colours, bool bile, int w, int h) {
     if (!ready_ || !targets(w, h)) return;
     glDisable(GL_DEPTH_TEST);
@@ -393,7 +499,9 @@ void PostEffect::apply(const screenfx::Values& v, float colours, bool bile, int 
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);
-    const bool table = colours > 0.f && lut_;
+    const unsigned lut = coloured() && mix_ ? mix_ : lut_;  // v1.1.0 the infected's sight has its weights in its table
+    if (lut == mix_ && mix_ && coloured()) colours = 1.f;
+    const bool table = colours > 0.f && lut;
     const bool only = !long_ && bile && bile_.tex && bile_only_.id && !table && v.blur == 0.f && v.fade == 0.f && v.contrast == v.edge && v.contrast <= 0.f && v.contrast > -0.75f;
     const Prog& p = only ? bile_only_ : prog_[bile && bile_.tex ? 1 : 0][table ? 1 : 0];
     glUseProgram(p.id);
@@ -415,7 +523,7 @@ void PostEffect::apply(const screenfx::Values& v, float colours, bool bile, int 
     }
     if (p.lut != -1) {
         glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, lut_);
+        glBindTexture(GL_TEXTURE_2D, lut);
     }
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, small_[0].tex);

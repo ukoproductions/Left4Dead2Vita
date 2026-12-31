@@ -115,7 +115,7 @@ public:
     void lobby_changed() { lobby_dirty_ = true; }
     void start_game(const Start& start);
     // v1.0.6 somebody may come in while the game is on: Event::Joined, then the lobby says which survivor they asked for
-    // (kCharacterCount - 1: any). The game gives them one, in lobby(), and start_for tells them, and only them, to begin.
+    // (kAnyCharacter, kInfectedChoice: any). The game gives them one, in lobby(), and start_for tells them, and only them, to begin.
     void let_in(bool on) { let_in_ = on; }
     // ... the lobby is for `n` players now (another mode was chosen); who is in it stays.
     void set_most(int n);

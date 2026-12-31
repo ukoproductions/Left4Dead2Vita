@@ -31,7 +31,8 @@ platform it stands on (section 16); then, while free to help, friends in trouble
 
 **Contains:** Wait. A Wait with no duration lasts 10 s **[Bin]**. On an all-bot team
 (`allow_all_bot_survivor_team`) it contains MoveOn instead. So with a human on the team, a bot
-stands still until one of the checks below sets it off.
+stands still until one of the checks below sets it off. Since 1.1.0 a team of nothing but bots, which only the modes with
+two teams have, goes on by itself like that, without the 10 s.
 
 **Each tick, in this order [Bin]:**
 1. Its bot is incapacitated or pinned: do nothing.
@@ -390,7 +391,8 @@ it uses it; it gives up after 5 s.
 ### Only without a living human
 
 Bots press lift buttons, press other buttons (`sb_use_button_range` 1000) and start finales only when all
-of their living friends are bots. In our game a round ends when no human is left, so this never happens.
+of their living friends are bots. Since 1.1.0 a round can have a survivor team of nothing but bots, and they
+press buttons there: docs/SPEC_modes.md, section 11.
 
 ## 11. How a survivor stands and turns (0.65.0) **[Bin]**
 

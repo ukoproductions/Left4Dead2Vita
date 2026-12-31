@@ -37,6 +37,7 @@ add_executable(l4d2vita
   app/main.cpp
   platform/log.cpp
   platform/mutex.cpp
+  platform/aside.cpp
   platform/jobs.cpp
   platform/heap_trace.cpp
   platform/input.cpp
@@ -56,11 +57,14 @@ add_executable(l4d2vita
   render/pixel_vis.cpp
   render/fill_test.cpp
   render/decals.cpp
+  render/team_marks.cpp
+  render/rope_renderer.cpp
   render/texture_cache.cpp
   render/sky_renderer.cpp
   render/character_renderer.cpp
   render/model_light.cpp
   anim/pose.cpp
+  anim/jiggle.cpp
   anim/animator.cpp
   anim/read_ahead.cpp
   game/director.cpp
@@ -90,6 +94,11 @@ add_executable(l4d2vita
   game/spectator.cpp
   game/inferno.cpp
   game/rock.cpp
+  game/rigid.cpp
+  game/rope.cpp
+  game/prop_physics.cpp
+  app/physics_feed.cpp
+  app/rope_feed.cpp
   game/rescue.cpp
   game/handover.cpp
   game/pill_change.cpp
@@ -129,6 +138,15 @@ add_executable(l4d2vita
   app/menu_draw.cpp
   app/end_screens.cpp
   app/scavenge_hud.cpp
+  app/res_panel.cpp
+  app/round_play.cpp
+  app/score_table.cpp
+  app/play_infected.cpp
+  game/res_layout.cpp
+  game/survival_goals.cpp
+  game/scavenge_round.cpp
+  game/versus_round.cpp
+    game/player_zombie.cpp
   app/multiplayer.cpp
   app/net_game.cpp
   platform/message.cpp

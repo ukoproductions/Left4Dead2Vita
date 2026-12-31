@@ -76,6 +76,14 @@ std::string surfaceprop(const phy::Collision& c) {
     return {};
 }
 
+std::string solid_key(const phy::Collision& c, const char* key) {
+    kv::Document d;
+    if (c.text.empty() || !parse_text(c.text, &d)) return {};
+    for (const kv::Node& n : d.root.children)
+        if (n.is_block && kv::iequals(n.key, "solid")) return std::string(n.get(key));
+    return {};
+}
+
 bool Surfaces::load(const gamefs::GameFS& fs) {
     entries_.clear();
     std::vector<uint8_t> b;
@@ -126,6 +134,16 @@ Surface Surfaces::get(const std::string& name) const {
     if (const std::string* v = key("walkright")) s.walk_right = *v;
     if (const std::string* v = key("runleft")) s.run_left = *v;
     if (const std::string* v = key("runright")) s.run_right = *v;
+    if (const std::string* v = key("impactsoft")) s.impact_soft = *v;
+    if (const std::string* v = key("impacthard")) s.impact_hard = *v;
+    if (const std::string* v = key("scraperough")) s.scrape = *v;
+    auto number = [&](const char* k, float* to) {
+        if (const std::string* v = key(k)) *to = static_cast<float>(std::atof(v->c_str()));
+    };
+    number("density", &s.density);
+    number("audiohardnessfactor", &s.hardness);
+    number("impacthardthreshold", &s.hard_threshold);
+    number("audiohardminvelocity", &s.hard_speed);
     return s;
 }
 

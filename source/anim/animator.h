@@ -109,6 +109,9 @@ public:
     // The composed local pose (bind pose, previous sequence, current faded in on top).
     // `scratch`: this thread's posing memory (null: the shared default, one thread only).
     void pose(Pose* out, PoseScratch* scratch = nullptr) const;
+    // v1.1.0 pose() gives what it gave when this was `o`: all it is made of is the same. A sequence in which nothing moves may
+    // be anywhere in its cycle.
+    bool poses_as(const Animator& o) const;
 
     // Gesture slot (the engine's gesture layers): a sequence composed on top of the main one at
     // full weight, with its own cycle, dropped when a non-looping one ends. Used for wrapper

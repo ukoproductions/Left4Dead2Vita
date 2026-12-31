@@ -98,7 +98,7 @@ The input and output system itself is in `docs/DESIGN_entity_io.md`. Buttons and
   - The game's fix scripts (`make_clip` in `anv_functions.nut`) make up to about 40 more per map when the round starts. They
     are entities like the map's own: named, turned by their `angles` (186 of 1,268), and `SetParent` hangs them on something.
     `c8m4_elevatorfix.nut` hangs one under the floor of No Mercy 4's lift, down the whole shaft, so that nobody falls through.
-- `func_playerinfected_clip` only stops infected that people play, so it is left out.
+- `func_playerinfected_clip` only stops infected that people play. Since 1.1.0 it is kept apart, in `maps/<name>.vteam` (`docs/SPEC_modes.md`, section 8).
 - `func_nav_blocker` and `script_nav_blocker` close nav areas. `teamToBlock` −1 closes them to everybody, 2 to survivors, 3 to infected.
   - [Bin] 0x1048c840, 0x1048c930: they **start open**, whatever the map says, until `BlockNav` (0x1048bd70); `UnblockNav` 0x1048c520. The public SDK's class starts shut. Taking that one closed 283 of them in 43 maps that the game leaves open (up to 0.66.6).
   - `affectsFlow` 1 (76 of them, in 25 maps): the way to the end does not lead through while it is shut (0x102ee100). Three seconds after one of these changes, the flow and the main route are worked out again (0x102e64a0, 0x102e6550).

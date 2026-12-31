@@ -217,6 +217,8 @@ struct Levels {
 // that point near the map's origin which has to be in front.
 bool ahead(const float eye[3], const float forward[3], const float target[3]);
 
+enum class Scavenge : uint8_t { Start, Half, End, Overtime, OvertimeEnd, Level };  // v1.1.0
+
 class Player {
 public:
     // `postfix`: [Data] worldspawn "musicpostfix". `start_type`: "startmusictype" (0 none).
@@ -231,6 +233,7 @@ public:
     void leave(Deck& d, bool first, const World& w);
     void safe_room(Deck& d);          // the chapter is over
     void survival_start(Deck& d);
+    void scavenge(Deck& d, Scavenge what, int level = 0);  // v1.1.0
     void final_battle(Deck& d);       // the rescue is there
     void won(Deck& d);
     void lost(Deck& d);

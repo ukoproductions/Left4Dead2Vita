@@ -3,6 +3,8 @@
 
 #include "ragdoll.h"
 
+#include "jiggle.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -641,7 +643,9 @@ void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World
     if (r->still >= p.sleep_time || r->settle >= p.settle_time || r->age >= p.max_time) r->asleep = true;
 }
 
-void bones(const Ragdoll& r, const vchrfmt::VchrView& body, float* world) {
+void bones(const Ragdoll& r, const vchrfmt::VchrView& body, float* world, jiggle::Body* swing) {
+    uint32_t next = 0;
+    const uint32_t swinging = !swing ? 0 : body.jiggle_count < jiggle::Body::kMax ? body.jiggle_count : jiggle::Body::kMax;
     const uint32_t nb = r.bones;
     const int root_bone = r.count ? body.ragdoll[0].bone : 0;
     float root[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -662,7 +666,76 @@ void bones(const Ragdoll& r, const vchrfmt::VchrView& body, float* world) {
         } else {
             mul34(root, r.rel + b * 12, world + b * 12);
         }
+        if (next < swinging && static_cast<uint32_t>(body.jiggles[next].bone) == b) {
+            if (i < 0) {
+                float goal[12];
+                memcpy(goal, world + b * 12, sizeof goal);
+                jiggle::step(body.jiggles[next], swing->s[next], swing->now, goal, world + b * 12);
+            }
+            ++next;
+        }
     }
+}
+
+int line(const Ragdoll& r, const float a[3], const float b[3], float* t) {
+    int which = -1;
+    float best = 1.f;
+    const float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    for (int i = 0; i < r.count; ++i) {
+        const Body& B = r.b[i];
+        const float rel[3] = {a[0] - B.x[0], a[1] - B.x[1], a[2] - B.x[2]};
+        float o[3], v[3], in = 0.f, out = 1.f;
+        qrot_inv(B.q, rel, o);
+        qrot_inv(B.q, d, v);
+        for (int k = 0; k < 3 && in <= out; ++k) {
+            if (fabsf(v[k]) < 1e-6f) {
+                if (o[k] < B.lo[k] || o[k] > B.hi[k]) in = 2.f;
+                continue;
+            }
+            const float x = (B.lo[k] - o[k]) / v[k], y = (B.hi[k] - o[k]) / v[k];
+            in = fmaxf(in, fminf(x, y));
+            out = fminf(out, fmaxf(x, y));
+        }
+        if (in <= out && in < best) best = in, which = i;
+    }
+    if (which >= 0 && t) *t = best;
+    return which;
+}
+
+static void rouse(Ragdoll* r) {
+    r->asleep = false;
+    r->still = r->settle = r->age = 0;
+}
+
+void push(Ragdoll* r, int i, const float j[3], const float at[3]) {
+    if (i < 0 || i >= r->count) return;
+    Body& B = r->b[i];
+    const float arm[3] = {at[0] - B.x[0], at[1] - B.x[1], at[2] - B.x[2]};
+    float turned[3], w[3];
+    cross(arm, j, turned);
+    inv_inertia(B, turned, w);
+    for (int a = 0; a < 3; ++a) B.v[a] += j[a] * B.inv_mass, B.w[a] += w[a];
+    // [Bin] phys2_ragdoll_clamp_linear_velocity 600, phys2_ragdoll_clamp_angular_velocity 30.
+    const float v2 = dot(B.v, B.v), w2 = dot(B.w, B.w);
+    if (v2 > 600.f * 600.f)
+        for (int a = 0; a < 3; ++a) B.v[a] *= 600.f / sqrtf(v2);
+    if (w2 > 30.f * 30.f)
+        for (int a = 0; a < 3; ++a) B.w[a] *= 30.f / sqrtf(w2);
+    rouse(r);
+}
+
+void push_all(Ragdoll* r, const float j[3]) {
+    float mass = 0;
+    for (int i = 0; i < r->count; ++i) mass += 1.f / r->b[i].inv_mass;
+    if (mass <= 0) return;
+    for (int i = 0; i < r->count; ++i) {
+        float* v = r->b[i].v;
+        for (int a = 0; a < 3; ++a) v[a] += j[a] / mass;
+        const float v2 = dot(v, v);
+        if (v2 > 600.f * 600.f)
+            for (int a = 0; a < 3; ++a) v[a] *= 600.f / sqrtf(v2);
+    }
+    rouse(r);
 }
 
 void root_origin(const Ragdoll& r, float out[3]) {

@@ -51,9 +51,9 @@ void InfectedCrowd::where(int i, int point, float w[12]) {
     anim::mul34(scratch_[0].world + at.bone * 12, at.local, w);
 }
 
-bool InfectedCrowd::point_on(uint32_t uid, int point, float at[3], float axis[3][3]) {
+bool InfectedCrowd::point_on(uint32_t uid, int point, float at[3], float axis[3][3], bool on_body) {
     const int i = by_uid(uid);
-    if (i < 0 || !visible_[i] || rag_on_[i] || !infected::alive(&agents_[i])) return false;
+    if (i < 0 || !visible_[i] || (!on_body && (rag_on_[i] || !infected::alive(&agents_[i])))) return false;
     const vchrfmt::VchrView& body = models_[agents_[i].model].view;
     if (point < 0 || static_cast<uint32_t>(point) >= body.header->attachments.count) return false;
     const vchrfmt::VchrAttachment& p = body.attachments[point];
@@ -269,7 +269,7 @@ bool InfectedCrowd::hurt_rock(uint32_t id, float amount, const float from[3]) {
         rock::Rock& r = rock_[k];
         if (r.id != id) continue;
         if (puppet_) {  // the host's to break
-            if (net_damage && amount > 0) net_damage(id, amount, false, from, 0, 0);
+            if (net_damage && amount > 0) net_damage(id, amount, false, from, 0, 0, nullptr);
             return false;
         }
         if (!rock::can_be_shot(r) || (r.health -= amount) > 0) return false;

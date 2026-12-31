@@ -24,6 +24,8 @@
 
 #include <stdint.h>
 
+#include <vector>
+
 #include "../game/screen_effect.h"
 
 namespace render {
@@ -48,6 +50,12 @@ class PostEffect {
     // anything drawn goes to their picture.
     bool begin_bile(int w, int h, float proj[16]);
     void end_bile(int w, int h);
+    // v1.1.0 [Bin] client 0x102712d0: who plays the infected sees the world in their colours (materials/correction/infected.raw),
+    // as a ghost in others (ghost.raw). Each frame a table's weight goes a tenth of the way to 1 or 0. Costs nothing at 0.
+    enum class Sight { Survivors, Infected, Ghost };
+    void see_as(Sight s);
+    bool coloured() const { return sight_w_[0] > 0.f || sight_w_[1] > 0.f; }
+    void apply_colours(int w, int h);  // ... and nothing else
     void set_long(bool on) { long_ = on; }  // v1.0.6 for a comparison: always the program that can do everything
 
   private:
@@ -68,9 +76,15 @@ class PostEffect {
     int luma_tex_ = -1, luma_step_ = -1, blur_tex_ = -1, blur_step_ = -1, fill_color_ = -1;
     Prog prog_[2][2];       // [bile][colour table]
     Prog bile_only_;        // v1.0.6 with no other effect
+    Prog table_only_;       // v1.1.0
     unsigned vbo_ = 0, ibo_ = 0, lut_ = 0;
     int indices_ = 0;
     float top_ = 1;
+    char dir_[200] = "";
+    std::vector<uint8_t> sight_[2];                   // the infected's table and the ghosts', read when first needed
+    bool sight_read_ = false;
+    float sight_w_[2] = {0, 0}, mixed_w_[2] = {-1, -1};
+    unsigned mix_ = 0;                                // the two by their weights, over the colours as they are
     Target full_, small_[2], bile_;
 };
 

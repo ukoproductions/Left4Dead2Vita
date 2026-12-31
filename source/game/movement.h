@@ -32,6 +32,7 @@ struct Params {
     float hull_maxs[3] = {16.f, 16.f, 71.f};
     float eye_height = 62.f;  // v1.0.6 [Bin] CTerrorGameRules' view vectors (server.dll 0x107acee0, client.dll 0x106e8550); 64 before
     uint32_t mask = vmapfmt::MASK_PLAYERSOLID;
+    bool infected = false;  // v1.1.0 a player of the infected: their own ladders and sides of ladders too
     // Crouching. [Bin] the same vectors: the ducked hull is 55 tall with the eyes at 44 (before v1.0.6 the SDK's 36 and
     // 28). [SDK] gamemovement: ducking takes 0.4 s on the ground (the view lowers, then the hull shrinks), standing
     // up 0.2 s, and in the air both are instant, the feet moving so the head stays put.
@@ -69,6 +70,7 @@ struct Ladder {
     // [Bin] CFuncSimpleLadder::Spawn gives it a solid brush model, and its contents (GRATE |
     // LADDER) stop a player: every ladder is solid to survivors, its top edge can be stood on.
     bool climb = true;
+    bool theirs = true;  // v1.1.0 the infected climb it ([Data] every func_simpleladder there is)
 };
 
 struct State {
@@ -130,6 +132,9 @@ bool ladder_within(const float from[3], const Ladder& L, const float dir[3], flo
 
 // Places the player at `feet`, nudging up (max step_height) out of any overlap.
 void spawn(State& s, const float feet[3], const coll::World& w, const Params& p);
+
+// v1.1.0 [Bin] 0x102d8310: whoever has a mounted gun is taken to its spot at once, as one step of walking would (0x102d7f30).
+void go_to(State& s, const float feet[3], const coll::World& w, const Params& p);
 
 // Advances one step of `dt` seconds.
 void update(State& s, const Input& in, float dt, const coll::World& w, const Params& p);

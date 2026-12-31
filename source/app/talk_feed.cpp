@@ -278,7 +278,7 @@ void TalkFeed::facts(int id, talker::Facts* f) {
     if (!closest.empty()) put("ClosestSurvivor", closest);
     put("DistToClosestSurvivor", num(nearest));
     put("TimeSinceGroupInCombat", num(group));
-    if (s >= 0 && s < 4) {
+    if (s >= 0 && s < 5) {
         yes("InCombat", in_combat(st_[s], false));
         yes("InCombatMusic", in_combat(st_[s], true));
         put("TimeSinceCombat", num(since_combat(st_[s])));
@@ -353,7 +353,7 @@ void TalkFeed::hurt(int who, Class cls) {
 }
 
 void TalkFeed::fired(int who) {
-    if (who >= -1 && who < 3) st_[who + 1].shot = now_;
+    if (who >= -1 && who < 4) st_[who + 1].shot = now_;
 }
 
 void TalkFeed::heard(const instr::Event& ev) {
@@ -502,7 +502,7 @@ bool TalkFeed::warn(int s, const float at[3], const float fwd[3]) {
     const uint32_t uid = f_.crowd->uid(best);
     if (w.warned[k] == uid || (w.warned[k] && now_ - w.warned_at[k] < static_cast<double>(kWarnAgain))) return false;
     bool also = false;
-    for (int o = 0; o < 4; ++o) also = also || (o != s && st_[o].warned[k] == uid);
+    for (int o = 0; o < 5; ++o) also = also || (o != s && st_[o].warned[k] == uid);
     if (!speech.say(id, also ? "PlayerAlsoWarnSpecial" : "PlayerWarnSpecial", {{"SpecialType", class_name(c)}})) return false;
     w.warned[k] = uid;
     w.warned_at[k] = now_;
@@ -708,7 +708,7 @@ void TalkFeed::blocked() {
 void TalkFeed::door_talk() {
     if (now_ < doors_at_) return;
     doors_at_ = now_ + 0.25;
-    int in[4], out[4], n_in = 0, n_out = 0;
+    int in[5], out[5], n_in = 0, n_out = 0;
     for (int s = 0; s < count(); ++s) {
         const player::Player* p = body(id_of(s));
         if (!p || p->life == player::Life::Dead) continue;

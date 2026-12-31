@@ -21,6 +21,7 @@
 #include "mdl.h"
 #include "mesh.h"
 #include "phy.h"
+#include "physconv.h"
 #include "settle.h"
 #include "proplight.h"
 #include "vmf.h"
@@ -66,6 +67,9 @@ struct Options {
     // materials are still added to the mesh's material list). Models with more than 65536
     // vertices are still baked as faces.
     Instances* instances = nullptr;
+    // v1.1.0 when set, every physics prop that is an instance is a body and has its hulls to itself, and so does each piece
+    // something breaks into (maps/<name>.vphys).
+    physconv::Bodies* bodies = nullptr;
 };
 
 // Instanced props (task 16b-2 phase B): each model (with its skin) stored once in model space,

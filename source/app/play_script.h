@@ -81,21 +81,38 @@ public:
     }
     // One of the words below.
     void say(const char* word) {
-        static const char* const kLosses[] = {"die", "lose", "people", "bodies", "specials", "mob", "mates"};
+        static const char* const kLosses[] = {"die", "lose", "people", "bodies", "specials", "mob", "mates", "sides"};
         if (!strcmp(word, "chapter")) chapter_ = true;
-        for (int k = 0; k < 7; ++k)
+        if (!strcmp(word, "aim")) aim_ = 8.f;
+        if (!strcmp(word, "board")) board = 4.f;
+        if (!strcmp(word, "ghosts")) ghosts = 20.f;
+        if (!strcmp(word, "heal")) heal = !heal;
+        for (int k = 0; k < 8; ++k)
             if (!strcmp(word, kLosses[k])) lose_ = k + 1;
+        static const char* const kClasses[] = {"smoker", "boomer", "hunter", "spitter", "jockey", "charger", "tank"};
+        for (int k = 0; k < 7; ++k)
+            if (!strcmp(word, kClasses[k])) hatch_ = k + 1;
     }
     // "chapter": the chapter is to be over now; once. Only the test program asks (L4D2VITA_ONLINE_TEST).
     // v1.0.0 "lose" (2): the whole team is to be dead now; v1.0.1 "die" (1): this player, "people" (3):
     // everybody but the bots, on the host. v1.0.3 on the host too: "bodies" (4) four dead infected before the
     // player, "specials" (5) one of each, "mob" (6) four infected alive; v1.0.4 "mates" (7):
-    // whoever joined is dead. Once, and only in a test build.
+    // whoever joined is dead. v1.1.0 "sides" (8): this player changes the team, and the round starts again. Once, and only in a test build.
     int take_loss() {
         const int l = lose_;
         lose_ = 0;
         return l;
     }
+    // v1.1.0 "hunter", "tank", ...: this player's ghost comes to life as one, wherever it is; its class (special::Class), 0: not asked.
+    int take_hatch() {
+        const int h = hatch_;
+        hatch_ = 0;
+        return h;
+    }
+    // v1.1.0 "aim": for 8 seconds this player's infected looks at the nearest survivor.
+    float board = 0, ghosts = 0;  // v1.1.0 seconds: the score table is up; an infected player sees three ghosts that are not there
+    bool heal = false;  // "heal": from now on (or no longer) the bots don't lose any health; only in a test build
+    bool aiming(float dt) { return aim_ > 0 && (aim_ -= dt, true); }
     bool take_chapter() {
         const bool c = chapter_;
         chapter_ = false;
@@ -106,7 +123,8 @@ private:
     const bench::Script& s_;
     float t_ = 0;
     bool chapter_ = false, has_put_ = false;
-    int lose_ = 0;
+    int lose_ = 0, hatch_ = 0;
+    float aim_ = 0;
     bench::Play::Put put_;
 };
 
@@ -182,15 +200,15 @@ public:
     }
 
     // This frame's controls, toward `goal` along the nav mesh; turns the player's view.
-    plat::InputState drive(float dt, const navm::NavMesh& nav, const float* goal, player::Player& pl, const float* look) {
+    plat::InputState drive(float dt, const navm::NavMesh& nav, const float* goal, player::Player& pl, const float* look, bool steers = false) {  // v1.1.0 steers: an infected, though their survivor is dead
         plat::InputState in;
         t_ += dt;
         const float* at = pl.mv.pos;
         const float moved = hypotf(at[0] - was_[0], at[1] - was_[1]);
         memcpy(was_, at, sizeof was_);
-        if (pl.life != player::Life::Alive) {
+        if (pl.life != player::Life::Alive && !steers) {
             push_ = 0;  // it hangs: no more pushing once it is pulled up
-            if (pl.life == player::Life::Dead) return in;
+            if (pl.life == player::Life::Dead && !steers) return in;
             if (press_) {  // v1.0.1 down on the ground the buttons work
                 in.held = in.pressed = press_;
                 press_ = 0;

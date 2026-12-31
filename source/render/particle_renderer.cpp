@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "particle_renderer.h"
+
+#include "../platform/jobs.h"
 #include "shader_cache.h"
 
 #include "flashlight.h"
@@ -384,6 +386,14 @@ bool ParticleRenderer::bends_light(const particles::System& s, bool seen) const 
     return false;
 }
 
+// v1.1.0 Drawn in two steps. The corners of every renderer of every system are worked out first, each into its own stretch
+// of verts_ (and, for those with eight corners, idx_): that is most of the work, and the job workers share it (set_jobs). Then the
+// main thread issues the draws in the systems' order, as before: the same corners, the same draws. The goo is one after another.
+namespace {
+int rope_cuts(const vpcf::Op& r) { return static_cast<int>(fminf(8.f, fmaxf(1.f, r.p[0]))); }
+constexpr size_t kArena = 64 * 1024;  // floats: what waits to be drawn is at most this (or one large system)
+}  // namespace
+
 void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, bool view_model, ParticleDrawStats* stats) {
     if (!ready_) return;
     const vpcf::View& v = s.view();
@@ -409,6 +419,7 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     for (int i = 0; i < 5; ++i) glEnableVertexAttribArray(static_cast<GLuint>(i));
+    particles::know_sheets(v);  // before several threads ask
 
     for (const particles::Instance& in : s.instances()) {
         const vpcf::System& d = v.systems[in.def];
@@ -421,22 +432,100 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         // v1.0.6 the colour from a second sequence; the alpha of a few goes with the fog.
         const vpcf::MaterialMore* more = v.more ? &v.more[d.material] : nullptr;
         const bool two_rows = more && more->dual == 2 && m.blend <= vpcf::BLEND_ADDSELF;
-        const float thins = more && pv.fog[2] > 0.f ? more->fog : 0.f;
         if (goo && (!pv.scene || !goo_[0].id || !noise_[d.material])) continue;
-        blobs_.clear();
+        if (goo) flush(v, pv, stats), blobs_.clear();
         // [SDK] a system without a renderer draws nothing; v0.66.2 one with several is drawn by each.
         for (const vpcf::Op* r = particles::draw_op(v, d); r; r = particles::draw_op(v, d, r)) {
         // 0.55.11: [Bin] the renderer's visibility inputs (particles::vis_scales): its pixel
         // input reads the point's pixel visibility (render/pixel_vis) each frame it is drawn.
-        particles::VisScales vis;
-        const bool vis_on = particles::vis_enabled(v, *r);
-        if (vis_on) {
+        Strip t;
+        t.vis_on = particles::vis_enabled(v, *r);
+        if (t.vis_on) {
             float pixels = 1.f;
             if (particles::vis_uses_pixels(*r) && pixel_vis_)
                 pixels = pixel_vis_->fraction(in.uid, particles::vis_point(*r, in), r->p[vpcf::kVisFirst + vpcf::VIS_PROXY_RADIUS]);
-            vis = particles::vis_scales(*r, in, pv.eye, pixels);
-            if (!(vis.alpha > 0.f)) continue;  // every particle's alpha would be 0: none drawn ([Ours] exact)
+            t.vis = particles::vis_scales(*r, in, pv.eye, pixels);
+            if (!(t.vis.alpha > 0.f)) continue;  // every particle's alpha would be 0: none drawn ([Ours] exact)
         }
+        t.in = &in;
+        t.r = r;
+        t.material = d.material;
+        t.goo = goo;
+        t.cut = cut;
+        const bool rope = r->type == vpcf::RENDER_ROPE;
+        t.tongue = look && look->look == vpcf::LOOK_CABLE && cable_.id;
+        t.mod = m.blend == vpcf::BLEND_MOD2X && mod_[0].id;
+        t.dual = two_rows && !rope;
+        t.frames = cut || t.mod || rope || t.tongue ? 0 : t.dual ? 2 : moves_[d.material] ? 1 : 0;  // which programs
+        t.width = static_cast<size_t>(t.dual ? kDualFloats : t.frames || cut ? kTwoFloats : kOneFloats);
+        // v1.0.6 pictures large on the screen are drawn as the shape round what shows of them.
+        t.trims = v.shapes && more && more->size[0] && focal > 0.f && m.crop[0] == 1.f && m.crop[1] == 1.f && in.p.size() <= kTrimMost;
+        const bool cable = rope && look && look->look == vpcf::LOOK_CABLE && look->tall;
+        const size_t room = goo ? 0 : in.p.size() * (cable ? static_cast<size_t>(rope_cuts(*r)) * 8 : t.trims ? 8 : 4) * t.width;
+        if (goo) {
+            build(v, pv, t, 0);
+            if (stats) stats->particles += t.particles;
+            continue;
+        }
+        if (floats_ && floats_ + room > kArena) flush(v, pv, stats);
+        t.at = floats_;
+        t.index_at = indices_;
+        floats_ += room;
+        if (t.trims) indices_ += in.p.size() * 18;
+        waiting_ += in.p.size();
+        strips_.push_back(t);
+        }  // each renderer
+        if (goo) draw_goo(v, d.material, pv, stats);
+    }
+    flush(v, pv, stats);
+
+    for (int i = 0; i < 5; ++i) glDisableVertexAttribArray(static_cast<GLuint>(i));
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+}
+
+void ParticleRenderer::flush(const vpcf::View& v, const ParticleView& pv, ParticleDrawStats* stats) {
+    if (strips_.empty()) return;
+    if (verts_.size() < floats_) verts_.resize(floats_);
+    if (idx_.size() < indices_) idx_.resize(indices_);
+    constexpr size_t kWorthSharing = 48;  // [Ours] fewer particles are done before a worker has woken
+    if (jobs_ && strips_.size() > 1 && waiting_ >= kWorthSharing) {
+        struct Work {
+            ParticleRenderer* self;
+            const vpcf::View* v;
+            const ParticleView* pv;
+        } work{this, &v, &pv};
+        jobs_->parallel_for(static_cast<int>(strips_.size()), [](void* ctx, int item, int worker) {
+            const Work& w = *static_cast<const Work*>(ctx);
+            w.self->build(*w.v, *w.pv, w.self->strips_[static_cast<size_t>(item)], worker);
+        }, &work);
+    } else {
+        for (Strip& t : strips_) build(v, pv, t, 0);
+    }
+    for (const Strip& t : strips_) {
+        if (stats) stats->particles += t.particles;
+        if (t.corners) issue(v, pv, t, stats);
+    }
+    strips_.clear();
+    floats_ = indices_ = waiting_ = 0;
+}
+
+void ParticleRenderer::build(const vpcf::View& v, const ParticleView& pv, Strip& t, int worker) {
+        const particles::Instance& in = *t.in;
+        const vpcf::Op* r = t.r;
+        const vpcf::System& d = v.systems[in.def];
+        const vpcf::Material& m = v.materials[t.material];
+        const vpcf::MaterialLook* look = v.looks ? &v.looks[t.material] : nullptr;
+        const vpcf::MaterialMore* more = v.more ? &v.more[t.material] : nullptr;
+        const float thins = more && pv.fog[2] > 0.f ? more->fog : 0.f;
+        const float focal = focal_;
+        const bool goo = t.goo, cut = t.cut, dual = t.dual, trims = t.trims, vis_on = t.vis_on;
+        const particles::VisScales& vis = t.vis;
+        const size_t width = t.width;
+        std::vector<uint32_t>& order = order_[worker];
         // [Bin] render_screen_velocity_rotate: the roll is the direction of the particle's motion
         // in view space (atan2 of its up and right parts) plus the forward angle.
         const vpcf::Op* rot_op = particles::screen_rotate_op(v, d);
@@ -460,10 +549,10 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         const bool rope = r->type == vpcf::RENDER_ROPE;  // v0.62.8
 
         // Back to front when the system sorts.
-        order_.resize(in.p.size());
-        for (size_t i = 0; i < in.p.size(); ++i) order_[i] = static_cast<uint32_t>(i);
+        order.resize(in.p.size());
+        for (size_t i = 0; i < in.p.size(); ++i) order[i] = static_cast<uint32_t>(i);
         if (!rope && (d.flags & vpcf::SYS_SORT) && m.blend == vpcf::BLEND_ALPHA && in.p.size() > 1) {
-            std::sort(order_.begin(), order_.end(), [&](uint32_t a, uint32_t b) {
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
                 const float da = dot3(in.p[a].pos, pv.fwd), db = dot3(in.p[b].pos, pv.fwd);
                 return da > db;
             });
@@ -471,20 +560,14 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
 
         // Four corners per particle written in place, drawn as indexed quads (a third less
         // vertex data than separate triangles; same image). [Ours]
-        const bool tongue = look && look->look == vpcf::LOOK_CABLE && cable_.id;
-        const bool mod = m.blend == vpcf::BLEND_MOD2X && mod_[0].id;
-        const bool dual = two_rows && !rope;
-        const int frames = cut || mod || rope || tongue ? 0 : dual ? 2 : moves_[d.material] ? 1 : 0;  // which programs
-        const size_t width = static_cast<size_t>(dual ? kDualFloats : frames || cut ? kTwoFloats : kOneFloats);
         // v1.0.6 the colours hold the light: $overbrightfactor, and [SDK] the scene's tonemap scale.
-        float light[3];
-        light_of(m, light);
-        const float gain = cut || mod ? 1.f : light[0] * g_scene;
-        // v1.0.6 pictures large on the screen are drawn as the shape round what shows of them.
-        const bool trims = v.shapes && more && more->size[0] && focal > 0.f && m.crop[0] == 1.f && m.crop[1] == 1.f && in.p.size() <= kTrimMost;
-        if (verts_.size() < in.p.size() * (trims ? 8 : 4) * width) verts_.resize(in.p.size() * (trims ? 8 : 4) * width);
+        light_of(m, t.light);
+        const float gain = cut || t.mod ? 1.f : t.light[0] * g_scene;
         size_t corners_out = 0, trimmed = 0;
-        float* out = verts_.data();
+        float* const first = goo ? nullptr : verts_.data() + t.at;
+        float* out = first;
+        uint16_t* const first_index = trims && !goo ? idx_.data() + t.index_at : nullptr;
+        uint16_t* ix = first_index;
         // v0.62.8 render_rope: a strip through the particles in the order they were made, as wide
         // as their radius each side, turned to face the camera. [Ours] straight between them (the
         // game's curve through points on a line is that line), and the texture read across its
@@ -497,23 +580,18 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
         // normal map's height squared: over the part of the rope's width the tongue covers that is 1 in
         // the middle and 0.94 at its sides, here a straight line between them.
         if (rope) {
-            std::sort(order_.begin(), order_.end(), [&](uint32_t a, uint32_t b) { return in.p[a].id < in.p[b].id; });
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return in.p[a].id < in.p[b].id; });
             const bool cable = look && look->look == vpcf::LOOK_CABLE && look->tall;
-            const int cuts = cable ? static_cast<int>(fminf(8.f, fmaxf(1.f, r->p[0]))) : 1;
+            const int cuts = cable ? rope_cuts(*r) : 1;
             const float per = cable ? 1.f / (static_cast<float>(look->tall) * (r->p[1] > 0.f ? r->p[1] : 1.f)) : 0.f;
             float along = cable ? in.time * r->p[2] * per : 0.5f;
-            if (cable) {
-                along -= floorf(along);
-                const size_t need = in.p.size() * static_cast<size_t>(cuts) * 2 * 4 * kOneFloats;
-                if (verts_.size() < need) verts_.resize(need);
-                out = verts_.data();
-            }
+            if (cable) along -= floorf(along);
             struct Row {
                 float edge[2][3], mid[3], color[4], v;
             } prev{}, now{};
             bool have = false;
-            const int n = static_cast<int>(order_.size());
-            auto at = [&](int i) -> const particles::Particle& { return in.p[order_[static_cast<size_t>(i < 0 ? 0 : i >= n ? n - 1 : i)]]; };
+            const int n = static_cast<int>(order.size());
+            auto at = [&](int i) -> const particles::Particle& { return in.p[order[static_cast<size_t>(i < 0 ? 0 : i >= n ? n - 1 : i)]]; };
             float last[3] = {0, 0, 0};
             for (int i = 0; i < n; ++i) {
                 const particles::Particle &p = at(i), &q = at(i + 1);
@@ -572,11 +650,11 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                     have = true;
                 }
             }
-            if (stats) stats->particles += static_cast<uint32_t>(order_.size());
-            order_.clear();
-            corners_out = static_cast<size_t>(out - verts_.data()) / width;
+            t.particles += static_cast<uint32_t>(order.size());
+            order.clear();
+            corners_out = static_cast<size_t>(out - first) / width;
         }
-        for (uint32_t idx : order_) {
+        for (uint32_t idx : order) {
             const particles::Particle& p = in.p[idx];
             const float rel[3] = {p.pos[0] - pv.eye[0], p.pos[1] - pv.eye[1], p.pos[2] - pv.eye[2]};
             const float depth = dot3(rel, pv.fwd);
@@ -669,9 +747,9 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                     sn = 0.f;
                 }
                 // [SDK] $cropfactor scales the sprite's x and y before it is turned. v0.66.2 seen from
-                // behind (Rotation Yaw Flip Random) left and right change places. [Bin] spritecard_vs20;
+                // behind (Rotation Yaw Flip Random) left and right change places, v1.1.0 and turned away it is narrower. [Bin] spritecard_vs20;
                 // not for one lying flat, nor the goo.
-                const float crx = m.crop[0], cry = m.crop[1], side = p.flip && !goo && orient != 2 ? -1.f : 1.f;
+                const float crx = m.crop[0], cry = m.crop[1], side = !goo && orient != 2 ? p.side : 1.f;
                 for (int k = 0; k < 3; ++k) {
                     mid[k] = p.pos[k];
                     ax[k] = (cs * side * right[k] + sn * up[k]) * crx;
@@ -687,7 +765,7 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                 memcpy(b.color, p.color, sizeof b.color);
                 b.alpha = alpha;
                 blobs_.push_back(b);
-                if (stats) ++stats->particles;
+                ++t.particles;
                 continue;
             }
             float uv[4], uv2[4];
@@ -731,14 +809,13 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                 }
             }
             if (n == 8 && !trimmed++) {  // the first of these: from here on the triangles are listed one by one
-                idx_.clear();
                 for (size_t q = 0; q < corners_out; q += 4)
-                    for (int k : {0, 1, 2, 0, 2, 3}) idx_.push_back(static_cast<uint16_t>(q + static_cast<size_t>(k)));
+                    for (int k : {0, 1, 2, 0, 2, 3}) *ix++ = static_cast<uint16_t>(q + static_cast<size_t>(k));
             }
             if (trimmed) {
                 static const uint8_t kFour[6] = {0, 1, 2, 0, 2, 3}, kEight[18] = {0, 1, 2, 0, 2, 3, 7, 0, 3, 7, 3, 4, 6, 7, 4, 6, 4, 5};
                 const uint8_t* list = n == 8 ? kEight : kFour;
-                for (int k = 0; k < (n == 8 ? 18 : 6); ++k) idx_.push_back(static_cast<uint16_t>(corners_out + list[k]));
+                for (int k = 0; k < (n == 8 ? 18 : 6); ++k) *ix++ = static_cast<uint16_t>(corners_out + list[k]);
             }
             corners_out += static_cast<size_t>(n);
             const float col[3] = {p.color[0] * shade * gain, p.color[1] * shade * gain, p.color[2] * shade * gain};
@@ -789,75 +866,75 @@ void ParticleRenderer::draw(const particles::System& s, const ParticleView& pv, 
                     out += kTwoFloats;
                 }
             }
-            if (stats) ++stats->particles;
+            ++t.particles;
         }
-        if (goo || corners_out == 0) continue;
-        const size_t quads = trimmed ? 0 : corners_out / 4;
-        if (quad_idx_.size() < quads * 6 && quad_idx_.size() < kMaxQuads * 6) {
-            const size_t want = quads < kMaxQuads ? quads : kMaxQuads;
-            quad_idx_.resize(want * 6);
-            for (size_t q = 0; q < want; ++q) {
-                const uint16_t b = static_cast<uint16_t>(q * 4);
-                uint16_t* ix = &quad_idx_[q * 6];
-                ix[0] = b; ix[1] = static_cast<uint16_t>(b + 1); ix[2] = static_cast<uint16_t>(b + 2);
-                ix[3] = b; ix[4] = static_cast<uint16_t>(b + 2); ix[5] = static_cast<uint16_t>(b + 3);
-            }
-        }
-        switch (m.blend) {
-            case vpcf::BLEND_ADDITIVE: glBlendFunc(GL_SRC_ALPHA, GL_ONE); break;
-            case vpcf::BLEND_ADDSELF: glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
-            case vpcf::BLEND_MOD2X:
-                if (mod) {
-                    glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
-                    break;
-                }
-                // fall through
-            default: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
-        }
-        // (An $additive sprite whose alpha needs no lift is only added: the program of the plain ones.)
-        const uint32_t kind = m.blend > vpcf::BLEND_ADDSELF || (m.blend == vpcf::BLEND_ADDITIVE && light[2] == 0.f) ? 0u : m.blend;
-        Prog& pg = cut ? cut_ : mod ? mod_[more && more->grey && mod_[1].id ? 1 : 0] : tongue ? cable_ : progs_[frames][kind];
-        use(pg, pv);
-        if (cut) {
-            const float* e = look->outline_at;
-            auto over = [](float x) { return x > 1e-6f ? 1.f / x : 1e6f; };
-            glUniform4f(pg.params, powf(m.overbright, 1.f / 2.2f) * g_scene, look->outline_color[3], look->outline ? 1.f : 0.f, 0.f);
-            glUniform4f(pg.edge, e[0], over(e[1] - e[0]), over(e[3] - e[2]), e[3]);
-        } else if (mod) {
-            glUniform4f(pg.params, 2.f * m.overbright, 0.f, 0.f, 0.f);
-        } else if (kind && !tongue) {
-            glUniform4f(pg.params, 0.f, light[1], light[2], 0.f);
-        }
-        glBindTexture(GL_TEXTURE_2D, tex_[d.material]);
-        // v1.0.6 [SDK] $ignorez: whatever stands before it (its renderer's visibility inputs fade it).
-        const bool noz = more && more->noz;
-        if (noz) glDisable(GL_DEPTH_TEST);
-        const GLsizei stride = static_cast<GLsizei>(width * sizeof(float));
-        const int uvs = width == kOneFloats ? 2 : 4, second = dual ? 4 : 0;
-        // 16-bit indices reach kMaxQuads quads; more go in further draws, in order.
-        for (size_t first = 0; first < corners_out; first += kMaxQuads * 4) {
-            const size_t n = corners_out - first < kMaxQuads * 4 ? corners_out - first : kMaxQuads * 4;
-            const float* base = verts_.data() + first * width;
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, base);
-            glVertexAttribPointer(1, uvs, GL_FLOAT, GL_FALSE, stride, base + 3);
-            if (dual) glVertexAttribPointer(2, second, GL_FLOAT, GL_FALSE, stride, base + 3 + uvs);
-            glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, base + 3 + uvs + second);
-            if (uvs == 4) glVertexAttribPointer(4, dual ? 2 : 1, GL_FLOAT, GL_FALSE, stride, base + 7 + uvs + second);
-            if (trimmed) glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(idx_.size()), GL_UNSIGNED_SHORT, idx_.data());
-            else glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n / 4 * 6), GL_UNSIGNED_SHORT, quad_idx_.data());
-            if (stats) ++stats->draws;
-        }
-        if (noz) glEnable(GL_DEPTH_TEST);
-        }  // each renderer
-        if (goo) draw_goo(v, d.material, pv, stats);
-    }
+        t.corners = corners_out;
+        t.indices = trimmed ? static_cast<size_t>(ix - first_index) : 0;
+}
 
-    for (int i = 0; i < 5; ++i) glDisableVertexAttribArray(static_cast<GLuint>(i));
-    glDepthMask(GL_TRUE);
-    glDisable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
+void ParticleRenderer::issue(const vpcf::View& v, const ParticleView& pv, const Strip& t, ParticleDrawStats* stats) {
+    const vpcf::Material& m = v.materials[t.material];
+    const vpcf::MaterialLook* look = v.looks ? &v.looks[t.material] : nullptr;
+    const vpcf::MaterialMore* more = v.more ? &v.more[t.material] : nullptr;
+    const bool cut = t.cut, dual = t.dual, mod = t.mod, tongue = t.tongue;
+    const int frames = t.frames;
+    const size_t width = t.width;
+    const size_t quads = t.indices ? 0 : t.corners / 4;
+    if (quad_idx_.size() < quads * 6 && quad_idx_.size() < kMaxQuads * 6) {
+        const size_t want = quads < kMaxQuads ? quads : kMaxQuads;
+        quad_idx_.resize(want * 6);
+        for (size_t q = 0; q < want; ++q) {
+            const uint16_t b = static_cast<uint16_t>(q * 4);
+            uint16_t* ix = &quad_idx_[q * 6];
+            ix[0] = b; ix[1] = static_cast<uint16_t>(b + 1); ix[2] = static_cast<uint16_t>(b + 2);
+            ix[3] = b; ix[4] = static_cast<uint16_t>(b + 2); ix[5] = static_cast<uint16_t>(b + 3);
+        }
+    }
+    switch (m.blend) {
+        case vpcf::BLEND_ADDITIVE: glBlendFunc(GL_SRC_ALPHA, GL_ONE); break;
+        case vpcf::BLEND_ADDSELF: glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
+        case vpcf::BLEND_MOD2X:
+            if (mod) {
+                glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+                break;
+            }
+            // fall through
+        default: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
+    }
+    // (An $additive sprite whose alpha needs no lift is only added: the program of the plain ones.)
+    const uint32_t kind = m.blend > vpcf::BLEND_ADDSELF || (m.blend == vpcf::BLEND_ADDITIVE && t.light[2] == 0.f) ? 0u : m.blend;
+    Prog& pg = cut ? cut_ : mod ? mod_[more && more->grey && mod_[1].id ? 1 : 0] : tongue ? cable_ : progs_[frames][kind];
+    use(pg, pv);
+    if (cut) {
+        const float* e = look->outline_at;
+        auto over = [](float x) { return x > 1e-6f ? 1.f / x : 1e6f; };
+        glUniform4f(pg.params, powf(m.overbright, 1.f / 2.2f) * g_scene, look->outline_color[3], look->outline ? 1.f : 0.f, 0.f);
+        glUniform4f(pg.edge, e[0], over(e[1] - e[0]), over(e[3] - e[2]), e[3]);
+    } else if (mod) {
+        glUniform4f(pg.params, 2.f * m.overbright, 0.f, 0.f, 0.f);
+    } else if (kind && !tongue) {
+        glUniform4f(pg.params, 0.f, t.light[1], t.light[2], 0.f);
+    }
+    glBindTexture(GL_TEXTURE_2D, tex_[t.material]);
+    // v1.0.6 [SDK] $ignorez: whatever stands before it (its renderer's visibility inputs fade it).
+    const bool noz = more && more->noz;
+    if (noz) glDisable(GL_DEPTH_TEST);
+    const GLsizei stride = static_cast<GLsizei>(width * sizeof(float));
+    const int uvs = width == kOneFloats ? 2 : 4, second = dual ? 4 : 0;
+    // 16-bit indices reach kMaxQuads quads; more go in further draws, in order.
+    for (size_t first = 0; first < t.corners; first += kMaxQuads * 4) {
+        const size_t n = t.corners - first < kMaxQuads * 4 ? t.corners - first : kMaxQuads * 4;
+        const float* base = verts_.data() + t.at + first * width;
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, base);
+        glVertexAttribPointer(1, uvs, GL_FLOAT, GL_FALSE, stride, base + 3);
+        if (dual) glVertexAttribPointer(2, second, GL_FLOAT, GL_FALSE, stride, base + 3 + uvs);
+        glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, base + 3 + uvs + second);
+        if (uvs == 4) glVertexAttribPointer(4, dual ? 2 : 1, GL_FLOAT, GL_FALSE, stride, base + 7 + uvs + second);
+        if (t.indices) glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(t.indices), GL_UNSIGNED_SHORT, idx_.data() + t.index_at);
+        else glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n / 4 * 6), GL_UNSIGNED_SHORT, quad_idx_.data());
+        if (stats) ++stats->draws;
+    }
+    if (noz) glEnable(GL_DEPTH_TEST);
 }
 
 void ParticleRenderer::use(Prog& p, const ParticleView& pv) {
@@ -979,9 +1056,12 @@ void ParticleRenderer::draw_goo(const vpcf::View& v, uint32_t material, const Pa
             area = 0;
         }
     }
+    // v1.1.0 a user's log had one draw of 424 ms among 82 frames with acid, without a word about where.
+    const uint64_t t0 = plat::now_us();
     if (!goo_vbo_) glGenBuffers(1, &goo_vbo_);
     glBindBuffer(GL_ARRAY_BUFFER, goo_vbo_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizei>(corners.size() * sizeof(GooVertex)), corners.data(), GL_DYNAMIC_DRAW);
+    const uint64_t t1 = plat::now_us();
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GooVertex), reinterpret_cast<void*>(offsetof(GooVertex, pos)));
     glVertexAttribPointer(1, 2, GL_SHORT, GL_TRUE, sizeof(GooVertex), reinterpret_cast<void*>(offsetof(GooVertex, at)));
     glVertexAttribPointer(3, 4, GL_UNSIGNED_SHORT, GL_TRUE, sizeof(GooVertex), reinterpret_cast<void*>(offsetof(GooVertex, color)));
@@ -1039,6 +1119,10 @@ void ParticleRenderer::draw_goo(const vpcf::View& v, uint32_t material, const Pa
         glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + t));
         glBindTexture(GL_TEXTURE_2D, 0);
     }
+    const uint64_t t2 = plat::now_us();
+    if (t2 - t0 > 30000)
+        LOGI("particles: an acid pool of %u sprites, %u corners: %.1f ms to store them, %.1f ms to draw them", static_cast<unsigned>(blobs_.size()),
+             static_cast<unsigned>(corners.size()), static_cast<double>(t1 - t0) / 1000.0, static_cast<double>(t2 - t1) / 1000.0);
 }
 
 }  // namespace render

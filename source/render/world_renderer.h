@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../platform/file.h"
+#include "../platform/jobs.h"
 
 #include <math.h>
 
@@ -157,6 +158,7 @@ public:
     float far_z(float fallback) const { return tweaks_.far_clip && fog_.far_z > 0 ? fog_.far_z : fallback; }
     const vmapfmt::Fog& fog() const { return fog_; }
     const vmapfmt::Fog& map_fog() const { return map_fog_; }  // v1.0.6 as the map has it, and what stands for it
+    void set_jobs(plat::Jobs* j) { jobs_ = j; }  // v1.1.0
     void set_fog(const vmapfmt::Fog& f) { fog_ = f; }
 
     // 0.55.10: where draw()'s CPU time goes, by part, summed since the last take_parts. Kept
@@ -480,6 +482,27 @@ private:
     uint32_t pbits_frames_ = 0;
     uint32_t props_looked_ = 0;         // candidates the cull loop took, this frame
     void precull_props(const rmath::Frustum& fr, const Frustum4& f4);
+    // v1.1.0 the looks over chunks and props in parts, on the job workers (set_jobs).
+    static constexpr uint32_t kCullParts = 6;
+    struct CullView {
+        const rmath::Mat4* vp = nullptr;
+        const Frustum4* f4 = nullptr;
+        const float* eye = nullptr;
+        const uint8_t* pvs = nullptr;
+        float far = 0, zfar_sq = 0;
+    };
+    struct CullPart {
+        uint32_t from = 0, to = 0, count = 0, trans = 0, looked = 0, pvs_culled = 0, fading = 0, faded_out = 0;
+    };
+    void cull_chunks(const CullView& v, CullPart& p);
+    void cull_props(const CullView& v, CullPart& p);
+    void cull(const CullView& v, bool props, uint32_t n, uint32_t least);
+    void check_cull(const CullView& v);  // (tests only) the parts' lists against one look's
+    plat::Jobs* jobs_ = nullptr;
+    const CullView* cull_view_ = nullptr;
+    bool cull_props_ = false;
+    uint32_t cull_parts_ = 0;
+    CullPart cull_part_[kCullParts];
     void check_precull(const rmath::Frustum& fr);
     void check_prop_bits();
 };

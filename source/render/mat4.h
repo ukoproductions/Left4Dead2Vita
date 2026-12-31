@@ -73,8 +73,11 @@ inline Mat4 perspective(float fovy_rad, float aspect, float znear, float zfar) {
     return r;
 }
 
-// Vertical FOV that gives `hfov_rad` horizontally at this aspect ratio.
-inline float vfov_from_hfov(float hfov_rad, float aspect) { return 2.f * atanf(tanf(hfov_rad * 0.5f) / aspect); }
+// Vertical FOV of a view of `fov_rad`, as the engine counts it: across a 4:3 picture. A wider one shows more to the sides, not
+// less above and below: 90 are 73.7 up and down, and 106 across the Vita's. v1.1.0 [SDK] ScaleFOVByWidthRatio, [Bin] client.dll
+// 0x101bbab3 (x aspect x 0.75, the world's and the hands'). Until 1.0.7 the 90 were taken across the Vita's own picture, which
+// showed everything a third too large and the gun one holds onto below the picture.
+inline float vfov_of(float fov_rad) { return 2.f * atanf(tanf(fov_rad * 0.5f) * 0.75f); }
 
 // View matrix from an orthonormal camera basis (right, up, forward) and eye position.
 // Eye space: +X = right, +Y = up, -Z = forward (OpenGL convention).

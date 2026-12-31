@@ -23,6 +23,8 @@ namespace anim {
 // blend grids, of the layers those play on top, and of the sequences that always play. A name that ends in '*'
 // takes every activity that begins so. What is marked already stays marked.
 void reach(const vchrfmt::VanmView& lib, const char* const* acts, int count, std::vector<uint8_t>* wanted);
+// v1.1.0 The same for sequences by their own names (a scene's gestures), without the ones that always play.
+void reach_labels(const vchrfmt::VanmView& lib, const char* const* labels, int count, std::vector<uint8_t>* wanted);
 
 // Bytes of one animation's data, from its channel flags on.
 inline uint32_t data_bytes(const vchrfmt::VanmAnim& a) { return a.frame_data + a.frames * a.frame_stride - a.channel_flags; }

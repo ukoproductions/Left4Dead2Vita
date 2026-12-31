@@ -40,7 +40,7 @@ struct VchrHeader {
     char     magic[4];        // "VCHR"
     uint32_t version;         // kVchrVersion
     uint32_t file_size;
-    uint32_t flags;           // reserved, 0
+    uint32_t jiggles;         // v1.1.0 offset of a VchrJiggles, 0: none (before: reserved, 0)
     uint32_t name;            // string: source model path, e.g. "models/infected/common_male_tshirt_cargos.mdl"
     uint32_t variant_count;   // texture variants per material (>= 1)
     float    bounds_min[3];   // bind-pose mesh bounds
@@ -149,6 +149,30 @@ struct VchrRagdollBody {
     uint32_t collide;          // bit k: collides with body k ([Data] collisionpair)
     uint32_t point_count;      // convex hull points, bone space (inches)
     float    points[kRagdollMaxPoints][3];
+};
+
+// v1.1.0 [Data] a bone that swings by itself (hair, a belly, a strap): mstudiojigglebone_t of public/studio.h, its fields and
+// their order. What they do: source/anim/jiggle.h.
+enum JiggleFlags : uint32_t {
+    JIGGLE_FLEXIBLE = 0x01, JIGGLE_RIGID = 0x02, JIGGLE_YAW = 0x04, JIGGLE_PITCH = 0x08, JIGGLE_ANGLE = 0x10, JIGGLE_LENGTH = 0x20, JIGGLE_BASE = 0x40,
+};
+struct VchrJiggle {
+    int32_t  bone;            // ascending in the file
+    uint32_t flags;
+    float    length, tip_mass;
+    float    yaw_stiffness, yaw_damping, pitch_stiffness, pitch_damping, along_stiffness, along_damping;
+    float    angle_limit;     // radians
+    float    min_yaw, max_yaw, yaw_friction, yaw_bounce;
+    float    min_pitch, max_pitch, pitch_friction, pitch_bounce;
+    float    base_mass, base_stiffness, base_damping;
+    float    base_min_left, base_max_left, base_left_friction;
+    float    base_min_up, base_max_up, base_up_friction;
+    float    base_min_forward, base_max_forward, base_forward_friction;
+};
+static_assert(sizeof(VchrJiggle) == 31 * 4, "one int more than the game's thirty fields");
+struct VchrJiggles {
+    uint32_t count;
+    VchrJiggle bones[1];
 };
 
 // ---------------------------------------------------------------------------------------

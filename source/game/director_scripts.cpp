@@ -29,6 +29,7 @@ const char* key_name(Key k) {
         "cm_BaseSpecialLimit",
         "NoMobSpawns", "ShouldAllowSpecialsWithTank", "ZombieTankHealth",
         "cm_AggressiveSpecials", "cm_SpecialsRetreatToCover",
+        "ScavengeRoundInitialTime", "ScavengeScoreBonusTime", "cm_SingleScavengeCluster", "SurvivalSetupTime", "cm_TankRun", "TankRunSpawnDelay", "GasCansOnBacks",
     };
     return k < kKeyCount ? kNames[k] : "?";
 }

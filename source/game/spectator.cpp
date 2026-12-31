@@ -34,7 +34,7 @@ float look_at_height(const Subject& s, float dist) {
 
 }  // namespace
 
-void Spectator::update(bool dead, const float look[2], const Input& in, const Target* t, int n, float dt) {
+void Spectator::update(bool dead, const float look[2], const Input& in, const Target* t, int n, float dt, bool at_once) {
     if (!dead) {
         view_ = View::None;  // ideal_ stays: [Bin] the server writes it back into cl_ideal_spec_mode
         target_ = -1;
@@ -45,6 +45,7 @@ void Spectator::update(bool dead, const float look[2], const Input& in, const Ta
         yaw_ = look[0];
         pitch_ = look[1];
         dead_for_ = dist_ = still_ = 0;
+        if (at_once) dead_for_ = kDeathTime;
         target_ = -1;
     } else {
         dead_for_ += dt;

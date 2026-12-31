@@ -225,6 +225,9 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
                         else if (!strcasecmp(fk, "duration")) sw.duration = v;
                         else if (!strcasecmp(fk, "starttime")) sw.start = v;
                         else if (!strcasecmp(fk, "endtime")) sw.end = v;
+                        else if (!strcasecmp(fk, "startdir")) sw.from = swing::side(f.value.c_str());
+                        else if (!strcasecmp(fk, "enddir")) sw.to = swing::side(f.value.c_str());
+                        else if (!strcasecmp(fk, "force_dir")) sscanf(f.value.c_str(), "%f %f %f", &sw.force[0], &sw.force[1], &sw.force[2]);
                     }
                     if (!sw.activity.empty()) k.swings.push_back(sw);
                 }
@@ -243,6 +246,17 @@ bool Catalog::add(const std::string& name, const char* text, size_t size) {
         else if (!strcasecmp(key, "viewmodel")) k.view = stem(n.value);
         else if (!strcasecmp(key, "viewmodel_dual")) k.view_dual = stem(n.value);
         else if (!strcasecmp(key, "damage") && melee) k.damage = static_cast<float>(atof(n.value.c_str()));
+        else if (!strcasecmp(key, "damage_flags") && melee) {  // v1.1.0 "4", "128" or "128 | 4": DMG_SLASH, DMG_CLUB
+            int flags = 0;
+            for (const char* c = n.value.c_str(); *c;) {
+                if (*c >= '0' && *c <= '9') {
+                    char* e = nullptr;
+                    flags |= static_cast<int>(strtol(c, &e, 10));
+                    c = e;
+                } else ++c;
+            }
+            k.slashes = (flags & 4) != 0, k.clubs = (flags & 128) != 0;
+        } else if (!strcasecmp(key, "decapitates") && melee) k.decapitates = atoi(n.value.c_str()) != 0;
         else if (!strcasecmp(key, "primary_ammo")) k.ammo = n.value;
         else if (!strcasecmp(key, "printname")) k.print = n.value;
         else if (!strcasecmp(key, "refire_delay")) k.refire = static_cast<float>(atof(n.value.c_str()));

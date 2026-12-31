@@ -285,6 +285,12 @@ float eye_height(const Player& p) {
     return p.life == Life::Alive ? move::eye_height(p.mv, p.mp) : p.tune.incap_eye_height;
 }
 
+void eye_at(const Player& p, float out[3]) {
+    out[0] = p.mv.pos[0], out[1] = p.mv.pos[1], out[2] = p.mv.pos[2] + eye_height(p);
+    if (p.at_gun)
+        for (int k = 0; k < 3; ++k) out[k] = p.gun_eye[k];
+}
+
 float hang_yaw(const Player& p) {
     const float y = atan2f(-p.hang.hold.normal[1], -p.hang.hold.normal[0]) * 57.2957795f;
     return y < 0 ? y + 360.f : y;
@@ -407,6 +413,7 @@ Result take_damage(Player& p, const dmg::Info& d) {
     }
     r.taken = amount;
     p.damage_taken += amount;  // v0.60.0 the stats' damage taken
+    if (infected && !d.common && !d.from_witch) p.damage_by_specials += amount;  // v1.1.0
     if (p.struck.amount <= 0) p.struck = {amount, d.by};  // v1.0.3
     if (infected) p.attacked_ago = 0;
     // v0.66.0 [Bin] (0x10306260) an enemy's hit wears it down; nobody's only when it burns or shocks.

@@ -104,6 +104,13 @@ TEST(a_still_face_is_the_bind_pose) {
     CHECK(!f.moved());
 }
 
+// v1.1.0 the weights kept from an earlier frame are those the rules give for this frame's controllers, to the bit.
+static bool fresh_weights(const Coach& c, const face::Face& f) {
+    std::vector<float> w(f.weights().size(), -1.f);
+    c.model.run(f.controls().data(), w.data());
+    return w.size() == c.model.h->desc_count && std::memcmp(w.data(), f.weights().data(), w.size() * sizeof(float)) == 0;
+}
+
 TEST(eyes_blink) {
     if (!game() || !coach().ok) return;
     Coach& c = coach();
@@ -113,6 +120,7 @@ TEST(eyes_blink) {
     bool was = false;
     for (int k = 0; k < 30 * 60; ++k) {
         f.update(1.f / 30.f);
+        CHECK(fresh_weights(c, f));
         if (f.moved() && !was) ++blinks;
         was = f.moved();
         frames += was;
@@ -152,6 +160,7 @@ TEST(a_spoken_line_moves_the_mouth) {
     float jaw_ae = 0, press_b = 0, press_ae = 0;
     for (float t = 1.f / 60.f; t < 1.8f; t += 1.f / 60.f) {
         f.update(1.f / 60.f);
+        CHECK(fresh_weights(c, f));
         const float w = t - speak_at;
         if (w > 0.48f && w < 0.56f) {  // "that"
             jaw_ae = std::fmax(jaw_ae, f.controls()[static_cast<size_t>(jaw)]);

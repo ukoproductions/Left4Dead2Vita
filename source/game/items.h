@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "melee_swing.h"
 #include "weapon.h"
 
 namespace items {
@@ -63,8 +64,11 @@ struct Kind {
         std::string activity;
         std::string body, body_still;  // v1.0.6 "player_activity", "player_activity_idle": the survivor's own clip, walking and standing
         float duration = 0, start = 0, end = 0;
+        swing::Side from = swing::Side::E, to = swing::Side::W;  // v1.1.0 "startdir", "enddir"
+        float force[3] = {0, 0, 0};                              // "force_dir": ahead, right, up
     };
     std::vector<Swing> swings;
+    bool slashes = false, clubs = false, decapitates = false;  // v1.1.0 "damage_flags" (4 and 128), "decapitates"
     // v0.45: "PlayerAnimationExtension" (the third-person animation set: "m4", "mp5", "xm1014",
     // "pistol", ...) and "Tier" (0 none, 1 or 2 for the guns).
     std::string anim_ext;
@@ -146,6 +150,7 @@ public:
     const Held& slot(int s) const { return slots_[s]; }
     int active() const { return active_; }
     Held& current() { return slots_[active_]; }
+    const Held& current() const { return slots_[active_]; }
     // Takes `k`: into its slot. What was there before is returned in *dropped (kind null if
     // nothing). A second pistol makes dual pistols; the same primary again gives its reserve
     // ammo (v0.62.8 [Bin] CWeaponSpawn's use: only when the reserve is not full, and not the clip).

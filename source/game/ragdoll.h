@@ -89,7 +89,14 @@ bool start(Ragdoll* r, const vchrfmt::VchrView& body, const float* world_prev, c
 void step(Ragdoll* r, const vchrfmt::VchrView& body, float dt, const coll::World& world, const Params& p);
 
 // The skeleton's world matrices (3x4 per bone) from the bodies.
-void bones(const Ragdoll& r, const vchrfmt::VchrView& body, float* world);
+// v1.1.0 `swing`: bones that swing by themselves go on doing that on what has fallen (anim/jiggle.h).
+void bones(const Ragdoll& r, const vchrfmt::VchrView& body, float* world, jiggle::Body* swing = nullptr);
+
+// v1.1.0 The first of its bodies that the line from a to b meets (their hulls' bounds), and where (0..1); -1: none.
+int line(const Ragdoll& r, const float a[3], const float b[3], float* t);
+// An impulse (kg in/s) on body `i` at a point of the world, or on all of them, shared out by their mass. It wakes.
+void push(Ragdoll* r, int i, const float j[3], const float at[3]);
+void push_all(Ragdoll* r, const float j[3]);
 
 // The root body's bone origin.
 void root_origin(const Ragdoll& r, float out[3]);

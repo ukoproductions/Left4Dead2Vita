@@ -9,7 +9,9 @@
 #include <strings.h>
 #include <vitaGL.h>
 
+#include "../platform/aside.h"
 #include "../platform/log.h"
+#include "../platform/timer.h"
 
 namespace demo {
 
@@ -101,6 +103,25 @@ bool ViewModel::ready(const char* data_dir, const char* gun, const char* arms, r
     return g != nullptr;
 }
 
+bool ViewModel::foresee(const char* data_dir, const char* gun, const char* arms, render::TexFilter filter, bool now) {
+    for (Gun& g : guns_)
+        if (g.model.ok && strcmp(g.model.name, gun) == 0) return false;
+    char body[192], anims[192];
+    snprintf(body, sizeof body, "%s/weapons/%s.vchr", data_dir, gun);
+    snprintf(anims, sizeof anims, "%s/weapons/%s.vanm", data_dir, gun);  // ([Data] each has its own, of its name)
+    if (plat::ask_file_ahead(body) | plat::ask_file_ahead(anims)) return true;
+    if (!now || plat::file_ahead(body) != plat::Ahead::There || plat::file_ahead(anims) == plat::Ahead::Coming) return false;
+    // [Ours] It will be in hand sooner or later and then takes this memory anyway; the last of it is kept for the rest of the
+    // map. What the card's own memory has no room for goes where the pictures go that found none (phycont).
+    if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) + vglMemFree(VGL_MEM_PHYCONT) < 12u << 20) return false;
+    const uint64_t t0 = plat::now_us();
+    Gun* const g = load_gun(data_dir, gun, filter);
+    if (g) g->used = ++clock_;
+    if (Arms* const a = load_arms(data_dir, arms, filter)) a->used = ++clock_;
+    LOGI("viewmodel %s: ready before it is needed, %.1f ms", gun, (plat::now_us() - t0) / 1000.0);
+    return true;
+}
+
 void ViewModel::drop_others() {
     for (Gun& g : guns_)
         if (&g != gun_ && g.model.ok) unload(&g);
@@ -121,6 +142,7 @@ bool ViewModel::init(const char* data_dir, const char* gun, const char* arms, re
     if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < 4u << 20) drop_others();
     Gun* const g = load_gun(data_dir, gun, filter);
     if (!g) return false;
+    if (gun_ != g) swing_.reset();
     gun_ = g;
     g->used = ++clock_;
     anim_.reset(&g->rig);
@@ -272,7 +294,8 @@ void ViewModel::carry(float dt, const float vel[2], float yaw_deg, float pitch_d
 
 void ViewModel::update(float dt) {
     if (!ok_) return;
-    sink_.n = 0;
+    sink_.n = sink_.casings = 0;
+    swing_t_ += dt;
     anim_.advance(dt, &sink_);
     if (!anim_.looping() && anim_.finished() && !play(idle_)) play("ACT_VM_IDLE");
 }
@@ -285,7 +308,8 @@ void ViewModel::draw(const rmath::Mat4& proj, const rmath::Mat4& view, const flo
     // [SDK] the viewmodel's model space: +X forward, +Y left, +Z up, origin at the eye.
     const float model[12] = {fwd[0], -right[0], up[0], eye[0], fwd[1], -right[1], up[1], eye[1], fwd[2], -right[2], up[2], eye[2]};
     anim_.pose(&pose_, &scratch_);
-    anim::skin_matrices(gun_->model.view, pose_, model, gun_skin_, &scratch_);
+    swing_.now = arms_swing_.now = swing_t_;
+    anim::skin_matrices(gun_->model.view, pose_, model, gun_skin_, &scratch_, &swing_);
     memcpy(gun_world_, scratch_.world, gun_->model.view.header->bones.count * 12 * sizeof(float));
     memcpy(model_, model, sizeof model_);
     posed_ = true;
@@ -294,6 +318,7 @@ void ViewModel::draw(const rmath::Mat4& proj, const rmath::Mat4& view, const flo
         // off their parent in their own bind pose.
         static float world[render::kMaxSkinBones * 12];
         const uint32_t na = arms_->model.view.header->bones.count;
+        uint32_t hang = 0;
         for (uint32_t b = 0; b < na; ++b) {
             const vchrfmt::VchrBone& bn = arms_->model.view.bones[b];
             if (gun_->arms_map[b] >= 0) {
@@ -302,6 +327,12 @@ void ViewModel::draw(const rmath::Mat4& proj, const rmath::Mat4& view, const flo
                 float local[12];
                 quat_pos(bn.quat, bn.pos, local);
                 mul34(bn.parent >= 0 ? world + bn.parent * 12 : model, local, world + b * 12);
+            }
+            if (hang < arms_->model.view.jiggle_count && hang < jiggle::Body::kMax && static_cast<uint32_t>(arms_->model.view.jiggles[hang].bone) == b) {  // v1.1.0
+                float goal[12];
+                memcpy(goal, world + b * 12, sizeof goal);
+                jiggle::step(arms_->model.view.jiggles[hang], arms_swing_.s[hang], arms_swing_.now, goal, world + b * 12);
+                ++hang;
             }
             mul34(world + b * 12, bn.pose_to_bone, arms_skin_ + b * 12);
         }

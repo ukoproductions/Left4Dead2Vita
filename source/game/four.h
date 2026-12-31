@@ -30,6 +30,12 @@ using V = float32x4_t;
 constexpr uint32_t kLane = 8;  // so many bits a lane has in an answer
 inline V all(float f) { return vdupq_n_f32(f); }
 inline void store(float* p, V v) { vst1q_f32(p, v); }
+inline V load(const float* p) { return vld1q_f32(p); }
+inline V lower(V a, V b) { return vminq_f32(a, b); }
+inline float least(V v) {
+    const float32x2_t m = vpmin_f32(vget_low_f32(v), vget_high_f32(v));
+    return vget_lane_f32(vpmin_f32(m, m), 0);
+}
 inline V mul(V a, V b) { return vmulq_f32(a, b); }
 inline V add_mul(V a, V b, V c) { return vmlaq_f32(a, b, c); }  // (two roundings, as one after the other)
 inline V sub(V a, V b) { return vsubq_f32(a, b); }
@@ -67,6 +73,12 @@ using V = __m128;
 constexpr uint32_t kLane = 1;
 inline V all(float f) { return _mm_set1_ps(f); }
 inline void store(float* p, V v) { _mm_storeu_ps(p, v); }
+inline V load(const float* p) { return _mm_loadu_ps(p); }
+inline V lower(V a, V b) { return _mm_min_ps(a, b); }
+inline float least(V v) {
+    const V m = _mm_min_ps(v, _mm_movehl_ps(v, v));
+    return _mm_cvtss_f32(_mm_min_ss(m, _mm_shuffle_ps(m, m, 1)));
+}
 inline V mul(V a, V b) { return _mm_mul_ps(a, b); }
 inline V add_mul(V a, V b, V c) { return _mm_add_ps(a, _mm_mul_ps(b, c)); }
 inline V sub(V a, V b) { return _mm_sub_ps(a, b); }

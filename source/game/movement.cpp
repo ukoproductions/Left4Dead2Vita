@@ -465,7 +465,7 @@ bool ladder_move(State& s, const Input& in, float dt, const coll::World& w, cons
     float n[3] = {0, 0, 0};
     for (int i = -1; i < in.ladder_count && found < 0; ++i) {  // the one it is on first
         const int k = i < 0 ? s.ladder : i;
-        if (k < 0 || k >= in.ladder_count || !in.ladders[k].climb) continue;
+        if (k < 0 || k >= in.ladder_count || !(p.infected ? in.ladders[k].theirs : in.ladders[k].climb)) continue;
         if (!find_ladder(s, in.ladders[k], dir, was_on ? 10.f : 2.f, w, p, n)) continue;
         if (!was_on) {
             if (dot3(dir, n) >= 0) continue;  // moving away from that side
@@ -549,7 +549,7 @@ bool ladder_within(const float from[3], const Ladder& L, const float dir[3], flo
     if (L.brush >= 0) w.trace_one(static_cast<uint32_t>(L.brush), from, to, p.hull_mins, hmax, &tr);
     else w.trace_model(L.model, from, to, p.hull_mins, hmax, &tr);
     if (tr.start_solid || tr.fraction >= 1.f || fabsf(tr.normal[2]) > 0.95f) return false;
-    if (L.brush >= 0 ? w.side_for_infected(static_cast<uint32_t>(L.brush), tr.normal) : !ladder_face(L, tr.normal)) return false;
+    if (L.brush >= 0 ? !p.infected && w.side_for_infected(static_cast<uint32_t>(L.brush), tr.normal) : !ladder_face(L, tr.normal)) return false;
     copy3(at, tr.end);
     copy3(face, tr.normal);
     *fraction = tr.fraction;
@@ -580,6 +580,11 @@ void spawn(State& s, const float feet[3], const coll::World& w, const Params& p)
         }
     }
     categorize(s, w, p);
+}
+
+void go_to(State& s, const float feet[3], const coll::World& w, const Params& p) {
+    step_move(s, feet, 1.f, w, p);
+    s.vel[0] = s.vel[1] = s.vel[2] = 0;
 }
 
 void push(State& s, const float v[3]) {

@@ -29,6 +29,10 @@
 #include "mat4.h"
 #include "../game/particles.h"
 
+namespace plat {
+class Jobs;
+}
+
 namespace render {
 
 class PixelVis;
@@ -58,6 +62,7 @@ public:
     void draw(const particles::System& s, const ParticleView& pv, bool view_model, ParticleDrawStats* stats);
     // v1.0.6 every sprite as its whole square, the goo's all over each other (main.cpp BeforeAfterCapture).
     void set_whole(bool on) { whole_ = on; }
+    void set_jobs(plat::Jobs* j) { jobs_ = j; }  // v1.1.0
     // 0.55.11: the pixel visibility the renderers' pixel input reads (nullptr: counts as fully
     // visible; main.cpp sets it).
     void set_pixel_vis(PixelVis* pv) { pixel_vis_ = pv; }
@@ -78,6 +83,21 @@ private:
         int level;       // which of its shapes (sprite::Solid): 0 near, 1 farther, 2 the whole square
         uint16_t first;  // its first corner
     };
+    // v1.1.0 one renderer of one system: what it needs, where its corners go, and how many there came to be.
+    struct Strip {
+        const particles::Instance* in = nullptr;
+        const vpcf::Op* r = nullptr;
+        uint32_t material = 0;
+        bool vis_on = false, goo = false, cut = false, tongue = false, mod = false, dual = false, trims = false;
+        int frames = 0;
+        particles::VisScales vis;
+        float light[3] = {1, 0, 0};
+        size_t width = 0, at = 0, index_at = 0, corners = 0, indices = 0;
+        uint32_t particles = 0;
+    };
+    void build(const vpcf::View& v, const ParticleView& pv, Strip& t, int worker);
+    void issue(const vpcf::View& v, const ParticleView& pv, const Strip& t, ParticleDrawStats* stats);
+    void flush(const vpcf::View& v, const ParticleView& pv, ParticleDrawStats* stats);
     bool build(Prog& p, unsigned vs, const char* fs, const char* what);
     void use(Prog& p, const ParticleView& pv);
     void draw_goo(const vpcf::View& v, uint32_t material, const ParticleView& pv, ParticleDrawStats* stats);
@@ -98,7 +118,10 @@ private:
     std::vector<float> verts_;          // four or eight corners per particle
     std::vector<uint16_t> quad_idx_;    // 0 1 2 0 2 3 per quad (built once, grows)
     std::vector<uint16_t> idx_;         // v1.0.6 the triangles when some have eight corners, and the goo's
-    std::vector<uint32_t> order_;
+    std::vector<uint32_t> order_[particles::System::kWorkers];
+    plat::Jobs* jobs_ = nullptr;
+    std::vector<Strip> strips_;         // to be built and drawn
+    size_t floats_ = 0, indices_ = 0, waiting_ = 0;  // their room in verts_ and idx_; their particles
     PixelVis* pixel_vis_ = nullptr;
 };
 

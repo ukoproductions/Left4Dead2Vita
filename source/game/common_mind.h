@@ -98,6 +98,7 @@ struct Other {
     bool moving = false;
 };
 constexpr int kMaxOthers = 40;
+constexpr int kTeam = 5;  // v1.1.0 slots of survivors: the player's and the others' (InfectedCrowd::kSurvivors)
 
 // What draws them ([Data] game_sounds: "Reaction").
 enum : uint8_t {
@@ -212,7 +213,7 @@ struct Mind {
     uint8_t heard = 0, lured = 0;
     // What the crowd is to see to.
     bool begone = false;         // it has not moved for too long, where no survivor might see it
-    uint8_t hits[4] = {0, 0, 0, 0};    // its blows that landed on a survivor, for each of them
+    uint8_t hits[kTeam] = {};    // its blows that landed on a survivor, for each of them
     uint8_t hits_it = 0;               // ... and on another infected, this one:
     uint32_t hit_uid = 0;
     struct Push { int8_t slot = -1; float dir[3] = {0, 0, 0}; } push;  // a survivor it runs aside

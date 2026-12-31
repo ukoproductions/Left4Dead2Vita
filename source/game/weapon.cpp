@@ -37,6 +37,7 @@ bool parse_script(const char* text, size_t size, Script* out) {
             out->magnum = !strcasecmp(k.value.c_str(), kWound[0]);
             out->heavy_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_M60") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_MINIGUN");
             out->sniper_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_HUNTINGRIFLE") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_SNIPERRIFLE");
+            out->push = !strcasecmp(k.value.c_str(), "AMMO_TYPE_SMG") ? 2000.f : !strncasecmp(k.value.c_str(), "AMMO_TYPE_SHOTGUN", 17) || !strcasecmp(k.value.c_str(), "AMMO_TYPE_AUTOSHOTGUN") ? 800.f : 2400.f;
             out->buckshot_ammo = !strcasecmp(k.value.c_str(), "AMMO_TYPE_SHOTGUN") || !strcasecmp(k.value.c_str(), "AMMO_TYPE_AUTOSHOTGUN");
         }
         else if (!strcasecmp(key, "GainRange")) out->gain_range = f;
@@ -50,6 +51,8 @@ bool parse_script(const char* text, size_t size, Script* out) {
         else if (!strcasecmp(key, "ReloadDuration")) out->reload_duration = f > 0 ? f : 0;
         else if (!strcasecmp(key, "DeployDuration")) out->deploy = f;
         else if (!strcasecmp(key, "VerticalPunch")) out->vertical_punch = f;
+        else if (!strcasecmp(key, "PelletScatterPitch")) out->scatter_pitch = f;
+        else if (!strcasecmp(key, "PelletScatterYaw")) out->scatter_yaw = f;
         else if (!strcasecmp(key, "SpreadPerShot")) out->spread_per_shot = f;
         else if (!strcasecmp(key, "MaxSpread")) out->max_spread = f;
         else if (!strcasecmp(key, "SpreadDecay")) out->spread_decay = f;
@@ -62,8 +65,27 @@ bool parse_script(const char* text, size_t size, Script* out) {
         else if (!strcasecmp(key, "viewmodel")) snprintf(out->viewmodel, sizeof out->viewmodel, "%s", k.value.c_str());
         else if (!strcasecmp(key, "MuzzleFlashEffect_1stPerson"))
             snprintf(out->muzzle_flash_fp, sizeof out->muzzle_flash_fp, "%s", k.value.c_str());
+        else if (!strcasecmp(key, "MuzzleFlashEffect_3rdPerson"))
+            snprintf(out->muzzle_flash_tp, sizeof out->muzzle_flash_tp, "%s", k.value.c_str());
+        else if (!strcasecmp(key, "EjectBrassEffect")) snprintf(out->brass, sizeof out->brass, "%s", k.value.c_str());
     }
     return true;
+}
+
+void take_upgrade(State* s, int kind, int clip_size, int most_carried, bool m60) {
+    if (kind < 1 || clip_size <= 0) return;
+    const int old = s->upgrade ? s->upgrade_left : 0;
+    if (old > 0) s->clip = m60 ? old : s->clip > old ? s->clip - old : 0;
+    s->upgrade = kind;
+    if (m60) {
+        s->upgrade_left = s->clip;
+        return;
+    }
+    if (s->reserve >= 0) {
+        const int all = s->reserve + s->clip, most = most_carried + clip_size;
+        s->reserve = most_carried >= 0 && all > most ? most : all;
+    }
+    s->clip = s->upgrade_left = clip_size;
 }
 
 const char* anim_activity(Anim a) {

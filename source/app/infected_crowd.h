@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "../anim/jiggle.h"
+#include "../game/blow.h"
 #include "../game/body_limit.h"
 #include "../game/collision.h"
 #include "../game/cutouts.h"
@@ -68,6 +70,10 @@ struct CrowdStats {
 
 class InfectedCrowd {
 public:
+    // v1.1.0 a bullet's way: the fallen it meets twitch. And the force of a magnet for the dead that reaches `mid`.
+    void shot_dead(const float from[3], const float to[3]);
+    std::function<bool(const float mid[3], float force[3])> magnet;
+
     // The skinning program and [Data] scripts/population.txt (v0.43). Without the table, every
     // converted characters/common_*.vchr is loaded here, as before.
     // v0.49: `core3`: also try a posing worker on CPU3 (plat::Jobs::init).
@@ -115,17 +121,18 @@ public:
     void puppet_stumble(int who, const float dir[2], float left);
     // How much longer survivor `who` stumbles, 0 not at all.
     float stagger_left(int who) const { return who >= -1 && who < kMaxOthers ? fmaxf(stagger_t_[who + 1], 0.f) : 0.f; }
-    std::function<void(uint32_t uid, float amount, bool headshot, const float from[3], int group, uint8_t round)> net_damage;
+    std::function<void(uint32_t uid, float amount, bool headshot, const float from[3], int group, uint8_t round, const blow::Blow* blow)> net_damage;
     std::function<void(const float eye[3], const float fwd[3])> net_shove;
     // v0.63.0 (the hints, the survivors' talk): an infected hurt by survivor `by` (-1 this Vita's,
     // -2 nobody's), or shoved by whoever set_attacker names.
     void (*on_hurt)(uint32_t uid, special::Class cls, int by, float amount, int group, bool died) = nullptr;
     void (*on_shove)(uint32_t uid, special::Class cls, int by) = nullptr;
+    // v1.1.0 (the host) the blood of a hit, for the other Vitas.
+    std::function<void(const blow::Bleed& b)> on_bleed;
     bool in_acid(int who) const { return who + 1 >= 0 && who + 1 < kSurvivors && surv_acid_t_[who + 1] > 0; }
     // The host: damage from a client's hit (false: no such infected or already dead).
     bool damage_uid(uint32_t uid, float amount, bool headshot, const float from[3], int group);
     // v0.66.0 a joined player's round burst on `uid`, shot from `from`: those within 60 of it stagger ([Ours]).
-    void burst_at(uint32_t uid, const float from[3]);
     // v0.51.2: ready once the skinning program is up, with or without common models (a map
     // whose commons fail still runs its director, specials, shots and glass).
     bool active() const { return ready_; }
@@ -237,7 +244,7 @@ public:
     // v0.65.0 what the infected run into (game/obstacle.h): `obstacle` as infected::Context (asked
     // from the job workers), `blow` gets each agent's blows at it after they have all thought.
     bool (*obstacle)(int model, obst::By by, obst::Obstacle* out) = nullptr;
-    void (*blow)(int model, obst::Striker who, int count, const float from[3]) = nullptr;
+    void (*blow)(int model, obst::Striker who, int count, const float from[3], uint32_t uid) = nullptr;
     // v0.51.1 [Data] the chapter's special models (missions "TankVariant" ...: "Tank=hulk_l4d1,...");
     // a class not named gets its own model back. Call between maps (with no specials up).
     void set_special_variants(const char* list);
@@ -323,7 +330,15 @@ public:
     }
     void set_player_body(int character, float height) { player_character_ = character, player_height_ = height; }  // v0.66.1
     void set_player_feet(const float at[3]) { memcpy(last_player_, at, sizeof last_player_); }  // v0.66.2 a client (update() does it)
-    static constexpr int kMaxOthers = 3;
+    // v1.1.0 The infected that players are (app/play_infected.h). `slot`: their place in the lobby. It must have been placed;
+    // from then on it does what set_drive says, and nothing takes it away but its death.
+    bool give(uint32_t uid, int slot);
+    void take_back(int slot);  // the game's own again (their player left, or the Tank slipped away)
+    void set_drive(int slot, const infected::Drive& d) { if (slot >= 0 && slot < 4) drive_[slot] = d; }
+    const infected::Agent* driven(int slot, uint32_t* uid = nullptr) const;
+    void set_unseen(uint32_t uid) { unseen_ = uid; }  // this player's own body, in their own eyes (0: none)
+    static float claw_damage(special::Class c);       // [Est] what a player's claws do
+    static constexpr int kMaxOthers = 4;  // v1.1.0 (SurvivorBots::kMax)
     // `player_dead`: the player is not a target (a dead player's body is left alone).
     void set_others(const Other* o, int n, bool player_dead);
     // Claw hits on other survivor `k` since the last call (attacker feet in `from`, up to `max`).
@@ -351,10 +366,6 @@ public:
     void consume_sounds(int i, bool voice_busy) {
         if (i >= 0 && i < agent_count_) infected::consume_sounds(&agents_[i], voice_busy);
     }
-    // v0.50.2: a bullet's wound (game/cutouts.h) after damage(): `hitbox` hit at `at` along `dir`;
-    // `wound_ammo` [Bin] the ammo's damage type carries the wound flag, `sniper` a hunting or
-    // sniper rifle; `died` whether the hit killed.
-    void bullet_wound(int i, int hitbox, const float at[3], const float dir[3], bool wound_ammo, bool sniper, bool died);
     // v0.50.2: an explosion killed infected i: [Bin] one of its list's explosion wounds.
     void blast_wound(int i, const float from[3]);
     // Task 19b: corpses simulating (awake ragdolls) and lying still.
@@ -367,7 +378,18 @@ public:
     // v0.44: a melee swing: `damage` to every infected within `range` (plus their hull) inside the
     // cone, at most `max_hits`. Returns how many died.
     // `damage` < 0: a melee weapon's swing ([Bin] the game's melee damage per victim: below).
+    // v1.1.0 only the chainsaw's: a weapon that is swung has the next.
     int melee(const float eye[3], const float fwd[3], float range, float cone_cos, float damage, int max_hits, int* hit_count);
+    // v1.1.0 a frame of a melee weapon's swing (game/melee_swing.h) from `eye`, looking along `pitch` and `yaw` (degrees).
+    struct Swung {
+        int met = 0, killed = 0;
+        bool world = false;              // it met a wall
+        float at[3] = {0, 0, 0};         // ... there
+        float normal[3] = {0, 0, 0};
+        int model = -1;                  // ... of this brush model
+    };
+    void swing(swing::Swing* s, float dt, const float eye[3], float pitch, float yaw, uint8_t flags, const float force_dir[3],
+               const coll::World& world, Swung* out);
     // v0.44: where a live pipe bomb is (null: none; every common forgets it). Commons that heard
     // it (hear_lure) run to it and claw at it instead of the survivor.
     void set_lure(const float* pos);
@@ -393,10 +415,10 @@ public:
         bool launcher = false;         // [Bin] a grenade launcher's: any of it kills a common, a Tank takes three times it
         bool spare_commons = false;    // the commons and the Witch take none of it ([Bin] env_explosion's "ignoredClass")
         bool spare_specials = false;   // the special infected
+        bool round = false;            // v1.1.0 an explosive round's
+        uint32_t spare = 0;            // whom the round itself hit (its uid)
     };
     int explode(const Blast& b, const coll::World& world);
-    // Those within `radius` of `pos` are knocked back (an explosive round's hit).
-    void knock_back(const float pos[3], float radius);
     // v0.66.0 the map's own infected (info_zombie_spawn, commentary_zombie_spawner): one with the body `model`
     // ("tank", "hunter", "common_male_ceda"), or one of population set `set`, at `at` facing `yaw_deg`. It does
     // not wander: it rushes in at once ([Bin] 0x1029bd80 sets m_mobRush). Its uid, 0 if it has no model here.
@@ -435,9 +457,23 @@ public:
     // picture (null: it is not); and those that are to be posed from now on though nothing of them can be seen.
     bool in_bile(int i) const { return biled_left_[i] > 0; }
     const render::CharacterModel* posed_body(int i, const float** skin) const;
+    // v1.1.0 The ghosts of the other infected players: drawn, nothing more. They are no agents, so nothing meets, hears or
+    // counts them. Each frame: where they are.
+    static constexpr int kGhosts = 3;
+    struct Ghost {
+        int slot = 0;  // whose
+        special::Class cls = special::Class::None;
+        infected::Drive d;
+    };
+    void show_ghosts(float dt, const Ghost* g, int n, const rmath::Mat4* vp);
+    int ghosts() const { return kGhosts; }
+    int ghost_slot(int k) const { return shade_[k].on ? shade_[k].slot : -1; }
+    const float* ghost_pos(int k) const { return shade_[k].a.pos; }
+    const render::CharacterModel* ghost_body(int k, const float** skin) const;
     void show_through(const int* agents, int n) {
         through_n_ = 0;
-        for (int k = 0; k < n && k < 8; ++k) through_[through_n_++] = uid_[agents[k]];
+        for (int k = 0; k < n && k < 8; ++k)
+            if (agents[k] >= 0) through_[through_n_++] = uid_[agents[k]];
     }
     int kills() const { return kills_; }
     // v0.50.1: kills this chapter by survivor (-1 the player, 0.. the bots), for the report.
@@ -462,8 +498,21 @@ public:
     // (fire, explosions). Reset to -2 by take_protects().
     // v0.66.0 what the next damage() comes from, until set to 0 again: a shotgun's pellets, a round that burns
     // or one that bursts.
-    enum Round : uint8_t { kBuckshot = 1, kFireRound = 2, kBlastRound = 4 };
+    enum Round : uint8_t { kBuckshot = 1, kFireRound = 2, kBlastRound = 4, kBurst = 8 };  // v1.1.0 kBurst: no hit, a burst (net::HitMsg)
     void set_round(uint8_t round) { round_ = round; }
+    // v1.1.0 what struck, for the blood and the wound (game/blow.h), until set to null again; it has to live that long.
+    void set_blow(const blow::Blow* b) { blow_ = b; }
+    // ... and the blood of all hits since the last call, up to `max`, to be drawn.
+    int take_bleeds(blow::Bleed* out, int max);
+    // ... a joined Vita's: what the host says of a hit. False: no such infected here.
+    bool puppet_bleed(const blow::Bleed& b);
+    // ... which of i's hitboxes a ray meets first (-1: none, or it has no pose), and where.
+    int hitbox_on(int i, const float from[3], const float dir[3], float reach, float at[3]) const;
+    bool has(uint32_t uid) const { return by_uid(uid) >= 0; }
+    bool muddy(uint32_t uid) const {  // a mud man
+        const int i = by_uid(uid);
+        return i >= 0 && agents_[i].cls == special::Class::None && (agents_[i].mind.traits & uncommon::kMudman);
+    }
     // v1.0.6 a mutation's (game/mutation.h): only a hit in the head hurts a common; who is as good as covered in bile
     // (by survivor, -1 the player); no Charger goes for `who` for so many seconds.
     void set_headshots_only(bool on) { headshots_only_ = on; }
@@ -604,10 +653,11 @@ public:
         uint32_t uid = 0;
         int point = -1;
         bool thud = false;  // a Tank's rock met something
+        bool on_body = false;  // v1.1.0 it stays with the dead as well (a wound's)
     };
     int take_fx(FxEvent* out, int max);
     // v1.0.6 where a point of its model is now (false: it is gone, or not to be seen).
-    bool point_on(uint32_t uid, int point, float at[3], float axis[3][3]);
+    bool point_on(uint32_t uid, int point, float at[3], float axis[3][3], bool on_body = false);
     // v1.0.1 Effects that go with a piece of a burst Boomer, or with his legs: which, and where it is now.
     struct Trailing {
         uint32_t id;
@@ -655,9 +705,9 @@ private:
     std::vector<uint8_t> in_area_;            // how many of them are in each area
     uint8_t heard_ = 0;                       // the survivors who made a sound since the last frame
     float ran_for_[kSurvivors] = {};
-    float hurt_ago_[kSurvivors] = {1e9f, 1e9f, 1e9f, 1e9f};  // v1.0.6 seconds since an infected hurt them
+    float hurt_ago_[kSurvivors] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f};  // v1.0.6 seconds since an infected hurt them
     int seen_turn_ = 0;                                      // whose being seen was last looked at
-    float shot_ago_[kSurvivors] = {1e9f, 1e9f, 1e9f, 1e9f};
+    float shot_ago_[kSurvivors] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
     float puddle_[3] = {0, 0, 0}, puddle_left_ = 0, puddle_in_ = 0;  // a jar's bile on the floor
     bool club_ = false;                       // the blow is a club's or a hand's
     bool player_down_ = false;
@@ -780,8 +830,12 @@ private:
     Gib gibs_[kMaxGibs];
     int gib_count_ = 0, gib_next_ = 0;
     uint32_t cut_rng_ = 0x51ed270bu;
-    void apply_wound(int i, int w, const float at[3], const float dir[3]);
+    void wound_flies(int i, int w, const blow::Bleed& b);  // v1.1.0
+    // `gib`: how fast its piece flies off, null: along `dir`.
+    void apply_wound(int i, int w, const float at[3], const float dir[3], const float* gib = nullptr);
     void step_gibs(float dt, const coll::World& world);
+    void ready_parts(float dt);  // v1.1.0 what a Boomer or a Tank that lives will need
+    float ready_in_ = 0;
     void draw_wounds_and_gibs(const rmath::Mat4& vp, render::CharacterDrawStats* stats);
     // v1.0.1 What a Boomer leaves when he bursts: his legs fall in his place (rag_ with the model legs_ says),
     // and his head, an arm and three chunks fly off, small ragdolls of their own. The oldest five go first.
@@ -805,6 +859,13 @@ private:
     float skin_[kMaxAgents][render::kMaxSkinBones * 12] = {};
     float cube_[kMaxAgents][6][3] = {};  // v1.0.6 the light on it, worked out with its pose
     bool visible_[kMaxAgents] = {};
+    struct Shade {
+        bool on = false, seen = false;
+        int slot = -1, model = -1;
+        infected::Agent a;
+        float cube[6][3] = {};
+        float skin[render::kMaxSkinBones * 12] = {};
+    } shade_[kGhosts];
     Death death_[32];
     int deaths_n_ = 0;
     void note_death(int i, bool shot = false);
@@ -840,6 +901,8 @@ private:
     float rag_ref_[kMaxModels][ragdoll::kMaxBodies][4] = {};
     bool rag_ok_[kMaxModels] = {};
     ragdoll::Ragdoll rag_[kMaxAgents];
+    jiggle::Body swing_[kMaxAgents];  // v1.1.0 the hair, the bellies, the ties
+    uint32_t swing_uid_[kMaxAgents] = {};  // whose
     bool rag_on_[kMaxAgents] = {};
     uint32_t died_at_[kMaxAgents] = {};  // order of death (oldest corpse retired first)
     // v0.67.0 (game/body_limit.h) below 1: a body that fades out.
@@ -908,7 +971,15 @@ private:
     };
     Plan plan_[kMaxAgents];
     int attacker_ = -2;
+    infected::Drive drive_[4];  // v1.1.0
+    uint32_t unseen_ = 0;
     uint8_t round_ = 0;             // v0.66.0 set_round
+    const blow::Blow* blow_ = nullptr;  // v1.1.0 set_blow
+    static constexpr int kBleeds = 48;
+    blow::Bleed bleeds_[kBleeds];
+    int bleed_n_ = 0;
+    void struck(int i, float amount, bool head, int group, bool died);
+    void add_bleed(const blow::Bleed& b);
     bool melee_ = false;  // v0.60.0: the damage calls come from melee()
     bool puppet_ = false;  // v0.61.0
     struct PuppetSpawn {   // v0.61.0 appearances that came before their first state

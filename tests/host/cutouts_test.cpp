@@ -107,4 +107,51 @@ TEST(lists_by_model) {
     CHECK(cutout::list_for_model("common_male_jimmy", false) == cutout::kNone);
 }
 
+// v1.1.0 what a blade leaves goes the way it went, on the side it was struck.
+TEST(a_blade_leaves_its_own_wound) {
+    for (int l : {cutout::kDefault, cutout::kFemale, cutout::kRiot}) {
+        std::vector<cutout::Cutout> s;
+        CHECK(load(l, &s));
+        uint32_t rng = 1;
+        int left = 0;
+        for (int back = 0; back < 2; ++back)
+            for (int way = 0; way < 2; ++way)
+                for (int hb = 0; hb < 17; ++hb) {
+                    cutout::Blade b;
+                    b.slash = true, b.back = back;
+                    b.from = way ? swing::Side::W : swing::Side::E, b.to = way ? swing::Side::E : swing::Side::W;
+                    cutout::Wounds w;
+                    const int k = cutout::melee(s, &w, hb, b, &rng);
+                    if (k < 0) continue;
+                    ++left;
+                    const cutout::Cutout& c = s[static_cast<size_t>(k)];
+                    CHECK(w.w[0] == k && (c.type & (cutout::kSlash | cutout::kDismember)));
+                    if (c.type & cutout::kSlash) CHECK(c.from == b.from && c.to == b.to && c.back == b.back);
+                    bool listed = false;
+                    for (int n = 0; n < c.hitbox_count; ++n) listed = listed || c.hitboxes[n] == hb;
+                    CHECK(listed);
+                    // A second slash finds no place; and what has two wounds takes no third.
+                    const int again = cutout::melee(s, &w, hb, b, &rng);
+                    if (again >= 0 && (c.type & cutout::kSlash)) CHECK(!(s[static_cast<size_t>(again)].type & cutout::kSlash));
+                    w.w[1] = 0;
+                    CHECK(cutout::melee(s, &w, hb, b, &rng) < 0);
+                }
+        std::printf("  list %d: %d of 68 blows leave a wound\n", l, left);
+        CHECK(left > 8);
+    }
+}
+TEST(a_club_leaves_none_but_takes_heads) {
+    std::vector<cutout::Cutout> s;
+    CHECK(load(cutout::kDefault, &s));
+    uint32_t rng = 1;
+    cutout::Blade b;
+    b.club = true, b.from = swing::Side::E, b.to = swing::Side::W;
+    for (int hb = 0; hb < 17; ++hb) {
+        cutout::Wounds w;
+        CHECK(cutout::melee(s, &w, hb, b, &rng) < 0);  // [Data] no wound is "blunt"
+        const int head = cutout::by_type(s, &w, cutout::kDecapitate, hb, &rng);
+        CHECK((head >= 0) == (hb >= 13 && hb <= 16));
+        if (head >= 0) CHECK(!s[static_cast<size_t>(head)].gibs.empty() && s[static_cast<size_t>(head)].particle_attach == "severed_Head");
+    }
+}
 TEST_MAIN()

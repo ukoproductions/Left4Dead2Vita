@@ -93,6 +93,12 @@ enum OpType : uint16_t {
     FORCE_RANDOM, FORCE_PULL, CONSTRAINT_PLANE,
     // v1.0.1 the Smoker's tongue
     OP_DAMPEN, CONSTRAINT_TRACE,
+    // v1.1.0 the blood on the screen, the chainsaw's
+    OP_CHILD_CPS, FORCE_TWIST,
+    // and what a pipe bomb's sparks fly by, a cloud's turning, points that go with the player or the particles
+    INIT_REPULSE, INIT_ROTATION_SPEED, INIT_YAW, INIT_INHERIT, OP_ROTATE, OP_SET_CPS, OP_CP_PLAYER, OP_CP_CENTER,
+    // a tracer's flight, what is kept near a point
+    INIT_BETWEEN, CONSTRAINT_DISTANCE, INIT_PATH_RANDOM,
     OP_TYPE_COUNT
 };
 

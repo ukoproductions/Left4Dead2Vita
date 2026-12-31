@@ -20,8 +20,14 @@ struct Start {
 // v0.49 (phase 10): the thread slot (game/thread_slot.h) of the calling thread: 1..3 for this
 // Jobs' workers, 0 for anything else (the main thread).
 const Jobs* g_slot_jobs = nullptr;
-int current_slot() { return g_slot_jobs ? g_slot_jobs->current_worker() : 0; }
+SceUID g_physics = -1;
+int current_slot() {
+    if (g_physics >= 0 && sceKernelGetThreadId() == g_physics) return par::kPhysics;
+    return g_slot_jobs ? g_slot_jobs->current_worker() : 0;
+}
 }  // namespace
+
+void claim_physics_slot() { g_physics = sceKernelGetThreadId(); }
 
 int Jobs::current_worker() const {
     const SceUID me = sceKernelGetThreadId();
@@ -40,22 +46,15 @@ int Jobs::entry(SceSize, void* argp) {
         if (j->stop_) break;
         j->cpu_[w] = sceKernelGetCpuId();  // v0.49: where it really runs (diagnostics)
         j->run(w);
-        sceKernelSignalSema(j->done_, 1);
     }
     return sceKernelExitDeleteThread(0);
 }
 
 void Jobs::run(int worker) {
     const uint64_t t0 = sceKernelGetProcessTimeWide();
-    uint32_t done = 0;
-    for (;;) {
-        const int i = __atomic_fetch_add(&next_, 1, __ATOMIC_SEQ_CST);
-        if (i >= n_) break;
-        fn_(ctx_, i, worker);
-        ++done;
-    }
-    // Each worker writes only its own slots; the caller reads them after the done semaphore.
-    stats_.worker_items[worker] += done;
+    const int done = slots_.work(worker, *this);
+    // Each worker writes only its own numbers; the caller reads them as they are (diagnostics).
+    stats_.worker_items[worker] += static_cast<uint32_t>(done);
     stats_.worker_busy_us[worker] += sceKernelGetProcessTimeWide() - t0;
 }
 
@@ -66,8 +65,10 @@ Jobs::Stats Jobs::take_stats() {
 }
 
 bool Jobs::init(bool core3) {
-    done_ = sceKernelCreateSema("jobs_done", 0, 0, kMaxWorkers, nullptr);
-    if (done_ < 0) return false;
+    for (SceUID& d : done_) {
+        d = sceKernelCreateSema("jobs_done", 0, 0, 1, nullptr);
+        if (d < 0) return false;
+    }
     // Keep the caller (the main thread) on core 0 so it does not share a core with a worker.
     sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
     // Cores 1 and 2 only. Core 3 (SCE_KERNEL_CPU_MASK_SYSTEM, "system-reserved" in the SDK)
@@ -140,19 +141,16 @@ void Jobs::shutdown() {
         sceKernelDeleteSema(start_[k]);
     }
     thread_count_ = 0;
-    if (done_ >= 0) sceKernelDeleteSema(done_);
-    done_ = -1;
+    for (SceUID& d : done_) {
+        if (d >= 0) sceKernelDeleteSema(d);
+        d = -1;
+    }
 }
 
-// Hands out `n` items and wakes up to `most` workers.
-int Jobs::wake(int n, Fn fn, void* ctx, int most) {
-    fn_ = fn;
-    ctx_ = ctx;
-    n_ = n;
-    __atomic_store_n(&next_, 0, __ATOMIC_SEQ_CST);
+// Wakes up to `most` workers (one that is at work already looks for more by itself: the signal is then one too many).
+void Jobs::wake(int most) {
     const int avail = active() - 1 < most ? active() - 1 : most;
     for (int k = 0; k < avail; ++k) sceKernelSignalSema(start_[k], 1);
-    return avail;
 }
 
 void Jobs::count(int n) {
@@ -161,35 +159,52 @@ void Jobs::count(int n) {
     if (static_cast<uint32_t>(n) > stats_.max_items) stats_.max_items = static_cast<uint32_t>(n);
 }
 
+// Asked again after a millisecond, whatever comes: a signal is only there to be quicker than that.
+void Jobs::wait(JobSlots::Lane l) {
+    SceUInt us = 1000;
+    sceKernelWaitSema(done_[l], 1, &us);
+}
+
+void Jobs::signal(JobSlots::Lane l) { sceKernelSignalSema(done_[l], 1); }
+
+void Jobs::close(JobSlots::Lane l) {
+    cpu_[0] = sceKernelGetCpuId();
+    const uint64_t t0 = sceKernelGetProcessTimeWide();
+    const int done = slots_.help(l);
+    const uint64_t t1 = sceKernelGetProcessTimeWide();
+    slots_.close(l, *this);
+    const uint64_t w = sceKernelGetProcessTimeWide() - t1;
+    stats_.worker_items[0] += static_cast<uint32_t>(done);
+    stats_.worker_busy_us[0] += t1 - t0;
+    stats_.wait_us += w;
+    if (w > stats_.max_wait_us) stats_.max_wait_us = w;
+}
+
 void Jobs::parallel_for(int n, Fn fn, void* ctx) {
-    finish();
     if (n <= 0) return;
-    // Only as many workers as there are items beyond the caller's first.
-    waiting_ = wake(n, fn, ctx, n - 1);
     count(n);
-    finish();
+    if (n == 1 || active() < 2) {  // nothing to share
+        for (int i = 0; i < n; ++i) fn(ctx, i, 0);
+        return;
+    }
+    slots_.open(JobSlots::kNow, n, fn, ctx);
+    wake(n - 1);  // only as many workers as there are items beyond the caller's first
+    close(JobSlots::kNow);
 }
 
 void Jobs::start(int n, Fn fn, void* ctx) {
     finish();
     if (n <= 0) return;
-    waiting_ = wake(n, fn, ctx, n);
     count(n);
+    slots_.open(JobSlots::kAside, n, fn, ctx);
+    aside_ = true;
+    wake(n);
 }
 
 void Jobs::finish() {
-    if (waiting_ < 0) return;
-    const int helpers = waiting_;
-    cpu_[0] = sceKernelGetCpuId();
-    run(0);
-    if (helpers > 0) {
-        const uint64_t tw = sceKernelGetProcessTimeWide();
-        sceKernelWaitSema(done_, helpers, nullptr);
-        const uint64_t w = sceKernelGetProcessTimeWide() - tw;
-        stats_.wait_us += w;
-        if (w > stats_.max_wait_us) stats_.max_wait_us = w;
-    }
-    waiting_ = -1;
+    if (!aside_) return;
+    close(JobSlots::kAside);
+    aside_ = false;
 }
 
 }  // namespace plat

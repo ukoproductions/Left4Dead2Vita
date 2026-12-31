@@ -339,7 +339,7 @@ private:
             if (last_expanded > work.most) work.most = last_expanded;
         }
     };
-    mutable Scratch scratch_[par::kSlots];
+    mutable Scratch scratch_[par::kWays];
     // v0.67.0 What is joined to what for one who can go so far (Can), team by team: the areas that lead to each other and back
     // are one part, and the parts lead on to others. Worked out when first asked for, and again once something opens or shuts.
     // [Ours] A search for a place that cannot be got to went over every area it could reach before it knew: 5,000 of them,

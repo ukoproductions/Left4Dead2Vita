@@ -139,6 +139,7 @@ private:
     float time_ = 0, length_ = 0, blink_in_ = 1, blink_t_ = -1;
     bool moved_ = false;
     std::vector<float> ctl_, now_, slow_;
+    std::vector<float> ran_;  // v1.1.0 the controllers now_ was worked out from
 };
 
 }  // namespace face

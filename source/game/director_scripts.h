@@ -51,6 +51,8 @@ enum Key : uint8_t {
     // health (0x1026636f). (PreTankMobMax is read for a stage only that no finale of the game ever enters.)
     kNoMobSpawns, kShouldAllowSpecialsWithTank, kZombieTankHealth,
     kAggressiveSpecials, kSpecialsRetreat,  // [Bin] 0x10275aff, 0x10275b2f (game/lurk.h)
+    // v1.1.0 [Bin] the modes' rounds (game/scavenge_round.h, survival's and versus survival's start), the Tank run, [Data] Hard Rain's cans.
+    kScavengeInitialTime, kScavengeBonusTime, kSingleScavengeCluster, kSurvivalSetupTime, kTankRun, kTankRunSpawnDelay, kGasCansOnBacks,
     kKeyCount
 };
 static_assert(kKeyCount <= 128, "Options keeps one bit a key in 128");

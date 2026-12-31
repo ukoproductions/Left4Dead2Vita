@@ -754,3 +754,53 @@ Not proposed:
 
 **The transfer unit** (PTLA, `sceGxmTransfer*`): it copies about one pixel a clock, so a whole picture takes about 2.3 ms, where the 3D cores take about 0.6 [Est]. It can't blend, which bile, fades and the HUD need. Our textures are already in the
 Vita's order and compressed when they are read. So it would gain nothing here, and was left alone.
+
+## 1.1.0: the averages, and the hitches
+
+**The logs.** Two sessions of version 1.0.7 on a Vita at 500/222/222/166 MHz: c6m1 and c6m2, c5m3 and c5m4. Everything in the table below is from them. 1.1.0 itself has not run on a Vita.
+
+- **An average frame takes 22.1 ms**, and the main thread is what it waits for, not the 3D cores.
+- **The largest parts of the main thread** (ms a frame): world 4.99, drawing characters 2.45, infected 2.42, particles 1.70, bots 1.22, talk 1.00, HUD 0.93, props 0.91, voices 0.60, the weapon in hand 0.59.
+- **In windows over 30 ms:** world 5.73, particles 5.35, infected 3.83, the picture's last pass 3.31.
+- **Hitches over 100 ms:** 19 in one session, 17 in the other.
+
+### The averages
+
+| What | How it was checked | Result |
+|---|---|---|
+| Jobs in two lanes, so that short ones don't wait behind long ones (`platform/job_slots.h`) | `job_slots_test`, thread checker | passed |
+| What the world draws is chosen in parts on all three cores (`world_renderer`) | in the running game, every tenth frame against one serial look | c8m1: 420 looks, c1m1: 600 looks, 0 differ |
+| A particle effect's step on all cores; each has its own random numbers | host tests, thread checker | passed |
+| Particle corners are made on all cores and drawn in the old order (`particle_renderer`) | old against new on the PC: 18 effects of the game, 1500 frames, 2,219,342 GL calls, 42.5 million corners | 0 differ |
+| Animated props that stand still keep their pose (c5m3's bridge until it is hit: 1.0 to 1.7 ms a frame) | 199 prop models (the whole game), 33,480 steps: where the rule says "the same pose" | the largest difference is 0.0000001 |
+| Whether a lamp's glow is in sight, for all lamps on all cores at the beginning of the frame (The Passing: up to 20 lines a frame, 0.6 ms on average, 1.9 at most) | in the running game, each answer against one worked out on the spot | 25,000 looks on c8m1 and c11m2, 0 differ |
+| The HUD's letters are found by their code instead of searching the font, and only what is turned needs a sine | all 32 font files, 1,400 codes each | every answer the same. No gain to be seen in the emulator (0.2 to 0.3 ms before and after: its graphics calls); not measured on a Vita |
+| The face's rules run only when one of its inputs changed | `face_test` | the same weights |
+
+**Estimate [Est], not measured on a Vita:** about 1 ms less for the world, 1 ms less for particles on average and 3 ms in the worst fights. On c5m3 about 1 ms less for the bridge.
+
+### The hitches
+
+| In the log | Cause | Now |
+|---|---|---|
+| up to 200 ms in 5 s, 3.5 s in both sessions together | 864 animations of the survivors read in the middle of a frame | read ahead on a thread by what can happen next: both weapons, being hurt, down, hanging, held by each special infected, a scene's gestures |
+| 139 and 88 ms | the flashlight's and the spotlight's pictures, read when first lit | read with the first map |
+| 123 and 235 ms | the hints' counts written to the card | written on a thread |
+| 83 to 120 ms | a spoken line's scene file read and parsed | on a thread; the face takes it up at the right moment |
+| 92 ms | the pieces of the first Boomer that bursts | read one by one while he lives |
+| 241 ms | the Tank's rocks | the same |
+| 8 to 9 ms every 30 s | the test build's own look at threads and memory | only in test builds |
+| 278 ms, once | the bridge of c5m3 is hit: 2.2 MB of its pieces' movements | what a map's own events can have its props play is read with the map |
+| 424 ms, once | one pool of the Spitter's acid | **not found.** The next log names how long storing and drawing it took |
+| 60 to 270 ms | a weapon first in hand: its model and movements read from the card (the pills, a model of 585 corners, took 72 ms), and what lies on the ground after a swap | the files of what is carried, of the pistol for who goes down and of the nearest item are read on a thread; what is carried is then loaded, one a quarter of a second. The same for a bot: what it carries, and the gun it walks to |
+| 0.57 to 0.71 s | the pictures and fonts of the panel at a chapter's end, once a session | loaded with the first map |
+
+**What it does in the emulator** (c1m1, 80 s, with a Boomer, a Jockey and a Tank): 1952 animations read ahead and 181 in a frame. Two frames over 100 ms: the first of the map, and the one that starts the round again. The emulator's card is
+the PC's disk, so its times say little about a Vita's.
+
+**Reading ahead needs memory.** On c6m1 up to 120 of the heap's 128 MB are in use. Survivors' animations are read ahead while 12 MB are free, the infected's while 16 are. Below that they are read when needed, as before.
+
+### The transfer unit, again
+
+Looked at once more at the user's request. The numbers above are unchanged: it copies about one pixel a clock and cannot blend. vitaGL already uses it where it helps (`sceGxmTransferCopy` for textures and for reading the picture back). What holds a frame up is the
+main thread's work, which it can't do. psdevwiki.com refuses automated reading, so its page was not used.

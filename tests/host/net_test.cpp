@@ -700,7 +700,7 @@ TEST(somebody_comes_into_a_running_game) {
     CHECK(b.state() == net::Client::State::Connected);
     CHECK(host.poll_event(&e) && e.type == net::Host::Event::Joined && e.slot == b.slot());
     CHECK(!host.poll_event(&e));  // what it says about itself afterwards changes nothing
-    CHECK_EQ(static_cast<int>(host.lobby().players[b.slot()].character), net::kCharacterCount - 1);
+    CHECK_EQ(static_cast<int>(host.lobby().players[b.slot()].character), net::kAnyCharacter);
     CHECK(!b.take_start(&got));  // it waits to be told
     host.lobby().players[b.slot()].character = 2;
     host.lobby_changed();

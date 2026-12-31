@@ -688,7 +688,7 @@ void HintFeed::update(float dt, const Frame& f, bool show) {
     part("hint events");
     if (f_.walking) {
         const int n = 1 + (f_.bots ? f_.bots->count() : 0);
-        for (int s = 0; s < n && s < 4; ++s) watch_survivor(s);
+        for (int s = 0; s < n && s < 5; ++s) watch_survivor(s);
         watch_infected();
         watch_self();
         part("hint watch");

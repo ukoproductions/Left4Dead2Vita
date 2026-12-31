@@ -290,13 +290,14 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
     };
     static const ClsName kClasses[] = {
         {"logic_auto", Cls::LogicAuto}, {"logic_relay", Cls::LogicRelay}, {"logic_timer", Cls::LogicTimer},
-        {"logic_case", Cls::LogicCase}, {"math_counter", Cls::MathCounter}, {"logic_director_query", Cls::DirectorQuery},
+        {"logic_case", Cls::LogicCase}, {"logic_versus_random", Cls::VersusRandom}, {"math_counter", Cls::MathCounter}, {"logic_director_query", Cls::DirectorQuery},
         {"point_template", Cls::PointTemplate}, {"func_button", Cls::Button}, {"func_movelinear", Cls::MoveLinear},
         {"func_door", Cls::Door}, {"func_elevator", Cls::Elevator}, {"func_brush", Cls::Brush},
         {"func_wall_toggle", Cls::WallToggle}, {"func_illusionary", Cls::Illusionary}, {"func_breakable", Cls::Breakable},
         {"func_breakable_surf", Cls::Breakable}, {"trigger_once", Cls::TriggerOnce}, {"trigger_multiple", Cls::TriggerMultiple},
         {"trigger_active_weapon_detect", Cls::TriggerMultiple},
-        {"trigger_hurt", Cls::TriggerHurt}, {"trigger_push", Cls::TriggerPush}, {"info_changelevel", Cls::ChangeLevel}, {"trigger_changelevel", Cls::ChangeLevel}, {"prop_dynamic", Cls::PropDynamic},
+        {"trigger_hurt", Cls::TriggerHurt}, {"trigger_hurt_ghost", Cls::TriggerHurt},  // v1.1.0 [Bin] the same, but that ghosts die in it too
+        {"trigger_push", Cls::TriggerPush}, {"info_changelevel", Cls::ChangeLevel}, {"trigger_changelevel", Cls::ChangeLevel}, {"prop_dynamic", Cls::PropDynamic},
         {"prop_dynamic_override", Cls::PropDynamic}, {"filter_activator_team", Cls::FilterTeam},
         {"prop_mounted_machine_gun", Cls::MountedGun}, {"prop_minigun", Cls::MountedGun}, {"prop_minigun_l4d1", Cls::MountedGun},
         {"prop_car_alarm", Cls::CarAlarm}, {"prop_car_glass", Cls::CarGlass},
@@ -317,7 +318,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
         {"prop_physics_override", Cls::PropPhysics}, {"prop_physics_multiplayer", Cls::PropPhysics}, {"trigger_look", Cls::TriggerLook},
         {"trigger_escape", Cls::TriggerEscape}, {"trigger_upgrade_laser_sight", Cls::TriggerLaser}, {"trigger_playermovement", Cls::TriggerMove},
         {"trigger_auto_crouch", Cls::TriggerMove}, {"func_extinguisher", Cls::Extinguisher}, {"point_hurt", Cls::PointHurt},
-        {"env_explosion", Cls::Explosion}, {"env_rock_launcher", Cls::RockLauncher}, {"commentary_zombie_spawner", Cls::ZombieMaker},
+        {"env_explosion", Cls::Explosion}, {"env_physexplosion", Cls::PhysExplosion}, {"env_physimpact", Cls::PhysImpact}, {"env_rock_launcher", Cls::RockLauncher}, {"commentary_zombie_spawner", Cls::ZombieMaker},
         {"env_entity_maker", Cls::EntityMaker}, {"logic_game_event", Cls::EventMaker}, {"env_player_blocker", Cls::Blocker},
         {"env_physics_blocker", Cls::Blocker}, {"func_platrot", Cls::Plat}, {"script_trigger_multiple", Cls::TriggerMultiple},
         {"script_trigger_once", Cls::TriggerOnce}, {"script_trigger_hurt", Cls::TriggerHurt}, {"script_trigger_push", Cls::TriggerPush},
@@ -442,6 +443,7 @@ bool System::init(const vmapfmt::VmapView& v, coll::World* world, const char* ma
     }
     // v11: break pieces, hidden until their prop breaks.
     pieces_.clear();
+    bodies_.clear();
     for (uint32_t i = 0; i < v.header->prop_breaks.count; ++i) {
         const vmapfmt::PropBreak& b = v.prop_breaks[i];
         BreakPiece pc;
@@ -986,9 +988,13 @@ void System::use_finale(int e, int activator) {
     queue_.push_back(ev);
 }
 
-void System::fire_director(const char* output) {
+void System::fire_director(const char* output, const char* value) {
     for (size_t i = 0; i < ents_.size(); ++i)
-        if (ents_[i].cls == Cls::InfoDirector && ents_[i].spawned && !ents_[i].killed) fire(static_cast<int>(i), output, kWorld);
+        if (ents_[i].cls == Cls::InfoDirector && ents_[i].spawned && !ents_[i].killed) fire(static_cast<int>(i), output, kWorld, value);
+}
+void System::fire_gamemode(const char* output) {
+    for (size_t i = 0; i < ents_.size(); ++i)
+        if (ieq(ents_[i].classname, "info_gamemode") && ents_[i].spawned && !ents_[i].killed) fire(static_cast<int>(i), output, kWorld);
 }
 
 void System::fire_finale(const char* output) {
@@ -1032,9 +1038,23 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
         return true;
     }
     // v0.62.8 [SDK] a physics prop let go: it falls.
-    if ((ieq(in, "EnableMotion") || ieq(in, "Wake")) && istarts(en.classname, "prop_physics")) {
+    if ((ieq(in, "DisableMotion") || ieq(in, "Sleep")) && physics_class(en.classname.p, en.classname.n)) {  // v1.1.0
+        if (ieq(in, "DisableMotion")) en.spawnflags |= 8u;
+        if (physics) physics->input(e, ieq(in, "Sleep") ? Physics::What::Sleep : Physics::What::DisableMotion);
+        return true;
+    }
+    if ((ieq(in, "EnableMotion") || ieq(in, "Wake")) && physics_class(en.classname.p, en.classname.n)) {
         if (ieq(in, "EnableMotion")) en.spawnflags &= ~8u;
+        if (physics) {  // v1.1.0
+            physics->input(e, ieq(in, "Wake") ? Physics::What::Wake : Physics::What::EnableMotion);
+            return true;
+        }
         if (!(en.spawnflags & 8u) && key(e, "_settled").empty() && settle_prop(e)) update_world_offsets();
+        return true;
+    }
+    // v1.1.0 [SDK] CRopeKeyframe::InputBreak: it lets go here, and so does every rope that ends here (the ropes ask rope_cut).
+    if (ieq(in, "Break") && (ieq(en.classname, "keyframe_rope") || ieq(en.classname, "move_rope"))) {
+        en.cut = true;
         return true;
     }
     // v0.56.1 [SDK] a weapon spawn's SpawnItem: [Ours] its item is there from the spawn on
@@ -1130,6 +1150,7 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
         if (ieq(in, "SetParent")) match(own(param ? param : ""), activator, e, t);
         en.new_parent = t.empty() || t[0] < 0 || t[0] == e ? -1 : t[0];
         hang(e, en.new_parent, "", false);
+        if (physics) physics->tied(e);  // v1.1.0
         return true;
     }
     if (ieq(in, "SetParentAttachment") || ieq(in, "SetParentAttachmentMaintainOffset")) {
@@ -1249,6 +1270,35 @@ bool System::input(int e, const Str& in, const char* param, int activator, int c
                 }
                 char k[16];
                 snprintf(k, sizeof k, "OnCase%02d", pick);
+                fire(e, k, activator);
+                return true;
+            }
+            break;
+        case Cls::VersusRandom:  // v1.1.0
+            if (ieq(in, "PickRandom")) {
+                uint8_t cases[16];
+                int n = 0;
+                for (int c = 1; c <= 16; ++c) {
+                    char k[16];
+                    snprintf(k, sizeof k, "OnRandom%02d", c);
+                    for (const Output& o : outputs_)
+                        if (o.owner == e && ieq(o.name, k)) { cases[n++] = static_cast<uint8_t>(c); break; }
+                }
+                if (!n) return true;
+                int pick = cases[rand() % n];
+                if (versus_picks_) {
+                    VersusPicks::Of* of = nullptr;
+                    for (VersusPicks::Of& q : versus_picks_->of)
+                        if (q.entity == e) of = &q;
+                    if (versus_picks_->second) {
+                        if (of && of->at < of->picked.size()) pick = of->picked[of->at++];
+                    } else {
+                        if (!of) versus_picks_->of.push_back(VersusPicks::Of()), of = &versus_picks_->of.back(), of->entity = e;
+                        of->picked.push_back(static_cast<uint8_t>(pick));
+                    }
+                }
+                char k[16];
+                snprintf(k, sizeof k, "OnRandom%02d", pick);
                 fire(e, k, activator);
                 return true;
             }
@@ -2070,7 +2120,9 @@ bool System::lets_touch(const Entity& en, const Toucher& t) const {
 bool System::usable(int e) const {
     const Entity& en = ents_[static_cast<size_t>(e)];
     if (en.cls == Cls::TriggerFinale) return en.spawned && !en.killed && en.enabled && !en.finale_started;
-    if (en.cls == Cls::Cabinet && en.opened) return false;
+    // v1.1.0 [Bin] 0x102c1680: a cabinet is solid whatever the map says ([Data] half of them say "solid" "0", and
+    // maps converted before 1.1.0 have no body for those, so they never opened).
+    if (en.cls == Cls::Cabinet) return en.spawned && !en.killed && !en.opened && (en.prop_count > 0 || en.model >= 0);
     if (en.cls == Cls::ButtonTimed && !en.enabled) return false;  // v0.66.0
     // v0.66.0 [Bin] 0x10089a20, 0x100881f0: once in, a button is no longer usable until it is out again,
     // but for one that is pressed out by hand (spawnflag 32).
@@ -2114,7 +2166,7 @@ bool System::bot_open_door(int model, const float from[3], int who) {
     const int e = model_entity(model);
     if (e < 0) return false;
     const Entity& en = ents_[static_cast<size_t>(e)];
-    if ((en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating) || !usable(e) || en.locked) return false;
+    if ((en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating) || !usable_model(model) || en.locked) return false;
     if (en.target_angle != 0.f || en.angle != 0.f) return false;  // open, or on its way
     opener_ = who;
     open_away(e, from);
@@ -2124,8 +2176,11 @@ bool System::bot_open_door(int model, const float from[3], int who) {
 }
 
 void System::bot_use_door(int model, const float from[3], int who) {
+    // v1.1.0 [SDK] CBaseDoor::Use, CBasePropDoor's caps: a use does nothing to a door that is not to be opened by hand
+    // (SF_DOOR_PUSE, SF_DOOR_IGNORE_USE; usables_ holds the others). [Data] 75 doors: lifts', gates, barriers. Bots pulled
+    // c8m4's lift shaft open and stood in it when the lift came down.
     const int e = model_entity(model);
-    if (e < 0 || !usable(e)) return;
+    if (!usable_model(model)) return;
     Entity& en = ents_[static_cast<size_t>(e)];
     if (en.cls != Cls::PropDoor && en.cls != Cls::DoorRotating && en.cls != Cls::Door) return;
     if (en.locked) {
@@ -3136,7 +3191,40 @@ void System::step_movers(float dt, const PlayerView& pv, Effects* fx) {
     }
 }
 
+// v1.1.0 [Bin] rtti: CPhysicsProp (prop_physics, _multiplayer, _override, _respawnable), CCarProp, CFuelBarrelProp; CPhysBox.
+bool System::physics_class(const char* c, size_t n) {
+    Str s;
+    s.p = c, s.n = static_cast<uint32_t>(n);
+    return istarts(s, "prop_physics") || ieq(s, "prop_car_alarm") || ieq(s, "prop_fuel_barrel") || istarts(s, "func_physbox");
+}
+
+void System::body_place(int e, const float placed[12], float out[12]) const {
+    Xf p;
+    memcpy(p.m, placed, sizeof p.m);
+    const Xf now = compose(ents_[static_cast<size_t>(e)].xf, p);
+    memcpy(out, now.m, sizeof now.m);
+}
+
+void System::set_body(int e, const float now[12], const float placed[12]) {
+    Entity& en = ents_[static_cast<size_t>(e)];
+    if (en.body < 0) en.body = static_cast<int>(bodies_.size()), bodies_.emplace_back();
+    Xf n, p;
+    memcpy(n.m, now, sizeof n.m);
+    memcpy(p.m, placed, sizeof p.m);
+    bodies_[static_cast<size_t>(en.body)] = compose(n, inverse(p));
+    if (en.hang >= 0) bodies_[static_cast<size_t>(en.body)] = compose(inverse(hangs_[static_cast<size_t>(en.hang)].now), bodies_[static_cast<size_t>(en.body)]);  // (let go of again)
+    changed(e);
+}
+
+void System::crash(int e, float amount, int by) {
+    const int was = attacker_;
+    attacker_ = by;
+    damage(e, amount, kDmgCrush);
+    attacker_ = was;
+}
+
 Xf System::local_xf(const Entity& en) const {
+    if (en.body >= 0) return bodies_[static_cast<size_t>(en.body)];  // v1.1.0
     // Own placement: turned about the origin (doors), then moved by pos.
     Xf l;
     if (en.angle != 0) {
@@ -3333,7 +3421,7 @@ bool System::lift(int e, float mn[3], float mx[3], std::vector<float>* floors) c
 bool System::settle_prop(int e) {
     Entity& en = ents_[static_cast<size_t>(e)];
     if (!world_ || !en.spawned || en.killed || !en.solid || en.parent >= 0 || !en.prop_count) return false;
-    if (!istarts(en.classname, "prop_physics")) return false;
+    if (!physics_class(en.classname.p, en.classname.n)) return false;
     const vmapfmt::PropInstance& pi = pinst_[prop_index_[en.first_prop]];
     // The box it takes up where it is now, a unit smaller all round so that what stands beside
     // it does not hold it up.
@@ -3345,6 +3433,11 @@ bool System::settle_prop(int e) {
     Xf at;
     for (int a = 0; a < 3; ++a) at.m[a * 4 + 3] = en.pos[a];
     if (en.model >= 0) world_->set_model(static_cast<uint32_t>(en.model), at.m, false);  // not onto itself
+    int with[coll::World::kMaxSkip], n = 0;  // v1.1.0 ... nor onto what goes with it (a car's glass)
+    if (en.has_children)
+        for (size_t k = 0; k < ents_.size() && n < coll::World::kMaxSkip; ++k)
+            if (ents_[k].model >= 0 && carrier(static_cast<int>(k)) == e) with[n++] = ents_[k].model;
+    world_->skip(with, n);
     bool moved = false;
     // The whole box; where something else is in that already, its middle.
     for (const float part : {1.f, 0.25f}) {
@@ -3362,6 +3455,7 @@ bool System::settle_prop(int e) {
         }
         break;
     }
+    world_->skip(nullptr, 0);
     at.m[11] = en.pos[2];
     if (en.model >= 0) world_->set_model(static_cast<uint32_t>(en.model), at.m, true);
     return moved;
@@ -3380,7 +3474,7 @@ void System::settle_props() {
         // v0.62.9 the converter let it come to rest already (settle.h). [SDK] a damage or force
         // needed to enable its motion: it stays as well.
         if (!key(e, "_settled").empty() || keyf(e, "damagetoenablemotion", 0) > 0 || keyf(e, "forcetoenablemotion", 0) > 0) continue;
-        if (en.prop_count && !(en.spawnflags & (1u | 8u)) && istarts(en.classname, "prop_physics"))
+        if (en.prop_count && !(en.spawnflags & (1u | 8u)) && physics_class(en.classname.p, en.classname.n))
             order.push_back({pinst_[prop_index_[en.first_prop]].bounds_min[2], e});
     }
     // From the lowest up: what stands on another comes down after it.
@@ -3571,7 +3665,14 @@ void System::set_model_state(size_t m) {
     bool differs = old.solid != ms.solid || !started_;
     for (int i = 0; i < 12 && !differs; ++i) differs = old.xf.m[i] != ms.xf.m[i];
     old = ms;
-    if (differs && world_) world_->set_model(static_cast<uint32_t>(m), ms.xf.m, ms.solid);
+    if (!differs || !world_) return;
+    // v1.1.0 what lies on it, or in its way, wakes: where it was, and where it is.
+    const int e = model_entity_[m];
+    const bool tell = physics && started_ && !(e >= 0 && ents_[static_cast<size_t>(e)].body >= 0);
+    float lo[3], hi[3];
+    if (tell) world_->model_bounds(static_cast<uint32_t>(m), lo, hi), physics->mover(lo, hi);
+    world_->set_model(static_cast<uint32_t>(m), ms.xf.m, ms.solid);
+    if (tell && ms.solid) world_->model_bounds(static_cast<uint32_t>(m), lo, hi), physics->mover(lo, hi);
 }
 
 void System::set_prop_states(const Entity& en) {
@@ -3739,6 +3840,7 @@ void System::update(float dt, const PlayerView& pv, Effects* fx) {
             ev.activator = ev.caller = kWorld;
             queue_.push_back(ev);
         }
+        if (match_begins_ && mode_outputs_ == ModeOutputs::Scavenge) fire_gamemode("OnScavengeMatchStart");
     }
     time_ += dt;
     about_.clear();  // v0.67.0
@@ -3942,6 +4044,14 @@ bool System::can_hang_from(int model) const {
     return !istarts(c, "func_door") && !istarts(c, "prop_door") && !istarts(c, "prop_dynamic");
 }
 
+bool System::hurts_ghost(const float feet[3], const float mins[3], const float maxs[3]) const {
+    for (const Entity& en : ents_)
+        if (en.cls == Cls::TriggerHurt && ieq(en.classname, "trigger_hurt_ghost") && en.spawned && !en.killed && en.enabled && world_ &&
+            in_volume(en, feet, mins, maxs))
+            return true;
+    return false;
+}
+
 bool System::no_ledges_here(const float feet[3], const float mins[3], const float maxs[3]) const {
     for (const int e : no_ledges_) {
         const Entity& en = ents_[static_cast<size_t>(e)];
@@ -4038,6 +4148,8 @@ bool System::obstacle(int model, obst::By by, obst::Obstacle* out) const {
     if (e < 0) return false;
     const Entity& en = ents_[static_cast<size_t>(e)];
     if (!en.spawned || en.killed || !en.solid || !world_) return false;
+    const bool charger = by == obst::By::Charger;
+    if (charger) by = obst::By::Infected;
     const bool turning = en.cls == Cls::PropDoor || en.cls == Cls::DoorRotating;
     if (turning || en.cls == Cls::Door) {
         out->kind = en.cls == Cls::PropDoor ? obst::Kind::PropDoor : obst::Kind::FuncDoor;
@@ -4053,6 +4165,8 @@ bool System::obstacle(int model, obst::By by, obst::Obstacle* out) const {
         out->kind = obst::Kind::Smashable;
         out->walkable = key(e, "_nowalk").empty();
         out->thin = en.health <= obst::kThinHealth;
+    } else if ((charger || by == obst::By::Tank) && physics && physics->loose(e) >= 100.f) {  // ([Ours] what is lighter gives way to whoever walks into it)
+        out->kind = obst::Kind::Loose;
     } else {
         return false;
     }
@@ -4065,7 +4179,7 @@ bool System::blow(int model, obst::Striker who, const float from[3], const char*
     *sound = "";
     obst::Obstacle o;
     using S = obst::Striker;
-    const obst::By by = who == S::Tank ? obst::By::Tank : who == S::RunInto ? obst::By::Survivor : obst::By::Infected;
+    const obst::By by = who == S::Tank ? obst::By::Tank : who == S::Charge ? obst::By::Charger : who == S::RunInto ? obst::By::Survivor : obst::By::Infected;
     if (!obstacle(model, by, &o)) return false;
     struct As {  // v1.0.6 for as long as this blow lasts
         obst::By& of;
@@ -4075,6 +4189,36 @@ bool System::blow(int model, obst::Striker who, const float from[3], const char*
     } as(by_, by);
     const int e = o.entity;
     const Entity& en = ents_[static_cast<size_t>(e)];
+    // v1.1.0 what it does to a body of the physics.
+    if (const float mass = physics && from ? physics->loose(e) : 0.f; mass > 0 && !follower_) {
+        float mid[3];
+        o.centre(mid);
+        const float feet = from[2];
+        if (who == S::Tank) {
+            // [Bin] 0x103e3f60: the way it looks, but up at least mass / 15000; 0x103e59f0, 0x103e3710: 999.9 a blow, and up
+            // to four times the force for what is heavy.
+            float d[3] = {mid[0] - from[0], mid[1] - from[1], 0};
+            const float l = sqrtf(d[0] * d[0] + d[1] * d[1]);
+            if (l > 1e-3f) d[0] /= l, d[1] /= l;
+            else d[0] = 1;
+            d[2] = mass / 15000.f;
+            const float f = 999.9f * 300.f * (1.f + 3.f * (fminf(fmaxf(mass, 100.f), 1500.f) - 100.f) / 1400.f) / sqrtf(1.f + d[2] * d[2]);
+            const float j[3] = {d[0] * f, d[1] * f, d[2] * f}, eye = feet + 64.f;
+            const float at[3] = {fminf(fmaxf(from[0], o.mins[0]), o.maxs[0]), fminf(fmaxf(from[1], o.mins[1]), o.maxs[1]), fminf(fmaxf(eye, o.mins[2]), o.maxs[2])};
+            physics->struck(e, j, at, pusher_);
+        } else if (who == S::Charge) {  // [Bin] 0x10363400: z_charger_max_prop_force, from its middle to the prop's origin
+            const float c[3] = {from[0], from[1], feet + 36.f};
+            float d[3] = {en.origin[0] + en.world[0] - c[0], en.origin[1] + en.world[1] - c[1], en.origin[2] + en.world[2] - c[2]};
+            const float l = fmaxf(sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), 1e-3f);
+            const float j[3] = {d[0] / l * 3000.f, d[1] / l * 3000.f, d[2] / l * 3000.f};
+            physics->struck(e, j, c, pusher_);
+        }
+    }
+    if (o.kind == obst::Kind::Loose) {
+        if (who == S::Tank) *sound = "HulkZombie.Punch", damage(e, obst::kTankBreakable, kDmgClub, from);  // (an alarm hears it)
+        else if (who == S::Charge) damage(e, obst::kChargeProp, kDmgClub);
+        return false;
+    }
     if (who == S::Burst) return o.thin && damage(e, obst::kBurst, kDmgCrush);
     if (who == S::RunInto || who == S::Dash) return o.thin && damage(e, obst::kRunInto, kDmgCrush);
     if (who == S::Pounce) return o.kind == obst::Kind::PropDoor && !o.checkpoint && damage(e, obst::kPounceDoor, kDmgCrush);
@@ -4227,12 +4371,14 @@ int System::burn(const float (*points)[3], int n, float reach, const float mins[
     return broke;
 }
 
-int System::blast(const float at[3], float radius, float amount, uint32_t type) {
+int System::blast(const float at[3], float radius, float amount, uint32_t type, int spare) {
     if (!world_ || radius <= 0) return 0;
     const float src[3] = {at[0], at[1], at[2] + 1.f}, zero[3] = {0, 0, 0};
     int broke = 0;
+    if (physics) physics->blast(at, radius, amount, attacker_);  // v1.1.0
     const std::vector<int> list = breakables_;  // damage() may change states
     for (const int e : list) {
+        if (e == spare) continue;
         const Entity& en = ents_[static_cast<size_t>(e)];
         if (!en.spawned || en.killed || (en.health <= 0 && en.cls != Cls::Button)) continue;  // v0.66.0 a button that hears it
         float lo[3], hi[3], mid[3], d2 = 0;
@@ -4650,6 +4796,7 @@ bool System::damage(int e, float amount, uint32_t type, const float* from) {
         if (fe.spawned && !fe.killed && fe.health > 0 && follower_damage_.size() < 64) follower_damage_.push_back({e, amount});
         return false;
     }
+    if (physics && type != kDmgAny) physics->damaged(e, amount);  // v1.1.0
     Entity& en = ents_[static_cast<size_t>(e)];
     if (!en.spawned || en.killed || en.health <= 0) return false;
     en.health -= amount;
@@ -4722,6 +4869,7 @@ int System::damage_breakables_near(const float eye[3], const float fwd[3], float
             break;
         }
     }
+    if (physics && (type & (kDmgClub | kDmgMelee))) physics->swing(eye, fwd, range, cone_cos, amount, !(type & kDmgMelee), attacker_);  // v1.1.0
     return n;
 }
 
@@ -4873,6 +5021,18 @@ void System::break_pieces(int e) {
         }
         p.active = true;
         p.resting = p.motion_disabled;
+        p.body = false;
+        if (physics && !p.fuel) {  // v1.1.0 [SDK] with the speed its owner had
+            float v[3], w[3], at[12], cm[3];
+            physics->speed(e, v, w);
+            for (int a = 0; a < 3; ++a) v[a] += p.vel[a];
+            mat_vec(p.q, p.cm, cm);
+            for (int a = 0; a < 3; ++a) {
+                memcpy(at + a * 4, p.q + a * 3, 12);
+                at[a * 4 + 3] = p.pos[a] - cm[a];
+            }
+            p.body = physics->piece(p.inst, at, v, w, p.motion_disabled);
+        }
         p.age = 0;
         p.alpha = 1;
         p.still = 0;
@@ -4924,7 +5084,18 @@ void System::step_pieces(float dt) {
             if (p.alpha <= 0) {
                 p.alpha = 0;
                 p.active = false;
+                if (p.body && physics) physics->piece_gone(p.inst);  // v1.1.0
             }
+        }
+        if (p.body && p.active && physics) {  // v1.1.0
+            float at[12], cm[3];
+            if (physics->piece_now(p.inst, at)) {
+                for (int a = 0; a < 3; ++a) memcpy(p.q + a * 3, at + a * 4, 12);
+                mat_vec(p.q, p.cm, cm);
+                for (int a = 0; a < 3; ++a) p.pos[a] = at[a * 4 + 3] + cm[a];
+            }
+            piece_state(p);
+            continue;
         }
         if (!p.resting && world_) {
             const int steps = dt > 1.f / 50.f ? 2 : 1;

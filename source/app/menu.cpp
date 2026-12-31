@@ -248,11 +248,29 @@ bool Campaign::available() const {
 }
 
 const char* Menu::character_token(int i) const {
+    if (i == kInfectedCharacter) return "#L4D360UI_Infected";  // v1.1.0
     const bool l4d1 = campaign_ >= 0 && static_cast<size_t>(campaign_) < campaigns.size() && campaigns[static_cast<size_t>(campaign_)].survivor_set == 1;
     return (l4d1 ? kCharactersL4D1 : kCharacters)[i];
 }
 
+std::string Menu::chosen_base() const {
+    if (mode_ == kChallengeMode) return mutation_ >= 0 && mutation_ < static_cast<int>(mutations.size()) ? mutations[static_cast<size_t>(mutation_)].base : std::string();
+    return base_[mode_].empty() ? std::string("coop") : base_[mode_];
+}
+
+bool Menu::has_difficulty() const {
+    const std::string b = chosen_base();
+    return b.empty() || b == "coop" || b == "realism";
+}
+
+bool Menu::two_sides() const {
+    if (screen_ == Screen::Lobby) return lobby.sides;
+    if (mode_ == kChallengeMode) return mutation_ >= 0 && mutation_ < static_cast<int>(mutations.size()) && mutations[static_cast<size_t>(mutation_)].sides;
+    return sides_[mode_];
+}
+
 const char* Menu::character_portrait(int i) const {
+    if (i == kInfectedCharacter) return "vgui/select_pz";  // v1.1.0 [Data]
     const bool l4d1 = campaign_ >= 0 && static_cast<size_t>(campaign_) < campaigns.size() && campaigns[static_cast<size_t>(campaign_)].survivor_set == 1;
     return (l4d1 ? kCharacterPortraitsL4D1 : kCharacterPortraits)[i];
 }
@@ -310,6 +328,14 @@ std::vector<Campaign> parse_missions(const char* text, size_t size) {
                 l = &cp.mode_lists.back().second;
             }
             l->push_back(c);
+        } else if (f.size() >= 3 && f[0] == "versuschapter" && !out.empty()) {  // v1.1.0, after its "modechapter"
+            for (auto& ml : out.back().mode_lists)
+                for (Chapter& c : ml.second)
+                    if (ml.first == "versus" && c.map == f[1]) {
+                        c.versus_points = atoi(f[2].c_str());
+                        for (size_t k = 0; k < 5 && k + 3 < f.size(); ++k)
+                            if (f[k + 3] != "-") c.boss[k] = static_cast<float>(atof(f[k + 3].c_str()));
+                    }
         }
         i = e + 1;
     }
@@ -483,8 +509,8 @@ int Menu::flyout_count(int row) const {
             return campaign_ >= 0 && campaign_ < static_cast<int>(campaigns.size())
                        ? static_cast<int>(campaigns[static_cast<size_t>(campaign_)].chapters.size())
                        : 0;
-        case kRowDifficulty: return kDifficultyCount;
-        case kRowCharacter: return kCharacterCount;
+        case kRowDifficulty: return has_rounds() ? 3 : kDifficultyCount;
+        case kRowCharacter: return character_count();
         case kRowMutation: return static_cast<int>(mutations.size());
         case kRowAccess: return kAccessCount;
         default: return 0;
@@ -506,11 +532,11 @@ Action Menu::update(const Input& in, float dt) {
     // confirm that did something an accept (a "Coming soon" notice: invalid), a back that left
     // a screen or dropdown a back.
     const Screen s0 = screen_;
-    const int st0[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
+    const int st0[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_, rounds_,
                        mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_,
                        kick_item_, option_, lock30_, voice_on_, voice_open_};
     const Action a = ask_first(update_inner(in, dt));
-    const int st1[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_,
+    const int st1[] = {focus_, mode_, campaign_, chapter_, difficulty_, character_, flyout_, fly_item_, mutation_, rounds_,
                        mode_fly_, mode_fly_item_, access_, browse_access_, ready_, ask_yes_, player_, kick_open_,
                        kick_item_, option_, lock30_, voice_on_, voice_open_};
     bool changed = screen_ != s0;
@@ -655,8 +681,8 @@ Action Menu::update_inner(const Input& in, float dt) {
                             }
                             break;
                         case kRowChapter: chapter_ = fly_item_; break;
-                        case kRowDifficulty: difficulty_ = fly_item_; break;
-                        case kRowCharacter: character_ = fly_item_; break;
+                        case kRowDifficulty: (has_rounds() ? rounds_ : difficulty_) = fly_item_; break;
+                        case kRowCharacter: character_ = character_at(fly_item_); break;
                         case kRowAccess: access_ = fly_item_; break;
                         case kRowMutation:
                             if (fly_item_ != mutation_) {
@@ -679,7 +705,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                 if (mode_ == kChallengeMode) order[n++] = kRowMutation;
                 order[n++] = kRowMission;
                 order[n++] = kRowChapter;
-                order[n++] = kRowDifficulty;
+                if (has_difficulty() || has_rounds()) order[n++] = kRowDifficulty;
                 if (!edit_) order[n++] = create_ ? kRowAccess : kRowCharacter;
                 order[n++] = kRowStart;
                 int at = 0;
@@ -698,8 +724,11 @@ Action Menu::update_inner(const Input& in, float dt) {
                         pick_first_available_chapter();
                         break;
                     case kRowChapter: chapter_ = step(chapter_, horiz, flyout_count(kRowChapter)); break;
-                    case kRowDifficulty: difficulty_ = step(difficulty_, horiz, kDifficultyCount); break;
-                    case kRowCharacter: character_ = step(character_, horiz, kCharacterCount); break;
+                    case kRowDifficulty:
+                        if (has_rounds()) rounds_ = step(rounds_, horiz, 3);
+                        else if (has_difficulty()) difficulty_ = step(difficulty_, horiz, kDifficultyCount);
+                        break;
+                    case kRowCharacter: character_ = character_at(step(character_line(character()), horiz, character_count())); break;
                     case kRowAccess: access_ = step(access_, horiz, kAccessCount); break;
                     default: break;
                 }
@@ -753,10 +782,10 @@ Action Menu::update_inner(const Input& in, float dt) {
                     flyout_ = focus_;
                     fly_item_ = focus_ == kRowMission      ? campaign_
                                 : focus_ == kRowChapter    ? chapter_
-                                : focus_ == kRowDifficulty ? difficulty_
+                                : focus_ == kRowDifficulty ? (has_rounds() ? rounds_ : difficulty_)
                                 : focus_ == kRowMutation   ? mutation_
                                 : focus_ == kRowAccess     ? access_
-                                                           : character_;
+                                                           : character_line(character());
                 }
             }
             return Action::None;
@@ -820,13 +849,13 @@ Action Menu::update_inner(const Input& in, float dt) {
                 return Action::None;
             }
             if (flyout_ >= 0) {  // the character dropdown
-                if (vert) fly_item_ = step(fly_item_, vert, kCharacterCount);
+                if (vert) fly_item_ = step(fly_item_, vert, character_count());
                 if (in.back) flyout_ = -1;
-                else if (in.confirm && lobby.taken(fly_item_)) {
+                else if (in.confirm && lobby.taken(character_at(fly_item_))) {
                     notice_ = 2.f;  // v0.62.8 another player's
                 } else if (in.confirm) {
-                    const bool changed = fly_item_ != character_;
-                    character_ = fly_item_;
+                    const bool changed = character_at(fly_item_) != character_;
+                    character_ = character_at(fly_item_);
                     flyout_ = -1;
                     if (changed) return Action::LobbyChanged;
                 }
@@ -875,12 +904,12 @@ Action Menu::update_inner(const Input& in, float dt) {
                 return Action::LeaveLobby;
             }
             if (in_lobby && lobby.taken(character_)) {  // v0.62.8 another player had it first
-                const int mine = lobby.you >= 0 ? lobby.players[lobby.you].character : kCharacterCount - 1;
-                character_ = lobby.taken(mine) ? kCharacterCount - 1 : mine;
+                const int mine = lobby.you >= 0 ? lobby.players[lobby.you].character : kAnyCharacter;
+                character_ = lobby.taken(mine) ? kAnyCharacter : mine;
                 return Action::LobbyChanged;
             }
             if (horiz && focus_ == kLobbyCharacter && in_lobby) {
-                do character_ = step(character_, horiz, kCharacterCount);
+                do character_ = character_at(step(character_line(character()), horiz, character_count()));
                 while (lobby.taken(character_));  // v0.62.8 past the other players' (Random is free)
                 return Action::LobbyChanged;
             }
@@ -889,7 +918,7 @@ Action Menu::update_inner(const Input& in, float dt) {
                     notice_ = 2.f;
                 } else if (focus_ == kLobbyCharacter) {
                     flyout_ = kRowCharacter;
-                    fly_item_ = character_;
+                    fly_item_ = character_line(character());
                 } else if (focus_ == kLobbySettings) {  // v1.0.0 the lobby goes on while they are changed
                     edit_ = true;
                     kept_[0] = campaign_;

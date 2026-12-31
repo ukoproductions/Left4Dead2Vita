@@ -287,6 +287,27 @@ bool System::small_input(int e, const Str& in, const char* param, int activator)
                 return true;
             }
             return false;
+        case Cls::PhysExplosion:  // v1.1.0 [SDK] physobj.cpp
+            if (!ieq(in, "Explode") && !ieq(in, "ExplodeAndRemove")) return false;
+            if (physics) {
+                const float at[3] = {en.origin[0] + en.world[0], en.origin[1] + en.world[1], en.origin[2] + en.world[2]};
+                const Str only = key(e, "targetentityname");
+                physics->explosion(at, keyf(e, "radius", 0), keyf(e, "magnitude", 0), en.spawnflags, only.empty() ? -1 : find(str(only).c_str()));
+            }
+            if (ieq(in, "ExplodeAndRemove")) removed(e);
+            return true;
+        case Cls::PhysImpact:
+            if (!ieq(in, "Impact")) return false;
+            if (physics) {
+                float deg[3] = {0, 0, 0};
+                sscanf(str(key(e, "angles")).c_str(), "%f %f %f", &deg[0], &deg[1], &deg[2]);
+                const float p0 = deg[0] * 0.01745329f, y0 = deg[1] * 0.01745329f;
+                const float far = en.spawnflags & 2u || keyf(e, "distance", 0) <= 0 ? 16384.f : keyf(e, "distance", 0);
+                const float a[3] = {en.origin[0] + en.world[0], en.origin[1] + en.world[1], en.origin[2] + en.world[2]};
+                const float b[3] = {a[0] + cosf(p0) * cosf(y0) * far, a[1] + cosf(p0) * sinf(y0) * far, a[2] - sinf(p0) * far};
+                physics->impact(a, b, keyf(e, "magnitude", 0), en.spawnflags);
+            }
+            return true;
         case Cls::RockLauncher:
             if (ieq(in, "SetTarget")) { en.detect = own(p); return true; }
             if (ieq(in, "LaunchRock")) {
@@ -425,7 +446,8 @@ void System::force_spawn(int e, int activator) {
             if (o.cls == Cls::NavRegion) nav_regions_.push_back(static_cast<int>(i));  // v0.67.0
             borders_changed_ = borders_changed_ || o.cls == Cls::ZombieBorder;
             lamp_spawned(static_cast<int>(i));  // v0.66.4
-            if (!(o.spawnflags & (1u | 8u))) settle_prop(static_cast<int>(i));  // v0.62.8
+            if (physics) update_world_offsets(), physics->back(static_cast<int>(i));  // v1.1.0
+            else if (!(o.spawnflags & (1u | 8u))) settle_prop(static_cast<int>(i));  // v0.62.8
         }
     }
     fire(e, "OnEntitySpawned", activator);
@@ -439,6 +461,11 @@ void System::removed(int e, int depth) {
     if (en.cls == Cls::ParticleSystem && en.enabled) particles(e, ParticleCommand::Destroy);
     if (en.cls == Cls::AmbientGeneric && en.enabled) sound(e, SoundCommand::Stop);
     if (en.cls == Cls::Scene) stop_scene(e, nullptr);
+    if (float lo[3], hi[3]; physics && !en.killed) {  // v1.1.0
+        if (en.model < 0 || !world_) lo[0] = lo[1] = lo[2] = 1.f, hi[0] = hi[1] = hi[2] = 0.f;
+        else world_->model_bounds(static_cast<uint32_t>(en.model), lo, hi);
+        physics->gone(e, lo, hi);
+    }
     en.killed = true;
     changed(e);
     nav_blocks_changed_ = nav_blocks_changed_ || en.cls == Cls::NavBlocker;
@@ -707,6 +734,23 @@ void System::list_usable(std::vector<use::Thing>* out, const float* about, float
     }
 }
 
+void System::list_presses(std::vector<Press>* out) const {
+    for (int e : usables_) {
+        const Entity& en = ents_[static_cast<size_t>(e)];
+        if (en.cls != Cls::Button && en.cls != Cls::ButtonTimed && en.cls != Cls::TriggerFinale) continue;
+        use::Thing t;
+        if (en.locked || !usable(e) || !thing(e, &t)) continue;
+        Press p;
+        p.entity = e;
+        p.timed = en.cls == Cls::ButtonTimed;
+        for (int r = 0; r < 3; ++r) {
+            p.at[r] = t.at[r * 4 + 3];
+            for (int c = 0; c < 3; ++c) p.at[r] += t.at[r * 4 + c] * (t.lo[c] + t.hi[c]) * 0.5f;
+        }
+        out->push_back(p);
+    }
+}
+
 // ---- scenes ---------------------------------------------------------------------------
 // [Bin] CSceneEntity (map_scene.h). A joined player's runs from the host's Start by itself.
 
@@ -886,6 +930,32 @@ void System::hang(int e, int on, const std::string& point, bool snap) {
         hangs_.push_back(h);
     }
     changed(e);
+}
+
+// [SDK] ragdoll magnets (server.dll 0x1009f2d0): towards it, "force" long; spawnflag 2: towards the nearest point of the line to "axis".
+bool System::ragdoll_magnet(const float mid[3], float force[3]) const {
+    float best = 1e30f;
+    for (size_t i = 0; i < ents_.size(); ++i) {
+        const Entity& en = ents_[i];
+        if (!ieq(en.classname, "phys_ragdollmagnet") || !en.enabled || en.killed) continue;
+        const int e = static_cast<int>(i);
+        if (keyf(e, "StartDisabled", 0) != 0 || !value(e, "target").empty()) continue;
+        float at[3] = {en.origin[0], en.origin[1], en.origin[2]};
+        if (en.spawnflags & 2u) {
+            float to[3] = {at[0], at[1], at[2]};
+            sscanf(value(e, "axis").c_str(), "%f %f %f", &to[0], &to[1], &to[2]);
+            float l2 = 0, along = 0;
+            for (int a = 0; a < 3; ++a) l2 += (to[a] - at[a]) * (to[a] - at[a]), along += (mid[a] - at[a]) * (to[a] - at[a]);
+            const float s = l2 > 0 ? fminf(1.f, fmaxf(0.f, along / l2)) : 0.f;
+            for (int a = 0; a < 3; ++a) at[a] += (to[a] - at[a]) * s;
+        }
+        const float d[3] = {at[0] - mid[0], at[1] - mid[1], at[2] - mid[2]}, l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (l >= best || l > keyf(e, "radius", 0) || l < 1e-3f) continue;
+        best = l;
+        const float f = keyf(e, "force", 0);
+        for (int a = 0; a < 3; ++a) force[a] = d[a] / l * f;
+    }
+    return best < 1e30f;
 }
 
 bool System::step_hangs() {

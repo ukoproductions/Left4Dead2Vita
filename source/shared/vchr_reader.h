@@ -27,6 +27,8 @@ struct VchrView {
     const uint32_t* anim_libs = nullptr;
     const VchrHitbox* hitboxes = nullptr;  // header->hitboxes.count
     const VchrRagdollBody* ragdoll = nullptr;  // header->ragdoll.count
+    const VchrJiggle* jiggles = nullptr;  // v1.1.0 jiggle_count, by bone
+    uint32_t jiggle_count = 0;
     const char* strings = nullptr;
     uint32_t strings_size = 0;
     const char* str(uint32_t off) const { return off < strings_size ? strings + off : ""; }
@@ -203,6 +205,19 @@ inline bool parse_vchr(const void* data, size_t size, VchrView* v, const char** 
             !(rb.mass > 0))
             return (*err = "vchr: bad ragdoll body", false);
     }
+    v->jiggles = nullptr, v->jiggle_count = 0;
+    if (h->jiggles) {  // v1.1.0
+        if ((h->jiggles & 3u) || uint64_t(h->jiggles) + 4 > size) return (*err = "vchr: jiggles out of range", false);
+        const VchrJiggles* j = reinterpret_cast<const VchrJiggles*>(base + h->jiggles);
+        if (!j->count || j->count > nb || uint64_t(h->jiggles) + 4 + uint64_t(j->count) * sizeof(VchrJiggle) > size) return (*err = "vchr: bad jiggles", false);
+        for (uint32_t k = 0; k < j->count; ++k) {
+            const VchrJiggle& g = j->bones[k];
+            if (g.bone < 0 || g.bone >= int32_t(nb) || (k && g.bone <= j->bones[k - 1].bone)) return (*err = "vchr: bad jiggle bone", false);
+            for (const float* f = &g.length; f <= &g.base_forward_friction; ++f)
+                if (!(*f > -1e9f && *f < 1e9f)) return (*err = "vchr: bad jiggle", false);
+        }
+        v->jiggles = j->bones, v->jiggle_count = j->count;
+    }
     return true;
 }
 
@@ -227,6 +242,8 @@ inline uint32_t vchr_mesh_hole(const VchrView& v, uint32_t* at) {
     other(h.anim_libs, sizeof(uint32_t));
     other(h.hitboxes, sizeof(VchrHitbox));
     other(h.ragdoll, sizeof(VchrRagdollBody));
+    if (h.jiggles && h.jiggles < from) apart = false;  // v1.1.0 (it comes after the geometry)
+    if (h.jiggles) to = h.jiggles < to ? h.jiggles : to;
     if (!apart || h.indices.offset < from || uint64_t(from) + uint64_t(h.vertices.count) * sizeof(VchrVertex) > to ||
         uint64_t(h.indices.offset) + uint64_t(h.indices.count) * sizeof(uint16_t) > to)
         return 0;
@@ -252,12 +269,14 @@ inline void vchr_without_mesh(VchrView* v, uint32_t at, uint32_t len, uint8_t* t
     move(v->anim_libs);
     move(v->hitboxes);
     move(v->ragdoll);
+    move(v->jiggles);
     v->vertices = nullptr;
     v->indices = nullptr;
     VchrHeader* h = reinterpret_cast<VchrHeader*>(to);
     h->file_size -= len;
     for (Section* s : {&h->strings, &h->bones, &h->meshes, &h->materials, &h->attachments, &h->anim_libs, &h->hitboxes, &h->ragdoll})
         if (s->count && s->offset >= at + len) s->offset -= len;
+    if (h->jiggles) h->jiggles -= len;  // v1.1.0
     v->header = h;
 }
 

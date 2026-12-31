@@ -3,6 +3,7 @@
 
 // Task 18: the pistol and shove rules (source/game/weapon.*), against the game's own
 // scripts/weapon_pistol.txt when the install is there.
+#include <string.h>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -328,6 +329,30 @@ TEST(desert_rifle_fires_three_round_bursts) {
 }
 
 // v0.62.8 the mounted guns: their rates, heat and arc.
+TEST(the_gunner_of_a_mounted_gun) {
+    // [Bin] server.dll 0x103d9440 and 0x103dca10 (where the feet are), 0x102ca280 (the eye), 0x103dcc30 (how it turns)
+    mgun::Gun g;
+    g.minigun = true, g.pos[0] = 100, g.pos[1] = 200, g.pos[2] = 16, g.yaw0 = 90, g.max_yaw = 90;
+    float at[3];
+    mgun::stand(g, "NamVet", at);
+    CHECK(std::fabs(at[0] - 100.f) < 0.01f && std::fabs(at[1] - 164.f) < 0.01f && at[2] == 16.f);
+    g.minigun = false;
+    mgun::stand(g, "Producer", at);
+    CHECK(std::fabs(at[1] - (200.f - 30.f * 0.888f)) < 0.01f);
+    float yaw = 160, pitch = 0;  // it stays under the eye however far it turns
+    mgun::aim(g, &yaw, &pitch);
+    mgun::eye(g, pitch, at);
+    CHECK(std::fabs(at[0] - 100.f) < 0.01f && std::fabs(at[1] - 200.f) < 0.01f && std::fabs(at[2] - 70.f) < 0.01f);
+    mgun::eye(g, 45, at);
+    CHECK(std::fabs(at[2] - 74.f) < 0.01f);
+    mgun::turn(g, true, 0.05f);
+    CHECK(std::fabs(g.aim_yaw - 50.f) < 0.01f);
+    mgun::turn(g, true, 0.05f);
+    CHECK(std::fabs(g.aim_yaw - 70.f) < 0.01f);
+    mgun::turn(g, false, 1.f);
+    CHECK(std::fabs(g.aim_yaw - 20.f) < 0.01f);
+}
+
 TEST(mounted_guns_fire_heat_and_turn_like_the_game) {
     const float dt = 1.f / 60.f;
     mgun::Gun g;
@@ -356,7 +381,31 @@ TEST(mounted_guns_fire_heat_and_turn_like_the_game) {
     CHECK_EQ(shots, 0);  // spinning up
     for (int i = 0; i < 60; ++i) shots += mgun::update(m, true, dt).shots;
     std::printf("    minigun: %d shots in the second after\n", shots);
-    CHECK(shots >= 23 && shots <= 26);
+    CHECK(shots >= 4 && shots <= 6);  // v1.1.0 thinks, five bullets each
+    CHECK(mgun::hum(m) == mgun::Hum::Fire);
+    mgun::update(m, false, dt);
+    CHECK(mgun::hum(m) == mgun::Hum::SpinDown);
+    for (int i = 0; i < 60 * 5; ++i) mgun::update(m, false, dt);
+    CHECK(mgun::hum(m) == mgun::Hum::None);
+    mgun::update(m, true, dt);
+    CHECK(mgun::hum(m) == mgun::Hum::SpinUp);
+
+    // Who is hit: within 7 degrees of the bullet by the nearest place between feet and eyes.
+    const float eye[3] = {0, 0, 64}, fwd[3] = {1, 0, 0};
+    float at[3];
+    const float a0[3] = {500, 0, 0}, b0[3] = {500, 0, 62}, a1[3] = {500, 70, 0}, b1[3] = {500, 70, 62}, a2[3] = {-500, 0, 0}, b2[3] = {-500, 0, 62};
+    CHECK(mgun::in_cone(eye, fwd, a0, b0, at) && std::fabs(at[2] - 62.f) < 0.01f);
+    CHECK(!mgun::in_cone(eye, fwd, a1, b1, at));
+    CHECK(!mgun::in_cone(eye, fwd, a2, b2, at));
+    // What shows in a second.
+    mgun::Show s;
+    int lines = 0, puffs = 0, tracers = 0, holes = 0;
+    for (int i = 0; i < 60; ++i) {
+        const uint8_t w = s.step(true, dt);
+        lines += (w & 1) != 0, puffs += (w & 2) != 0, tracers += (w & 4) != 0, holes += (w & 8) != 0;
+    }
+    std::printf("    of a minigun one sees %d lines, %d marks, %d tracers, %d holes a second\n", lines, puffs, tracers, holes);
+    CHECK(lines >= 25 && lines <= 31 && puffs >= 8 && puffs <= 11 && tracers >= 7 && tracers <= 9 && holes == 2);
 
     mgun::Gun a;
     a.yaw0 = 170;
@@ -365,10 +414,54 @@ TEST(mounted_guns_fire_heat_and_turn_like_the_game) {
     CHECK_EQ(a.min_pitch, -30.f);
     float yaw = -170, pitch = 5;  // 20 degrees round the back
     mgun::aim(a, &yaw, &pitch);
+    mgun::turn(a, true, 1.f);
     CHECK(std::fabs(a.aim_yaw - 20.f) < 0.01f && std::fabs(a.aim_pitch - 5.f) < 0.01f);
     yaw = 90; pitch = -80;
     mgun::aim(a, &yaw, &pitch);
+    mgun::turn(a, true, 1.f);
     CHECK(std::fabs(a.aim_yaw + 45.f) < 0.01f && std::fabs(a.aim_pitch + 30.f) < 0.01f);
+}
+
+// v1.1.0 [Bin] 0x103c7650: the first pellet flies along the aim, the others round it by the script's own numbers.
+TEST(pellets_scatter_by_the_script) {
+    weapon::Script w;
+    const char* t = "WeaponData { \"Bullets\" \"11\" \"PelletScatterPitch\" \"4.0\" \"PelletScatterYaw\" \"8.5\" }";
+    CHECK(weapon::parse_script(t, strlen(t), &w));
+    CHECK_EQ(w.scatter_pitch, 4.f);
+    CHECK_EQ(w.scatter_yaw, 8.5f);
+    float p = 1, y = 2;
+    weapon::pellet(w, 0, 0.9f, 0.3f, &p, &y);
+    CHECK(p == 1.f && y == 2.f);
+    float up = 0, side = 0;
+    for (int i = 0; i <= 20; ++i)
+        for (int k = 0; k <= 20; ++k) {
+            p = y = 0;
+            weapon::pellet(w, 1 + i, static_cast<float>(i) / 20.f, static_cast<float>(k) / 20.f, &p, &y);
+            up = std::fmax(up, std::fabs(p)), side = std::fmax(side, std::fabs(y));
+        }
+    CHECK_NEAR(up, 4.f, 0.01f);
+    CHECK_NEAR(side, 8.5f, 0.01f);
+}
+
+// v1.1.0 [Bin] 0x103521e0: a box of special rounds fills the magazine; what was in it goes back to what is carried.
+TEST(a_box_of_special_rounds) {
+    weapon::State s;
+    s.clip = 12, s.reserve = 300;
+    weapon::take_upgrade(&s, 2, 50, 360, false);
+    CHECK(s.upgrade == 2 && s.upgrade_left == 50 && s.clip == 50 && s.reserve == 312);
+    s.clip = 40, s.upgrade_left = 40;  // ten gone; another box: the forty left are lost
+    weapon::take_upgrade(&s, 1, 50, 360, false);
+    CHECK(s.upgrade == 1 && s.upgrade_left == 50 && s.clip == 50 && s.reserve == 312);
+    s = weapon::State();
+    s.clip = 50, s.reserve = 360;
+    weapon::take_upgrade(&s, 1, 50, 360, false);
+    CHECK_EQ(s.reserve, 410);  // what was loaded isn't lost
+    s = weapon::State();
+    s.clip = 90, s.reserve = 0;
+    weapon::take_upgrade(&s, 2, 150, 0, true);  // an M60: what it has
+    CHECK(s.clip == 90 && s.upgrade_left == 90);
+    CHECK_NEAR(weapon::burst_radius(33.f, false), 48.5f, 0.01f);
+    CHECK_NEAR(weapon::burst_radius(33.f, true), 80.5f, 0.01f);
 }
 
 TEST_MAIN()

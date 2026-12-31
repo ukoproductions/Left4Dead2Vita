@@ -141,6 +141,16 @@ Both were behind the same router, so they met by their home addresses. Its route
   host then sets the view from outside, the light and the pose.
 - **It is not needed for the rules:** what a hold does to somebody is the host's to work out. A lost message is made good by the next one, 1.0.6 passes over it, and without one for half a second nobody is held.
 
+## Two teams (1.1.0)
+
+- **In the lobby** a player chooses "Infected" where the character goes (`net::kInfectedChoice`). The host puts whoever does so into the second team, the others into the first.
+- **The host keeps the round** (`game/scavenge_round.*`, `versus_round.*`, `survival_goals.*`, `app/round_play.*`) and tells it to all (`GameMsg::Round`): the kind, the phase, the clock, who is in which team, the scores. A player tells the host their own best
+  time and may ask for a team (`RoundAsk`).
+- **Who plays the infected has no survivor.** Their body is one of the host's special infected, driven by them: they send where they are and look (`Cmd`, as a survivor's player does) and what they do (`PzAct`: come to life, use the ability, let go,
+  claws, go beside the next survivor). The host checks each of these, works out what comes of it, and tells that player alone how they are (`PzSelf`).
+- **While an ability moves the body** (a pounce, a charge) the host moves it, and the player's Vita follows.
+- All three messages are bounded and fuzzed like the others.
+
 ## The second way: the public table (1.0.0)
 
 Code: `source/net/dht.*` (the table), `source/net/online.*` (hosts and seekers), `source/app/multiplayer.cpp`.
@@ -234,5 +244,5 @@ there after 4.3 s on average (10 % of packets lost, 30 % of the computers dead).
 4. **In game**: input commands up, snapshots down; remote survivors in the bot slots; client
    prediction and interpolation; map changes and transitions together; disconnects.
 5. **Online lobbies** (1.0.0): the public table, the list, Quick Match, kicking. (1.0.1): the message servers.
-6. (1.0.3) invites, (1.0.6) voices, joining a running game. **Later**: lag compensation, a relay for strict routers, Versus (playable Special
-   Infected).
+6. (1.0.3) invites, (1.0.6) voices, joining a running game. **Later**: lag compensation, a relay for strict routers.
+7. (1.1.0) two teams: the infected as players.

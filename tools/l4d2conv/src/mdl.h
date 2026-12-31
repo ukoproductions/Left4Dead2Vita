@@ -50,6 +50,7 @@ struct Bone {
     float pose_to_bone[3][4] = {};  // model space -> bone space at bind
     uint32_t flags = 0;
     int proc_type = 0;              // procedural bone type (0 = none)
+    std::vector<uint32_t> jiggle;   // v1.1.0 of type 5: the thirty fields of its mstudiojigglebone_t as they are (else empty)
 };
 
 struct Mesh {

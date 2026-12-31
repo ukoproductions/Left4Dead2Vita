@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../game/blow.h"
 #include "protocol.h"
 #include "wire.h"
 
@@ -33,6 +34,9 @@ enum class GameMsg : uint8_t {
     EntOutput,         // reliable: a use target's output (a pour started, finished, cancelled)
     Help,              // reliable: a teammate healed, revived or brought back
     Vote,              // reliable: the vote to skip the outro
+    RoundAsk,          // v1.1.0 reliable: this player's best time on the map, the team they want
+    PzAct,             // v1.1.0 reliable: a player infected spawns, attacks, claws
+    PropPush,          // v1.1.0 reliable: what a shot or a blow of its own does to a physics prop
     // host -> client
     Survivors = 32,    // unreliable: the four survivors
     Infected,          // unreliable: every infected (absent: gone)
@@ -54,6 +58,12 @@ enum class GameMsg : uint8_t {
     Past,              // v1.0.6 reliable, only to who came in while the map was on: what it has been through
     Carry,             // v1.0.6 reliable, both ways: what a survivor carries
     Holds,             // v1.0.7 unreliable: who is held, thrown, getting up or stumbling (older versions pass over it)
+    Round,             // v1.1.0 unreliable, again and again: Survival's, Scavenge's or Versus' round
+    PzSelf,            // v1.1.0 unreliable, only to whom it concerns: the infected this player is or will be
+    Ghosts,            // v1.1.0 unreliable, only to who plays the infected: the other infected players' ghosts
+    Board,             // v1.1.0 unreliable, once a second: what the score table says of each player
+    Gore,              // v1.1.0 the blood of the hits, and the wounds they leave: reliable when there is one of those
+    Props,             // v1.1.0 where the physics props are that move: reliable for those that have come to rest
     kLast
 };
 
@@ -81,16 +91,19 @@ struct CmdMsg {
     uint8_t shots = 0;  // v0.62.0 shots fired, counted (wrapping), for the others' gunfire sounds
     BodyAction action = BodyAction::None;  // v0.62.8
     bool laser = false;  // v0.62.8 a laser sight on the gun held
+    uint8_t upgrade = 0;  // v1.1.0 its rounds: 1 incendiary, 2 explosive
 };
 struct HitMsg {
     uint32_t uid = 0;
     float amount = 0;
     bool headshot = false;
-    uint8_t round = 0;    // v0.66.0 InfectedCrowd::Round
+    uint8_t round = 0;    // v0.66.0 InfectedCrowd::Round; v1.1.0 with 8: no hit but the burst of an explosive round at `from`, that did
+                          // `amount` to `uid` (0: nobody), `group` 1: off the world
     uint8_t group = 0;
     float from[3] = {};
+    blow::Blow blow;      // v1.1.0 what struck, and where (kind None: nothing that bleeds)
 };
-constexpr int kNetMaxHits = 24;
+constexpr int kNetMaxHits = 18;       // (v1.1.0: 24 until they said where)
 struct HitsMsg {  // a frame's hits, in one message
     uint8_t count = 0;
     HitMsg h[kNetMaxHits];
@@ -125,6 +138,7 @@ struct NetSurvivor {
     uint8_t shots = 0;  // v0.62.0 as CmdMsg::shots
     BodyAction action = BodyAction::None;  // v0.62.8
     bool laser = false;  // v0.62.8 a laser sight on the gun held
+    uint8_t upgrade = 0;  // v1.1.0 its rounds: 1 incendiary, 2 explosive
     bool hanging = false;  // v0.65.0 from a ledge (life 1): `yaw` is the way its body faces, at the wall
     bool helped = false;   // v0.65.0 down or hanging, and someone is lifting it
     // v0.66.0 for the music on every Vita (music::Fate): who holds it, 0 nobody; covered in bile, standing in
@@ -223,6 +237,7 @@ struct MapMsg {
     uint16_t round = 0;         // v1.0.6 counts the host's rounds: a map can start over while somebody loads it
     bool late = false;          // v1.0.6 it has been on for a while: Past comes once it is loaded
     bool brought = false;       // v1.0.6 the team came to it from the chapter before (also when it starts over)
+    uint8_t infected = 0;       // v1.1.0 the places of the lobby that play the infected in this half, a bit each
 };
 
 constexpr int kNetChapterStats = 6;  // app/end_screens.h kChapterStats
@@ -324,7 +339,8 @@ struct FeedMsg {
 
 // v0.66.0 what everybody's music answers to (app/game_music.h). No name crosses the network: a piece is the
 // hash of one in the receiver's own table.
-enum class Cue : uint8_t { State, Mob, MobBehind, MegaMob, Revealed, Stage, FinalBattle, SafeRoom, SurvivalStart, Won, Lost, kCount };
+enum class Cue : uint8_t { State, Mob, MobBehind, MegaMob, Revealed, Stage, FinalBattle, SafeRoom, SurvivalStart, Won, Lost,
+    ScavengeStart, ScavengeHalf, ScavengeEnd, ScavengeOvertime, ScavengeOvertimeEnd, ScavengeLevel, kCount };  // v1.1.0; ScavengeLevel: `piece`, 1 to 10
 struct MusicMsg {
     Cue cue = Cue::State;
     uint32_t piece = 0;                      // Stage: its hash
@@ -368,6 +384,32 @@ struct RockMsg {
     uint8_t kind = 0;                  // rock::Kind
     float age = 0;
     float vel[3] = {}, ang[3] = {}, turn[2] = {};
+};
+
+// v1.1.0 the hits' blood (game/blow.h).
+constexpr int kNetMaxBleeds = 24;
+constexpr uint8_t kMaxWound = 63;  // [Bin] a list has at most 50
+struct GoreMsg {
+    uint8_t count = 0;
+    blow::Bleed b[kNetMaxBleeds];  // `by`: -2 nobody's, else a lobby slot; `own` is not sent
+};
+
+// v1.1.0 the physics props (game/prop_physics.h): only the host works them out.
+constexpr int kNetMaxProps = 32;
+constexpr float kMaxPush = 400000.f;  // kg in/s on each axis: more than any weapon's
+struct PropsMsg {
+    uint32_t time_ms = 0;              // the host's: an older one that comes later is nothing
+    uint8_t count = 0;
+    struct One {
+        uint16_t entity = 0;
+        bool rests = false;
+        float pos[3] = {}, q[4] = {0, 0, 0, 1};  // where its model stands
+    } p[kNetMaxProps];
+};
+struct PropPushMsg {
+    uint16_t entity = 0;
+    bool middle = false;               // through its middle: `at` is nothing
+    float impulse[3] = {}, at[3] = {};
 };
 
 // v1.0.6 the rescue closets (game/rescue.h). "Calls" says all of it again, for whoever came later.
@@ -423,6 +465,83 @@ struct CarryMsg {
 
 // Each writes the body (false: it did not fit); each read fails unless the body is exactly one
 // well-formed message.
+// v1.1.0 the round of a mode with rounds, as everybody shows it (the host tells it when it changes and twice a second).
+enum class RoundKind : uint8_t { None, Survival, Scavenge, Versus, kCount };
+constexpr int kNetRounds = 5;             // scavenge::kMaxRounds
+constexpr int kNetKillClasses = 9;        // special::Class: the commons, then the special ones, the Witch
+constexpr uint8_t kNetRoundPhases = 7;    // scavenge::Phase
+constexpr float kMaxRoundTime = 86400.f;  // seconds
+constexpr uint32_t kMaxPoints = 100000;
+struct RoundMsg {
+    RoundKind kind = RoundKind::None;
+    uint8_t phase = 0;        // scavenge::Phase, for every kind (Setup: not begun; Running; HalfOver, RoundOver, MatchOver: its board is up)
+    bool second = false;
+    uint8_t survivors = 0;    // which team plays them
+    uint8_t team[kMaxPlayers] = {};  // of each lobby slot
+    float clock = 0;
+    // Survival: each lobby slot's best time (0 none), the team's, in versus the time to beat, and the team's kills by class.
+    float best[kMaxPlayers] = {}, team_best = 0, to_beat = 0;
+    uint16_t kills[kNetKillClasses] = {};
+    // Scavenge
+    uint8_t rounds = 1, round = 0;
+    uint8_t left = 0;     // cans not yet poured in
+    bool wiped = false;   // the half ended because nobody stood any more
+    struct Half {
+        uint8_t cans = 0;
+        float time = 0;
+        bool played = false;
+    } half[kNetRounds][2];
+    uint8_t winner[kNetRounds] = {3, 3, 3, 3, 3};  // 0, 1, 2 both, 3 not yet
+    // Versus: the chapters before this one, this chapter, and how far each of the four survivors came, in percent.
+    uint32_t campaign[2] = {}, chapter[2] = {};
+    uint8_t way[4] = {};
+    uint16_t bonus[2] = {}, damage[2] = {};  // for the survivors alive; done as infected
+    uint8_t defibs[2] = {};
+    bool tiebreak = false;
+};
+struct RoundAskMsg {
+    float best = 0;       // this player's own best time in this mode on this map
+    uint8_t team = 2;     // 0, 1; 2: whichever
+};
+// What a player infected does (where they are and look comes with Cmd).
+enum class PzDo : uint8_t { Spawn, Attack, Release, Claw, Closer, kCount };  // Closer: put me near the survivors again (a ghost)
+struct PzActMsg {
+    PzDo what = PzDo::Spawn;
+    float yaw = 0, pitch = 0;
+};
+enum class PzState : uint8_t { None, Waiting, Ghost, Alive, kCount };
+constexpr uint16_t kNetPzBlocks = 0x7FF;  // pz::Block: why a ghost can't become real here
+struct PzSelfMsg {
+    PzState state = PzState::None;
+    uint8_t cls = 0;          // special::Class
+    float wait = 0;           // Waiting: seconds until the ghost
+    uint16_t blocks = 0;      // Ghost
+    uint32_t uid = 0;         // Alive: which of the infected it is
+    uint16_t health = 0, max_health = 0;
+    uint8_t control = 100;    // a Tank's, in percent
+    float ready = 0;          // seconds until the ability is there again
+    uint8_t busy = 0;         // kMoves: its ability moves it now, not the player; kStands: ... holds it to the spot; kOutside: it is seen from behind
+    static constexpr uint8_t kMoves = 1, kStands = 2, kOutside = 4;
+    uint8_t placed = 0;       // counts up when the player was put somewhere
+    float pos[3] = {}, yaw = 0;
+};
+struct GhostsMsg {
+    struct One {
+        uint8_t slot = 0, cls = 1;  // a lobby slot; special::Class, up to the Tank
+        bool on_ground = true, low = false;
+        float pos[3] = {}, vel[3] = {}, yaw = 0;
+    } who[kMaxPlayers - 1];
+    uint8_t n = 0;
+};
+struct BoardMsg {
+    struct One {
+        PzState state = PzState::None;
+        uint8_t cls = 0;
+        uint32_t score = 0;    // [Bin] m_missionSurvivorDamage: what this player did to survivors in this campaign
+        uint16_t ping = 0;     // milliseconds
+    } who[kMaxPlayers];
+};
+
 bool write(Writer& w, const CmdMsg& m);
 bool write(Writer& w, const HitsMsg& m);
 bool write(Writer& w, const ShoveMsg& m);
@@ -449,6 +568,9 @@ bool write(Writer& w, const FeedMsg& m);
 bool write(Writer& w, const MusicMsg& m);
 bool write(Writer& w, const SpitMsg& m);
 bool write(Writer& w, const HurtMsg& m);
+bool write(Writer& w, const GoreMsg& m);
+bool write(Writer& w, const PropsMsg& m);
+bool write(Writer& w, const PropPushMsg& m);
 bool write(Writer& w, const RockMsg& m);
 bool write(Writer& w, const HoldsMsg& m);
 bool write(Writer& w, const ClosetMsg& m);
@@ -480,11 +602,27 @@ bool read(Reader& r, FeedMsg* m);
 bool read(Reader& r, MusicMsg* m);
 bool read(Reader& r, SpitMsg* m);
 bool read(Reader& r, HurtMsg* m);
+bool read(Reader& r, GoreMsg* m);
+bool read(Reader& r, PropsMsg* m);
+bool read(Reader& r, PropPushMsg* m);
 bool read(Reader& r, RockMsg* m);
 bool read(Reader& r, HoldsMsg* m);
 bool read(Reader& r, ClosetMsg* m);
 bool read(Reader& r, PastMsg* m);
 bool read(Reader& r, CarryMsg* m);
+
+bool write(Writer& w, const RoundMsg& m);
+bool write(Writer& w, const RoundAskMsg& m);
+bool write(Writer& w, const PzActMsg& m);
+bool write(Writer& w, const PzSelfMsg& m);
+bool write(Writer& w, const GhostsMsg& m);
+bool write(Writer& w, const BoardMsg& m);
+bool read(Reader& r, RoundMsg* m);
+bool read(Reader& r, RoundAskMsg* m);
+bool read(Reader& r, PzActMsg* m);
+bool read(Reader& r, PzSelfMsg* m);
+bool read(Reader& r, GhostsMsg* m);
+bool read(Reader& r, BoardMsg* m);
 
 // How many NetInput fit in one message after the ones already counted (the host batches).
 size_t input_size(const NetInput& in);

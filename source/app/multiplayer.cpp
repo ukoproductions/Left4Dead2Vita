@@ -770,7 +770,7 @@ void Multiplayer::set_info(int character, bool ready) {
     }
 }
 
-bool Multiplayer::start_game(double now, net::Start* out, int* host_character) {
+bool Multiplayer::start_game(double now, net::Start* out, int* host_character, bool sides) {
     const char* mode = host_mode_.c_str();
     const char* map = host_map_.c_str();
     const int difficulty = host_difficulty_;
@@ -779,6 +779,16 @@ bool Multiplayer::start_game(double now, net::Start* out, int* host_character) {
     // [Ours] each player's survivor: their own choice if no one before them (by slot) took
     // it, then the survivors left in order for the rest (Random included).
     bool taken[4] = {false, false, false, false};
+    // v1.1.0 Who wants the infected plays them first (they have a survivor too, for when the teams change); [Ours] who leaves it
+    // open goes where fewer are, the survivors before the infected.
+    int in[2] = {0, 0};
+    for (int s = 0; s < net::kMaxPlayers; ++s) {
+        const net::LobbyPlayer& p = l.players[s];
+        team_[s] = sides && p.present && p.character == net::kInfectedChoice ? 1 : 0;
+        if (p.present && p.character != net::kAnyCharacter) ++in[team_[s]];
+    }
+    for (int s = 0; s < net::kMaxPlayers && sides; ++s)
+        if (l.players[s].present && l.players[s].character == net::kAnyCharacter) team_[s] = in[1] < in[0] ? 1 : 0, ++in[team_[s]];
     int got[net::kMaxPlayers];
     for (int s = 0; s < net::kMaxPlayers; ++s) {
         got[s] = -1;
@@ -914,6 +924,12 @@ int Multiplayer::slot_of(int character) {
     for (int s = 0; s < net::kMaxPlayers; ++s)
         if (l.players[s].present && l.players[s].character == character) return s;
     return -1;
+}
+
+const char* Multiplayer::name_at(int slot) {
+    if ((role_ != Role::Hosting && role_ != Role::Joining) || slot < 0 || slot >= net::kMaxPlayers) return "";
+    const net::LobbyPlayer& p = (role_ == Role::Hosting ? host_.lobby() : client_.lobby()).players[slot];
+    return p.present ? p.name : "";
 }
 
 const char* Multiplayer::name_of(int character) {

@@ -80,7 +80,8 @@ std::string mode_label(const Strings& s, const std::string& mode) {
 const char* character_name(const Menu& m, const Strings& s, const std::string& map, int i) {
     const Campaign* c = nullptr;
     find_chapter(m, map, &c);
-    if (i < 0 || i >= kCharacterCount) i = kCharacterCount - 1;
+    if (i == kInfectedCharacter) return s.get("#L4D360UI_Infected");  // v1.1.0
+    if (i < 0 || i >= kCharacterCount) i = kAnyCharacter;
     return s.get((c && c->survivor_set == 1 ? kCharactersL4D1 : kCharacters)[i]);
 }
 
@@ -183,6 +184,9 @@ void draw_main(const Menu& m, const Strings& s, Art& a, const Layout& L) {
     }
 }
 
+// v1.1.0 [Data] dropdownroundlimit.res.
+const char* const kRoundNames[3] = {"#L4D360UI_RoundLimit_1", "#L4D360UI_RoundLimit_3", "#L4D360UI_RoundLimit_5"};
+
 void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
     // [Data] gamesettings.res ($X360 positions): the dropdowns at c-250, y 115 / 140 / 165 /
     // 190, 280 x 20, their value where the flyout opens ("wideatopen" 160); START GAME at
@@ -209,7 +213,8 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
     const bool ed = m.editing(), cr = m.creating() && !ed;  // v1.0.0 the lobby's: neither, and BACK at the end
     const R rs[] = {{kRowMission, 115 + dy, "#L4D360UI_GameSettings_Mission", "#L4D360UI_GameSettings_Tooltip_Mission"},
                     {kRowChapter, 140 + dy, "#L4D360UI_GameSettings_Chapter", "#L4D360UI_GameSettings_Tooltip_Chapter"},
-                    {kRowDifficulty, 165 + dy, "#L4D360UI_GameSettings_Difficulty", "#L4D360UI_GameSettings_Tooltip_Difficulty"},
+                    {kRowDifficulty, 165 + dy, m.has_rounds() ? "#L4D360UI_RoundLimit" : "#L4D360UI_GameSettings_Difficulty",
+                     m.has_rounds() ? "#L4D360UI_RoundLimit_Tip" : "#L4D360UI_GameSettings_Tooltip_Difficulty"},
                     {kRowCharacter, 190 + dy, "#L4D360UI_GameSettings_Character", "#L4D360UI_GameSettings_Tooltip_Character"},
                     {kRowAccess, 190 + dy, "#L4D360UI_Lobby_Change_GameAccess", kAccessTips[m.access()]},
                     {kRowMutation, 115, "#L4D360UI_MainMenu_PlayChallenge", mut_tip.c_str()}};
@@ -219,6 +224,7 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
         if (r.row == kRowMutation && !mut) continue;
         if (r.row == kRowCharacter && (cr || ed)) continue;
         if (r.row == kRowAccess && !cr) continue;
+        if (r.row == kRowDifficulty && !m.has_difficulty() && !m.has_rounds()) continue;  // v1.1.0 (the rows below keep their places [Ours])
         const bool f = m.focus() == r.row && m.flyout() < 0;
         row(a.large, L.c(-250), L.y(r.y), L.x(280), L.y(20), s.get(r.label), f);
         const char* v = "";
@@ -226,7 +232,7 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
         switch (r.row) {
             case kRowMission: if (cp) { v = s.get(cp->title.c_str()); avail = cp->available(); } break;
             case kRowChapter: if (ch) { v = s.get(ch->name.c_str()); avail = ch->available; } break;
-            case kRowDifficulty: v = s.get(kDifficulties[m.difficulty()]); break;
+            case kRowDifficulty: v = s.get(m.has_rounds() ? kRoundNames[m.rounds_item()] : kDifficulties[m.difficulty()]); break;
             case kRowCharacter: v = s.get(m.character_token(m.character())); break;
             case kRowMutation: v = have_mut ? s.get(("#L4D360UI_Mode_" + mut_name).c_str()) : ""; break;
             case kRowAccess: v = s.get_pc(kAccessLabels[m.access()]); break;
@@ -277,8 +283,8 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
             switch (m.flyout()) {
                 case kRowMission: t = s.get(m.campaigns[static_cast<size_t>(i)].title.c_str()); avail = m.campaigns[static_cast<size_t>(i)].available(); break;
                 case kRowChapter: if (cp) { t = s.get(cp->chapters[static_cast<size_t>(i)].name.c_str()); avail = cp->chapters[static_cast<size_t>(i)].available; } break;
-                case kRowDifficulty: t = s.get(kDifficulties[i]); break;
-                case kRowCharacter: t = s.get(m.character_token(i)); break;
+                case kRowDifficulty: t = s.get(m.has_rounds() ? kRoundNames[i] : kDifficulties[i]); break;
+                case kRowCharacter: t = s.get(m.character_token(m.character_at(i))); break;
                 case kRowMutation: t = s.get(("#L4D360UI_Mode_" + m.mutations[static_cast<size_t>(i)].name).c_str()); break;
                 case kRowAccess: t = s.get_pc(kAccessLabels[i]); break;
                 default: break;
@@ -289,9 +295,9 @@ void draw_solo(const Menu& m, const Strings& s, Art& a, const Layout& L) {
             render::hud_text(a.large, L.c(fx + 8), text_y(a.large, iy, L.y(ih)), !avail ? kGray : hi ? kWhite : kOffWhite, t, true);
         }
         // [Data] dropdowncharacters.res HeroPortrait: the highlighted survivor's picture.
-        if (m.flyout() == kRowCharacter && m.character_portrait(m.flyout_item())[0])
-            image(a.image(m.character_portrait(m.flyout_item())), L.c(fx + fw + 8), L.y(top - 4), L.x(64), L.y(64));
-        if (m.flyout() == kRowDifficulty) {
+        if (m.flyout() == kRowCharacter && m.character_portrait(m.character_at(m.flyout_item()))[0])
+            image(a.image(m.character_portrait(m.character_at(m.flyout_item()))), L.c(fx + fw + 8), L.y(top - 4), L.x(64), L.y(64));
+        if (m.flyout() == kRowDifficulty && !m.has_rounds()) {
             snprintf(line, sizeof line, "%s", s.get(kDifficultyTips[m.flyout_item()]));
             render::hud_rect(L.c(-252), L.y(243), L.x(560), L.y(18), 0x000000A0u);
             render::hud_text(a.small, L.c(-250), L.y(245), kDullWhite, line, true);
@@ -650,18 +656,19 @@ void draw_lobby(const Menu& m, const Strings& s, Art& a, const Layout& L, float 
             render::hud_text(a.medium, L.c(fx + 8), text_y(a.medium, iy, L.y(20)), hi ? kWhite : kOffWhite, s.get_pc(kAccessLabels[lobby_access(i)]), true);
         }
     }
-    // The character dropdown ([Data] DropDownCoopCharacters.res: 156 x 105, its buttons 70 x 20
+    // The character dropdown ([Data] DropDownCoopCharacters.res: 156 x 105 (v1.1.0 dropdownversuscharacters.res: 125), its buttons 70 x 20
     // at 80, the portrait 64 x 64 at 12, 20; [Ours] opening beside the row).
     if (m.flyout() == kRowCharacter) {
         const float fx = -260 + 180, fy = 235;
-        render::hud_rect(L.c(fx), Y(fy), L.x(156), L.y(105), kAshHigh);
-        for (int i = 0; i < kCharacterCount; ++i) {
+        render::hud_rect(L.c(fx), Y(fy), L.x(156), L.y(5.f + 20.f * static_cast<float>(m.character_count())), kAshHigh);
+        for (int i = 0; i < m.character_count(); ++i) {
+            const int c = m.character_at(i);
             const float iy = Y(fy + i * 20);
             const bool hi = i == m.flyout_item();
             if (hi) render::hud_rect(L.c(fx + 80), iy, L.x(70), L.y(20), kDeepRed);
-            render::hud_text(a.medium, L.c(fx + 80 + 8), text_y(a.medium, iy, L.y(20)), v.taken(i) ? kDisabled : hi ? kWhite : kOffWhite, character_name(m, s, v.map, i), true);
+            render::hud_text(a.medium, L.c(fx + 80 + 8), text_y(a.medium, iy, L.y(20)), v.taken(c) ? kDisabled : hi ? kWhite : kOffWhite, character_name(m, s, v.map, c), true);
         }
-        const char* por = m.character_portrait(m.flyout_item());
+        const char* por = m.character_portrait(m.character_at(m.flyout_item()));
         image(por && *por ? a.image(por) : a.image("vgui/select_random"), L.c(fx + 12), Y(fy + 20), L.x(64), L.y(64));
     }
 }

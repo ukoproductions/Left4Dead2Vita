@@ -509,6 +509,23 @@ void Player::survival_start(Deck& d) {
     d.stop("all", 1.f);
     d.play("Event.SurvivalStart");
 }
+// v1.1.0 [Bin] server.dll 0x102ac810 to 0x102aca50 (docs/SPEC_modes.md).
+void Player::scavenge(Deck& d, Scavenge what, int level) {
+    switch (what) {
+        case Scavenge::Start: d.stop("all", 1.f), d.play("Event.ScavengeRoundStart"); break;
+        case Scavenge::Half: d.stop("all", 1.f), d.play("Event.ScavengeRoundHalftime"); break;
+        case Scavenge::End: d.stop("all", 1.f), d.play("Event.ScavengeRoundEnd"); break;
+        case Scavenge::Overtime: d.stop("all", 1.f), d.play("Event.ScavengeOvertimeStart"); break;
+        case Scavenge::OvertimeEnd: d.stop("all", 1.f), d.play("Event.ScavengeOvertimeTimeAdded"); break;
+        case Scavenge::Level: {
+            if (level < 1) return d.stop("all", 1.f);
+            char n[40];
+            snprintf(n, sizeof n, "Event.ScavengeLevel_%02d", level > 10 ? 10 : level);
+            d.play(n);
+            break;
+        }
+    }
+}
 void Player::final_battle(Deck& d) { d.play(l4d1_ ? "Event.FinalBattle_L4D1" : "Event.FinalBattle"); }
 void Player::won(Deck& d) {
     d.stop("all", -1.f);

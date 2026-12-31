@@ -29,7 +29,7 @@ Ndc project(const Mat4& clip, Vec3 p) {
 
 Mat4 clip_for(const rcam::Camera& cam) {
     const float aspect = 960.f / 544.f;
-    const Mat4 proj = perspective(vfov_from_hfov(90.f * 3.14159265f / 180.f, aspect), aspect, 4.f, 8192.f);
+    const Mat4 proj = perspective(vfov_of(90.f * 3.14159265f / 180.f), aspect, 4.f, 8192.f);
     return mul(proj, rcam::view_matrix(cam));
 }
 
@@ -70,8 +70,10 @@ TEST(projection_puts_points_where_expected) {
     CHECK(n.x > 0.f);
     n = project(clip, {110, 20, 80});      // above
     CHECK(n.y > 0.f);
-    // 90 degree horizontal FOV: a point 45 degrees to the right lands on the right edge.
-    n = project(clip, {110, -80, 30});
+    // v1.1.0 90 degrees are counted across a 4:3 picture: 0.75 up and down, and as much more to the sides as it is wide.
+    n = project(clip, {110, 20, 105});
+    CHECK_NEAR(n.y, 1.f, 1e-4);
+    n = project(clip, {110, 20 - 75 * 960.f / 544.f, 30});
     CHECK_NEAR(n.x, 1.f, 1e-4);
     n = project(clip, {-90, 20, 30});      // behind the camera
     CHECK(n.w < 0.f);
@@ -401,7 +403,7 @@ TEST(pixel_vis_proxy_shape_and_share) {
     const float eye[3] = {0, 0, 0}, right[3] = {b.right.x, b.right.y, b.right.z}, up[3] = {b.up.x, b.up.y, b.up.z};
     // A sphere of radius 1 at 200 units: 544 / (200 tan(vfov / 2)) pixels across.
     const float o[3] = {200, 0, 0};
-    const float tan_half = tanf(vfov_from_hfov(90.f * 3.14159265f / 180.f, 960.f / 544.f) * 0.5f);
+    const float tan_half = tanf(vfov_of(90.f * 3.14159265f / 180.f) * 0.5f);
     CHECK_NEAR(pixelvis::pixel_diameter(vp, o, up, 1.f, 544.f), 544.f / (200.f * tan_half), 1e-3f);
     // Size 10 is well over 5 pixels: pulled 10 toward the camera, corners 10 from the centre.
     pixelvis::Proxy px;
@@ -419,7 +421,7 @@ TEST(pixel_vis_proxy_shape_and_share) {
     CHECK_NEAR(px.pt[0][0], 1999.5f, 1e-2f);
     CHECK_NEAR(px.pt[2][2] - px.pt[0][2], 5.f / ppu * 0.707106781f, 1e-3f);
     // Centred on the screen's right edge: half of it on screen.
-    const float edge[3] = {200, -200, 0};
+    const float edge[3] = {200, -150 * 960.f / 544.f, 0};
     CHECK_NEAR(pixelvis::proxy(vp, 544.f, eye, right, up, edge, 10.f, 1.f, &px), 0.5f, 1e-3f);
     // Behind the camera: not drawn.
     const float back[3] = {-100, 0, 0};

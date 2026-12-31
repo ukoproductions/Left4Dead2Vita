@@ -48,7 +48,7 @@ bool write(Writer& w, const CmdMsg& m) {
     vec(w, m.vel);
     w.angle16(m.yaw);
     put_pitch(w, m.pitch);
-    w.u8(static_cast<uint8_t>((m.ducked ? 1 : 0) | (m.on_ground ? 2 : 0) | (m.laser ? 4 : 0)));
+    w.u8(static_cast<uint8_t>((m.ducked ? 1 : 0) | (m.on_ground ? 2 : 0) | (m.laser ? 4 : 0) | m.upgrade << 3));
     w.str(m.weapon, kClsMax);
     w.u8(m.shots);
     w.u8(static_cast<uint8_t>(m.action));
@@ -61,7 +61,8 @@ bool read(Reader& r, CmdMsg* m) {
     velocity(r, m->vel);
     m->yaw = r.angle16();
     m->pitch = pitch_of(r);
-    const uint8_t f = r.u8_max(7);
+    const uint8_t f = r.u8_max(23);  // v1.1.0 `upgrade` is 0, 1 or 2
+    m->upgrade = f >> 3;
     m->ducked = f & 1;
     m->on_ground = (f & 2) != 0;
     m->laser = (f & 4) != 0;
@@ -70,6 +71,53 @@ bool read(Reader& r, CmdMsg* m) {
     m->action = static_cast<BodyAction>(r.u8_max(static_cast<uint8_t>(BodyAction::kCount) - 1));
     return done(r);
 }
+
+namespace {
+// v1.1.0 a direction, or none
+void way(Writer& w, const float d[3]) {
+    const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    w.u8(l > 1e-3f ? 1 : 0);
+    if (!(l > 1e-3f)) return;
+    const float deg = 180.f / 3.14159265f, yaw = atan2f(d[1], d[0]) * deg;
+    put_pitch(w, asinf(fmaxf(-1.f, fminf(1.f, d[2] / l))) * deg);
+    w.angle16(yaw < 0 ? yaw + 360.f : yaw);
+}
+void way(Reader& r, float d[3]) {
+    d[0] = d[1] = d[2] = 0;
+    if (r.u8_max(1) == 0) return;
+    const float rad = 3.14159265f / 180.f, p = pitch_of(r) * rad, y = r.angle16() * rad;
+    d[0] = cosf(p) * cosf(y), d[1] = cosf(p) * sinf(y), d[2] = sinf(p);
+}
+void put(Writer& w, const blow::Blow& b) {
+    w.u8(static_cast<uint8_t>(b.kind));
+    if (b.kind == blow::Kind::None) return;
+    w.u8(b.flags);
+    w.u8(static_cast<uint8_t>(b.hitbox + 1));
+    w.u8(static_cast<uint8_t>(static_cast<int>(b.from) | static_cast<int>(b.to) << 4));
+    w.angle16(b.yaw);
+    w.u8(static_cast<uint8_t>(blow::stains(b.amount)));
+    vec(w, b.at);
+    way(w, b.dir);
+    way(w, b.push);
+}
+void get(Reader& r, blow::Blow* b) {
+    *b = blow::Blow();
+    b->kind = static_cast<blow::Kind>(r.u8_max(static_cast<uint8_t>(blow::Kind::kCount) - 1));
+    if (b->kind == blow::Kind::None) return;
+    b->flags = r.u8_max(blow::kAll);
+    b->hitbox = r.u8_max(blow::kMaxHitbox + 1) - 1;
+    const uint8_t sides = r.u8_max(0x88);
+    if ((sides & 15) > 8) r.fail();
+    b->from = static_cast<swing::Side>(sides & 15), b->to = static_cast<swing::Side>(sides >> 4);
+    b->yaw = r.angle16();
+    const uint8_t n = r.u8_max(4);
+    if (n == 0 || n == 3) r.fail();
+    b->amount = n == 1 ? 5.f : n == 2 ? 20.f : 100.f;
+    pos(r, b->at);
+    way(r, b->dir);
+    way(r, b->push);
+}
+}  // namespace
 
 bool write(Writer& w, const HitsMsg& m) {
     w.u8(m.count);
@@ -80,6 +128,7 @@ bool write(Writer& w, const HitsMsg& m) {
         w.u8(static_cast<uint8_t>((h.headshot ? 1 : 0) | h.round << 1));
         w.u8(h.group);
         vec(w, h.from);
+        put(w, h.blow);
     }
     return w.ok();
 }
@@ -91,11 +140,12 @@ bool read(Reader& r, HitsMsg* m) {
         h.uid = r.u32();
         h.amount = r.f32();
         if (!(h.amount > 0.f && h.amount <= kMaxDamage)) r.fail();
-        const uint8_t how = r.u8_max(15);
+        const uint8_t how = r.u8_max(31);
         h.headshot = how & 1;
         h.round = how >> 1;
         h.group = r.u8_max(15);
         pos(r, h.from);
+        get(r, &h.blow);
     }
     return done(r);
 }
@@ -162,7 +212,7 @@ bool write(Writer& w, const SurvivorsMsg& m) {
         w.angle16(s.yaw);
         put_pitch(w, s.pitch);
         w.u8(s.life);
-        w.u8(static_cast<uint8_t>((s.ducked ? 1 : 0) | (s.on_ground ? 2 : 0) | (s.pinned ? 4 : 0) | (s.laser ? 8 : 0) | (s.hanging ? 16 : 0) | (s.helped ? 32 : 0)));
+        w.u8(static_cast<uint8_t>((s.ducked ? 1 : 0) | (s.on_ground ? 2 : 0) | (s.pinned ? 4 : 0) | (s.laser ? 8 : 0) | (s.hanging ? 16 : 0) | (s.helped ? 32 : 0) | s.upgrade << 6));
         w.u16(s.health);
         w.u16(s.temp_health);
         w.u16(s.incap_health);
@@ -189,7 +239,8 @@ bool read(Reader& r, SurvivorsMsg* m) {
         s.yaw = r.angle16();
         s.pitch = pitch_of(r);
         s.life = r.u8_max(2);
-        const uint8_t f = r.u8_max(63);
+        const uint8_t f = r.u8_max(191);
+        s.upgrade = f >> 6;
         s.laser = (f & 8) != 0;
         s.hanging = (f & 16) != 0;
         s.helped = (f & 32) != 0;
@@ -341,6 +392,7 @@ bool write(Writer& w, const MapMsg& m) {
     w.u16(m.round);
     w.u8(m.late ? 1 : 0);
     w.u8(m.brought ? 1 : 0);
+    w.u8(m.infected);
     return w.ok();
 }
 bool read(Reader& r, MapMsg* m) {
@@ -350,7 +402,8 @@ bool read(Reader& r, MapMsg* m) {
     m->round = r.u16();
     m->late = r.boolean();
     m->brought = r.boolean();
-    if (!m->map[0]) r.fail();
+    m->infected = r.u8();
+    if (!m->map[0] || m->infected >> kMaxPlayers) r.fail();
     return done(r);
 }
 
@@ -631,6 +684,104 @@ bool read(Reader& r, HurtMsg* m) {
     return done(r);
 }
 
+// v1.1.0
+bool write(Writer& w, const GoreMsg& m) {
+    w.u8(m.count);
+    for (int i = 0; i < m.count && i < kNetMaxBleeds; ++i) {
+        const blow::Bleed& b = m.b[i];
+        w.u32(b.uid);
+        w.u8(static_cast<uint8_t>(b.by + 2));
+        w.u8(static_cast<uint8_t>(static_cast<int>(b.kind) | (b.buckshot ? 4 : 0) | (b.burst ? 8 : 0) | (b.wound >= 0 ? 16 : 0)));
+        w.u8(static_cast<uint8_t>(b.stains | b.group << 4));
+        vec(w, b.at);
+        way(w, b.dir);
+        if (b.wound < 0) continue;
+        way(w, b.push);
+        w.u8(static_cast<uint8_t>(b.wound));
+        for (int k = 0; k < 2; ++k) w.u8(static_cast<uint8_t>(b.wounds[k] + 1));
+    }
+    return w.ok();
+}
+bool read(Reader& r, GoreMsg* m) {
+    m->count = r.u8_max(kNetMaxBleeds);
+    if (m->count == 0) r.fail();
+    for (int i = 0; i < m->count && r.ok(); ++i) {
+        blow::Bleed& b = m->b[i];
+        b = blow::Bleed();
+        b.uid = r.u32();
+        b.by = static_cast<int>(r.u8_max(kMaxPlayers + 1)) - 2;
+        if (b.by == -1) r.fail();  // (a lobby slot or nobody)
+        const uint8_t f = r.u8_max(31);
+        b.kind = static_cast<blow::Kind>(f & 3);
+        b.buckshot = (f & 4) != 0, b.burst = (f & 8) != 0;
+        const uint8_t g = r.u8();
+        b.stains = g & 15, b.group = g >> 4;
+        if (b.stains > 4) r.fail();
+        pos(r, b.at);
+        way(r, b.dir);
+        if (!(f & 16)) continue;
+        way(r, b.push);
+        b.wound = r.u8_max(kMaxWound);
+        for (int& w : b.wounds) w = static_cast<int>(r.u8_max(kMaxWound + 1)) - 1;
+        if (b.wound != b.wounds[0] && b.wound != b.wounds[1]) r.fail();
+    }
+    return done(r);
+}
+
+bool write(Writer& w, const PropsMsg& m) {
+    w.u32(m.time_ms);
+    w.u8(m.count);
+    for (int i = 0; i < m.count && i < kNetMaxProps; ++i) {
+        const PropsMsg::One& p = m.p[i];
+        w.u16(p.entity);
+        w.u8(p.rests ? 1 : 0);
+        vec(w, p.pos);
+        for (float c : p.q) w.u16(static_cast<uint16_t>(static_cast<int>(fminf(fmaxf(c, -1.f), 1.f) * 32767.f) + 32768));
+    }
+    return w.ok();
+}
+bool read(Reader& r, PropsMsg* m) {
+    m->time_ms = r.u32();
+    m->count = r.u8_max(kNetMaxProps);
+    if (m->count == 0) r.fail();
+    for (int i = 0; i < m->count && r.ok(); ++i) {
+        PropsMsg::One& p = m->p[i];
+        p.entity = r.u16();
+        p.rests = r.u8_max(1) != 0;
+        pos(r, p.pos);
+        float l = 0;
+        for (float& c : p.q) {
+            c = static_cast<float>(static_cast<int>(r.u16()) - 32768) / 32767.f;
+            l += c * c;
+        }
+        if (!(l > 0.9f && l < 1.1f)) {
+            r.fail();
+            break;
+        }
+        l = 1.f / sqrtf(l);
+        for (float& c : p.q) c *= l;
+    }
+    return done(r);
+}
+bool write(Writer& w, const PropPushMsg& m) {
+    w.u16(m.entity);
+    w.u8(m.middle ? 1 : 0);
+    vec(w, m.impulse);
+    if (!m.middle) vec(w, m.at);
+    return w.ok();
+}
+bool read(Reader& r, PropPushMsg* m) {
+    m->entity = r.u16();
+    m->middle = r.u8_max(1) != 0;
+    for (float& v : m->impulse) {
+        v = r.f32();
+        if (!(fabsf(v) <= kMaxPush)) r.fail();
+    }
+    m->at[0] = m->at[1] = m->at[2] = 0;
+    if (!m->middle) pos(r, m->at);
+    return done(r);
+}
+
 bool write(Writer& w, const RockMsg& m) {
     w.u8(m.burst ? 1 : 0);
     w.u32(m.id);
@@ -728,6 +879,214 @@ bool read(Reader& r, HoldsMsg* m) {
         seconds(&h.outside);
         seconds(&h.stumble);
         degrees(&h.stumble_yaw);
+    }
+    return done(r);
+}
+
+// v1.1.0
+bool write(Writer& w, const RoundMsg& m) {
+    w.u8(static_cast<uint8_t>(m.kind));
+    w.u8(m.phase);
+    w.u8(static_cast<uint8_t>((m.second ? 1 : 0) | (m.survivors ? 2 : 0) | (m.tiebreak ? 4 : 0) | (m.wiped ? 8 : 0)));
+    for (const uint8_t t : m.team) w.u8(t);
+    w.f32(m.clock);
+    if (m.kind == RoundKind::Survival) {
+        for (const float b : m.best) w.f32(b);
+        w.f32(m.team_best);
+        w.f32(m.to_beat);
+        for (const uint16_t k : m.kills) w.u16(k);
+    } else if (m.kind == RoundKind::Scavenge) {
+        w.u8(m.rounds);
+        w.u8(m.round);
+        w.u8(m.left);
+        for (int r = 0; r < m.rounds && r < kNetRounds; ++r) {
+            for (const RoundMsg::Half& h : m.half[r]) {
+                w.u8(h.cans);
+                w.u8(h.played ? 1 : 0);
+                w.f32(h.time);
+            }
+            w.u8(m.winner[r]);
+        }
+    } else if (m.kind == RoundKind::Versus) {
+        for (int t = 0; t < 2; ++t) {
+            w.u32(m.campaign[t]);
+            w.u32(m.chapter[t]);
+            w.u16(m.bonus[t]);
+            w.u16(m.damage[t]);
+            w.u8(m.defibs[t]);
+        }
+        for (const uint8_t v : m.way) w.u8(v);
+    }
+    return w.ok();
+}
+bool read(Reader& r, RoundMsg* m) {
+    *m = RoundMsg();
+    auto seconds = [&](float* v) {
+        *v = r.f32();
+        if (!(*v >= 0.f && *v <= kMaxRoundTime)) r.fail();
+    };
+    auto points = [&](uint32_t* v) {
+        *v = r.u32();
+        if (*v > kMaxPoints) r.fail();
+    };
+    m->kind = static_cast<RoundKind>(r.u8_max(static_cast<uint8_t>(RoundKind::kCount) - 1));
+    m->phase = r.u8_max(kNetRoundPhases - 1);
+    const uint8_t f = r.u8_max(15);
+    m->second = (f & 1) != 0;
+    m->wiped = (f & 8) != 0;
+    m->survivors = (f & 2) ? 1 : 0;
+    m->tiebreak = (f & 4) != 0;
+    for (uint8_t& t : m->team) t = r.u8_max(1);
+    seconds(&m->clock);
+    if (m->kind == RoundKind::Survival) {
+        for (float& b : m->best) seconds(&b);
+        seconds(&m->team_best);
+        seconds(&m->to_beat);
+        for (uint16_t& k : m->kills) k = r.u16();
+    } else if (m->kind == RoundKind::Scavenge) {
+        m->rounds = r.u8_max(kNetRounds);
+        m->round = r.u8_max(kNetRounds - 1);
+        m->left = r.u8();
+        if (!m->rounds || m->round >= m->rounds) r.fail();
+        for (int k = 0; k < m->rounds && r.ok(); ++k) {
+            for (RoundMsg::Half& h : m->half[k]) {
+                h.cans = r.u8();
+                h.played = r.boolean();
+                seconds(&h.time);
+            }
+            m->winner[k] = r.u8_max(3);
+        }
+    } else if (m->kind == RoundKind::Versus) {
+        for (int t = 0; t < 2; ++t) {
+            points(&m->campaign[t]);
+            points(&m->chapter[t]);
+            m->bonus[t] = r.u16();
+            m->damage[t] = r.u16();
+            m->defibs[t] = r.u8();
+        }
+        for (uint8_t& v : m->way) v = r.u8_max(100);
+    }
+    return done(r);
+}
+
+bool write(Writer& w, const RoundAskMsg& m) {
+    w.f32(m.best);
+    w.u8(m.team);
+    return w.ok();
+}
+bool read(Reader& r, RoundAskMsg* m) {
+    m->best = r.f32();
+    if (!(m->best >= 0.f && m->best <= kMaxRoundTime)) r.fail();
+    m->team = r.u8_max(2);
+    return done(r);
+}
+
+bool write(Writer& w, const PzActMsg& m) {
+    w.u8(static_cast<uint8_t>(m.what));
+    w.f32(m.yaw);
+    w.f32(m.pitch);
+    return w.ok();
+}
+bool read(Reader& r, PzActMsg* m) {
+    m->what = static_cast<PzDo>(r.u8_max(static_cast<uint8_t>(PzDo::kCount) - 1));
+    m->yaw = r.f32();
+    m->pitch = r.f32();
+    if (!(fabsf(m->yaw) <= 360.f) || !(fabsf(m->pitch) <= 90.f)) r.fail();
+    return done(r);
+}
+
+bool write(Writer& w, const PzSelfMsg& m) {
+    w.u8(static_cast<uint8_t>(m.state));
+    if (m.state == PzState::None) return w.ok();
+    w.u8(m.cls);
+    w.f32(m.wait);
+    w.u16(m.blocks);
+    w.u32(m.uid);
+    w.u16(m.health);
+    w.u16(m.max_health);
+    w.u8(m.control);
+    w.f32(m.ready);
+    w.u8(m.busy);
+    w.u8(m.placed);
+    vec(w, m.pos);
+    w.f32(m.yaw);
+    return w.ok();
+}
+bool read(Reader& r, PzSelfMsg* m) {
+    *m = PzSelfMsg();
+    m->state = static_cast<PzState>(r.u8_max(static_cast<uint8_t>(PzState::kCount) - 1));
+    if (m->state == PzState::None) return done(r);
+    m->cls = r.u8_max(7);  // up to the Tank
+    m->wait = r.f32();
+    if (!(m->wait >= 0.f && m->wait <= kMaxRoundTime)) r.fail();
+    m->blocks = r.u16();
+    if (m->blocks & ~kNetPzBlocks) r.fail();
+    m->uid = r.u32();
+    m->health = r.u16();
+    m->max_health = r.u16();
+    m->control = r.u8_max(100);
+    m->ready = r.f32();
+    if (!(m->ready >= 0.f && m->ready <= kMaxRoundTime)) r.fail();
+    m->busy = r.u8();
+    if (m->busy > 7) r.fail();
+    m->placed = r.u8();
+    pos(r, m->pos);
+    m->yaw = r.f32();
+    if (!(fabsf(m->yaw) <= 360.f)) r.fail();
+    return done(r);
+}
+
+bool write(Writer& w, const GhostsMsg& m) {
+    w.u8(m.n);
+    for (int k = 0; k < m.n && k < kMaxPlayers - 1; ++k) {
+        const GhostsMsg::One& o = m.who[k];
+        w.u8(o.slot);
+        w.u8(o.cls);
+        w.u8(static_cast<uint8_t>((o.on_ground ? 1 : 0) | (o.low ? 2 : 0)));
+        vec(w, o.pos);
+        vec(w, o.vel);
+        w.f32(o.yaw);
+    }
+    return w.ok();
+}
+bool read(Reader& r, GhostsMsg* m) {
+    *m = GhostsMsg();
+    m->n = r.u8_max(kMaxPlayers - 1);
+    uint32_t seen = 0;
+    for (int k = 0; k < m->n && r.ok(); ++k) {
+        GhostsMsg::One& o = m->who[k];
+        o.slot = r.u8_max(kMaxPlayers - 1);
+        if (seen & (1u << o.slot)) r.fail();
+        seen |= 1u << o.slot;
+        o.cls = r.u8_max(7);
+        if (!o.cls) r.fail();
+        const uint8_t f = r.u8();
+        if (f > 3) r.fail();
+        o.on_ground = f & 1, o.low = (f & 2) != 0;
+        pos(r, o.pos);
+        velocity(r, o.vel);
+        o.yaw = r.f32();
+        if (!(fabsf(o.yaw) <= 360.f)) r.fail();
+    }
+    return done(r);
+}
+
+bool write(Writer& w, const BoardMsg& m) {
+    for (const BoardMsg::One& o : m.who) {
+        w.u8(static_cast<uint8_t>(o.state));
+        w.u8(o.cls);
+        w.u32(o.score);
+        w.u16(o.ping);
+    }
+    return w.ok();
+}
+bool read(Reader& r, BoardMsg* m) {
+    *m = BoardMsg();
+    for (BoardMsg::One& o : m->who) {
+        o.state = static_cast<PzState>(r.u8_max(static_cast<uint8_t>(PzState::kCount) - 1));
+        o.cls = r.u8_max(7);
+        o.score = r.u32();
+        o.ping = r.u16();
     }
     return done(r);
 }

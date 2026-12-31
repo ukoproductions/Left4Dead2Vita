@@ -36,6 +36,8 @@
 
 class Pickups {
 public:
+    // v1.1.0 as ViewModel::foresee: what this one looks like lying there (who swaps a weapon drops the old one).
+    bool foresee(const items::Kind* k, const char* data_dir, render::TexFilter filter);
     static constexpr int kMaxModels = 64;
 
     bool init();  // the skinning program
@@ -47,6 +49,7 @@ public:
         std::vector<uint8_t> lived;
     };
     void set_round(const Round* r) { round_ = r; }  // before setup(); it has to stay
+    void set_versus(bool on) { versus_ = on; }      // v1.1.0 before setup(): a mode made from Versus
     // A new round: the map's spawns, each with its item chosen (`seed`).
     // v0.44: `nav` gives the walkable area the director's item densities apply to.
     // v0.62.8: `world` is what they come to rest on; `map_melee` the mission's "meleeweapons".
@@ -144,6 +147,10 @@ public:
     // A grenade launcher's shot bursts on them ([Bin] its Touch).
     float (*body_hit)(void* ctx, const float a[3], const float b[3]) = nullptr;
     void* body_ctx = nullptr;
+    // v1.1.0 what item i is while it flies or lies there live (a molotov, a pipe bomb), null else; and a place on it, by the
+    // name of its attachment. False: it has none, or has not been drawn.
+    const items::Kind* live_kind(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() && items_[static_cast<size_t>(i)].live && !items_[static_cast<size_t>(i)].gone ? items_[static_cast<size_t>(i)].kind : nullptr; }
+    bool attachment(int i, const char* name, float pos[3], float axis[3][3]) const;
     // A live pipe bomb's position (the first), for the infected's lure. False if none.
     bool live_pipe_bomb(float pos[3]) const;
     // The first explosive prop lying along a..b (a gas can, propane or oxygen tank, fireworks
@@ -160,7 +167,7 @@ public:
     // Removes item i (blown up); its entity too if it is a map prop. Its position in pos.
     void destroy(int i, ent::System& ents, float pos[3]);
     // v0.44: a deployed upgrade pack's box ([Bin] server.dll's models: incendiary_ammo,
-    // exploding_ammo): `type` 1 incendiary, 2 explosive. Taken once ([Ours]: one survivor).
+    // exploding_ammo): `type` 1 incendiary, 2 explosive. v1.1.0 [Bin] 0x10356ae0, 0x10356c20: four times, once for each survivor.
     void deploy_box(int type, const float pos[3], float yaw, const char* data_dir, render::TexFilter filter);
     // Where item i is (false if it is gone).
     // v0.66.0 `shut`: one in a cabinet nobody has opened yet too (the bots know of those).
@@ -181,11 +188,16 @@ public:
     }
     int cabinet(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].cabinet : -1; }
     int box_type(int i) const { return i >= 0 && static_cast<size_t>(i) < items_.size() ? items_[static_cast<size_t>(i)].box : 0; }
-    void box_used(int i) {
-        if (i < 0 || static_cast<size_t>(i) >= items_.size() || blocked()) return;
-        items_[static_cast<size_t>(i)].gone = true;
+    // Survivor `who` (0 the player, 1.. teammate + 1) had theirs of box i; whether they had.
+    void box_used(int i, int who) {
+        if (i < 0 || static_cast<size_t>(i) >= items_.size()) return;
+        Item& it = items_[static_cast<size_t>(i)];
+        it.had |= static_cast<uint8_t>(1u << (who & 7));
+        if (blocked() || --it.uses > 0) return;  // a joined player's Vita: the host says when it is gone
+        it.gone = true;
         note_gone(i);
     }
+    bool box_had(int i, int who) const { return i >= 0 && static_cast<size_t>(i) < items_.size() && (items_[static_cast<size_t>(i)].had >> (who & 7) & 1); }
 
     // v0.62.0 multiplayer. The host's item list is everyone's: the host records each change
     // to it (an item added at the end, gone, or its count), and a client, following, adds or
@@ -219,7 +231,7 @@ public:
     // box's type). False if item i is not there to take.
     // v0.62.8 `same_gun`: it already has this primary (it gets ammo, and the spawn loses nothing).
     bool take_for(int i, const items::Held& give_back, bool same_gun, ent::System& ents, const char* data_dir, render::TexFilter filter,
-                  items::Held* got, bool* ammo, int* box);
+                  items::Held* got, bool* ammo, int* box, int who);
 
 private:
     bool record_ = false, follower_ = false, applying_ = false;
@@ -247,6 +259,7 @@ private:
     void* pvs_ctx_ = nullptr;
     int last_in_range_ = 0, last_drawn_ = 0;
     const Round* round_ = nullptr;
+    bool versus_ = false;
     place::Params params_;
     const coll::World* world_ = nullptr;
     std::vector<const items::Kind*> melee_;  // what "any" melee weapon means on this map
@@ -277,6 +290,8 @@ private:
         float spent = -1;          // v1.0.6 an empty M60: seconds until it is gone; nobody can take it
         float beep_iv = 0;
         int box = 0;               // a deployed upgrade box's type
+        int uses = 4;              // v1.1.0 how many may still take from it
+        uint8_t had = 0;           // and who has, a bit each
         int cabinet = -1;          // v0.66.0 the health cabinet it is in
         float front[3] = {0, 0, 0};  // and the place before its doors, for sight lines (the cabinet is solid)
         float health = 20.f;       // v0.65.0 an explosive prop's
@@ -315,6 +330,27 @@ private:
     // where one is missing.
     bool give_back(const items::Held& h, const float at[3]);
     bool present(const Item& it, const ent::System& ents) const;
+
+public:
+    // v1.1.0 [Bin] 0x10287320, 0x102871a0 cm_SingleScavengeCluster ("linear scavenge"): the places for cans in clusters, each can with
+    // the first one within `range2` (squared) of a cluster's first. Only one cluster's cans are there, the next one's come when all
+    // of them are poured in. `at`: the nozzle; of the nearer half of the clusters one is drawn by lot. clusters_begin: all are taken
+    // away and the first comes; false: the map has none.
+    bool clusters_begin(const ent::System& ents, const float at[3], float range2, uint32_t seed);
+    bool cluster_can_poured();  // true: that was the cluster's last
+    int cluster_left() const { return cluster_left_; }
+    // Scavenge: how many places the map has for its cans (one that burned comes back to its own).
+    int scavenge_cans(const ent::System& ents) const {
+        int n = 0;
+        for (const Item& it : items_) n += it.scavenge && ents.alive(it.entity);
+        return n;
+    }
+
+private:
+    bool next_cluster();
+    std::vector<std::vector<int>> clusters_;  // spawners, the nearest cluster to the nozzle first
+    int cluster_left_ = 0;
+    uint32_t cluster_rng_ = 1;
     void where(const Item& it, const ent::System& ents, float pos[3]) const;
 
     render::CharacterRenderer renderer_;

@@ -293,7 +293,8 @@ int main(int argc, char** argv) {
         // v0.44: a deployed upgrade pack's box ([Bin] server.dll names the models).
         if (weapons_mode == "world")
             for (const char* m : {"models/props/terror/incendiary_ammo.mdl", "models/props/terror/exploding_ammo.mdl",
-                                  "models/w_models/Weapons/w_laser_sights.mdl", "models/w_models/weapons/w_HE_grenade.mdl"}) weapon_models.insert(m);
+                                  "models/w_models/Weapons/w_laser_sights.mdl", "models/w_models/weapons/w_HE_grenade.mdl",
+                                  "models/props_junk/dieselcan.mdl"}) weapon_models.insert(m);  // v1.1.0 GasCansOnBacks
         int found = 0;
         for (const std::string& wm : weapon_models) {
             if (!gfs.exists(wm)) {

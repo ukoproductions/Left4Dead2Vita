@@ -111,6 +111,7 @@ struct Tuning {
         float pounce_delay = 1.f;           // z_pounce_damage_delay
         float pounce_stagger = 0.5f;        // z_max_hunter_pounce_stagger_duration: knocked off
         float lunge_again = 1.f;            // [Ours] after a missed lunge
+        float lunge_power = 600.f;          // v1.1.0 z_lunge_power: a player's
         // Smoker.
         float tongue_range = 750.f;         // tongue_range
         float tongue_aim = 1.5f;            // v1.0.6 smoker_tongue_delay (Easy: twice that)
@@ -162,6 +163,7 @@ struct Tuning {
         float charge_react[2] = {0.1f, 0.33f};  // seconds before it goes (Normal; the crowd sets them by the difficulty);
                                             // v1.0.6 [Bin] the Hunter's lunge and the Jockey's leap wait as long
         float charge_max_speed = 500.f;     // z_charge_max_speed
+        float charge_warmup = 0.5f;         // v1.1.0 z_charge_warmup: a player's
         float charge_duration = 2.5f;       // z_charge_duration
         float charge_interval = 12.f;       // z_charge_interval
         float charge_again = 0.2f;          // after it has pounded someone
@@ -446,6 +448,16 @@ struct Agent : anim::EventSink {
     float pounce_said = -1.f;  // the Hunter: seconds since HunterZombie.Pounce (< 0: not yet)
     bool spoke_spawn = false;
 
+    // v1.1.0 a player is this one: their place in the lobby + 1 (0: nobody's). drive() moves it then, not update().
+    uint8_t driver = 0;
+    float look_pitch = 0;      // where they look (down is positive, as the view)
+    float low_for = 0;         // seconds crouched (a Hunter is ready after z_pounce_crouch_delay)
+    int8_t claw_at = -2;       // whom hits_on_player are for (-1 the player, 0.. a bot; -2: nobody)
+    float leapt_from[3] = {0, 0, 0};  // where the Hunter's lunge began (the pounce's bonus goes by how far it was)
+    float pounce_extra = 0;    // ... which the crowd takes
+    // v1.1.0 [Bin] CLunge 0x10365030: a Hunter in the air that met the world may leap again for half a second, away from it.
+    float wall_for = 0, wall[3] = {0, 0, 0};
+
     void on_event(const char* name, int32_t id, const char* options) override;
     void model_matrix(float m[12]) const;
 };
@@ -453,7 +465,10 @@ struct Agent : anim::EventSink {
 // v0.66.0 [Bin] the special infected are players to the game, and stop at an env_player_blocker for their
 // team too (BlockType 3); the commons and the Witch do not (0x103f4de0).
 inline uint32_t solid_for(const Agent* a) {
-    return a->cls == special::Class::None || a->cls == special::Class::Witch ? kMaskNpcSolid : kMaskNpcSolid | vmapfmt::CONTENTS_TEAM2;
+    if (a->cls == special::Class::None || a->cls == special::Class::Witch) return kMaskNpcSolid;
+    // v1.1.0 and one that somebody plays at the walls made for them (func_playerinfected_clip). [Est] those the computer
+    // plays walk through: [Bin] their own way-finding counts a clip as nothing (0x102f5b10).
+    return kMaskNpcSolid | vmapfmt::CONTENTS_TEAM2 | (a->driver ? static_cast<uint32_t>(vmapfmt::CONTENTS_TEAM1) : 0u);
 }
 
 // v0.66.6 a blow against part of the map or a prop: the crowd hands it on.
@@ -463,6 +478,20 @@ void strike(Agent* a, int model, obst::Striker who, int n = 1);
 bool spawn(Agent* a, const anim::Rig* rig, const float feet[3], float yaw_deg, uint32_t seed, const Tuning& t);
 
 // One behaviour, movement and animation step.
+// v1.1.0 A special infected that a player is. Their movement is a player's (game/move.h) until an ability moves the body: then
+// drives_itself says so, and the player's place follows the infected's.
+struct Drive {
+    float pos[3] = {0, 0, 0}, vel[3] = {0, 0, 0};
+    float yaw = 0, pitch = 0;             // where they look
+    bool on_ground = true, low = false, on_ladder = false;
+    bool attack = false, attack2 = false;  // held
+    bool let_go = false;                   // the Smoker: off with the tongue
+};
+bool drives_itself(const Agent& a);
+bool rooted(const Agent& a);              // it stays where it is meanwhile (the player still looks about)
+bool ready(const Agent& a, const Tuning& t);  // its ability can be used now
+void drive(Agent* a, float dt, const Drive& d, const Context& ctx, const Tuning& t);
+void show(Agent* a, float dt, const Drive& d);  // v1.1.0 where another player's ghost is: its place and its legs, nothing else
 void update(Agent* a, float dt, const Context& ctx, const Tuning& t);
 
 // v1.0.1 Every activity the infected's code can ask a body for, for reading their animations before they are
@@ -517,6 +546,10 @@ void release(Agent* a, bool knocked, const Tuning& t);
 void rush(Agent* a, const Tuning& t);
 // True in the unalerted states (idle, wandering, shambling, sitting, lying).
 bool is_calm(State s);
+// v1.1.0 One that stands around, as the rules of removal go by it ([Bin] 0x10400280: not after anybody). One of a mob never
+// does: [Bin] (0x104059e0) its own update sends it on before it is ever looked at. Ours is looked at in the step that placed
+// it, still calm: a whole mob was gone at once whenever no wanderers were allowed (in survival, always).
+bool stands_around(const Agent& a);
 // v0.66.0 A common catches fire (see Agent::burn_run). True: it died of it just now (it runs on if it has
 // the clip). Again, when it stands in the flames already alight: it turns for 0.3 to 0.6 s.
 bool catch_fire(Agent* a, const Tuning& t);
@@ -536,6 +569,9 @@ bool alive(const Agent* a);
 // group (1 = head), or -1.
 float ray_hitboxes(const vchrfmt::VchrView& body, const float* skin, const float a[3], const float d[3], float tmax, int* group,
                    int* hitbox = nullptr);
+// v1.1.0 the same for a box `half` each way that is swept along the ray without turning.
+float sweep_hitboxes(const vchrfmt::VchrView& body, const float* skin, const float a[3], const float d[3], float half, float tmax,
+                     int* group, int* hitbox = nullptr);
 // The AE_HIT_* tag for a hit on `group` from `from` against an agent facing `yaw_deg` at
 // `pos` ([Ours] mapping by the tags' names: front or back by the side the shot came from).
 const char* hit_tag(int group, const float pos[3], float yaw_deg, const float from[3]);

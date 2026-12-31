@@ -50,6 +50,8 @@ add_library(l4d2conv_core STATIC
   src/faces.cpp
   src/props.cpp
   src/settle.cpp
+  src/physconv.cpp
+  src/rope_texture.cpp
   src/breakmodels.cpp
   src/spawnpick.cpp
   src/lampfile.cpp
@@ -92,7 +94,7 @@ add_library(squirrel3 STATIC ${SQUIRREL_SOURCES})
 target_include_directories(squirrel3 PUBLIC ${L4D2VITA_ROOT}/third_party/squirrel3/include)
 target_compile_options(squirrel3 PRIVATE -w)
 add_executable(mapconv src/mapconv_main.cpp src/water.cpp src/bodies.cpp ${L4D2VITA_ROOT}/source/game/vscript.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
-  ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/animator.cpp)
+  ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/rope.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/jiggle.cpp ${L4D2VITA_ROOT}/source/anim/animator.cpp)
 target_include_directories(mapconv PRIVATE ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/shared
   ${L4D2VITA_ROOT}/source/platform)
 target_link_libraries(mapconv PRIVATE l4d2conv_core squirrel3)
@@ -121,7 +123,7 @@ target_compile_options(appconv PRIVATE -Wall -Wextra)
 target_compile_definitions(appconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}")
 
 # Task 25: particle systems.
-add_executable(pcfconv src/pcfconv_main.cpp)
+add_executable(pcfconv src/pcfconv_main.cpp ${L4D2VITA_ROOT}/source/game/cutouts.cpp)
 target_link_libraries(pcfconv PRIVATE l4d2conv_core)
 target_compile_options(pcfconv PRIVATE -Wall -Wextra)
 target_compile_definitions(pcfconv PRIVATE L4D2CONV_DEFAULT_GAME_DIR="${L4D2_GAME_DIR}"
@@ -159,10 +161,15 @@ if(WIN32)
   configure_file(${GUI}/converter_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/gui/converter_version.h @ONLY)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GUI}/converter_gui.cpp)
   set(TOOL_OBJECTS)
+  set(TOOL_SOURCES_TAKEN)
   foreach(t mapconv sndconv pcfconv chrconv hudconv gamefile appconv)
     get_target_property(tool_sources ${t} SOURCES)
     get_target_property(tool_includes ${t} INCLUDE_DIRECTORIES)
     get_target_property(tool_definitions ${t} COMPILE_DEFINITIONS)
+    if(TOOL_SOURCES_TAKEN)
+      list(REMOVE_ITEM tool_sources ${TOOL_SOURCES_TAKEN})  # v1.1.0 what two tools share is linked once
+    endif()
+    list(APPEND TOOL_SOURCES_TAKEN ${tool_sources})
     add_library(${t}_in_window OBJECT ${tool_sources})
     target_include_directories(${t}_in_window PRIVATE src ${L4D2VITA_ROOT}/source/shared ${L4D2VITA_ROOT}/third_party/squirrel3/include)
     if(tool_includes)
@@ -259,6 +266,24 @@ if(L4D2CONV_TESTS)
   target_include_directories(screen_shake_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source)
   target_compile_options(screen_shake_test PRIVATE -Wall -Wextra)
   add_test(NAME screen_shake_test COMMAND screen_shake_test)
+
+  # v1.1.0 the physics of solid bodies.
+  add_executable(rigid_test ${TEST_DIR}/rigid_test.cpp ${L4D2VITA_ROOT}/source/game/rigid.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(rigid_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_compile_options(rigid_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(rigid_test PRIVATE PHYS_MAPS="${L4D2VITA_ROOT}/build/phys")
+  add_test(NAME rigid_test COMMAND rigid_test)
+  add_executable(rope_test ${TEST_DIR}/rope_test.cpp ${L4D2VITA_ROOT}/source/game/rope.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp)
+  target_include_directories(rope_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_compile_options(rope_test PRIVATE -Wall -Wextra)
+  add_test(NAME rope_test COMMAND rope_test)
+  add_executable(prop_physics_test ${TEST_DIR}/prop_physics_test.cpp ${L4D2VITA_ROOT}/source/game/prop_physics.cpp ${L4D2VITA_ROOT}/source/game/rigid.cpp
+    ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
+    ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/movement.cpp)
+  target_include_directories(prop_physics_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+  target_compile_options(prop_physics_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(prop_physics_test PRIVATE PHYS_MAPS="${L4D2VITA_ROOT}/build/phys")
+  add_test(NAME prop_physics_test COMMAND prop_physics_test)
 
   # Collision + movement (source/game) on worlds built through the converter.
   add_executable(movement_test ${TEST_DIR}/movement_test.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp
@@ -376,7 +401,7 @@ if(L4D2CONV_TESTS)
   add_test(NAME studio_test COMMAND studio_test)
   set_tests_properties(studio_test PROPERTIES TIMEOUT 300)
 
-  add_executable(chr_test ${TEST_DIR}/chr_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp)
+  add_executable(chr_test ${TEST_DIR}/chr_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/jiggle.cpp)
   target_include_directories(chr_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim)
   target_link_libraries(chr_test PRIVATE l4d2conv_core)
   target_compile_options(chr_test PRIVATE -Wall -Wextra)
@@ -384,9 +409,17 @@ if(L4D2CONV_TESTS)
   add_test(NAME chr_test COMMAND chr_test)
   set_tests_properties(chr_test PROPERTIES TIMEOUT 300)
 
+  # v1.1.0 hair, bellies, straps.
+  add_executable(jiggle_test ${TEST_DIR}/jiggle_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/jiggle.cpp)
+  target_include_directories(jiggle_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim)
+  target_link_libraries(jiggle_test PRIVATE l4d2conv_core)
+  target_compile_options(jiggle_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(jiggle_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
+  add_test(NAME jiggle_test COMMAND jiggle_test)
+
   # v1.0.1 the infected's animations read before they are needed.
-  add_executable(read_ahead_test ${TEST_DIR}/read_ahead_test.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp
-    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/rock.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
+  add_executable(read_ahead_test ${TEST_DIR}/read_ahead_test.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/jiggle.cpp
+    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/player_zombie.cpp ${L4D2VITA_ROOT}/source/game/rock.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp
     ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp ${L4D2VITA_ROOT}/source/game/lurk.cpp)
   target_include_directories(read_ahead_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
@@ -395,8 +428,8 @@ if(L4D2CONV_TESTS)
   target_compile_definitions(read_ahead_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}" L4D2VITA_SOURCE_DIR="${L4D2VITA_ROOT}/source")
   add_test(NAME read_ahead_test COMMAND read_ahead_test)
 
-  add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp
-    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/rock.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
+  add_executable(infected_test ${TEST_DIR}/infected_test.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/jiggle.cpp ${L4D2VITA_ROOT}/source/anim/read_ahead.cpp
+    ${L4D2VITA_ROOT}/source/anim/animator.cpp ${L4D2VITA_ROOT}/source/game/infected.cpp ${L4D2VITA_ROOT}/source/game/player_zombie.cpp ${L4D2VITA_ROOT}/source/game/rock.cpp ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp
     ${L4D2VITA_ROOT}/source/game/navmesh.cpp ${L4D2VITA_ROOT}/source/game/bot_path.cpp ${L4D2VITA_ROOT}/source/game/zombie_loco.cpp
     ${L4D2VITA_ROOT}/source/game/infected_way.cpp ${L4D2VITA_ROOT}/source/game/common_mind.cpp ${L4D2VITA_ROOT}/source/game/area_state.cpp ${L4D2VITA_ROOT}/source/game/lurk.cpp)
   target_include_directories(infected_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
@@ -408,7 +441,7 @@ if(L4D2CONV_TESTS)
   set_tests_properties(infected_test PROPERTIES TIMEOUT 300)
 
   # v0.66.0 the maps' dead bodies
-  add_executable(map_body_test ${TEST_DIR}/map_body_test.cpp src/bodies.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/animator.cpp
+  add_executable(map_body_test ${TEST_DIR}/map_body_test.cpp src/bodies.cpp ${L4D2VITA_ROOT}/source/anim/pose.cpp ${L4D2VITA_ROOT}/source/anim/jiggle.cpp ${L4D2VITA_ROOT}/source/anim/animator.cpp
     ${L4D2VITA_ROOT}/source/game/ragdoll.cpp ${L4D2VITA_ROOT}/source/game/collision.cpp ${L4D2VITA_ROOT}/source/game/entities.cpp ${L4D2VITA_ROOT}/source/game/entities_small.cpp ${L4D2VITA_ROOT}/source/game/entities_lamps.cpp)
   target_include_directories(map_body_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/anim ${L4D2VITA_ROOT}/source/game)
   target_link_libraries(map_body_test PRIVATE l4d2conv_core)
@@ -458,7 +491,7 @@ if(L4D2CONV_TESTS)
 
   add_executable(particles_test ${TEST_DIR}/particles_test.cpp ${L4D2VITA_ROOT}/source/game/particles.cpp)
   target_include_directories(particles_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
-  target_link_libraries(particles_test PRIVATE l4d2conv_core)
+  target_link_libraries(particles_test PRIVATE l4d2conv_core Threads::Threads)
   target_compile_options(particles_test PRIVATE -Wall -Wextra)
   target_compile_definitions(particles_test PRIVATE L4D2_GAME_DIR="${L4D2_GAME_DIR}")
   add_test(NAME particles_test COMMAND particles_test)
@@ -530,6 +563,16 @@ if(L4D2CONV_TESTS)
   add_test(NAME online_test COMMAND online_test)
 
   # 0.61.0: the in-game messages: round trips and every truncation / random body rejected.
+  add_executable(job_slots_test ${TEST_DIR}/job_slots_test.cpp)
+  target_include_directories(job_slots_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/platform)
+  target_compile_options(job_slots_test PRIVATE -Wall -Wextra)
+  target_link_libraries(job_slots_test PRIVATE Threads::Threads)
+  add_test(NAME job_slots_test COMMAND job_slots_test)
+  add_executable(aside_test ${TEST_DIR}/aside_test.cpp ${L4D2VITA_ROOT}/source/platform/aside.cpp)
+  target_include_directories(aside_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/platform)
+  target_compile_options(aside_test PRIVATE -Wall -Wextra)
+  target_link_libraries(aside_test PRIVATE Threads::Threads)
+  add_test(NAME aside_test COMMAND aside_test)
   add_executable(game_msgs_test ${TEST_DIR}/game_msgs_test.cpp ${L4D2VITA_ROOT}/source/net/game_msgs.cpp ${L4D2VITA_ROOT}/source/net/protocol.cpp)
   target_include_directories(game_msgs_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/net)
   target_compile_options(game_msgs_test PRIVATE -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
@@ -599,6 +642,11 @@ if(L4D2CONV_TESTS)
   target_link_options(campaign_stats_test PRIVATE -fsanitize=address,undefined)
   add_test(NAME campaign_stats_test COMMAND campaign_stats_test)
   # v0.44: the weapon and item catalog on the game's own weapon scripts.
+  # v1.1.0 a melee weapon's swing, the blood on the picture
+  add_executable(melee_swing_test ${TEST_DIR}/melee_swing_test.cpp)
+  target_include_directories(melee_swing_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)
+  target_compile_options(melee_swing_test PRIVATE -Wall -Wextra)
+  add_test(NAME melee_swing_test COMMAND melee_swing_test)
   add_executable(items_test ${TEST_DIR}/items_test.cpp ${L4D2VITA_ROOT}/source/game/items.cpp ${L4D2VITA_ROOT}/source/game/weapon.cpp ${L4D2VITA_ROOT}/source/game/inferno.cpp)
   target_include_directories(items_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
   target_link_libraries(items_test PRIVATE l4d2conv_core)
@@ -613,6 +661,13 @@ if(L4D2CONV_TESTS)
   target_compile_options(lamp_test PRIVATE -Wall -Wextra)
   add_test(NAME lamp_test COMMAND lamp_test)
 
+  # v1.1.0: the modes' rules and the game's panel layouts.
+  foreach(rule res_layout survival_goals scavenge_round versus_round player_zombie)
+    add_executable(${rule}_test ${TEST_DIR}/${rule}_test.cpp ${L4D2VITA_ROOT}/source/game/${rule}.cpp)
+    target_include_directories(${rule}_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game ${L4D2VITA_ROOT}/source/shared)
+    target_compile_options(${rule}_test PRIVATE -Wall -Wextra)
+    add_test(NAME ${rule}_test COMMAND ${rule}_test)
+  endforeach()
   # v1.0.3: the marks that say where a hit came from.
   add_executable(hit_marks_test ${TEST_DIR}/hit_marks_test.cpp ${L4D2VITA_ROOT}/source/game/hit_marks.cpp)
   target_include_directories(hit_marks_test PRIVATE ${TEST_DIR} ${L4D2VITA_ROOT}/source/game)

@@ -139,7 +139,7 @@ private:
     instr::Instructor& ins_;
     Frame f_;
     double now_ = 0;
-    Was was_[4];
+    Was was_[5];
     int use_ = instr::kNull, potential_ = instr::kNull, told_ = -2;
     bool was_reloading_ = false, was_on_gun_ = false, in_checkpoint_ = false;
     int was_clip_ = 0, shots_ = 0;

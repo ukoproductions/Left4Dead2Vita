@@ -90,6 +90,7 @@ struct Player {
     Life life = Life::Alive;
     float health = 100;            // permanent health
     float temp_health = 0;         // temporary health (pills, revive), decays
+    float damage_by_specials = 0;  // v1.1.0 ... of it from special infected (Versus' tie-break)
     float damage_taken = 0;        // v0.60.0: all take_damage has taken, for the stats (the app empties it)
     // v1.0.3 [Bin] (server.dll 0x1024a592) what the marks round the crosshair are told: a tick's first hit
     // (the app takes it each frame), whatever it was but the bleeding of whoever is down.
@@ -103,6 +104,8 @@ struct Player {
     float incap_health = 0;        // while incapacitated (or hanging: Hang)
     float drain_in = 0;            // v0.65.0 to the next second's loss while down
     Hang hang;                     // v0.65.0
+    bool at_gun = false;           // v1.1.0 has a mounted gun: then the eye is there (mgun::eye)
+    float gun_eye[3] = {0, 0, 0};
     float safe_for = 0;            // v0.65.0 [Bin] just lifted, or let go by a special: only a fall hurts it
     float ladder_ago = 1e9f;       // v0.65.0 seconds since it was on a ladder
     float room_for = 0;            // v0.65.0 [Bin] just pulled up: teammates do not push it aside
@@ -200,6 +203,7 @@ bool last_life(const Player& p);               // "black and white": the next in
 // v1.0.6 [Bin] its heart is heard (0x1031fd46), by it alone: on the last life, hanging from an edge too.
 bool heart_beats(const Player& p);
 float eye_height(const Player& p);
+void eye_at(const Player& p, float out[3]);  // v1.1.0 where the eye is: over the feet, or over the mounted gun one has
 float current_max_speed(const Player& p);
 float run_speed(const Player& p);  // v1.0.6 the same, however they stand and whatever a hit left of it
 constexpr float kWalkSpeed = 85.f;  // [Bin] client.dll 0x10269e80: survivor_limp_walk_speed, survivor_fumes_walk_speed and the plain one

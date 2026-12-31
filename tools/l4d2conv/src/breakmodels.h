@@ -38,6 +38,8 @@ struct Piece {
 std::vector<Piece> pieces(const phy::Collision& c);
 // The first solid's "surfaceprop" ("" if none).
 std::string surfaceprop(const phy::Collision& c);
+// v1.1.0 any key of the first solid ("mass"), "" if none.
+std::string solid_key(const phy::Collision& c, const char* key);
 
 struct Surface {
     float elasticity = 0.25f;  // [Data] the "default" entry's values, used if even it is missing
@@ -46,6 +48,10 @@ struct Surface {
     char game_material = 'C';  // v0.50.1: "gamematerial" (the "default" entry's 'C' if none)
     // v0.65.0 the footsteps: "walkleft", "walkright", "runleft", "runright" ("concrete.RunLeft").
     std::string walk_left, walk_right, run_left, run_right;
+    // v1.1.0 for what falls and slides: the sounds ("solidmetal.ImpactHard") and what decides between them ([SDK]
+    // surfacedata_t; the defaults are the "default" entry's).
+    std::string impact_soft, impact_hard, scrape;
+    float density = 2000.f, hardness = 1.f, hard_threshold = 0.5f, hard_speed = 0.f;
 };
 
 class Surfaces {
@@ -72,6 +78,7 @@ public:
     // The version 2 file for these plane numbers.
     std::vector<uint8_t> write(const std::vector<uint8_t>& planes) const;
     size_t size() const { return names_.size() - 1; }
+    const std::string& name(uint8_t id) const { return names_[id < names_.size() ? id : 0]; }  // v1.1.0
 
 private:
     const Surfaces& surfaces_;

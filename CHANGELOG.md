@@ -4450,6 +4450,100 @@ Reported: "the survivors still dont go onto a platform or into a room properly a
 - **Not seen in play yet:** the rescue vehicle, lifts, and any of it in co-op.
 - **Not measured:** the frame rate on a Vita.
 
+## 1.1.0 — play the infected, and the rounds and scores of every mode
+
+**To use it:** run the new converter with the same output folder. **It makes the maps, the characters, the weapons and the effects again** (about 15 minutes for everything); the sounds stay. Copy the `l4d2vita` folder to the Vita again (overwrite, not resume) and install
+`l4d2vita-1.1.0.vpk`.
+
+**1.1.0 plays only with 1.1.0.** What the Vitas tell each other had to grow.
+
+### Physics
+
+- **Things move.** Crates, barrels, chairs, bins, bottles, tyres and cars are solid bodies with the game's own hulls, weights and materials. Bullets, blows, shoves, explosions and people push them, they fall, roll, slide, knock and break, and what breaks leaves pieces
+  that fall. The Tank hits cars at people, a charging Charger knocks lighter things aside, and what a car hits is hurt by the game's rules. Hinges, ropes' lamps and signs hang and swing. Everybody in a game sees a thing in the same place.
+- **Power lines, cables and ropes:** 4,880 in the maps, none of which could be seen until now. They hang by the game's rules, sway in the wind and fall when they are cut.
+- **Hair, bellies, ties and straps swing:** the Witch's hair, the Boomer's belly, Zoey's pony tail, the straps of the first aid kit, the rag in the molotov (52 models).
+- **A shot at somebody who has fallen makes them twitch,** and at No Mercy 4's windows the dead fall out of the building.
+- **Cars and other things no longer float.** They come to rest on what is under them, on all 59 maps (The Passing's cars came down by 2 to 39 units).
+
+### Weapons
+
+- **Melee weapons draw blood:** the spray, the blood on walls and on the screen's edge of the fight, and wounds where the blade or the club went, cut off heads, arms and legs with blades.
+- **Incendiary and explosive ammo** work: set the box up, each survivor takes one magazine of it, four in all. The rounds burn or burst with their own look.
+- **Mounted guns can be aimed:** you stand behind them, they turn with you at the game's speed and within its limits, fire at its rate with one sound, get hot, and the picture is no longer full of flashes.
+- **First aid cabinets open,** and what is in them can be taken.
+- **The pipe bomb's light** is a small sharp one that blinks with the beep, and it goes when the bomb does.
+- **Casings, tracers and the flashes of other people's guns** are there.
+- **The picture is as wide as the original's:** 106 degrees across on the Vita's screen. It was a third too narrow, as if through a zoom, and that is also why the mounted gun was out of the picture. More of the world is in view now, which can cost some speed.
+
+### Versus, with you on either side
+
+- **Play the infected:** choose "Infected" in the lobby of Versus, Realism Versus, Versus Survival, Scavenge or a mutation with two teams. You wait, look for a place as a ghost, come to life with R and do what the class can do: pounce, tongue,
+  vomit, spit, ride, charge, and as the Tank throw rocks and lose control when you stay away too long. L is the claws. SQUARE puts a ghost beside the next survivor who can be heard.
+- **You see what the infected see:** the survivors through walls, as strong as the noise they make and in the colour of their health.
+- **Rounds, sides and points** by the game's rules: how far each survivor came, who is alive in the saferoom, the tie-break, the board after each half, and who begins the next chapter.
+- **What the maps have for Versus alone** works: their own number of weapons and items, their chance ways (the same for both teams), walls for the infected, barriers for Chargers, and the same Tank and Witch for both teams.
+- **The infected's own look of things:** the picture in their colours, others again as a ghost, the vines and pipes one can climb and the places one can't get through marked on the walls, and the other infected players' ghosts.
+- **A Hunter leaps off walls:** look away from the wall you hit and pounce again.
+- **While you are dead** the game's bar at the top says so, counts down to your return, or says what you wait for.
+- **Alone it works too:** bots fill both teams, and a team of nothing but bots now goes on by itself. At a lift or an alarm one of them presses the button when the way ends there.
+
+### The score table
+
+- **Hold SELECT** in any mode, as BACK on the 360: the campaign with its difficulty and chapters and where you are in it, the four survivors with their health, and who plays the infected with what they did. In Versus and Scavenge the round's score stands where the chapters are.
+
+### Scavenge
+
+- Each map's flight over the place at the beginning of a match, the time to get ready, the clock with 20 more seconds for each can, overtime while somebody holds one, two halves a round, the best of the rounds, the boards, the announcer's lines.
+- The mutations with a single cluster of cans show one group at a time.
+
+### Survival
+
+- **Bronze, silver and gold** at 4, 7 and 10 minutes, the panel with the next goal, the best times of each map (kept on the Vita), the board with the kills, and a new try after it.
+- **Versus Survival:** both teams in turn, against the other's time.
+- **The hordes come.** In every version until now they were gone the moment they appeared: a survival round had special infected and Tanks, and no crowd. See "Repaired".
+
+### Mutations
+
+- **Tank Run:** Tanks only, one after another from behind, for people and for the computer.
+- **Hard Rain's storm:** everybody has a can on the back.
+
+### Repaired
+
+- **Hordes that vanished as they appeared.** While the director wants no infected standing around (always in Survival, in the calm after a fight in every mode) it takes away those who do. A horde was looked at in the very step that placed it, before
+  its first thought, so all of it went: every horde of a survival round, and one that an alarm or a finale called in such a calm. The game never takes one that was sent after the survivors.
+
+- **Survivor bots pulled open doors that only the map opens:** 75 lift doors, gates and barriers. At No Mercy 4's lift they stood in the open shaft when the lift came down, and died. They now open what a player can open.
+
+### Less work a frame, and fewer hitches
+
+Two logs of a Vita with 1.0.7 showed what costs the most (docs/AUDIT_perf_baseline.md). Nothing of the picture was given up for any of this.
+
+- **The world, the particles, their corners and the sight lines to the lamps' glows** are now worked out on all three cores instead of one.
+- **Moving props that stand still** (the bridge of The Parish 3 until it is hit) are no longer posed anew in every frame.
+- **Short jobs no longer wait behind long ones** on the second and third core.
+- **Hitches:** 17 and 19 times a session the picture stood still for more than a tenth of a second, mostly to read something from the memory card. The survivors' animations, spoken lines' faces, the flashlight's picture, a Boomer's pieces, the Tank's
+  rocks, the weapon you may take in hand next and the guns the bots walk to are now read beside the game before they are needed, and what the game keeps is written beside it.
+
+### Checks
+
+- **On the PC:** 93 of 93 test programs, the physics and the ropes among them, with new ones for the rounds and scores of each mode, the infected that people play, the new messages (damaged copies of them too), and the horde that must stay.
+- **Two players in Vita3K** (c1m1, Versus): the joined player picked "Infected" in the lobby, was a ghost with the panel and the outlines, moved beside the survivors with SQUARE, was alive as Hunter, Charger and Boomer, leapt, charged, was
+  shot, waited, and was a ghost again. The half began by itself after 90 seconds, was lost, and both Vitas showed the same points. In an earlier round the sides changed and the map began again on both.
+- **One player in Vita3K:** as the infected (c8m1), the Boomer's vomit with the crowd going for who was hit, the Hunter's claws, the Tank's rock, his control running out and the computer taking him over; Survival with its horde, clock, next goal, board and
+  best time (c2m5); Versus Survival with its 90 seconds; Scavenge with the flight over the place, two cans poured, 20 seconds more for each, overtime, both halves and the board (c1m4); Tank Run (c8m1); a single cluster (c1m4); the cans on the backs (c4m3).
+- **The later additions in Vita3K:** the score table on both Vitas, the infected's colours and wall marks, another player's ghost. A team of nothing but bots at No Mercy 4's lift (kept healthy by a test word): one called it, they waited before its
+  doors, went in together, one pressed the button inside, and all four rode up. Without the test word the horde that the lift calls killed them in an earlier round.
+- **Less work, same picture:** what the cores now work out together was compared with the old way inside the running game: 0 differences in what of the world is drawn and in 25,000 sight lines to lamps. All 199 moving props of the game keep the
+  pose they had. In the last rounds on c1m2, c8m1, c8m2 and c11m2 only a map's first frame, and the one in which a lost round begins again, took longer than a tenth of a second. The emulator reads files faster than a memory card, so this is no proof for a Vita.
+- **Only in the PC tests:** a Hunter, Smoker, Jockey or Charger that a player plays taking hold of somebody. In the emulator rounds the bots shot them first.
+- **Not seen:** a joined player's ghost coming to life with the R button (in the tests a test word did it, because every place in reach was in view), the points after a whole chapter, a whole match of Scavenge to its end, the medals of Survival (4 minutes and
+  more), more than two players, and the walls that only stop the infected.
+- **Physics and weapons in Vita3K:** power lines over Crash Course 1, a car that stays where it is when somebody runs into it, the katana's blood and cut bodies, the minigun fired and turned, the explosive ammo box set up, the pipe bomb thrown.
+- **Every button of every map pressed on the PC:** the doors, lifts and gates it opens move, unless the map keeps them locked until something else has happened. The generator room's door in No Mercy 2 opens in 56 seconds: the map gives it that speed.
+- **Not seen:** magazines of incendiary and explosive ammo taken from a box by hand, a Tank hitting a car at somebody, physics with two players, hair and bellies from near.
+- **Not tried on a Vita.**
+
 ## 1.0.7 — heard in the game, and held by an infected on every Vita
 
 **To use it:** run the new converter with the same output folder (it only makes the app anew) and install `l4d2vita-1.0.7.vpk`. The `l4d2vita` folder on the Vita stays as it is when it is from 1.0.6.
@@ -4480,8 +4574,8 @@ Reported on 2026-12-30: "I can hear people in the lobby but not in the game sett
 - **Two players in Vita3K** (c1m1): who joined was held by a Hunter, a Jockey and a Smoker, saw their survivor from outside in the right pose, with the light, and saw it get up after the Hunter. The microphone opened in the lobby stayed open in the game, the host's
   panel showed who spoke, and the pause menu closed it. A melody stood in for the voice.
 - **One player in Vita3K:** held by all four, as before.
-- **Not seen:** a Charger holding somebody who joined (in the test he never got a clear run at them), being thrown or stumbling as a joined player, an open microphone over a change of chapter, and the last change to what tells speech from the speakers, which
-  only ran in the PC tests.
+- **Seen after the release**, with the same code: a Charger carrying and pounding somebody who joined, and open microphones over a change of chapter (c1m1 to c1m2).
+- **Not seen:** being thrown or stumbling as a joined player, and the last change to what tells speech from the speakers, which only ran in the PC tests.
 - **Not tried on a Vita** before the release.
 
 ## 1.0.6 — voices, joining a running game, the modes' rules, and a lot less work a frame

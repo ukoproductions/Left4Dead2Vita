@@ -116,6 +116,9 @@ bool parse(const char* text, size_t size, std::vector<Cutout>* out) {
                 c.particle_weights.push_back(static_cast<float>(atof(w[k + 1].c_str())));
             }
         }
+        if (const kvt::Node* n1 = find(b->kids, "SwingStart")) c.from = swing::side(n1->value.c_str());
+        if (const kvt::Node* n2 = find(b->kids, "SwingEnd")) c.to = swing::side(n2->value.c_str());
+        if (const kvt::Node* n3 = find(b->kids, "Back")) c.back = atoi(n3->value.c_str()) != 0;
         const kvt::Node* sec = find(b->kids, "Secondary");
         const kvt::Node* blocks[2] = {pr, sec};
         for (int e = 0; e < 2; ++e) {
@@ -189,6 +192,25 @@ int by_type(const std::vector<Cutout>& set, Wounds* w, uint32_t mask, int hitbox
     }
     if (cand.empty()) return -1;
     const int pick = cand[next(rng) % static_cast<uint32_t>(cand.size())];
+    return request(set, w, pick) ? pick : -1;
+}
+
+int melee(const std::vector<Cutout>& set, Wounds* w, int hitbox, const Blade& b, uint32_t* rng) {
+    if (w->w[0] >= 0 && w->w[1] >= 0) return -1;
+    int cand[8], n = 0;
+    for (size_t i = 0; i < set.size(); ++i) {
+        const Cutout& c = set[i];
+        if (b.slash && !(c.type & (kSlash | kDismember))) continue;
+        if (b.club && !(c.type & kBlunt)) continue;
+        if (c.type & kSlash) {
+            if (c.from != b.from || c.to != b.to || c.back != b.back) continue;
+            if (w->w[0] >= 0 && (set[static_cast<size_t>(w->w[0])].type & kSlash)) continue;
+        }
+        for (int k = 0; k < c.hitbox_count; ++k)
+            if (c.hitboxes[k] >= 0 && c.hitboxes[k] == hitbox && n < 8) cand[n++] = static_cast<int>(i);
+    }
+    if (n == 0) return -1;
+    const int pick = cand[next(rng) % static_cast<uint32_t>(n)];
     return request(set, w, pick) ? pick : -1;
 }
 

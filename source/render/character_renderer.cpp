@@ -25,6 +25,7 @@
 #include <psp2/kernel/threadmgr.h>
 
 #include "../anim/read_ahead.h"
+#include "../platform/aside.h"
 #include "../platform/heap_trace.h"
 #include "../platform/log.h"
 #include "../platform/mutex.h"
@@ -282,7 +283,8 @@ bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilte
     snprintf(path, sizeof path, "%s/%s/%s.vchr", data_dir, dir, model_name);
     const uint64_t t0 = plat::now_us();
     int code = 0;
-    if (!plat::read_file(path, &file, &code)) {
+    const bool ahead = plat::file_ahead(path) == plat::Ahead::There;
+    if (!plat::take_file(path, &file, &code)) {  // v1.1.0 or read ahead
         LOGI("character %s: read failed 0x%08X%s", model_name, static_cast<unsigned>(code), code == -1 ? " (out of memory)" : "");
         return false;
     }
@@ -367,11 +369,11 @@ bool CharacterModel::load(const char* data_dir, const char* model_name, TexFilte
     }
     ok = true;
     LOGI("character %s: %u bones, %u verts, %u tris, %u meshes, %u materials x %u variants, %u textures (%u failed, %u shared, "
-         "%u KB new), free VRAM %u KB, RAM %u KB, phycont %u KB, %.1f ms",
+         "%u KB new), free VRAM %u KB, RAM %u KB, phycont %u KB, %.1f ms%s",
          model_name, h.bones.count, h.vertices.count, h.indices.count / 3, h.meshes.count, h.materials.count, h.variant_count,
          tex_loaded, tex_failed, tex_shared, tex_bytes / 1024, static_cast<unsigned>(vglMemFree(VGL_MEM_VRAM) / 1024),
          static_cast<unsigned>(vglMemFree(VGL_MEM_RAM) / 1024), static_cast<unsigned>(vglMemFree(VGL_MEM_PHYCONT) / 1024),
-         (plat::now_us() - t0) / 1000.0);
+         (plat::now_us() - t0) / 1000.0, ahead ? " (read ahead)" : "");
     if (!keep_mesh) drop_mesh();
     return true;
 }
@@ -540,17 +542,24 @@ bool ahead_ready() {
 }
 }  // namespace
 
-void AnimLibrary::want(const char* const* activities, int count) {
+void AnimLibrary::want(const char* const* activities, int count, size_t spare) {
     if (!ok || !anim_data || !ahead_ready()) return;
     std::vector<uint8_t> marked;
     anim::reach(view, activities, count, &marked);
-    ask(marked);
+    ask(marked, spare);
+}
+
+void AnimLibrary::want_labels(const char* const* labels, int count, size_t spare) {
+    if (!ok || !anim_data || !ahead_ready()) return;
+    std::vector<uint8_t> marked;
+    anim::reach_labels(view, labels, count, &marked);
+    ask(marked, spare);
 }
 
 void AnimLibrary::want_all() {
     if (!ok || !anim_data || !ahead_ready()) return;
     std::vector<uint8_t> marked(view.header->anims.count, 1);
-    ask(marked);
+    ask(marked, 16u << 20);
 }
 
 // Under g_fetch_mu, after an animation came in: a library that has them all needs its file no more (each one kept open takes
@@ -561,14 +570,13 @@ void AnimLibrary::close_when_whole() {
     fd = -1;
 }
 
-void AnimLibrary::ask(std::vector<uint8_t>& marked) {
+void AnimLibrary::ask(std::vector<uint8_t>& marked, size_t spare) {
     // [Ours] not when the heap runs short: what is needed then is read when it is, as before.
-    constexpr size_t kSpare = 16u << 20;
     size_t bytes = 0;
     for (uint32_t k = 0; k < marked.size(); ++k)
         if (marked[k] && !anim_data[k]) bytes += anim::data_bytes(view.anims[k]);
     if (!bytes) return;
-    if (plat::heap_room() < kSpare + bytes) {
+    if (plat::heap_room() < spare + bytes) {
         LOGI("animation library %s: %u KB not read ahead, the heap has %u KB left", name, static_cast<unsigned>(bytes / 1024),
              static_cast<unsigned>(plat::heap_room() / 1024));
         return;
@@ -716,7 +724,8 @@ bool AnimLibrary::load_file(const char* data_dir, const char* lib_name, const ch
     char path[192];
     snprintf(path, sizeof path, "%s/%s/%s.vanm", data_dir, dir, lib_name);
     const uint64_t t0 = plat::now_us();
-    if (load_split(path)) {  // v0.55
+    // v1.1.0 one read ahead is there whole: nothing of it has to be read later.
+    if (plat::file_ahead(path) != plat::Ahead::There && load_split(path)) {  // v0.55
         ok = true;
         view.used = static_cast<uint8_t*>(calloc(view.header->anims.count ? view.header->anims.count : 1, 1));
         if (g_loaded_lib_count < kMaxLoadedLibs) g_loaded_libs[g_loaded_lib_count++] = this;
@@ -726,7 +735,7 @@ bool AnimLibrary::load_file(const char* data_dir, const char* lib_name, const ch
         return true;
     }
     int code = 0;
-    if (!plat::read_file(path, &file, &code)) {
+    if (!plat::take_file(path, &file, &code)) {
         LOGI("animation library %s: read failed 0x%08X%s", lib_name, static_cast<unsigned>(code), code == -1 ? " (out of memory)" : "");
         return false;
     }

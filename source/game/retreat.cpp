@@ -38,7 +38,7 @@ bool retreat_path(const navm::NavMesh& nav, const float me[3], const float threa
         float at[3], cost;
         bool closed;
     };
-    static Node node[par::kSlots][kMaxNodes];
+    static Node node[par::kWays][kMaxNodes];
     Node* nd = node[par::slot()];
     int n = 0;
     auto centre = [&](int a, float o[3]) {
@@ -141,7 +141,7 @@ bool nearest_area(const navm::NavMesh& nav, const float me[3], float range, floa
         float at[3], cost;
         bool closed;
     };
-    static Node node[par::kSlots][kMaxNodes];
+    static Node node[par::kWays][kMaxNodes];
     Node* nd = node[par::slot()];
     int n = 0;
     nd[n++] = {start, {me[0], me[1], me[2]}, 0, false};

@@ -12,6 +12,8 @@
 #include <psp2/kernel/threadmgr.h>
 #else
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <thread>
 #endif
 
@@ -52,6 +54,42 @@ bool locks_work();
 inline void nap(unsigned us) { sceKernelDelayThread(us); }
 #else
 inline void nap(unsigned us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); }
+
+// v1.1.0 On the PC only (platform/aside.h): a thread that sleeps until there is something to do. On the Vita the system's
+// own thread and semaphore are used, for the reason above.
+class PcThread {
+public:
+    ~PcThread() { end(); }
+    void start(std::function<void()> all_there_is) {
+        t_ = std::thread([this, f = std::move(all_there_is)] {
+            for (;;) {
+                f();
+                std::unique_lock<std::mutex> l(m_);
+                c_.wait(l, [this] { return ends_ || said_; });
+                if (!said_) return;
+                said_ = false;
+            }
+        });
+    }
+    void wake() { say(&said_); }
+    void end() {
+        say(&ends_);
+        if (t_.joinable()) t_.join();
+    }
+
+private:
+    void say(bool* what) {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            *what = true;
+        }
+        c_.notify_one();
+    }
+    std::mutex m_;
+    std::condition_variable c_;
+    std::thread t_;
+    bool said_ = false, ends_ = false;
+};
 #endif
 
 }  // namespace plat

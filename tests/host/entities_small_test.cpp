@@ -897,6 +897,31 @@ TEST(doors_that_open_while_a_button_is_held) {
     }
 }
 
+// v1.1.0 c7m1's flight over the docks comes with the map, in the first half of a match of Scavenge and never again: the survivors
+// are held while it lasts (8 s and one), well inside the 45 seconds one has to get ready.
+TEST(scavenge_shows_the_place_once) {
+    for (const bool begins : {true, false}) {
+        Stage st;
+        if (!st.open("c7m1_docks")) return;
+        st.pv.present = false;
+        st.s.set_mode_outputs(ent::System::ModeOutputs::Scavenge);
+        st.s.set_match_begins(begins);
+        float held = -1, freed = -1, at = 0;
+        for (; at < 20.f; at += kDt) {
+            st.fx = ent::Effects();
+            st.s.update(kDt, st.pv, &st.fx);
+            for (const ent::DirectorCommand& c : st.s.director_commands()) {
+                if (c.kind == ent::DirectorCommand::ForceSurvivorPositions && held < 0) held = at;
+                if (c.kind == ent::DirectorCommand::ReleaseSurvivorPositions && held >= 0 && freed < 0) freed = at;
+            }
+            st.s.director_commands().clear();
+        }
+        std::printf("  %s: held at %.1f s, free at %.1f s\n", begins ? "a match begins" : "later halves", held, freed);
+        if (begins) CHECK(held >= 0 && held < 1.f && freed > 8.f && freed < 11.f);
+        else CHECK(held < 0);
+    }
+}
+
 // c7m3: three generators, each held for five seconds, tell the map's script, which starts the finale with
 // the first; then the button on the bridge, the generator started again by one of them, and the end.
 TEST(the_sacrifice) {
@@ -1428,6 +1453,105 @@ TEST(a_shuffle_picks_each_once) {
     }
 }
 
+// v1.1.0 [Bin] 0x10118860, 0x10118940: the second half has the first half's picks, in the same order.
+TEST(versus_random_picks_the_same_in_the_second_half) {
+    ent::System::VersusPicks picks;
+    std::vector<std::string> first, second;
+    for (int half = 0; half < 2; ++half) {
+        Stage st;
+        std::string c = kv({"classname", "logic_versus_random", "targetname", "c"});
+        for (const char* w : {"OnRandom01", "OnRandom02", "OnRandom03", "OnRandom07"}) c += say(w, w + 8);
+        st.map.entity(c);
+        CHECK(st.start());
+        picks.half(half == 1);
+        st.s.set_versus_picks(&picks);
+        for (int i = 0; i < 24; ++i) {
+            st.s.post("c", "PickRandom", "", 0);
+            st.tick(0.05f);
+            (half ? second : first).push_back(st.take());
+        }
+    }
+    CHECK(first == second);
+    std::sort(first.begin(), first.end());
+    first.erase(std::unique(first.begin(), first.end()), first.end());
+    CHECK(first.size() >= 2 && !first[0].empty());
+}
+
+// v1.1.0 [Bin] 0x103335cc: only a trigger_hurt_ghost kills who has not come to life yet.
+TEST(ghosts_die_in_their_own_trigger_alone) {
+    Stage st;
+    const float lo[3] = {-60, -60, -20}, hi[3] = {60, 60, 180}, mn[3] = {-16, -16, 0}, mx[3] = {16, 16, 71};
+    const float lo2[3] = {440, -60, -20}, hi2[3] = {560, 60, 180};
+    st.map.entity(kv({"classname", "trigger_hurt", "origin", "0 0 0", "damage", "100"}), lo, hi, true);
+    st.map.entity(kv({"classname", "trigger_hurt_ghost", "targetname", "g", "origin", "500 0 0", "damage", "100"}), lo2, hi2, true);
+    CHECK(st.start());
+    st.tick(0.05f);
+    const float in_plain[3] = {0, 0, 0}, in_ghosts[3] = {500, 0, 0};
+    CHECK(!st.s.hurts_ghost(in_plain, mn, mx));
+    CHECK(st.s.hurts_ghost(in_ghosts, mn, mx));
+    st.s.post("g", "Disable", "", 0);
+    st.tick(0.05f);
+    CHECK(!st.s.hurts_ghost(in_ghosts, mn, mx));
+}
+
+// v1.1.0 the walls of a .vteam: only a mask that names them meets one, and not once its entity is gone; and a line
+// through the box of a func_block_charge.
+TEST(walls_for_the_infected_alone) {
+    Stage st;
+    CHECK(st.start());
+    std::vector<vmapfmt::Plane> planes;
+    const float lo[3] = {300, -50, 0}, hi[3] = {320, 50, 200};
+    BoxMap::make(planes, lo, hi, 0);
+    vteamfmt::Header h{};
+    std::memcpy(h.magic, vteamfmt::kMagic, 4);
+    h.version = vteamfmt::kVersion;
+    h.plane_count = 6, h.brush_count = 1, h.box_count = 1, h.mark_count = 1, h.corner_count = 3;
+    const vteamfmt::Mark mark{5, vteamfmt::kClimb, 0, 3};
+    const vteamfmt::Corner corner[3] = {{{0, 0, 0}, {0, 0}}, {{0, 32, 0}, {1, 0}}, {{0, 32, 64}, {1, 1}}};
+    vteamfmt::Brush b{{300, -50, 0}, {320, 50, 200}, 0, 6, 5};
+    const vteamfmt::Box box{{600, -50, 0}, {620, 50, 200}};
+    std::vector<uint8_t> file(sizeof h + 6 * sizeof planes[0] + sizeof b + sizeof box + sizeof mark + sizeof corner);
+    const size_t at_mark = file.size() - sizeof corner - sizeof mark;
+    std::memcpy(&file[0], &h, sizeof h);
+    std::memcpy(&file[sizeof h], planes.data(), 6 * sizeof planes[0]);
+    std::memcpy(&file[sizeof h + 6 * sizeof planes[0]], &b, sizeof b);
+    std::memcpy(&file[at_mark - sizeof box], &box, sizeof box);
+    std::memcpy(&file[at_mark], &mark, sizeof mark);
+    std::memcpy(&file[at_mark + sizeof mark], corner, sizeof corner);
+    vteamfmt::View v;
+    CHECK(vteamfmt::parse(file.data(), file.size(), &v));
+    st.world.set_team_walls(v);
+    CHECK_EQ(st.world.team_walls(), 1u);
+    CHECK(v.mark_count == 1 && v.marks[0].entity == 5 && v.corners[2].pos[2] == 64.f);
+    const float from[3] = {200, 0, 100}, to[3] = {700, 0, 100}, mn[3] = {-16, -16, -30}, mx[3] = {16, 16, 30};
+    coll::Trace t;
+    st.world.trace(from, to, mn, mx, vmapfmt::MASK_PLAYERSOLID, &t);
+    CHECK(t.fraction == 1.f);
+    st.world.trace(from, to, mn, mx, vmapfmt::MASK_PLAYERSOLID | vmapfmt::CONTENTS_TEAM1, &t);
+    CHECK_NEAR(t.end[0], 284.f, 0.1f);
+    CHECK(t.normal[0] == -1.f);
+    st.world.check_team_walls([](void*, int e) { return e != 5; }, nullptr);
+    st.world.trace(from, to, mn, mx, vmapfmt::MASK_PLAYERSOLID | vmapfmt::CONTENTS_TEAM1, &t);
+    CHECK(t.fraction == 1.f);
+    const float past[3] = {700, 90, 100}, short_of[3] = {590, 0, 100}, over[3] = {700, 0, 900};
+    CHECK(st.world.charge_blocked(from, to) && st.world.charge_blocked(to, from));
+    CHECK(!st.world.charge_blocked(from, past) && !st.world.charge_blocked(from, short_of) && !st.world.charge_blocked(from, over));
+    // Files that are cut, or say more than they hold.
+    for (size_t n = 0; n < file.size(); ++n) CHECK(!vteamfmt::parse(file.data(), n, &v));
+    for (uint32_t bad : {7u, 0xFFFFFFFFu}) {
+        std::vector<uint8_t> f = file;
+        std::memcpy(&f[sizeof h + 6 * sizeof planes[0] + offsetof(vteamfmt::Brush, plane_count)], &bad, 4);
+        CHECK(!vteamfmt::parse(f.data(), f.size(), &v));
+        std::memcpy(&f[offsetof(vteamfmt::Header, brush_count)], &bad, 4);
+        CHECK(!vteamfmt::parse(f.data(), f.size(), &v));
+        for (const size_t of : {offsetof(vteamfmt::Mark, kind), offsetof(vteamfmt::Mark, first_corner), offsetof(vteamfmt::Mark, corner_count)}) {
+            f = file;
+            std::memcpy(&f[at_mark + of], &bad, 4);
+            CHECK(!vteamfmt::parse(f.data(), f.size(), &v));
+        }
+    }
+}
+
 // v0.67.0 [Bin] 0x102e8c20: a volume that marks the nav mesh does so as it comes into the world; what a point_template keeps is
 // not there yet, whoever asks for its class.
 TEST(marks_that_a_template_keeps) {
@@ -1552,6 +1676,36 @@ TEST(a_rescue_by_the_rules_of_a_mutation) {
         st.at(-150, 0, 0), st.others[0].feet[0] = -150;  // another trigger goes by nobody's rule
         st.tick(0.3f);
         CHECK(is(st.take(), "elsewhere"));
+    }
+}
+
+// v1.1.0 [SDK] CBaseDoor::Use: a bot that runs into a closed door uses it, and that does nothing to a door which only the map
+// opens (a lift's). It pulled c8m4's shaft open.
+TEST(bots_open_only_what_opens_by_hand) {
+    Stage t;
+    const float lo[3] = {-2, -28, 0}, hi[3] = {2, 28, 100}, from[3] = {-60, 0, 0};
+    const char* const names[6] = {"lift", "hand slide", "gate", "hand turn", "barrier", "room"};
+    t.map.entity(kv({"classname", "func_door", "targetname", names[0], "origin", "0 0 50", "movedir", "0 90 0", "speed", "50", "wait", "4", "spawnflags", "131104"}), lo, hi);
+    t.map.entity(kv({"classname", "func_door", "targetname", names[1], "origin", "0 100 50", "movedir", "0 90 0", "speed", "50", "wait", "-1", "spawnflags", "288"}), lo, hi);
+    t.map.entity(kv({"classname", "func_door_rotating", "targetname", names[2], "origin", "0 200 50", "distance", "90", "speed", "200"}), lo, hi);
+    t.map.entity(kv({"classname", "func_door_rotating", "targetname", names[3], "origin", "0 300 50", "distance", "90", "speed", "200", "spawnflags", "256"}), lo, hi);
+    t.map.entity(kv({"classname", "prop_door_rotating", "targetname", names[4], "origin", "0 400 50", "distance", "90", "speed", "200", "spawnflags", "32768"}), lo, hi);
+    t.map.entity(kv({"classname", "prop_door_rotating", "targetname", names[5], "origin", "0 500 50", "distance", "90", "speed", "200"}), lo, hi);
+    CHECK(t.start());
+    t.tick();
+    for (int k = 0; k < 6; ++k) {
+        const int d = t.s.find(names[k]);
+        CHECK(d >= 0);
+        if (d < 0) continue;
+        float before[3], after[3];
+        t.s.position(d, before);
+        if (k >= 2 && k % 2 == 0) CHECK(!t.s.bot_open_door(t.s.model_of(d), from));  // the way before it is looked at too
+        t.s.bot_use_door(t.s.model_of(d), from);
+        t.tick(3);
+        t.s.position(d, after);
+        const bool moved = std::fabs(after[1] - before[1]) > 10.f || std::fabs(t.s.door_angle(d)) > 10.f;
+        if (moved != (k % 2 == 1)) std::printf("    %s: %s\n", names[k], moved ? "it opened" : "it stayed shut");
+        CHECK(moved == (k % 2 == 1));
     }
 }
 

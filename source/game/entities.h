@@ -377,8 +377,43 @@ struct Stats {
     uint32_t no_target = 0;        // outputs whose target matched nothing
 };
 
+// v1.1.0 what moves the physics props (prop_physics.h). Without it they stay where the map has them, and the pieces of what
+// breaks fall by System's own small rule.
+struct Physics {
+    enum class What : uint8_t { EnableMotion, DisableMotion, Wake, Sleep };
+    virtual ~Physics() = default;
+    virtual void input(int e, What what) = 0;
+    virtual void damaged(int e, float amount) = 0;                               // "damagetoenablemotion"
+    virtual void gone(int e, const float lo[3], const float hi[3]) = 0;          // it left the world, from that box
+    virtual void back(int e) = 0;                                                // it came into it (a template)
+    virtual void tied(int e) = 0;                                                // it was given to something, or let go (SetParent, ClearParent)
+    virtual void mover(const float lo[3], const float hi[3]) = 0;                // something moved there
+    virtual void speed(int e, float v[3], float w[3]) const = 0;                 // how fast it is, or was when it left
+    virtual bool piece(uint32_t inst, const float xf[12], const float v[3], const float w[3], bool still) = 0;  // false: it has no body
+    virtual bool piece_now(uint32_t inst, float xf[12]) = 0;
+    virtual void piece_gone(uint32_t inst) = 0;
+    // What pushes it. Impulses in kg in/s; `at` null: at its middle; `by` an activator.
+    virtual float loose(int e) const = 0;                                        // its mass if it can be moved, else 0
+    virtual void struck(int e, const float impulse[3], const float* at, int by) = 0;
+    virtual void swing(const float eye[3], const float fwd[3], float range, float cone_cos, float damage, bool shove, int by) = 0;
+    virtual void blast(const float at[3], float radius, float amount, int by) = 0;
+    virtual void explosion(const float at[3], float radius, float magnitude, uint32_t flags, int only) = 0;  // env_physexplosion; only: an entity, -1 all
+    virtual void impact(const float a[3], const float b[3], float magnitude, uint32_t flags) = 0;  // env_physimpact: along a line
+};
+
 class System {
 public:
+    // v1.1.0 ---- the physics ----
+    Physics* physics = nullptr;
+    static bool physics_class(const char* classname, size_t n);  // [Bin] CPhysicsProp and what is made of it
+    uint32_t spawnflags(int e) const { return ents_[static_cast<size_t>(e)].spawnflags; }
+    float number(int e, const char* k, float def) const { return keyf(e, k, def); }
+    // Where its model stands now, given where the map has it (`placed`: its instance's xform; {R | t} rows), and the reverse.
+    void body_place(int e, const float placed[12], float out[12]) const;
+    void set_body(int e, const float now[12], const float placed[12]);
+    void set_pusher(int by) { pusher_ = by; }  // whose a blow() is, for what it sends flying (an activator)
+    void crash(int e, float amount, int by);  // [SDK] it hit something: DMG_CRUSH
+
     // Parses the lump and links brush models, prop instances and the collision world (which
     // must be initialised from the same view). Returns false (and an empty system) if the map
     // has no entities.
@@ -390,6 +425,9 @@ public:
     // versus, co-op (base coop or realism), scavenge.
     enum class ModeOutputs : uint8_t { None, Coop, Versus, Survival, Scavenge };
     void set_mode_outputs(ModeOutputs m) { mode_outputs_ = m; }
+    // v1.1.0 [Bin] 0x10262c00, 0x10285820: right after OnGameplayStart, in the first half of the first round of a match of
+    // Scavenge, every info_gamemode's OnScavengeMatchStart ([Data] the maps' flight over the place, while one gets ready).
+    void set_match_begins(bool on) { match_begins_ = on; }
 
     // One tick: use, touch, the event queue, movers; then pushes model offsets into the
     // collision world.
@@ -501,7 +539,8 @@ public:
     // within `radius` of `at`, a clear line between, takes `amount` less the distance's share of it.
     // Returns how many broke.
     // v0.66.0 `type`: every grenade's has DMG_BLAST_SURFACE too, a fuel barrel's does not.
-    int blast(const float at[3], float radius, float amount, uint32_t type = kDmgBlast | kDmgBlastSurface);
+    // `spare`: not this entity (v1.1.0 what an explosive round hit itself).
+    int blast(const float at[3], float radius, float amount, uint32_t type = kDmgBlast | kDmgBlastSurface, int spare = -1);
     // The box around entity e where it is now (false: it has no shape).
     bool bounds(int e, float lo[3], float hi[3]) const { return e >= 0 && static_cast<size_t>(e) < ents_.size() && world_box(ents_[static_cast<size_t>(e)], lo, hi); }
     void door_sound(int e, const char* key);  // v0.62.8 [Data] one of its door_options sounds ("_snd_open", ...)
@@ -645,6 +684,13 @@ public:
     // v0.66.0 what is usable now, for use::Search (doors, buttons, cabinets, the finale's radio); with
     // `about`: what may come within `within` units of it.
     void list_usable(std::vector<use::Thing>* out, const float* about = nullptr, float within = 0) const;
+    // v1.1.0 the map's buttons, and what starts its finale, that USE does something with now: where each one's middle is.
+    struct Press {
+        int entity = -1;
+        float at[3] = {0, 0, 0};
+        bool timed = false;  // USE is held down on it
+    };
+    void list_presses(std::vector<Press>* out) const;
     // v0.66.0 the box of entity e's model (or volume) as a thing, false if it has none.
     bool thing(int e, use::Thing* out) const;
     // v0.66.0 the one thing outlined for being looked at (-1 none), 0xBBGGRR; its own glow goes before it.
@@ -709,6 +755,7 @@ public:
     uint32_t paint(int e) const;             // v0.66.4 its render colour, as PropState::paint; 0 white
     bool drawn(int e) const;                 // spawned, not killed, not disabled
     const Xf& transform(int e) const;        // spawn space -> where it is now
+    bool rope_cut(int e) const { return e >= 0 && static_cast<size_t>(e) < ents_.size() && ents_[static_cast<size_t>(e)].cut; }  // v1.1.0
     void animation_done(int e);              // [SDK] fires OnAnimationDone
     // v0.44: a carried prop (prop_physics with a carryable model) was picked up: removed, with
     // its baked instances and collision.
@@ -723,6 +770,13 @@ public:
     bool hangs(int e) const { return e >= 0 && static_cast<size_t>(e) < ents_.size() && ents_[static_cast<size_t>(e)].hang >= 0; }
     // ... or belongs to something that may take it along: its place is `placement` from now on.
     bool rides(int e) const { return hangs(e) || (e >= 0 && static_cast<size_t>(e) < ents_.size() && ents_[static_cast<size_t>(e)].parent >= 0); }
+    // v1.1.0 [SDK] CRagdollMagnet: the force of the nearest phys_ragdollmagnet that reaches `mid`; false: none does.
+    bool ragdoll_magnet(const float mid[3], float force[3]) const;
+    // v1.1.0 what it moves with, if anything: a parent of the map's or one given at run time. -1: nothing, it is on its own.
+    int carrier(int e) const {
+        const Entity& en = ents_[static_cast<size_t>(e)];
+        return en.hang >= 0 ? hangs_[static_cast<size_t>(en.hang)].on : en.parent;
+    }
     // v0.66.0 what the map's outputs pass on to an input of this name, each value once.
     void asked_of(const char* input, std::vector<std::string>* params) const;
     // Its origin and its axes (forward, left, up) as it stands now.
@@ -730,7 +784,8 @@ public:
     // v0.62.9 the entity the SetParent input gave `e` (-1 none).
     int given_parent(int e) const { return e >= 0 && static_cast<size_t>(e) < ents_.size() ? ents_[static_cast<size_t>(e)].new_parent : -1; }
     // Fires an output of every info_director (OnPanicEventFinished, ...).
-    void fire_director(const char* output);
+    void fire_director(const char* output, const char* value = nullptr);
+    void fire_gamemode(const char* output);  // v1.1.0 every info_gamemode's
     // Fires an output of the finale that has started (FinaleEscapeStarted, FinaleWon, ...).
     void fire_finale(const char* output);
     // v0.61.0 multiplayer. The host records each input it delivers to a map entity, and the
@@ -781,7 +836,7 @@ public:
 
 private:
     enum class Cls : uint8_t {
-        Other, LogicAuto, LogicRelay, LogicTimer, LogicCase, MathCounter, DirectorQuery, PointTemplate,
+        Other, LogicAuto, LogicRelay, LogicTimer, LogicCase, VersusRandom, MathCounter, DirectorQuery, PointTemplate,
         Button, MoveLinear, Door, Elevator, Brush, WallToggle, Illusionary, Breakable, PropDoor, DoorRotating, EventProxy, InstructorHint,
         TriggerOnce, TriggerMultiple, TriggerHurt, TriggerPush, PropDynamic, FilterTeam, ParticleSystem,
         AmbientGeneric, AmbientMusic, ChangeLevel, InfoDirector, TriggerFinale,
@@ -796,7 +851,7 @@ private:
         Train, PathTrack, Rotating,  // v0.66.0 func_tracktrain, path_track, func_rotating
         // v0.66.0 entities_small.cpp
         Scene, ButtonTimed, PropPhysics, TriggerLook, TriggerEscape, TriggerLaser, TriggerMove, Extinguisher,
-        PointHurt, Explosion, RockLauncher, ZombieMaker, EntityMaker, EventMaker, Filter, Blocker, Plat,
+        PointHurt, Explosion, PhysExplosion, PhysImpact, RockLauncher, ZombieMaker, EntityMaker, EventMaker, Filter, Blocker, Plat,
         Light, Sprite, Spotlight, ToneMap,  // v0.66.4 entities_lamps.cpp
     };
     struct KV {
@@ -823,6 +878,7 @@ private:
         float origin[3] = {0, 0, 0};
         int parent = -1;
         int new_parent = -1;             // v0.62.9 by the SetParent input (its attachments only)
+        bool cut = false;                // v1.1.0 a rope that got "Break"
         Str detect;                      // v0.62.9 trigger_active_weapon_detect "weaponclassname"
         int model = -1;                  // brush model index
         uint32_t first_prop = 0, prop_count = 0;  // into prop_owner_ order
@@ -855,6 +911,7 @@ private:
         float locked_next = 0;               // when it says again that it is locked
         bool has_children = false;           // v0.66.0 something has it for a parent, or was given to it
         int hang = -1;                       // v0.66.0 what it was given to at run time (hangs_)
+        int body = -1;                       // v1.1.0 the physics moved it: where to (bodies_)
         int rest = -1;                       // v0.66.4 its parent came to rest away from its place (rests_)
         int box = -1;                        // v0.66.0 its volume, if it is a box and no brush model (boxes_)
         int lamp = -1;                       // v0.66.4 a light's style, or which of glows_ it is
@@ -1032,6 +1089,25 @@ private:
     float team_health_ = 400;
     bool nav_blocks_changed_ = false;
     std::vector<int> nav_regions_;  // v0.66.0 to be applied
+public:
+    // v1.1.0 [Bin] 0x10118860, 0x10118940 a logic_versus_random picks in the first half as it comes, and in the second
+    // the same again in the same order. Kept outside: a half begins with the map's entities as new.
+    struct VersusPicks {
+        struct Of { int entity = -1; std::vector<uint8_t> picked; size_t at = 0; };
+        std::vector<Of> of;
+        bool second = false;
+        void half(bool is_second) {
+            second = is_second;
+            if (!second) of.clear();
+            for (Of& o : of) o.at = 0;
+        }
+    };
+    void set_versus_picks(VersusPicks* p) { versus_picks_ = p; }
+    // v1.1.0 [Bin] 0x103335cc nothing hurts a ghost but a trigger_hurt_ghost: does it stand in one?
+    bool hurts_ghost(const float feet[3], const float mins[3], const float maxs[3]) const;
+
+private:
+    VersusPicks* versus_picks_ = nullptr;
     struct Shuffle {  // v0.67.0 a logic_case's PickRandomShuffle: the cases it has not picked yet
         int entity = -1;
         uint8_t left[16] = {};
@@ -1124,6 +1200,7 @@ private:
         uint8_t fuel = 0;                // v0.66.0 a fuel barrel's: 1 its base, 2 one that flies up
         const char* sound = "";          // the parent's break sound (into the .vmap)
         bool active = false, resting = false;
+        bool body = false;               // v1.1.0 the physics has it
         float age = 0, alpha = 1, still = 0;
         float cm[3] = {0, 0, 0};         // model-space centre of its bounds
         float ext[3] = {0, 0, 0};        // model-space half extents
@@ -1133,6 +1210,7 @@ private:
         float vel[3] = {0, 0, 0}, w[3] = {0, 0, 0};  // linear and angular (world) velocity
     };
     std::vector<BreakPiece> pieces_;
+    std::vector<Xf> bodies_;               // v1.1.0 Entity::body
     std::vector<Blown> blown_;             // v0.66.0
     std::vector<ShakeCommand> shake_cmds_;  // v0.66.0
     void break_pieces(int e);
@@ -1242,12 +1320,14 @@ private:
     std::vector<SceneCommand> scene_cmds_;
     std::vector<WorldCommand> world_cmds_;
     int attacker_ = kPlayerEntity;
+    int pusher_ = -1;                       // v1.1.0
     obst::By by_ = obst::By::Survivor;  // v1.0.6 whose blow damage() is dealing out (blow())
     void set_only(int e);
     coll::World* world_ = nullptr;
     float time_ = 0;
     bool started_ = false;
     ModeOutputs mode_outputs_ = ModeOutputs::Coop;
+    bool match_begins_ = false;
     Stats stats_;
     struct Count {
         std::string what;

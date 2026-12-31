@@ -16,22 +16,50 @@ using vchrfmt::VanmAnim;
 using vchrfmt::VanmSequence;
 using vchrfmt::VanmView;
 
-void reach(const VanmView& lib, const char* const* acts, int count, std::vector<uint8_t>* wanted) {
-    if (!lib.header) return;
-    const uint32_t anims = lib.header->anims.count, seqs = lib.header->sequences.count;
-    wanted->resize(anims, 0);
-    std::vector<uint8_t> seen(seqs, 0);
+namespace {
+// The sequences to show, each once, and then the animations of their grids and of the layers on top of them.
+struct Shown {
+    const VanmView& lib;
+    std::vector<uint8_t> seen;
     std::vector<uint32_t> todo;
-    const auto add = [&](int64_t s) {
-        if (s < 0 || s >= static_cast<int64_t>(seqs) || seen[static_cast<size_t>(s)]) return;
+    explicit Shown(const VanmView& l) : lib(l), seen(l.header->sequences.count, 0) {}
+    void add(int64_t s) {
+        if (s < 0 || s >= static_cast<int64_t>(seen.size()) || seen[static_cast<size_t>(s)]) return;
         seen[static_cast<size_t>(s)] = 1;
         todo.push_back(static_cast<uint32_t>(s));
-    };
+    }
+    void mark(std::vector<uint8_t>* wanted) {
+        const uint32_t anims = lib.header->anims.count;
+        wanted->resize(anims, 0);
+        for (size_t t = 0; t < todo.size(); ++t) {
+            const VanmSequence& q = lib.sequences[todo[t]];
+            const uint16_t* grid = lib.grid(q);
+            for (uint32_t k = 0; k < q.group[0] * q.group[1]; ++k)
+                if (grid[k] < anims) (*wanted)[grid[k]] = 1;
+            for (uint32_t k = 0; k < q.layer_count; ++k) add(lib.layers[q.layer_first + k].sequence);
+        }
+    }
+};
+}  // namespace
+
+void reach_labels(const VanmView& lib, const char* const* labels, int count, std::vector<uint8_t>* wanted) {
+    if (!lib.header) return;
+    Shown shown(lib);
+    for (uint32_t s = 0; s < lib.header->sequences.count; ++s)
+        for (int i = 0; i < count; ++i)
+            if (strcasecmp(lib.str(lib.sequences[s].label), labels[i]) == 0) shown.add(s);
+    shown.mark(wanted);
+}
+
+void reach(const VanmView& lib, const char* const* acts, int count, std::vector<uint8_t>* wanted) {
+    if (!lib.header) return;
+    const uint32_t seqs = lib.header->sequences.count;
+    Shown shown(lib);
     std::vector<uint32_t> keys(static_cast<size_t>(count > 0 ? count : 0));
     for (int i = 0; i < count; ++i) keys[static_cast<size_t>(i)] = vchrfmt::name_key(acts[i]);
     for (uint32_t s = 0; s < seqs; ++s) {
         const VanmSequence& q = lib.sequences[s];
-        if (q.flags & vchrfmt::VANMS_AUTOPLAY) add(s);
+        if (q.flags & vchrfmt::VANMS_AUTOPLAY) shown.add(s);
         const char* act = lib.str(q.activity);
         if (!act[0]) continue;
         const uint32_t key = lib.act_keys ? lib.act_keys[s] : vchrfmt::name_key(act);
@@ -39,17 +67,11 @@ void reach(const VanmView& lib, const char* const* acts, int count, std::vector<
             const size_t n = strlen(acts[i]);
             const bool all = n > 0 && acts[i][n - 1] == '*';
             if (all ? strncasecmp(act, acts[i], n - 1) != 0 : key != keys[static_cast<size_t>(i)] || strcasecmp(act, acts[i]) != 0) continue;
-            add(s);
+            shown.add(s);
             break;
         }
     }
-    for (size_t t = 0; t < todo.size(); ++t) {
-        const VanmSequence& q = lib.sequences[todo[t]];
-        const uint16_t* grid = lib.grid(q);
-        for (uint32_t k = 0; k < q.group[0] * q.group[1]; ++k)
-            if (grid[k] < anims) (*wanted)[grid[k]] = 1;
-        for (uint32_t k = 0; k < q.layer_count; ++k) add(lib.layers[q.layer_first + k].sequence);
-    }
+    shown.mark(wanted);
 }
 
 uint32_t ReadAhead::want(const Source& s, const std::vector<uint8_t>& wanted) {

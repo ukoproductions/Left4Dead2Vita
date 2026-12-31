@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace settle {
@@ -81,6 +83,7 @@ bool overlap(const vmf::Bounds& a, const vmf::Bounds& b, double pad) {
 }
 
 constexpr double kTouch = 0.05;  // surfaces this near touch
+constexpr double kDeep = 24, kNear = 40;
 
 }  // namespace
 
@@ -252,8 +255,11 @@ Result settle(const World& w, const Body& b, bool debris, double rot[3][3], Vec3
     };
     gather();
     collide();
-    for (const Contact& c : cs)
-        if (c.depth > 4) return Result::Embedded;
+    // v1.1.0 placed a little inside something it is pushed out, as the game's physics does; [Ours] that counts only if it
+    // then lies still close by, and what sits deeper than kDeep stays where it is.
+    double worst = 0;
+    for (const Contact& c : cs) worst = std::max(worst, c.depth);
+    if (worst > kDeep) return Result::Embedded;
     int still = 0;
     double t = 0;
     while (t < 12) {
@@ -327,10 +333,14 @@ Result settle(const World& w, const Body& b, bool debris, double rot[3][3], Vec3
                 R[2][j] = cols[j]->z;
             }
         }
-        if (x.z < x0.z - kMaxFall) return Result::Fell;
+        if (x.z < x0.z - kMaxFall) return worst > 4 ? Result::Embedded : Result::Fell;
+        if (worst > 4 && (std::hypot(x.x - x0.x, x.y - x0.y) > kNear || x.z > x0.z + kNear)) return Result::Embedded;
         still = !cs.empty() && len(v) < 2 && len(om) * b.radius < 2 ? still + 1 : 0;
         if (still >= 40) break;
     }
+    if (worst > 4 && std::getenv("PROPS_DEBUG"))
+        std::printf("  pushed out: %.1f deep, radius %.0f, moved %.1f %.1f %.1f, %s\n", worst, b.radius, x.x - x0.x, x.y - x0.y, x.z - x0.z, still >= 40 ? "rests" : "restless");
+    if (worst > 4 && still < 40) return Result::Embedded;
     std::memcpy(rot, R, sizeof R);
     *origin = sub(x, apply(R, b.center));
     return still >= 40 ? Result::Rested : Result::Restless;

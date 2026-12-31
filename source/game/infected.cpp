@@ -3,6 +3,7 @@
 
 #include "infected.h"
 
+#include "player_zombie.h"
 #include "rock.h"
 
 #include <math.h>
@@ -246,6 +247,7 @@ float move_flat(Agent* a, float dx, float dy, const coll::World& w, const Tuning
             a->hit_dir[0] = dx / step;
             a->hit_dir[1] = dy / step;
         }
+        memcpy(a->wall, tr.normal, 12);  // v1.1.0
         // Slide: the rest of the move without the part into the plane.
         const float rx = dx * (1.f - tr.fraction), ry = dy * (1.f - tr.fraction);
         const float into = rx * tr.normal[0] + ry * tr.normal[1];
@@ -331,12 +333,14 @@ Met meet(Agent* a, float speed, const Context& ctx, const Tuning&) {
                 break;
             case obst::Kind::Wall: beat = into > 0.99f; break;
             case obst::Kind::Smashable: beat = a->stuck ? into > 0.f : !o.walkable && into > 0.9f; break;
+            case obst::Kind::Loose:
             case obst::Kind::None: break;
         }
         if (beat) begin_smash(a, o);
         return a->state == State::Smash ? Met::Busy : Met::Nothing;
     }
     if (a->hit_normal[2] >= 0.8f || (a->cls == C::Witch && (!a->startled || a->retreating))) return Met::Nothing;
+    if (o.kind == obst::Kind::Loose && a->swing_in > 0) return Met::Nothing;  // v1.1.0 it has just hit it
     float c[3];
     o.centre(c);
     a->smash = a->hit_model;
@@ -887,6 +891,7 @@ void launch(Agent* a, const float to[3], float speed, float max_loft, const Tuni
     a->smash = -1;
 }
 
+constexpr float kWallKickTime = 0.5f, kWallKickAway = 0.2f;
 // One step of flight: 0 in the air, 1 landed, 2 hit a wall.
 int fly_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     const coll::World& w = *ctx.world;
@@ -908,6 +913,7 @@ int fly_step(Agent* a, float dt, const Context& ctx, const Tuning& t) {
         }
         a->fly[2] = 0;  // a ceiling
     }
+    if (wall) a->wall_for = kWallKickTime;  // v1.1.0
     return wall ? 2 : 0;
 }
 
@@ -959,6 +965,7 @@ bool sees_a_charge(const Agent* a, const Context& ctx, const Tuning& t) {
     if ((d[0] * cosf(yr) + d[1] * sinf(yr)) / flat < sp.charge_aim) return false;
     // A box of 40 gets there, or as far as something that gives way.
     const float from[3] = {a->pos[0], a->pos[1], a->pos[2] + 36.f}, to[3] = {ctx.player[0], ctx.player[1], ctx.player[2] + 36.f};
+    if (ctx.world->charge_blocked(from, to)) return false;  // v1.1.0 [Bin] 0x104394c0: a func_block_charge between the two
     const float lo[3] = {-20.f, -20.f, -20.f}, hi[3] = {20.f, 20.f, 20.f};
     coll::Trace tr;
     ctx.world->trace(from, to, lo, hi, solid_for(a), &tr);
@@ -1051,7 +1058,12 @@ void crash(Agent* a, const Tuning& t) {
 // z_charge_prop_damage; something thin or light breaks.
 bool charge_through(Agent* a, int model, const Context& ctx) {
     obst::Obstacle o;
-    if (model < 0 || model == a->smash || !ctx.obstacle || !ctx.obstacle(model, obst::By::Infected, &o)) return false;
+    if (model < 0 || model == a->smash || !ctx.obstacle || !ctx.obstacle(model, obst::By::Charger, &o)) return false;
+    if (o.kind == obst::Kind::Loose) {  // v1.1.0 pushed on; it is in the way as before
+        strike(a, model, obst::Striker::Charge);
+        a->smash = model;
+        return false;
+    }
     if (o.kind != obst::Kind::Smashable && (o.kind != obst::Kind::PropDoor || o.checkpoint)) return false;
     strike(a, model, o.thin ? obst::Striker::Dash : obst::Striker::Charge);
     a->smash = model;
@@ -2033,6 +2045,60 @@ float ray_hitboxes(const vchrfmt::VchrView& v, const float* skin, const float a[
             if (group) *group = hb.group;
             if (hitbox) *hitbox = static_cast<int>(h);
         }
+    }
+    return best;
+}
+
+// The boxes touch as long as their shadows do on each of the 15 axes that can part them: the time both do is what the
+// spans of all axes have in common.
+float sweep_hitboxes(const vchrfmt::VchrView& v, const float* skin, const float a[3], const float d[3], float half, float tmax, int* group,
+                     int* hitbox) {
+    float best = -1;
+    for (uint32_t h = 0; h < v.header->hitboxes.count; ++h) {
+        const vchrfmt::VchrHitbox& hb = v.hitboxes[h];
+        const float* S = skin + hb.bone * 12;
+        const float* P = v.bones[hb.bone].pose_to_bone;
+        float la[3], ld[3], w[3][3], e[3];  // in the bone's space: the way, and the swept box' own axes
+        to_bone(S, P, a, false, la);
+        to_bone(S, P, d, true, ld);
+        for (int c = 0; c < 3; ++c) {
+            const float x[3] = {c == 0 ? 1.f : 0.f, c == 1 ? 1.f : 0.f, c == 2 ? 1.f : 0.f};
+            to_bone(S, P, x, true, w[c]);
+            la[c] -= (hb.mins[c] + hb.maxs[c]) * 0.5f;
+            e[c] = (hb.maxs[c] - hb.mins[c]) * 0.5f;
+        }
+        float t0 = 0, t1 = best >= 0 ? best : tmax;
+        auto axis = [&](const float n[3]) {
+            const float r = e[0] * fabsf(n[0]) + e[1] * fabsf(n[1]) + e[2] * fabsf(n[2]) +
+                            half * (fabsf(n[0] * w[0][0] + n[1] * w[0][1] + n[2] * w[0][2]) + fabsf(n[0] * w[1][0] + n[1] * w[1][1] + n[2] * w[1][2]) +
+                                    fabsf(n[0] * w[2][0] + n[1] * w[2][1] + n[2] * w[2][2]));
+            const float p = n[0] * la[0] + n[1] * la[1] + n[2] * la[2], q = n[0] * ld[0] + n[1] * ld[1] + n[2] * ld[2];
+            if (fabsf(q) < 1e-7f) return fabsf(p) <= r;
+            float x = (-r - p) / q, y = (r - p) / q;
+            if (x > y) {
+                const float s = x;
+                x = y;
+                y = s;
+            }
+            if (x > t0) t0 = x;
+            if (y < t1) t1 = y;
+            return t0 <= t1;
+        };
+        bool on = true;
+        for (int c = 0; c < 3 && on; ++c) {
+            const float x[3] = {c == 0 ? 1.f : 0.f, c == 1 ? 1.f : 0.f, c == 2 ? 1.f : 0.f};
+            on = axis(x) && axis(w[c]);
+        }
+        for (int c = 0; c < 3 && on; ++c) {
+            const float* u = w[c];  // across it and each of the hitbox' own
+            const float n0[3] = {0, u[2], -u[1]}, n1[3] = {-u[2], 0, u[0]}, n2[3] = {u[1], -u[0], 0};
+            for (const float* n : {n0, n1, n2})
+                if (on && n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1e-6f) on = axis(n);
+        }
+        if (!on || (best >= 0 && t0 >= best)) continue;
+        best = t0;
+        if (group) *group = hb.group;
+        if (hitbox) *hitbox = static_cast<int>(h);
     }
     return best;
 }
@@ -3047,6 +3113,372 @@ void update(Agent* a, float dt, const Context& ctx, const Tuning& t) {
     }
 }
 
+// ---- v1.1.0 a player's infected ---------------------------------------------------------------
+namespace {
+
+const char* const kJump[] = {"ACT_JUMP", "ACT_IDLE", nullptr};
+const char* const kClimb[] = {"ACT_CLIMB_UP", "ACT_RUN", "ACT_IDLE", nullptr};
+
+void eye_of(const Agent* a, const Drive& d, const Tuning& t, float eye[3], float fwd[3]) {
+    eye[0] = a->pos[0], eye[1] = a->pos[1], eye[2] = a->pos[2] + (d.low ? 46.f : t.eye_height);
+    const float y = d.yaw * kPi / 180.f, p = d.pitch * kPi / 180.f;
+    fwd[0] = cosf(p) * cosf(y), fwd[1] = cosf(p) * sinf(y), fwd[2] = -sinf(p);
+}
+
+// `ctx` as the infected's own thinking has it, with survivor `slot` for its victim.
+void aim_at(Context* c, int slot) {
+    const Context::Body& b = c->team[slot];
+    c->player = b.feet;
+    c->player_vel = b.vel;
+    c->player_down = b.alive && !b.up;
+    c->player_pinned = b.held;
+    c->player_eye_height = b.eye;
+    c->slot = slot;
+}
+// ... with nobody, only a place (`at`): nothing takes hold of that.
+void aim_at(Context* c, const float at[3]) {
+    c->player = at;
+    c->player_vel = nullptr;
+    c->player_down = false;
+    c->player_pinned = true;
+    c->player_eye_height = 0;
+    c->slot = 0;
+}
+
+// The survivor nearest to the middle of the view, within the cone and in sight: the slot, -1 none.
+int aimed(const Agent* a, const Drive& d, const Context& ctx, const Tuning& t, float range, float cone, bool standing) {
+    float eye[3], f[3];
+    eye_of(a, d, t, eye, f);
+    int best = -1;
+    float most = cone;
+    for (int s = 0; s < ctx.team_n; ++s) {
+        const Context::Body& b = ctx.team[s];
+        if (!b.alive || (standing && (!b.up || b.held))) continue;
+        const float v[3] = {b.feet[0] - eye[0], b.feet[1] - eye[1], b.feet[2] + (b.up ? b.height * 0.6f : 16.f) - eye[2]};
+        const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (l > range || l < 1.f) continue;
+        const float c = (v[0] * f[0] + v[1] * f[1] + v[2] * f[2]) / l;
+        if (c < most) continue;
+        Context to = ctx;
+        aim_at(&to, s);
+        if (!line_of_sight(a, to, t)) continue;
+        most = c;
+        best = s;
+    }
+    return best;
+}
+
+// What the view meets first within `range`.
+void looked_at(const Agent* a, const Drive& d, const Context& ctx, const Tuning& t, float range, float out[3]) {
+    float eye[3], f[3];
+    eye_of(a, d, t, eye, f);
+    const float to[3] = {eye[0] + f[0] * range, eye[1] + f[1] * range, eye[2] + f[2] * range}, o[3] = {0, 0, 0};
+    coll::Trace tr;
+    ctx.world->trace(eye, to, o, o, vmapfmt::MASK_SHOT, &tr);
+    memcpy(out, tr.end, 12);
+}
+
+// [Bin] CClaw: a swing out to claw_range (farther straight down); a miss is over sooner than a hit. [Est] it hits who is
+// nearest to the middle of the view, within 45 degrees of it.
+void claw(Agent* a, const Drive& d, const Context& ctx, const Tuning& t) {
+    const anim::SeqRef g = anim::select_weighted(*a->rig, kSwipe, &a->rng);
+    if (g.valid()) a->anim.play_gesture(g);
+    float eye[3], f[3];
+    eye_of(a, d, t, eye, f);
+    const float reach = pz::claw_range(d.pitch);
+    int who = -1;
+    float most = 0.7f;
+    for (int s = 0; s < ctx.team_n; ++s) {
+        const Context::Body& b = ctx.team[s];
+        if (!b.alive) continue;
+        // The nearest point of their body to the eye.
+        const float top = b.feet[2] + (b.up ? b.height : 30.f), z = eye[2] < b.feet[2] ? b.feet[2] : eye[2] > top ? top : eye[2];
+        const float v[3] = {b.feet[0] - eye[0], b.feet[1] - eye[1], z - eye[2]};
+        const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (l > reach + 16.f) continue;
+        const float flat = sqrtf(v[0] * v[0] + v[1] * v[1]), ff = sqrtf(f[0] * f[0] + f[1] * f[1]);
+        const float c = flat < 1.f || ff < 0.1f ? 1.f : (v[0] * f[0] + v[1] * f[1]) / (flat * ff);
+        if (c < most) continue;
+        most = c;
+        who = s;
+    }
+    if (who >= 0) {
+        a->claw_at = static_cast<int8_t>(who - 1);
+        ++a->hits_on_player;
+        a->claw_in = pz::kClawInterval;
+        return;
+    }
+    a->claw_in = pz::kClawMiss;
+    // A door, a window or the like.
+    const float to[3] = {eye[0] + f[0] * reach, eye[1] + f[1] * reach, eye[2] + f[2] * reach}, lo[3] = {-4, -4, -4}, hi[3] = {4, 4, 4};
+    coll::Trace tr;
+    ctx.world->trace(eye, to, lo, hi, solid_for(a), &tr);
+    obst::Obstacle o;
+    const bool fist = a->cls == special::Class::Tank;  // v1.1.0 a car as well
+    if (!tr.start_solid && tr.fraction < 1.f && tr.model >= 0 && ctx.obstacle && ctx.obstacle(tr.model, fist ? obst::By::Tank : obst::By::Infected, &o)) {
+        strike(a, tr.model, fist ? obst::Striker::Tank : obst::Striker::Claw);
+        a->claw_in = pz::kClawInterval;
+    }
+}
+
+// The legs, by how the player moves.
+void legs(Agent* a, const Drive& d) {
+    const float v = sqrtf(d.vel[0] * d.vel[0] + d.vel[1] * d.vel[1]);
+    const char* const* clip = d.on_ladder ? kClimb : !d.on_ground ? kJump : v > 12.f ? (d.low ? kCrouchedRun : kChase) : d.low ? kLowIdle : kSpecialIdle;
+    pose_for(a, clip);
+    const float g = a->anim.ground_speed();
+    a->anim.set_rate(d.on_ladder ? (fabsf(d.vel[2]) > 5.f ? 1.f : 0.f) : d.on_ground && v > 12.f && g > 1.f ? v / g : 1.f);
+}
+
+void place(Agent* a, const Drive& d) {
+    memcpy(a->pos, d.pos, 12);
+    a->on_ground = d.on_ground;
+    a->vz = d.on_ground ? 0.f : d.vel[2];
+    a->fall_from = a->pos[2];
+    a->yaw_deg = d.yaw;
+}
+
+// [Bin] CLunge (0x10365620): the way they look, at z_lunge_power; along the floor when that is a little below it.
+void lunge(Agent* a, const float look[3], bool on_ground, float power) {
+    float f[3] = {look[0], look[1], look[2]};
+    enter_phase(a, Phase::Fly, kHunterLunge);
+    if (a->pounce_said >= 0 && a->pounce_said < 1.5f) {
+        say_line(a, "HunterZombie.Lunge", -1);
+    } else {
+        say_line(a, "HunterZombie.Pounce", -1);
+        a->pounce_said = 0;
+    }
+    if (on_ground && f[2] < 0 && f[2] > -0.7f) f[2] = 0;
+    for (int k = 0; k < 3; ++k) a->fly[k] = f[k] * power;
+    if (on_ground && a->fly[2] < 60.f) a->fly[2] = 60.f;  // [Ours] off the ground
+    memcpy(a->leapt_from, a->pos, 12);
+    a->on_ground = false;
+    a->low_for = 0;
+    a->wall_for = 0;
+    a->victim = -2;
+}
+
+// The ability, when the button is pressed. False: not now.
+bool use(Agent* a, const Drive& d, const Context& ctx, const Tuning& t) {
+    const Tuning::Special& sp = t.sp;
+    if (!ready(*a, t)) return false;
+    float eye[3], f[3];
+    eye_of(a, d, t, eye, f);
+    switch (a->cls) {
+        case special::Class::Hunter: lunge(a, f, d.on_ground, sp.lunge_power); return true;
+        case special::Class::Jockey: {
+            enter_phase(a, Phase::Fly, kJockeyLeap);
+            const float to[3] = {a->pos[0] + f[0] * 200.f, a->pos[1] + f[1] * 200.f, a->pos[2] + 36.f + f[2] * 200.f};
+            launch(a, to, sp.leap_speed, 45.f, t);
+            a->yaw_deg = d.yaw;
+            a->victim = -2;
+            return true;
+        }
+        case special::Class::Smoker: {
+            const int who = aimed(a, d, ctx, t, sp.tongue_range, 0.985f, true);  // [Bin] tongue_vs_cone_start_tolerance 0.015
+            a->victim = static_cast<int8_t>(who < 0 ? -2 : who - 1);
+            looked_at(a, d, ctx, t, sp.tongue_range, a->aim);
+            enter_phase(a, Phase::Fly, kSmokerSend);
+            add_sfx(a, "SmokerZombie.TongueAttack");
+            return true;
+        }
+        case special::Class::Boomer:
+            enter_phase(a, Phase::Windup, kBoomerVomit);
+            a->victim = -2;
+            return true;
+        case special::Class::Spitter:
+            enter_phase(a, Phase::Windup, kSpitterSpit);
+            a->victim = -2;
+            return true;
+        case special::Class::Charger:
+            enter_phase(a, Phase::Windup, kSpecialIdle);
+            a->fly[0] = a->fly[1] = a->fly[2] = 0;
+            a->tick = sp.charge_warmup;
+            a->victim = -2;
+            return true;
+        case special::Class::Tank:
+            punch(a, false);
+            a->smash = -1;
+            a->victim = -2;
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+void show(Agent* a, float dt, const Drive& d) {
+    if (!a->rig) return;
+    place(a, d);
+    a->state = State::Idle;
+    legs(a, d);
+    a->anim.advance(dt, a);
+    a->pending_hits = 0;
+    a->events = a->footsteps = 0;
+    a->steps = 0;
+    a->sfx_n = a->clip_fx_n = 0;
+    a->say = nullptr;
+}
+
+bool drives_itself(const Agent& a) {
+    if (a.state == State::Shoved || a.state == State::Dead) return true;
+    return a.state == State::Ability && a.phase != Phase::Punch && !rooted(a);
+}
+bool rooted(const Agent& a) {
+    if (a.state != State::Ability || a.pin == Pin::Pounce || a.pin == Pin::Ride) return false;
+    return a.cls == special::Class::Smoker || a.cls == special::Class::Boomer || a.cls == special::Class::Spitter || a.phase == Phase::Throw;
+}
+bool ready(const Agent& a, const Tuning& t) {
+    if (a.state == State::Ability || a.state == State::Shoved || a.state == State::Dead) return false;
+    if (a.cls == special::Class::Tank) return a.swing_in <= 0;
+    return a.cooldown <= 0 && (a.cls != special::Class::Hunter || a.low_for >= t.sp.pounce_crouch);
+}
+
+void drive(Agent* a, float dt, const Drive& d, const Context& ctx, const Tuning& t) {
+    if (!a->rig || !ctx.world) return;
+    a->look_pitch = d.pitch;
+    a->low_for = d.low ? a->low_for + dt : 0.f;
+    if (a->claw_in > 0) a->claw_in -= dt;
+    if (a->state == State::Dead || a->state == State::Shoved) {
+        Context c = ctx;
+        if (!c.player && c.team_n > 0) aim_at(&c, 0);
+        update(a, dt, c, t);
+        return;
+    }
+    // Its sounds go by the nearest survivor.
+    Context c = ctx;
+    float spot[3];
+    memcpy(spot, a->aim, 12);
+    int near = -1;
+    float nd = 1e30f;
+    for (int s = 0; s < ctx.team_n; ++s) {
+        const Context::Body& b = ctx.team[s];
+        const float dd = dist2d(a->pos, b.feet) + fabsf(b.feet[2] - a->pos[2]);
+        if (b.alive && dd < nd) nd = dd, near = s;
+    }
+    if (near >= 0) aim_at(&c, near);
+    else aim_at(&c, spot);
+    if (six(a)) special_voice(a, dt, c, t);
+    if (a->cls == special::Class::Tank) {
+        a->say = nullptr;
+        tank_voice(a, dt, c, t);
+    }
+    forget_shoves(a, dt, t);
+    a->pin_damage = 0;
+    a->shots = 0;
+    a->struck_n = 0;
+    a->crashed = false;
+    if (a->cooldown > 0) a->cooldown -= dt;
+    if (a->swing_in > 0) a->swing_in -= dt;
+    a->events = a->footsteps = 0;
+    if (a->state != State::Ability) {
+        place(a, d);
+        if (d.attack && use(a, d, ctx, t)) {
+            // it begins with the next step
+        } else if (d.attack2 && a->cls == special::Class::Tank && a->cooldown <= 0 && d.on_ground) {
+            enter_phase(a, Phase::Throw, kTankThrow);  // [Bin] his second attack throws, every z_tank_throw_interval
+            a->cooldown = t.sp.tank_throw_interval;
+            a->lets_go = a->rock_kind = 0;
+            a->rock_miss = rock::kNoMiss;
+            a->victim = -2;
+            add_sfx(a, "HulkZombie.Throw.Pickup");
+        } else {
+            if (d.attack2 && a->cls != special::Class::Tank && a->claw_in <= 0) claw(a, d, ctx, t);
+            a->state = State::Idle;
+            legs(a, d);
+            a->anim.advance(dt, a);
+            a->pending_hits = 0;
+            return;
+        }
+    }
+    // v1.1.0 Off a wall. [Bin] 0x10365620: within half a second of meeting it, when they look away from it (the cosine to its
+    // normal at least 0.2; z_lunge_reflect, which would turn a look into the wall around, is 0).
+    if (a->wall_for > 0) a->wall_for -= dt;
+    if (d.attack && a->cls == special::Class::Hunter && a->phase == Phase::Fly && a->wall_for > 0) {
+        float eye[3], f[3];
+        eye_of(a, d, t, eye, f);
+        if (f[0] * a->wall[0] + f[1] * a->wall[1] + f[2] * a->wall[2] >= kWallKickAway) {
+            lunge(a, f, false, t.sp.lunge_power);
+            a->yaw_deg = d.yaw;
+        }
+    }
+    // An ability: the infected's own steps, for whoever it has got or is about to.
+    int who = a->victim + 1;  // 0.. a slot; -1 nobody
+    if (a->victim == -2) who = -1;
+    if (who >= ctx.team_n || (who >= 0 && !ctx.team[who].alive)) {
+        if (a->pin != Pin::None) return release(a, false, t);
+        a->victim = -2;
+        who = -1;
+    }
+    const bool flies = a->phase == Phase::Fly && (a->cls == special::Class::Hunter || a->cls == special::Class::Jockey);
+    if (flies)
+        for (int s = 0; s < ctx.team_n && who < 0; ++s) {
+            const Context::Body& b = ctx.team[s];
+            if (!b.up || b.held) continue;
+            Context to = ctx;
+            aim_at(&to, s);
+            if (touches(a, to, 40.f)) who = s;
+        }
+    if (a->phase == Phase::Punch) {  // whoever his fist meets: the nearest in front of him
+        place(a, d);
+        const float y = d.yaw * kPi / 180.f;
+        float best = 1e30f;
+        for (int s = 0; s < ctx.team_n; ++s) {
+            const Context::Body& b = ctx.team[s];
+            const float v[2] = {b.feet[0] - a->pos[0], b.feet[1] - a->pos[1]}, l = sqrtf(v[0] * v[0] + v[1] * v[1]);
+            if (!b.alive || l >= best || (l > 1.f && v[0] * cosf(y) + v[1] * sinf(y) < 0.3f * l)) continue;
+            best = l;
+            who = s;
+        }
+    }
+    if (who >= 0) {
+        aim_at(&c, who);
+        if (a->victim == who - 1) c.player_pinned = false;  // by us
+    } else {
+        if (a->cls != special::Class::Smoker) looked_at(a, d, ctx, t, a->cls == special::Class::Spitter ? t.sp.spit_range : 1500.f, spot);
+        aim_at(&c, spot);
+    }
+    const Phase was = a->phase;
+    const float yaw = a->yaw_deg;
+    if (a->cls == special::Class::Charger && a->phase == Phase::Windup) {
+        // [Bin] z_charge_warmup: then it runs the way they look.
+        place(a, d);
+        a->phase_t += dt;
+        if ((a->tick -= dt) <= 0) begin_charge(a);
+        a->anim.advance(dt, a);
+        a->pending_hits = 0;
+        return;
+    }
+    if (a->pin == Pin::Ride) {
+        // [Est] the Jockey steers where they look.
+        a->ride_dir[0] = cosf(d.yaw * kPi / 180.f);
+        a->ride_dir[1] = sinf(d.yaw * kPi / 180.f);
+    }
+    if (d.let_go && a->cls == special::Class::Smoker && a->phase == Phase::Pin) return release(a, false, t);
+    a->yaw_deg = rooted(*a) || a->phase == Phase::Punch ? d.yaw : yaw;
+    a->lurk.leaving = false;
+    a->lurk.flee = false;
+    special_step(a, dt, c, t);
+    if (a->state != State::Ability) {
+        a->state = State::Idle;
+        a->low_for = 0;
+        return;
+    }
+    if (rooted(*a) && a->pin == Pin::None) a->yaw_deg = d.yaw;
+    if (a->phase == Phase::Punch) {
+        a->yaw_deg = d.yaw;
+        if (a->hits_on_player) a->claw_at = static_cast<int8_t>(who - 1);
+    }
+    if (a->phase == Phase::Pin && was != Phase::Pin && who >= 0) {
+        a->victim = static_cast<int8_t>(who - 1);
+        if (a->cls == special::Class::Hunter) {
+            const float m[3] = {a->pos[0] - a->leapt_from[0], a->pos[1] - a->leapt_from[1], a->pos[2] - a->leapt_from[2]};
+            a->pounce_extra = pz::pounce_bonus(sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]));
+        }
+    }
+}
+
 void separate(Agent* agents, int n, const coll::World& w, const Tuning& t) {
     for (int i = 0; i < n; ++i)
         for (int j = i + 1; j < n; ++j) {
@@ -3105,6 +3537,8 @@ bool find_spot(const coll::World& w, const float from[3], float yaw_deg, float d
 }
 
 bool is_calm(State s) { return calm(s); }
+
+bool stands_around(const Agent& a) { return calm(a.state) && !(a.cls == special::Class::None && a.mind.mob); }
 
 Mood mood(const Agent& a, const Tuning& t) {
     if (a.cls == special::Class::None && a.state != State::Dead) {

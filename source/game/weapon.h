@@ -7,6 +7,7 @@
 // and host-tested.
 #pragma once
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -54,10 +55,31 @@ struct Script {
     // v0.56.1 [Bin] AMMO_TYPE_SHOTGUN / AMMO_TYPE_AUTOSHOTGUN: their damage type (0xa0000002)
     // carries DMG_BUCKSHOT (0x20000000), which gets tune::shotgun_bonus on the infected.
     bool buckshot_ammo = false;
+    float scatter_pitch = 0, scatter_yaw = 0;  // v1.1.0 "PelletScatterPitch", "PelletScatterYaw": pellet() below
+    float push = 2400.f;           // v1.1.0 [Bin] the ammo table's force of one bullet on a physics prop: SMGs 2000, a pellet 800
     bool semi_auto = true;         // pistols fire once per press [Ours: by "WeaponType" pistol]
     char viewmodel[96] = "models/v_models/v_pistolA.mdl";
     char muzzle_flash_fp[64] = "weapon_muzzle_flash_pistol_FP";  // "MuzzleFlashEffect_1stPerson"
+    char muzzle_flash_tp[64] = "", brass[64] = "";  // v1.1.0 in another's hands: "MuzzleFlashEffect_3rdPerson", "EjectBrassEffect"
 };
+
+// v1.1.0 [Bin] server.dll 0x103c7650, client.dll 0x102f5ce0: a shot goes off its aim once, by the gun's spread; its first pellet
+// goes just there, each other one somewhere round it. `r` and `a`: two numbers from 0 to 1. Degrees.
+inline void pellet(const Script& w, int n, float r, float a, float* pitch, float* yaw) {
+    if (n <= 0 || w.scatter_yaw == 0.f) return;
+    const float off = (r * 2.f - 1.f) * w.scatter_yaw, round = a * 3.14159265f;
+    *pitch += sinf(round) * off * (w.scatter_pitch != 0.f ? w.scatter_pitch / w.scatter_yaw : 1.f);
+    *yaw += cosf(round) * off;
+}
+
+// v1.1.0 [Bin] 0x103c4c30: how far an explosive round's burst reaches, of the damage the round did (a shotgun's is one slug that
+// does what all its pellets do); farther off the world than off whoever it hit.
+inline float burst_radius(float damage, bool world) { return damage * 0.5f + (world ? 64.f : 32.f); }
+
+struct State;
+// v1.1.0 [Bin] 0x103e7a80, 0x103521e0, 0x10352360: a box of special rounds (1 incendiary, 2 explosive) into this gun. The rounds of
+// the last box go; what is loaded goes back to what it carries, and the magazine is full of the new ones. (An M60: what it has loaded.)
+void take_upgrade(State* s, int kind, int clip_size, int most_carried, bool m60);
 
 // Reads a weapon script (KeyValues text "WeaponData { ... }"). Missing fields keep defaults.
 bool parse_script(const char* text, size_t size, Script* out);

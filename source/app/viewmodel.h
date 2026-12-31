@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "../anim/animator.h"
+#include "../anim/jiggle.h"
 #include "../anim/pose.h"
 #include "../game/view_motion.h"
 #include "../render/character_renderer.h"
@@ -29,6 +30,9 @@ public:
     // loaded: switching between what a survivor carries reads nothing (each switch froze the picture for 70 to 310 ms).
     // Loads one without taking it in hand; false: it is not there, or the GPU's memory is short.
     bool ready(const char* data_dir, const char* gun, const char* arms, render::TexFilter filter);
+    // v1.1.0 This one may be needed soon: its files are read beside the game (platform/aside.h), and then it is loaded, a step a
+    // call. `now`: it is carried; one that only lies near stays with its files read. False: nothing was left to do.
+    bool foresee(const char* data_dir, const char* gun, const char* arms, render::TexFilter filter, bool now);
     // Unloads all but what is in hand, before another map takes the memory.
     void drop_others();
     static constexpr int kGuns = 10, kArms = 2;
@@ -49,6 +53,14 @@ public:
         *names = sink_.ptr;
         const int n = sink_.n;
         sink_.n = 0;
+        return n;
+    }
+    // v1.1.0 [Data] AE_CL_CREATE_PARTICLE_BRASS: the casings its clips threw out since the last call, each an effect and the
+    // attachment it leaves by, with a space between.
+    int take_casings(const char (**names)[64]) {
+        *names = sink_.casing;
+        const int n = sink_.casings;
+        sink_.casings = 0;
         return n;
     }
     // Advances the animation; a finished one-shot falls back to ACT_VM_IDLE.
@@ -105,6 +117,8 @@ private:
     float model_[12] = {};  // v0.51.2: the last draw's eye frame  // the weapon's bones in world space (last draw)
     anim::Pose pose_;
     anim::PoseScratch scratch_;
+    jiggle::Body swing_, arms_swing_;  // v1.1.0 straps, a rag, a bracelet
+    double swing_t_ = 0;
     bool ok_ = false, posed_ = false;
     bool idle_base_ = false;  // v0.50: the main sequence is the idle (the layers go over it)
     bool is_idle(const char* activity) const;
@@ -114,7 +128,10 @@ private:
         char names[8][64];
         const char* ptr[8];
         int n = 0;
+        char casing[4][64];
+        int casings = 0;
         void on_event(const char* name, int32_t id, const char* options) override {
+            if (name && options && casings < 4 && strcmp(name, "AE_CL_CREATE_PARTICLE_BRASS") == 0) snprintf(casing[casings++], sizeof casing[0], "%s", options);
             const bool sound = id == 5004 || (name && (strcmp(name, "AE_CL_PLAYSOUND") == 0 || strcmp(name, "AE_SV_PLAYSOUND") == 0));
             if (!sound || !options || !options[0] || n >= 8) return;
             snprintf(names[n], sizeof names[n], "%s", options);

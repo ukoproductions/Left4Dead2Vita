@@ -196,6 +196,9 @@ is skipped, and brings the change 5 s nearer.
 | Common, chasing and stuck for 3 s | nobody sees it; if it was after someone covered in bile, it comes again with the mob |
 | Special infected | the team has left it behind for half a second: 2,500 units away, or out of sight for 5 s and that far along the way. Never when it is ahead of the team |
 
+One of a mob does not count as wandering, not even in the moment it is placed ([Bin] 0x104059e0: its own update sends it
+after a survivor before the rule looks at it; until 1.1.0 ours looked first, and whole mobs were gone at once).
+
 `NumReservedWanderers` keeps that many wandering infected until the whole team has passed them. A Tank or a Witch
 is never taken away for its distance.
 

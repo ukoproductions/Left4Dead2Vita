@@ -262,7 +262,9 @@ the same landing); slammed (`SLAMMED_WALL`, `SLAMMED_GROUND`); carried (`CARRIED
 **The view** (client.dll 0x1026b4d0) stands 240 units back while carried and slammed, 86 while pounced, ridden, pounded and
 getting up from a Hunter, 64 while stumbling, for 3 s after being thrown and while getting up from a Charger.
 
-**Not in yet:** `func_block_charge` (36 in 8 maps, mostly for Versus) does not stop a charge; a Charger does not back off
+**`func_block_charge`** (1.1.0): no charge begins across one (`docs/SPEC_modes.md`, section 8).
+
+**Not in yet:** a Charger does not back off
 while the survivor it has pounded is still safe ("Let the survivor get back up!", 0x1043aff0); a joined player's Vita shows
 held survivors without their clips.
 

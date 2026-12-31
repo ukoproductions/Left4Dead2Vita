@@ -196,6 +196,15 @@ bool build_vchr(const CharacterInput& in, std::vector<uint8_t>& out, std::string
     h.anim_libs = o.put(libs);
     h.hitboxes = o.put(hbs);
     h.ragdoll = o.put(in.ragdoll);
+    std::vector<uint32_t> jig;  // v1.1.0 VchrJiggles
+    for (size_t b = 0; b < m.bones.size(); ++b) {
+        if (m.bones[b].jiggle.size() != 30) continue;
+        if (jig.empty()) jig.push_back(0);
+        ++jig[0];
+        jig.push_back(static_cast<uint32_t>(b));
+        jig.insert(jig.end(), m.bones[b].jiggle.begin(), m.bones[b].jiggle.end());
+    }
+    if (!jig.empty()) h.jiggles = o.put(jig).offset;
     h.strings = o.put(str.data);
     o.align();
     h.file_size = static_cast<uint32_t>(o.b.size());

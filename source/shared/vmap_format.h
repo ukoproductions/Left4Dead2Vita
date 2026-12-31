@@ -317,6 +317,7 @@ enum ContentsFlags : uint32_t {
     CONTENTS_WINDOW      = 0x2,
     CONTENTS_GRATE       = 0x8,
     CONTENTS_WATER       = 0x20,
+    CONTENTS_TEAM1       = 0x800,   // v1.1.0 no brush of a map either: the walls that stop the infected that people play (vteam_format.h)
     CONTENTS_TEAM2       = 0x1000,  // v0.66.0 no brush of a map: a box that stops the special infected alone
     CONTENTS_MOVEABLE    = 0x4000,
     CONTENTS_PLAYERCLIP  = 0x10000,

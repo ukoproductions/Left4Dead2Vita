@@ -49,6 +49,10 @@ uint32_t next_cp(const char*& p) {
 }  // namespace
 
 const vfnt::Glyph* HudFont::find(uint32_t cp) const {
+    // v1.1.0 The letters stand in the order of their codes, mostly without a gap: look there first (before, every letter of the
+    // HUD was searched from the font's beginning, two or three times a frame).
+    const size_t guess = glyphs.empty() ? 0 : cp - glyphs[0].codepoint;
+    if (guess < glyphs.size() && glyphs[guess].codepoint == cp) return &glyphs[guess];
     for (const vfnt::Glyph& g : glyphs)
         if (g.codepoint == cp) return &g;
     return nullptr;
@@ -178,7 +182,7 @@ bool batch_for(unsigned tex, Batch::Kind kind) {
 }
 
 void put(float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c, float angle) {
-    const float cx = x + w * 0.5f, cy = y + h * 0.5f, cs = cosf(angle), sn = sinf(angle);
+    const float cx = x + w * 0.5f, cy = y + h * 0.5f, cs = angle != 0.f ? cosf(angle) : 1.f, sn = angle != 0.f ? sinf(angle) : 0.f;
     const float lx[4] = {-w * 0.5f, w * 0.5f, w * 0.5f, -w * 0.5f}, ly[4] = {-h * 0.5f, -h * 0.5f, h * 0.5f, h * 0.5f};
     const float us[4] = {u0, u1, u1, u0}, vs[4] = {v0, v0, v1, v1};
     const int order[6] = {0, 1, 2, 0, 2, 3};
@@ -262,6 +266,36 @@ void hud_line(float x0, float y0, float x1, float y1, float width, uint32_t c) {
     const float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
     if (len < 0.5f) return;
     hud_image(white_texture(), (x0 + x1) * 0.5f - len * 0.5f, (y0 + y1) * 0.5f - width * 0.5f, len, width, 0, 0, 1, 1, c, atan2f(dy, dx));
+}
+
+void hud_pie(unsigned tex, float x, float y, float w, float h, float part, uint32_t c) {
+    part = part < 0 ? 0 : part > 1 ? 1 : part;
+    // The picture's edge as the hand passes it: straight up, then the corners at an eighth, three, five and seven, then up again.
+    static const float kAt[6] = {0, 0.125f, 0.375f, 0.625f, 0.875f, 1.f};
+    auto edge = [](float t, float* u, float* v) {
+        const float a = t * 6.28318531f, sx = sinf(a), sy = -cosf(a), m = fmaxf(fabsf(sx), fabsf(sy));
+        *u = 0.5f + 0.5f * sx / m;
+        *v = 0.5f + 0.5f * sy / m;
+    };
+    for (int i = 0; i < 5 && part > kAt[i]; ++i) {
+        if (!batch_for(tex, Batch::Over)) return;
+        float u[6] = {0.5f}, v[6] = {0.5f};
+        edge(kAt[i], &u[1], &v[1]);
+        edge(part < kAt[i + 1] ? part : kAt[i + 1], &u[2], &v[2]);
+        for (int k = 3; k < 6; ++k) u[k] = v[k] = 0.5f;  // the quad's other half is nothing (mark_cover counts in sixes)
+        for (int k = 0; k < 6; ++k) {
+            V& q = g_v[g_n++];
+            q.x = x + u[k] * w;
+            q.y = y + v[k] * h;
+            q.u = u[k];
+            q.v = v[k];
+            q.c[0] = static_cast<uint8_t>(c >> 24);
+            q.c[1] = static_cast<uint8_t>(c >> 16);
+            q.c[2] = static_cast<uint8_t>(c >> 8);
+            q.c[3] = static_cast<uint8_t>(c);
+        }
+        g_b[g_nb - 1].count += 6;
+    }
 }
 
 void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t c, float angle) {

@@ -30,6 +30,13 @@ public:
     // Each frame before any fraction(): [Bin] gpGlobals' frame count and frame time, and the
     // view origin (the sight trace's start).
     void begin_frame(float frametime, const float eye[3]);
+    // v1.1.0 The sight traces of the points that were asked for in the last frame, on all cores at once in begin_frame (a user's
+    // log: up to 20 a frame, one after another, 1 to 1.9 ms). fraction() takes the answer for a point that has not moved.
+    using Parallel = void (*)(void* jobs, int n, void (*fn)(void*, int, int), void* arg);
+    void set_parallel(Parallel fn, void* jobs) {
+        parallel_ = fn;
+        jobs_ = jobs;
+    }
     // [Bin] 0x1015e3b0 GetPixelVisibility: the visibility (0..1) of `origin` for the caller
     // `key` (the handle; a new key starts at 0 and fades in). The proxy's size is the first
     // call's ([Bin] a set's parameters are set when it is made); its position is this call's.
@@ -61,6 +68,8 @@ private:
         float pos[3] = {0, 0, 0};
         int last_used = 0;
         int pair = -1;  // into pairs_, -1: none (answered by the sight trace)
+        int seen_in = -1;  // v1.1.0 the frame `clear` is of
+        float clear = 0;
         pixelvis::QueryState q;
     };
     struct Pair {
@@ -68,6 +77,7 @@ private:
         bool used = false;
     };
     int find(uint32_t key) const;
+    float sight_to(const float at[3]) const;
     int take_pair();
     bool pair_ready(const Pair& p) const;
 
@@ -81,6 +91,9 @@ private:
     float eye_[3] = {0, 0, 0};
     SightFn sight_ = nullptr;
     void* sight_user_ = nullptr;
+    Parallel parallel_ = nullptr;
+    void* jobs_ = nullptr;
+    std::vector<int> ask_;  // begin_frame
     unsigned prog_ = 0;
     int u_vp_ = -1;
     bool ready_ = false;

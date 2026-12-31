@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "pickups.h"
+#include "../platform/aside.h"
 #include "../anim/animator.h"
 
 #include <math.h>
@@ -93,6 +94,16 @@ void Pickups::clear() {
     back_.clear();  // v0.67.0
     recorded_.clear();
     base_ = 0;
+}
+
+bool Pickups::foresee(const items::Kind* k, const char* data_dir, render::TexFilter filter) {
+    if (!k || k->world.empty() || model_count_ == kMaxModels) return false;
+    for (int i = 0; i < model_count_; ++i)
+        if (k->world == models_[i].body.name) return false;
+    const std::string base = std::string(data_dir) + "/pickups/" + k->world, body = base + ".vchr", anims = base + ".vanm";
+    if (plat::ask_file_ahead(body.c_str()) | plat::ask_file_ahead(anims.c_str())) return true;
+    if (plat::file_ahead(body.c_str()) != plat::Ahead::There || plat::file_ahead(anims.c_str()) == plat::Ahead::Coming) return false;
+    return model_index(k->world, data_dir, filter) >= 0;
 }
 
 int Pickups::model_index(const std::string& stem, const char* data_dir, render::TexFilter filter) {
@@ -267,8 +278,11 @@ void Pickups::setup(ent::System& ents, const items::Catalog& cat, const navm::Na
     place::Params& params = params_;
     const bool by_convars = cvar::get_bool("director_scavenge_item_override", false);  // v1.0.6
     if (by_convars) params.from_convars([](const char* name, float def) { return cvar::get_float(name, def); });
+    const char* params_of = "info_map_parameters";  // v1.1.0 [Bin] 0x102a97e0 Versus has its own, where the map has them
+    for (uint32_t e = 0; e < own && versus_ && !by_convars; ++e)
+        if (strcasecmp(ents.classname(static_cast<int>(e), cls, sizeof cls), "info_map_parameters_versus") == 0) params_of = "info_map_parameters_versus";
     for (uint32_t e = 0; e < own && !by_convars; ++e) {
-        if (strcasecmp(ents.classname(static_cast<int>(e), cls, sizeof cls), "info_map_parameters") != 0) continue;
+        if (strcasecmp(ents.classname(static_cast<int>(e), cls, sizeof cls), params_of) != 0) continue;
         for (const char* key : {"PainPillDensity", "MolotovDensity", "AmmoDensity", "PipeBombDensity", "PistolDensity", "GasCanDensity",
                                 "PropaneTankDensity", "OxygenTankDensity", "MeleeWeaponDensity", "AdrenalineDensity", "DefibrillatorDensity",
                                 "VomitJarDensity", "UpgradepackDensity", "ChainsawDensity", "ConfigurableWeaponDensity",
@@ -701,7 +715,7 @@ bool Pickups::take(int i, items::Inventory& inv, ent::System& ents, const char* 
 }
 
 bool Pickups::take_for(int i, const items::Held& give_back, bool same_gun, ent::System& ents, const char* data_dir, render::TexFilter filter,
-                       items::Held* got, bool* ammo, int* box) {
+                       items::Held* got, bool* ammo, int* box, int who) {
     *got = items::Held();
     *ammo = false;
     *box = 0;
@@ -712,10 +726,10 @@ bool Pickups::take_for(int i, const items::Held& give_back, bool same_gun, ent::
         *box = it.box;
         return true;
     }
-    if (it.box) {  // an upgrade box: [Ours] one survivor, as the player's own
+    if (it.box) {
+        if (box_had(i, who)) return false;
         *box = it.box;
-        it.gone = true;
-        note_gone(i);
+        box_used(i, who);
         return true;
     }
     if (it.ammo) {
@@ -1237,6 +1251,33 @@ void Pickups::list_loose(std::vector<ent::Loose>* out) const {
     }
 }
 
+bool Pickups::attachment(int i, const char* name, float pos[3], float axis[3][3]) const {
+    if (i < 0 || static_cast<size_t>(i) >= items_.size()) return false;
+    const Item& it = items_[static_cast<size_t>(i)];
+    if (it.gone || it.model < 0) return false;
+    const vchrfmt::VchrView& v = models_[it.model].body.view;
+    for (uint32_t a = 0; v.header && a < v.header->attachments.count; ++a) {
+        const vchrfmt::VchrAttachment& at = v.attachments[a];
+        if (at.bone < 0 || strcasecmp(v.str(at.name), name) != 0) continue;
+        // [Ours] at rest: what is thrown has no clip. Its bones hang off each other in their bind pose.
+        float m[12], t[12], w[12];
+        memcpy(m, at.local, sizeof m);
+        for (int b = at.bone; b >= 0; b = v.bones[b].parent) {
+            anim::quat_to_matrix(v.bones[b].quat, v.bones[b].pos, t);
+            anim::mul34(t, m, w);
+            memcpy(m, w, sizeof m);
+        }
+        angle_matrix(it.ang, it.pos, t);
+        anim::mul34(t, m, w);
+        for (int k = 0; k < 3; ++k) {
+            pos[k] = w[k * 4 + 3];
+            for (int c = 0; c < 3; ++c) axis[c][k] = w[k * 4 + c];
+        }
+        return true;
+    }
+    return false;
+}
+
 bool Pickups::live_pipe_bomb(float pos[3]) const {
     for (const Item& it : items_)
         if (!it.gone && it.fuse >= 0) {
@@ -1312,6 +1353,58 @@ void Pickups::destroy(int i, ent::System& ents, float pos[3]) {
     // `scavenge_item_respawn_delay` 20 s. Without that a finale could run out of cans.
     const int from = it.has_held ? it.held.spawner : it.scavenge ? it.entity : -1;
     if (from >= 0) back_.push_back({from, 20.f});
+}
+
+bool Pickups::clusters_begin(const ent::System& ents, const float at[3], float range2, uint32_t seed) {
+    clusters_.clear();
+    cluster_left_ = 0;
+    cluster_rng_ = seed | 1u;
+    struct Can {
+        int spawner;
+        float pos[3], far;
+    };
+    std::vector<Can> cans;
+    auto dist2 = [](const float* a, const float* b) { return (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]); };
+    for (size_t i = 0; i < items_.size(); ++i) {
+        Item& it = items_[i];
+        if (!it.scavenge || !ents.alive(it.entity)) continue;
+        Can c;
+        c.spawner = it.entity;
+        where(it, ents, c.pos);
+        c.far = dist2(c.pos, at);
+        cans.push_back(c);
+        if (!it.gone) it.gone = true, note_gone(static_cast<int>(i));
+    }
+    if (cans.empty()) return false;
+    std::sort(cans.begin(), cans.end(), [](const Can& a, const Can& b) { return a.far != b.far ? a.far < b.far : a.spawner < b.spawner; });
+    std::vector<Can> first;
+    for (const Can& c : cans) {
+        int in = -1;
+        float best = range2;
+        for (size_t k = 0; k < first.size(); ++k)
+            if (const float d = dist2(first[k].pos, c.pos); d < best) best = d, in = static_cast<int>(k);
+        if (in < 0) in = static_cast<int>(first.size()), first.push_back(c), clusters_.push_back({});
+        clusters_[static_cast<size_t>(in)].push_back(c.spawner);
+    }
+    if (log_) log_("scavenge: %d cans in %d clusters", static_cast<int>(cans.size()), static_cast<int>(clusters_.size()));
+    return next_cluster();
+}
+
+bool Pickups::next_cluster() {
+    if (clusters_.empty()) return false;
+    const size_t k = next(&cluster_rng_) % ((clusters_.size() - 1) / 2 + 1);  // [Bin] 0x10287070 RandomInt(0, (count - 1) / 2)
+    const std::vector<int> now = clusters_[k];
+    clusters_.erase(clusters_.begin() + static_cast<long>(k));
+    cluster_left_ = static_cast<int>(now.size());
+    for (int s : now) bring_back(s);
+    if (log_) log_("scavenge: the next cluster has %d cans, %d clusters after it", cluster_left_, static_cast<int>(clusters_.size()));
+    return true;
+}
+
+bool Pickups::cluster_can_poured() {
+    if (cluster_left_ <= 0 || --cluster_left_ > 0) return false;
+    next_cluster();
+    return true;
 }
 
 void Pickups::bring_back(int spawner) {

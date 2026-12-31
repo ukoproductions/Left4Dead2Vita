@@ -38,12 +38,15 @@
 #include "game/vscript.h"
 #include "mesh.h"
 #include "props.h"
+#include "rope.h"
+#include "rope_texture.h"
 #include "proplight.h"
 #include <memory>
 #include "vmap_reader.h"
 #include "lampfile.h"
 #include "vlgt_format.h"
 #include "vsurf_format.h"
+#include "vteam_format.h"
 #include "water.h"
 #include "breakmodels.h"
 #include "fog.h"
@@ -75,6 +78,7 @@ void usage() {
                  "  --surf-only               only the surface and water files (maps/NAME.vsurf: impact decals and footsteps;\n"
                  "                            maps/NAME.vwtr and the water's textures); quick, the .vmap is not written\n"
                  "  --fog-only                only the fog of a map converted before, put right in its .vmap; quick\n"
+                 "  --teams-only              only maps/NAME.vteam, the walls that stop the infected alone; quick\n"
                  "  --name NAME               output name (default: the map name)\n"
                  "  -o OUTDIR                 output root (default " L4D2CONV_DEFAULT_OUT_DIR ")\n"
                  "  --game-dir DIR            game root (default $L4D2_GAME_DIR or the build default)\n"
@@ -136,6 +140,7 @@ int main(int argc, char** argv) {
     bool light_only = false;  // v0.50: only maps/<name>.vlgt
     bool surf_only = false;   // v0.50.1: only maps/<name>.vsurf
     bool fog_only = false;    // v1.0.0: only the fog in maps/<name>.vmap
+    bool teams_only = false;  // v1.1.0: only maps/<name>.vteam
     bool use_nav = true;
     bool addons = false;
     bool lump_files = true;
@@ -171,6 +176,7 @@ int main(int argc, char** argv) {
         else if (a == "--light-only") light_only = true;
         else if (a == "--surf-only") surf_only = true;
         else if (a == "--fog-only") fog_only = true;
+        else if (a == "--teams-only") teams_only = true;
         else if (a == "--baked-props") baked_props = true;
         else if (a == "--chunk-verts") vopt.max_chunk_vertices = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--no-collision") vopt.collision = false;
@@ -271,6 +277,104 @@ int main(int argc, char** argv) {
     }
     bsp_bytes.clear();
     bsp_bytes.shrink_to_fit();
+    // v1.1.0 the walls that stand in the way of some only (maps/<name>.vteam); none: no file.
+    auto write_teams = [&]() -> int {
+        std::vector<vmapfmt::Plane> planes;
+        std::vector<vteamfmt::Brush> brushes;
+        std::vector<vteamfmt::Box> boxes;
+        for (const bspmesh::BrushEntity& be : bspmesh::brush_entities(bmap)) {
+            const bool clip = be.classname == "func_playerinfected_clip", charge = be.classname == "func_block_charge";
+            if (!clip && !charge) continue;
+            vmf::Bounds all;
+            all.lo = {1e30, 1e30, 1e30};
+            all.hi = {-1e30, -1e30, -1e30};
+            for (int bi : bmap.model_brushes(be.model)) {
+                bspmesh::PlacedBrush pb;
+                if (!bspmesh::place_brush(bmap, bi, be, &pb)) continue;
+                all.lo = {std::min(all.lo.x, pb.box.lo.x), std::min(all.lo.y, pb.box.lo.y), std::min(all.lo.z, pb.box.lo.z)};
+                all.hi = {std::max(all.hi.x, pb.box.hi.x), std::max(all.hi.y, pb.box.hi.y), std::max(all.hi.z, pb.box.hi.z)};
+                if (!clip) continue;
+                vteamfmt::Brush b{};
+                b.first_plane = static_cast<uint32_t>(planes.size());
+                b.plane_count = static_cast<uint32_t>(pb.planes.size());
+                b.entity = be.entity;
+                for (int k = 0; k < 3; ++k) {
+                    b.mn[k] = static_cast<float>(k == 0 ? pb.box.lo.x : k == 1 ? pb.box.lo.y : pb.box.lo.z);
+                    b.mx[k] = static_cast<float>(k == 0 ? pb.box.hi.x : k == 1 ? pb.box.hi.y : pb.box.hi.z);
+                }
+                for (const geom::Plane& p : pb.planes)
+                    planes.push_back({{static_cast<float>(p.n.x), static_cast<float>(p.n.y), static_cast<float>(p.n.z)}, static_cast<float>(p.d)});
+                brushes.push_back(b);
+            }
+            if (charge && all.lo.x <= all.hi.x)
+                boxes.push_back({{static_cast<float>(all.lo.x), static_cast<float>(all.lo.y), static_cast<float>(all.lo.z)},
+                                 {static_cast<float>(all.hi.x), static_cast<float>(all.hi.y), static_cast<float>(all.hi.z)}});
+        }
+        // What the infected alone see on the walls.
+        std::vector<vteamfmt::Mark> marks;
+        std::vector<vteamfmt::Corner> corners;
+        auto mark_faces = [&](const bspmesh::BrushEntity& be) {
+            const bsp::Model& md = bmap.models[static_cast<size_t>(be.model)];
+            for (int fi = md.first_face; fi < md.first_face + md.num_faces; ++fi) {
+                const bsp::Face& f = bmap.faces[static_cast<size_t>(fi)];
+                if (f.texinfo < 0 || static_cast<size_t>(f.texinfo) >= bmap.texinfo_material.size()) continue;
+                const std::string& mat = bmap.texinfo_material[static_cast<size_t>(f.texinfo)];
+                const uint32_t kind = mat == "tools/climb_versus" ? vteamfmt::kClimb : mat == "tools/climb_alpha" ? vteamfmt::kClimbAlpha : mat == "tools/wrongway" ? vteamfmt::kWrongWay
+                                                                                                                                                                          : vteamfmt::kMarkKinds;
+                if (kind == vteamfmt::kMarkKinds) continue;
+                const bsp::TexInfo& ti = bmap.texinfo[static_cast<size_t>(f.texinfo)];
+                if (ti.texdata < 0 || static_cast<size_t>(ti.texdata) >= bmap.texdata.size()) continue;
+                const bsp::TexData& td = bmap.texdata[static_cast<size_t>(ti.texdata)];
+                std::vector<vmf::Vec3> poly = bsp::face_polygon(bmap, f);
+                if (poly.size() < 3 || poly.size() > 64 || td.width < 1 || td.height < 1) continue;
+                std::reverse(poly.begin(), poly.end());  // counter-clockwise from the front, as the .vmap's faces
+                marks.push_back({be.entity, kind, static_cast<uint32_t>(corners.size()), static_cast<uint32_t>(poly.size())});
+                for (const vmf::Vec3& p : poly) {
+                    const vmf::Vec3 w = be.place(p);
+                    vteamfmt::Corner c{{static_cast<float>(w.x), static_cast<float>(w.y), static_cast<float>(w.z)}, {0, 0}};
+                    for (int k = 0; k < 2; ++k)
+                        c.uv[k] = static_cast<float>((p.x * ti.tex[k][0] + p.y * ti.tex[k][1] + p.z * ti.tex[k][2] + ti.tex[k][3]) / (k ? td.height : td.width));
+                    corners.push_back(c);
+                }
+            }
+        };
+        mark_faces(bspmesh::BrushEntity());  // the world's own
+        for (const bspmesh::BrushEntity& be : bspmesh::brush_entities(bmap))
+            if (be.model > 0) mark_faces(be);
+        const fs::path file = fs::path(out_dir) / "maps" / (name + ".vteam");
+        std::error_code ec;
+        if (brushes.empty() && boxes.empty() && marks.empty()) {
+            fs::remove(file, ec);
+            std::printf("team walls      none\n");
+            return 0;
+        }
+        std::vector<uint8_t> b(sizeof(vteamfmt::Header) + planes.size() * sizeof planes[0] + brushes.size() * sizeof brushes[0] + boxes.size() * sizeof(vteamfmt::Box) +
+                               marks.size() * sizeof marks[0] + corners.size() * sizeof corners[0]);
+        vteamfmt::Header h{};
+        std::memcpy(h.magic, vteamfmt::kMagic, 4);
+        h.version = vteamfmt::kVersion;
+        h.plane_count = static_cast<uint32_t>(planes.size());
+        h.brush_count = static_cast<uint32_t>(brushes.size());
+        h.box_count = static_cast<uint32_t>(boxes.size());
+        h.mark_count = static_cast<uint32_t>(marks.size());
+        h.corner_count = static_cast<uint32_t>(corners.size());
+        uint8_t* to = b.data();
+        auto put = [&](const void* from, size_t n) { if (n) std::memcpy(to, from, n); to += n; };
+        put(&h, sizeof h);
+        put(planes.data(), planes.size() * sizeof planes[0]);
+        put(brushes.data(), brushes.size() * sizeof brushes[0]);
+        put(boxes.data(), boxes.size() * sizeof(vteamfmt::Box));
+        put(marks.data(), marks.size() * sizeof marks[0]);
+        put(corners.data(), corners.size() * sizeof corners[0]);
+        vteamfmt::View v;
+        std::string err;
+        if (!vteamfmt::parse(b.data(), b.size(), &v)) { std::fprintf(stderr, "internal error: written .vteam fails validation\n"); return 3; }
+        if (!write_file(file, b, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+        std::printf("team walls      %zu brushes for the infected, %zu boxes against charges, %zu marks they see, %zu bytes\n", brushes.size(), boxes.size(), marks.size(), b.size());
+        return 0;
+    };
+    if (!fog_only && !light_only && !surf_only)
+        if (const int bad = write_teams(); bad || teams_only) return bad;
     // v1.0.0 a map converted before the fog's strength was read: its fog is put right in the file as it is. A file
     // that is right already is not touched, so that nobody copies it to the Vita again for nothing.
     if (fog_only) {
@@ -452,6 +556,7 @@ int main(int argc, char** argv) {
     if (light_only) return write_vlgt();
     std::vector<props::CollisionHull> prop_hulls;
     props::Instances prop_instances;
+    physconv::Bodies bodies;  // v1.1.0 maps/<name>.vphys
     // v0.65.0 the surfaces the map's collision planes are made of (maps/<name>.vsurf).
     breakmodels::Surfaces surfs;
     const bool surfs_ok = gfs_ok && surfs.load(gfs);
@@ -516,6 +621,7 @@ int main(int argc, char** argv) {
         props::Stats pst;
         const size_t faces_before = m.faces.size();
         if (!baked_props) po.instances = &prop_instances;
+        if (!baked_props && surfs_ok) po.bodies = &bodies;
         props::add_props(map, gfs, po, m, pst, &prop_hulls);
         std::printf("prop collision  %zu hulls from %zu props (%zu without .phy, %zu doors/non-solid/ragdolls, %zu small debris, %zu bad hulls)\n",
                     pst.coll_hulls, pst.coll_props, pst.coll_no_phy, pst.coll_not_solid, pst.coll_debris, pst.coll_bad_hulls);
@@ -544,6 +650,44 @@ int main(int argc, char** argv) {
         for (const auto& [cls, n] : pst.by_class) std::printf("                %-30s %zu\n", cls.c_str(), n);
         for (const std::string& f : pst.failures) std::printf("  prop failed: %s\n", f.c_str());
         (void)faces_before;
+        // v1.1.0 the brush entities that the physics moves, too. [SDK] vbsp's ConvertModelToPhysCollide: their weight is
+        // that of their material.
+        for (const vmf::Entity& e : map.entities) {
+            const std::string mdl(e.get("model"));
+            if (!po.bodies || e.classname.rfind("func_physbox", 0) != 0 || mdl.size() < 2 || mdl[0] != '*' || e.get("_ent_index").empty()) continue;
+            bspmesh::BrushEntity at;
+            bspmesh::set_placement(&at, e);
+            phy::Collision c;
+            c.solid_count = 1;
+            double cubic = 0;
+            std::string of;
+            for (int bi : bmap.model_brushes(std::atoi(mdl.c_str() + 1))) {
+                const bsp::Brush& br = bmap.brushes[static_cast<size_t>(bi)];
+                std::vector<phy::Plane> planes;
+                for (int k = 0; k < br.num_sides; ++k) {
+                    const bsp::Plane& pl = bmap.planes[bmap.sides[static_cast<size_t>(br.first_side + k)].plane];
+                    const vmf::Vec3 pn = at.turn(pl.n);
+                    planes.push_back({pn, pl.d + geom::dot(pn, at.origin)});
+                    const int ti = bmap.sides[static_cast<size_t>(br.first_side + k)].texinfo;
+                    if (!of.empty() || ti < 0 || static_cast<size_t>(ti) >= bmap.texinfo_material.size()) continue;
+                    const std::string& mn = bmap.texinfo_material[static_cast<size_t>(ti)];
+                    if (mn.rfind("tools/", 0) == 0) continue;
+                    vmt::Loader vl;
+                    vl.fs = &gfs;
+                    const vmt::Material mt = vl.load(mn);
+                    const auto sp = mt.params.find("$surfaceprop");
+                    if (sp != mt.params.end()) of = sp->second;
+                }
+                phy::Hull h;
+                if (!physconv::hull_of(planes, &h)) continue;
+                cubic += physconv::volume_of(h);
+                c.hulls.push_back(std::move(h));
+            }
+            char text[160];
+            std::snprintf(text, sizeof text, "solid {\n\"mass\" \"%f\"\n\"surfaceprop\" \"%s\"\n}\n", std::max(1.0, cubic * 1.6387064e-5 * surfs.get(of).density), of.c_str());
+            c.text = text;
+            bodies.add(std::atoi(std::string(e.get("_ent_index")).c_str()), vphysfmt::kNone, "*" + mdl, c, vphysfmt::kBrush);
+        }
     }
     assets::Library lib;
     if (textures && !surf_only) {
@@ -711,6 +855,16 @@ int main(int argc, char** argv) {
         std::printf("surfaces        %zu surfaces; %zu of %zu collision planes with one, %zu bytes\n", surf_table.size(), known, vst.plane_materials.size(), vb.size());
     }
 
+    if (!baked_props && surfs_ok) {  // v1.1.0 what the physics moves
+        physconv::Stats ps;
+        const std::vector<uint8_t> pb = physconv::write(bodies, surfs, surf_table, &ps);
+        vphysfmt::View pv;
+        if (!vphysfmt::parse(pb.data(), pb.size(), &pv)) { std::fprintf(stderr, "internal error: written .vphys fails validation\n"); return 3; }
+        if (!write_file(fs::path(out_dir) / "maps" / (name + ".vphys"), pb, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
+        std::printf("physics         %zu bodies, %zu pieces of what breaks, %zu shapes (%zu convex pieces, %zu corners), %zu left out, %zu bytes\n", ps.bodies,
+                    ps.pieces_of_broken, ps.shapes, ps.pieces, ps.points, ps.left_out, ps.bytes);
+    }
+
     // Self-check with the same reader the Vita uses.
     vmapfmt::VmapView view;
     const char* perr = nullptr;
@@ -809,6 +963,19 @@ int main(int argc, char** argv) {
 
     if (const int rc = write_vlgt()) return rc;
 
+    if (textures && gfs_ok) {  // v1.1.0 what its ropes and cables are drawn with
+        std::set<std::string> ropes;
+        for (const vmf::Entity& e : map.entities)
+            if (e.classname == "move_rope" || e.classname == "keyframe_rope")
+                ropes.insert(rope::def_of([&](const char* k) { return std::string(e.get(k)); }, 0).material);
+        for (const std::string& m : ropes) {
+            std::vector<uint8_t> vt;
+            std::string e;
+            if (!ropetex::build(gfs, m, tex_max, vt, &e) || !write_file(fs::path(out_dir) / "textures" / "rope" / (m + ".vtex"), vt, &e))
+                std::printf("warning         rope material %s: %s\n", m.c_str(), e.c_str());
+        }
+        if (!ropes.empty()) std::printf("ropes           %zu materials\n", ropes.size());
+    }
     // v0.66.4: what lamps with a style add (switched and blinking ones), and the glows drawn over
     // lamps, as <name>.vlamp.
     {

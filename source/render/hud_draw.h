@@ -71,6 +71,8 @@ void hud_rect(float x, float y, float w, float h, uint32_t rgba);
 void hud_rect_fade(float x, float y, float w, float h, uint32_t rgb, int a0, int a1, bool horizontal);
 // v0.50: a solid line from (x0, y0) to (x1, y1), `width` pixels wide.
 void hud_line(float x0, float y0, float x1, float y1, float width, uint32_t rgba);
+// v1.1.0 [SDK] CircularProgressBar: the part of the picture that a clock's hand has passed, from the top to the right.
+void hud_pie(unsigned tex, float x, float y, float w, float h, float part, uint32_t rgba);
 void hud_icon(const HudIcon& ic, float x, float y, float w, float h, uint32_t rgba, float angle = 0);
 // Text with its cell top at y; a 1-pixel drop shadow when `shadow` (vgui "dropshadow").
 // Returns the pen x after the text.

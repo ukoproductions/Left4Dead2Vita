@@ -3,6 +3,8 @@
 
 #include "pose.h"
 
+#include "jiggle.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -298,14 +300,21 @@ void mul34(const float a[12], const float b[12], float o[12]) {
     }
 }
 
-void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out, PoseScratch* scratch) {
+void skin_matrices(const vchrfmt::VchrView& body, const Pose& pose, const float model[12], float* out, PoseScratch* scratch, jiggle::Body* swing) {
     const uint32_t nb = body.header->bones.count;
     float* world = (scratch ? scratch : &default_scratch())->world;
     float local[12];
+    const uint32_t swinging = !swing ? 0 : body.jiggle_count < jiggle::Body::kMax ? body.jiggle_count : jiggle::Body::kMax;
+    uint32_t next = 0;
     for (uint32_t b = 0; b < nb && b < kMaxBones; ++b) {
         quat_to_matrix(pose.rot + b * 4, pose.pos + b * 3, local);
         const int p = body.bones[b].parent;
         mul34(p >= 0 ? world + p * 12 : model, local, world + b * 12);
+        if (next < swinging && static_cast<uint32_t>(body.jiggles[next].bone) == b) {
+            memcpy(local, world + b * 12, sizeof local);
+            jiggle::step(body.jiggles[next], swing->s[next], swing->now, local, world + b * 12);
+            ++next;
+        }
         mul34(world + b * 12, body.bones[b].pose_to_bone, out + b * 12);
     }
 }

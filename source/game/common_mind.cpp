@@ -161,7 +161,7 @@ struct Run {
     const Tuning& t;
     bpath::World way;       // the map, with whose way it is
     bpath::Shape shape;
-    zloco::Body bodies[4];
+    zloco::Body bodies[kTeam];
     float near[kMaxOthers][3];
     const Other* near_who[kMaxOthers];
     int near_n = 0;
@@ -281,7 +281,7 @@ Run::Run(Agent* agent, const Context* ctx, const Tuning& tuning)
     scene.way = &way;
     scene.bodies = bodies;
     scene.calm = m.arousal == 0;  // v1.0.6
-    for (int i = 0; i < c->team_n && i < 4; ++i) {
+    for (int i = 0; i < c->team_n && i < kTeam; ++i) {
         const Context::Body& b = c->team[i];
         if (!b.alive) continue;
         zloco::Body& o = bodies[scene.body_n++];
@@ -652,8 +652,8 @@ bool Run::find(const Prey& p, Target* o) const {
 }
 
 int Run::anybody() {
-    int who[4], n = 0;
-    for (int i = 0; c && i < c->team_n && n < 4; ++i)
+    int who[kTeam], n = 0;
+    for (int i = 0; c && i < c->team_n && n < kTeam; ++i)
         if (alive(i)) who[n++] = i;
     return n ? who[rint(0, n - 1)] : -1;
 }
@@ -1193,6 +1193,7 @@ Result Run::chase_contact(int i, const Event& e) {
             if (!stuck && o.walkable) break;
             if (faces > (stuck ? 0.f : 0.9f) || e.start_solid) return first_do(beat, 1);
             break;
+        case obst::Kind::Loose:
         case obst::Kind::None: break;
     }
     return go(1);
@@ -1238,7 +1239,7 @@ void Run::blow(const Prey& p) {
     if (!clear(e, o.mid, kBlowMask, p.kind == Prey::Thing ? p.model : -1)) return;
     if (p.kind == Prey::Thing) {
         infected::strike(&a, p.model, obst::Striker::Common, 1);
-    } else if (p.kind == Prey::Survivor && p.slot < 4) {
+    } else if (p.kind == Prey::Survivor && p.slot < kTeam) {
         ++m.hits[p.slot];
     } else if (p.kind == Prey::Infected) {
         if (m.hit_uid != p.uid) m.hits_it = 0;

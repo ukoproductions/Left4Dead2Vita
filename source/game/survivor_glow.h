@@ -27,6 +27,18 @@ constexpr float kBile[3] = {1.f, 0.4f, 0.f};               // cl_glow_survivor_v
 constexpr float kInfectedBile[3] = {0.79f, 0.07f, 0.72f};  // cl_glow_infected_vomit
 constexpr float kAbility[3] = {1.f, 0.f, 0.f};             // cl_glow_ability
 
+// v1.1.0 as the infected see them. [Bin] client.dll 0x102524d0 (cl_glow_survivor_health_crit, _low, _med, _high), 0x1026ece0.
+constexpr float kInfected[3] = {0.3f, 0.4f, 1.f};          // cl_glow_infected: each other
+constexpr float kHealth[4][3] = {{0.63f, 0.098f, 0.098f}, {0.7f, 0.25f, 0.f}, {0.59f, 0.48f, 0.032f}, {0.039f, 0.69f, 0.196f}};
+constexpr float kLimp = 40.f;                              // survivor_limp_health
+constexpr float kBleed = 0.3f, kBleedSpeed = 10.f;         // cl_glow_survivor_health_bleed_pulse_amount, _speed
+// Which of kHealth: `health` with what pills and shots lend (cl_glow_survivor_health_include_buffer 1).
+inline int health_level(bool down, bool last_life, float health, float max_health) {
+    const float part = max_health > 0 ? fmaxf(0.f, fminf(1.f, health / max_health)) : 0.f;
+    if (down || (last_life && health <= 1.f)) return 0;
+    return part < 0.25f ? 1 : part < kLimp * 0.01f ? 2 : 3;
+}
+
 struct Looker {
     float view[3] = {0, 0, 0}, fwd[3] = {1, 0, 0};  // where the picture is taken from, and which way
     float eye[3] = {0, 0, 0};                       // the eye of the survivor who looks
@@ -95,6 +107,19 @@ public:
         }
         if (m.down || m.held) strength_ = 1.f;
         strength_ = fmaxf(strength_, by_distance(length(e) * by.zoom));
+    }
+    // v1.1.0 [Bin] 0x10258047: for one of the infected a survivor shows as loud as they are (noise::Level::outline), however near.
+    void by_noise(const Looker& by, const Mate& m, float loud) {
+        const float d[3] = {m.eye[0] - by.view[0], m.eye[1] - by.view[1], m.eye[2] - by.view[2]};
+        const float along = d[0] * by.fwd[0] + d[1] * by.fwd[1] + d[2] * by.fwd[2];
+        strength_ = along < kAhead * sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) ? 0.f : fmaxf(0.f, fminf(1.f, loud));
+        hidden_for_ = seen_for_ = -1.f;
+    }
+    // ... in the colour of their health; it beats while borrowed health runs out. `now`: the time, in seconds.
+    void health_color(const Mate& m, int level, bool bleeds, float now, float rgb[3]) const {
+        const float* c = m.biled ? kInfectedBile : kHealth[level < 0 ? 0 : level > 3 ? 3 : level];
+        const float s = (m.biled ? 1.f : strength_) * (bleeds && !m.biled ? sinf(now * kBleedSpeed) * kBleed + 1.f : 1.f);
+        for (int k = 0; k < 3; ++k) rgb[k] = c[k] * s * kBrightness;
     }
     // Nobody to be seen (gone, or put somewhere else in this moment).
     void clear() { strength_ = 0, hidden_for_ = seen_for_ = -1.f; }

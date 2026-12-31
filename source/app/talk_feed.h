@@ -40,7 +40,7 @@ public:
         std::string self_name, map, mode = "coop";
         int chapter = 0;                     // in its campaign, from 0
         float eye[3] = {0, 0, 0}, fwd[3] = {1, 0, 0};
-        float intensity[4] = {0, 0, 0, 0};   // the director's, by survivor
+        float intensity[5] = {};   // the director's, by survivor
         bool talk = true;                    // the game is under way (no intro, no menu)
         bool remote = false;                 // the host says who speaks: this Vita only asks
         // v1.0.6 what this player's crosshair rests on (the thing the client would make glow), and what they press.
@@ -139,7 +139,7 @@ private:
 
     Frame f_;
     talker::System& rules_;
-    State st_[4];
+    State st_[5];
     double now_ = 0, think_at_ = 0, near_at_ = 0;
     int think_ = 0, campaign_random_ = 0;
     bool near_said_ = false, spots_read_ = false;

@@ -25,14 +25,17 @@ constexpr uint32_t kMagic = 0x564E344Cu;  // "L4NV" on the wire
 // weapons by their own names (6); v0.63.0 the host has every survivor's lines, clients ask (8);
 // v0.65.0 survivors hanging from ledges, and being lifted (9); v0.66.0 buttons held down, gas cans
 // that glow (10); v0.66.2 the Spitters' spit and acid (11); v0.67.0 online games: Knock, and Info says which lobby
-// it is (12); v1.0.1 the Smokers' tongues, and lobbies by message servers (14).
-constexpr uint16_t kProtocolVersion = 14;
+// it is (12); v1.0.1 the Smokers' tongues, and lobbies by message servers (14); v1.1.0 players as the infected, rounds,
+// ghosts, the score table (15), what struck an infected and where (16).
+constexpr uint16_t kProtocolVersion = 16;
 // [SDK] Source's default game port (hostport 27015). Ours listens there too, so a LAN search
 // can find hosts by broadcasting to one port.
 constexpr uint16_t kDefaultPort = 27015;
 constexpr int kMaxPlayers = 4;  // co-op: the four survivors
 constexpr size_t kNameMax = 31, kModeMax = 31, kMapMax = 63;
-constexpr int kCharacterCount = 5;  // menu::kCharacters: four survivors and Random
+constexpr int kAnyCharacter = 4;    // menu::kCharacters: four survivors, then Random
+constexpr int kInfectedChoice = 5;  // v1.1.0 to play the infected first, in a mode with two teams
+constexpr int kCharacterCount = 6;
 constexpr int kDifficultyCount = 4;
 
 enum class Kind : uint8_t { Oob = 1, Connected = 2 };

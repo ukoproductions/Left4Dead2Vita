@@ -34,6 +34,7 @@ inline float just_above(float f) {
 }  // namespace
 
 int World::add_box(const float mn[3], const float mx[3], uint32_t contents, bool enabled) {
+    changing();
     Box b;
     for (int a = 0; a < 3; ++a) {
         b.mn[a] = mn[a];
@@ -66,6 +67,7 @@ bool World::in_trigger(const float p[3], uint32_t kind) const {
 }
 
 void World::place_box(int i, const float xf[12], const float mn[3], const float mx[3]) {
+    changing();
     if (i < 0 || i >= static_cast<int>(boxes_.size())) return;
     Box& b = boxes_[static_cast<size_t>(i)];
     for (int a = 0; a < 3; ++a) b.mn[a] = b.mx[a] = xf[a * 4 + 3];
@@ -94,11 +96,67 @@ void World::place_box(int i, const float xf[12], const float mn[3], const float 
 }
 
 void World::set_box_enabled(int i, bool on) {
+    changing();
     if (i >= 0 && i < static_cast<int>(boxes_.size())) boxes_[static_cast<size_t>(i)].enabled = on;
 }
 
+void World::set_team_walls(const vteamfmt::View& v) {
+    changing();
+    clips_.clear();
+    clip_planes_.assign(v.planes, v.planes + v.plane_count);
+    charge_boxes_.assign(v.boxes, v.boxes + v.box_count);
+    for (uint32_t i = 0; i < v.brush_count; ++i) {
+        Clip c;
+        static_cast<vteamfmt::Brush&>(c) = v.brushes[i];
+        clips_.push_back(c);
+    }
+}
+
+void World::check_team_walls(bool (*there)(void*, int), void* ctx) {
+    for (Clip& c : clips_)
+        if (c.on && c.entity >= 0) c.on = there(ctx, c.entity);
+}
+
+void World::trace_clips(const float start[3], const float end[3], const float mins[3], const float maxs[3], Trace* tr) const {
+    float lo[3], hi[3];
+    for (int a = 0; a < 3; ++a) {
+        lo[a] = (start[a] < end[a] ? start[a] : end[a]) + mins[a] - 1.f;
+        hi[a] = (start[a] > end[a] ? start[a] : end[a]) + maxs[a] + 1.f;
+    }
+    for (const Clip& c : clips_) {
+        if (tr->all_solid) return;
+        if (!c.on || c.mx[0] < lo[0] || c.mn[0] > hi[0] || c.mx[1] < lo[1] || c.mn[1] > hi[1] || c.mx[2] < lo[2] || c.mn[2] > hi[2]) continue;
+        trace_planes(clip_planes_.data() + c.first_plane, c.plane_count, vmapfmt::CONTENTS_TEAM1, 0xFFFFFFFFu, start, end, mins, maxs, tr);
+    }
+}
+
+bool World::charge_blocked(const float a[3], const float b[3]) const {
+    for (const vteamfmt::Box& x : charge_boxes_) {
+        float in = 0.f, out = 1.f;
+        bool meets = true;
+        for (int k = 0; k < 3 && meets; ++k) {
+            const float d = b[k] - a[k];
+            if (d > -1e-6f && d < 1e-6f) {
+                meets = a[k] >= x.mn[k] && a[k] <= x.mx[k];
+                continue;
+            }
+            float t0 = (x.mn[k] - a[k]) / d, t1 = (x.mx[k] - a[k]) / d;
+            if (t0 > t1) std::swap(t0, t1);
+            in = t0 > in ? t0 : in;
+            out = t1 < out ? t1 : out;
+            meets = in <= out;
+        }
+        if (meets) return true;
+    }
+    return false;
+}
+
 void World::clear() {
+    changing();
     boxes_.clear();
+    clips_.clear();
+    clip_planes_.clear();
+    charge_boxes_.clear();
     brushes_ = nullptr;
     planes_ = nullptr;
     brush_count_ = plane_count_ = 0;
@@ -567,6 +625,7 @@ void World::trace(const float start[3], const float end[3], const float mins[3],
         }
         // v0.53.4: the scripts' blocker boxes.
         for (size_t i = 0; i < boxes_.size() && !tr->all_solid; ++i) trace_box(i, start, end, mins, maxs, lo, hi, mask, tr);
+        if ((mask & vmapfmt::CONTENTS_TEAM1) && !clips_.empty()) trace_clips(start, end, mins, maxs, tr);  // v1.1.0
     }
     ended(start, end, tr);
 }
@@ -1028,6 +1087,7 @@ void World::trace_moved(uint32_t mi, const float start[3], const float end[3], c
 
 void World::set_model(uint32_t m, const float xf[12], bool solid) {
     if (m >= models_.size()) return;
+    changing();
     Model& md = models_[m];
     if (md.trigger) solid = false;
     const bool at_spawn = xf[0] == 1 && xf[1] == 0 && xf[2] == 0 && xf[3] == 0 && xf[4] == 0 && xf[5] == 1 && xf[6] == 0 &&
@@ -1036,6 +1096,7 @@ void World::set_model(uint32_t m, const float xf[12], bool solid) {
     if (!at_spawn || md.moved) {
         // Once moved, traced from the moving list with world-space planes instead of the grid.
         md.moved = true;
+        memcpy(md.xf, xf, sizeof md.xf);
         // v0.67.0 The map's brushes have planes along the axes, without which a box beside a slanted corner counts as
         // inside. Those turn with the brush, so a turned one gets them anew, from its box. Before, a door half open was up to
         // half a body wider at its edge.

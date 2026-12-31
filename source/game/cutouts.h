@@ -22,6 +22,8 @@
 //   15 or 16 counts as hitbox 14. Among the gunshot wounds listing the hit hitbox (fatal ones
 //   only when the hit kills), one is picked at random (up to 8 candidates).
 // - Explosions and the chainsaw pick among the wounds of their type, any hitbox.
+// - v1.1.0 A melee weapon whose script says "decapitates" asks for a decapitation at the hit hitbox first; else, and
+//   for the others, see melee().
 // - The lists by model: female, L4D1 male, L4D1 female, CEDA, riot ("laughriot") each have their
 //   own file; Jimmy Gibbs and the hospital patient none; the rest scripts/damagecutout.txt.
 #pragma once
@@ -31,6 +33,8 @@
 
 #include <string>
 #include <vector>
+
+#include "melee_swing.h"
 
 namespace cutout {
 
@@ -66,6 +70,9 @@ struct Cutout {
     std::string particle_attach;
     Ellipsoid ell[2];
     int ell_count = 0;
+    // v1.1.0 a slash wound's "SwingStart" and "SwingEnd" (from which side to which the blade went) and "Back".
+    swing::Side from = swing::Side::None, to = swing::Side::None;
+    bool back = false;
 };
 
 enum List { kDefault, kL4D1, kFemale, kFemaleL4D1, kCeda, kRiot, kListCount, kNone = -1 };
@@ -91,6 +98,16 @@ bool request(const std::vector<Cutout>& set, Wounds* w, int cut);
 int gunshot(const std::vector<Cutout>& set, Wounds* w, int hitbox, bool fatal, uint32_t* rng);
 // [Bin] a wound of type `mask` on `hitbox` (-1: any); returns the wound added or -1.
 int by_type(const std::vector<Cutout>& set, Wounds* w, uint32_t mask, int hitbox, uint32_t* rng);
+
+// v1.1.0 [Bin] server.dll 0x10404ff0 what a melee weapon that killed leaves: among the wounds that list the hit hitbox
+// one at random (up to 8). A blade's have to be slash or dismember ones, a club's blunt ones (no list has any); what is
+// both needs both. A slash has to go the way the swing went, on the side that was hit (`back`: it was struck from
+// behind), and goes on nobody that has one.
+struct Blade {
+    bool slash = false, club = false, back = false;
+    swing::Side from = swing::Side::None, to = swing::Side::None;
+};
+int melee(const std::vector<Cutout>& set, Wounds* w, int hitbox, const Blade& b, uint32_t* rng);
 
 // The ellipsoid as three rows (x y z w) taking a bind-pose point to the unit sphere's space:
 // inside when the result's length is under 1. Axes: LookAt (scaled by Scale z), Up (Scale y)

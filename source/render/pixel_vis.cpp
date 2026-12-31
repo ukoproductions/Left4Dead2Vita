@@ -50,6 +50,9 @@ bool PixelVis::init() {
     }
     u_vp_ = glGetUniformLocation(prog_, "uVP");
     ready_ = true;
+#ifdef L4D2VITA_ONLINE_TEST
+    counts_nothing_ = true;  // as on a Vita: the emulator counts, and what a Vita does would never be tried
+#endif
     return true;
 }
 
@@ -57,6 +60,29 @@ void PixelVis::begin_frame(float frametime, const float eye[3]) {
     ++frame_;
     frametime_ = frametime;
     memcpy(eye_, eye, sizeof eye_);
+    if (!parallel_ || !sight_) return;
+    ask_.clear();
+    for (size_t i = 0; i < sets_.size(); ++i)
+        if (sets_[i].last_used == frame_ - 1 && (sets_[i].pair < 0 || counts_nothing_)) ask_.push_back(static_cast<int>(i));
+    if (ask_.size() < 2) return;
+    parallel_(jobs_, static_cast<int>(ask_.size()), [](void* me, int k, int) {
+        PixelVis& v = *static_cast<PixelVis*>(me);
+        Set& s = v.sets_[static_cast<size_t>(v.ask_[static_cast<size_t>(k)])];
+        s.clear = v.sight_to(s.pos);
+        s.seen_in = v.frame_;
+    }, this);
+}
+
+// [SDK] PixelVisibility_FractionVisible without hardware queries: GlowSightDistance with a trace from the view origin,
+// stopped 4 units short; 1 when clear, else 0.
+float PixelVis::sight_to(const float at[3]) const {
+    const float d[3] = {at[0] - eye_[0], at[1] - eye_[1], at[2] - eye_[2]};
+    const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!(len > 0.f)) return 0.f;
+    float end[3] = {at[0], at[1], at[2]};
+    if (len > 4.f)
+        for (int k = 0; k < 3; ++k) end[k] -= d[k] / len * 4.f;
+    return !sight_ || sight_(eye_, end, sight_user_) ? 1.f : 0.f;
 }
 
 int PixelVis::find(uint32_t key) const {
@@ -115,18 +141,18 @@ float PixelVis::fraction(uint32_t key, const float origin[3], float size) {
     }
     Set& s = sets_[static_cast<size_t>(i)];
     s.last_used = frame_;
+    const bool seen = s.seen_in == frame_ && memcmp(s.pos, origin, sizeof s.pos) == 0;
     memcpy(s.pos, origin, sizeof s.pos);
     if (s.pair < 0 || counts_nothing_) {
-        // [SDK] PixelVisibility_FractionVisible without hardware queries: GlowSightDistance with
-        // a trace from the view origin, stopped 4 units short; 1 when clear, else 0.
         ++stats_.no_query;
-        const float d[3] = {origin[0] - eye_[0], origin[1] - eye_[1], origin[2] - eye_[2]};
-        const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        if (!(len > 0.f)) return 0.f;
-        float end[3] = {origin[0], origin[1], origin[2]};
-        if (len > 4.f)
-            for (int k = 0; k < 3; ++k) end[k] -= d[k] / len * 4.f;
-        return !sight_ || sight_(eye_, end, sight_user_) ? 1.f : 0.f;
+#ifdef L4D2VITA_ONLINE_TEST
+        if (seen) {
+            static uint32_t looks = 0, differ = 0;
+            differ += s.clear != sight_to(origin);
+            if (++looks % 5000 == 0) LOGI("sight check: %u looks, %u differ", static_cast<unsigned>(looks), static_cast<unsigned>(differ));
+        }
+#endif
+        return seen ? s.clear : sight_to(origin);
     }
     int pixels = -1, possible = -1;
     if (!(s.q.flags & pixelvis::kRead) && s.q.frame_issued != -1) {

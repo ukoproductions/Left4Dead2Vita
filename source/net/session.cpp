@@ -47,7 +47,7 @@ bool Host::start(Socket* socket, const HostConfig& config, double now) {
     LobbyPlayer& me = lobby_.players[0];
     me.present = true;
     copy_str(me.name, sizeof me.name, config.name);
-    me.character = config.character < kCharacterCount ? config.character : kCharacterCount - 1;
+    me.character = config.character < kCharacterCount ? config.character : kAnyCharacter;
     me.ready = true;
     return true;
 }
@@ -202,7 +202,7 @@ void Host::on_oob(const Address& from, Reader& r, Oob type, double now) {
                 lp = LobbyPlayer();
                 lp.present = true;
                 copy_str(lp.name, sizeof lp.name, m.name);
-                lp.character = survivor_free(slot, m.character) ? m.character : kCharacterCount - 1;  // Random
+                lp.character = survivor_free(slot, m.character) ? m.character : kAnyCharacter;
                 events_.push_back(Event{Event::Joined, slot, DisconnectReason::None});
                 lobby_dirty_ = true;
             }
@@ -243,7 +243,7 @@ Info Host::info() const {
 
 // v0.62.8 a survivor is one player's: the first to take it has it. Random is anyone's.
 bool Host::survivor_free(int slot, int character) const {
-    if (character >= kCharacterCount - 1) return true;
+    if (character >= kAnyCharacter) return true;  // v1.1.0 any number can want the infected
     for (int s = 0; s < kMaxPlayers; ++s)
         if (s != slot && lobby_.players[s].present && lobby_.players[s].character == character) return false;
     return true;
@@ -475,7 +475,7 @@ bool Client::connect(Socket* socket, const Address& host, const ClientConfig& co
     socket_ = socket;
     host_ = host;
     cfg_ = config;
-    if (cfg_.character >= kCharacterCount) cfg_.character = kCharacterCount - 1;
+    if (cfg_.character >= kCharacterCount) cfg_.character = kAnyCharacter;
     state_ = State::Requesting;
     started_ = next_send_ = now;
     return true;

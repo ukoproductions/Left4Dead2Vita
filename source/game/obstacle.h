@@ -20,6 +20,7 @@ enum class Kind : uint8_t {
     FuncDoor,   // func_door, func_door_rotating
     Wall,       // prop_wall_breakable
     Smashable,  // glass, boards, crates, ...: health 1 to 200
+    Loose,      // v1.1.0 a physics prop that a Tank's fist or a charge sends flying (only those two are told)
 };
 enum class Door : uint8_t { Closed, Opening, Open, Closing };
 
@@ -46,7 +47,7 @@ struct Obstacle {
 enum class Striker : uint8_t { Common, Claw, Tank, Witch, Charge, Pounce, Burst, RunInto, StuckOn, Use, Dash };
 
 // Who asks what a thing is: [Data] some may only be broken by a Tank, or by the infected. Tank: its claw and its rock.
-enum class By : uint8_t { Survivor, Infected, Tank };
+enum class By : uint8_t { Survivor, Infected, Tank, Charger };
 
 // v1.0.6 Who can do a thing any harm. [Data] "breakabletype" 1, or a func_breakable with "zombie" in its name: only the
 // infected (of the commons only those that are roused, [SDK] IBody::IsArousal); 2, or a func_breakable called "hulk" or
@@ -54,7 +55,7 @@ enum class By : uint8_t { Survivor, Infected, Tank };
 // 0x101a6a30 (props). Before, anybody's shots broke them.
 enum class Only : uint8_t { Anyone, Infected, Tank };
 inline bool may_break(Only only, By by) {
-    return only == Only::Anyone || by == By::Tank || (only == Only::Infected && by == By::Infected);
+    return only == Only::Anyone || by == By::Tank || (only == Only::Infected && (by == By::Infected || by == By::Charger));
 }
 
 // [Bin] the damage of a blow: PunchVictim and the claws (z_door_pound_damage 60, a claw five times

@@ -1252,3 +1252,37 @@ TEST(the_planned_boss_comes_when_the_survivor_nears_it) {
     CHECK_EQ(ordered, 1);
     CHECK(at >= wf - 2200.f - 10.f && at <= wf - 2200.f + 10.f);
 }
+
+// v1.1.0 [Data] a chapter's own versus_boss_spawning goes before the convars; and [Bin] the second half meets its bosses
+// where the first did.
+TEST(versus_bosses_by_the_chapter_and_the_same_for_both_teams) {
+    const float chapter[5] = {0.4f, 0.45f, 1.f, 1.f, 1.f}, none[5] = {-1.f, -1.f, 0.f, 0.f, -1.f};
+    for (uint32_t seed = 1; seed <= 60; ++seed) {
+        director::Director d;
+        d.start(1, seed);
+        d.plan_bosses(0, 10000.f, chapter);
+        CHECK(d.tank_flow() >= 0 && d.witch_flow() >= 0);  // both, though it is a first map
+        const float t = d.tank_flow(), w = d.witch_flow();
+        d.start(1, seed + 1000);
+        d.same_bosses(10000.f);
+        CHECK_EQ(d.tank_flow(), t);
+        CHECK_EQ(d.witch_flow(), w);
+        d.plan_bosses(1, 10000.f, none);
+        CHECK(d.tank_flow() < 0 && d.witch_flow() < 0);
+    }
+}
+
+TEST(modes_with_teams_have_their_own_number_of_specials) {
+    director::Director d;
+    d.start(1, 3);
+    d.set_progress(0, 5);
+    d.set_teams(true);
+    CHECK_EQ(d.max_specials_now(), 4);
+    CHECK(fabsf(d.special_respawn_now() - 20.f) < 0.01f);
+    int limit[special::kClassCount];
+    d.class_limits(limit);
+    for (int c = 1; c < special::kSpecialEnd; ++c) CHECK_EQ(limit[c], 1);
+    CHECK_EQ(limit[static_cast<int>(special::Class::Tank)], 0);
+    d.set_no_infected_bots(true);  // the Tank run
+    CHECK_EQ(d.max_specials_now(), 0);
+}

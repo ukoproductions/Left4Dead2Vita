@@ -70,7 +70,10 @@ public:
     // else made it first, else one left over; 0..3), then the lobby and the start sent. The
     // host's own survivor in *host_character.
     // The lobby's own mode, map and difficulty (as made) go in *out.
-    bool start_game(double now, net::Start* out, int* host_character);
+    // v1.1.0 `sides`: a mode with two teams; which one each place of the lobby begins in (0 the survivors) is in team_of().
+    bool start_game(double now, net::Start* out, int* host_character, bool sides = false);
+    int team_of(int slot) const { return slot >= 0 && slot < net::kMaxPlayers ? team_[slot] : 0; }
+    const char* name_at(int slot);  // the PSN name in that place, "" nobody's
     // A client: the host's start, once, with this player's survivor.
     bool take_start(net::Start* out, int* character);
     // v1.0.6 While a game is on people come and go. The host and everybody else: who, since the last call, one at a time.
@@ -138,6 +141,7 @@ private:
     double wanted_until_ = 0;
     std::string joining_host_;          // the host's PSN name while joining (from the list)
     int character_ = 4;
+    int team_[net::kMaxPlayers] = {};
     bool ready_ = false;
     Pending pending_ = Pending::None;
     // The lobby's settings kept while a LAN host waits for the link.

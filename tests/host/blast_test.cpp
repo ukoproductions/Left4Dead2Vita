@@ -24,6 +24,21 @@ TEST(five_points_of_a_survivor) {
     CHECK_NEAR(blast::seen(from, feet, 36.f, 0.f, [](const float*, const float* to) { return to[1] < -10.f; }), 0.1f, 1e-5f);
 }
 
+// v1.1.0 an explosive round's burst: as much on a teammate as a bullet, on oneself too, and no Tank stumbles from it.
+TEST(an_explosive_rounds_burst) {
+    blast::Doer mate;
+    mate.survivor = mate.round = true;
+    blast::Doer me = mate;
+    me.self = true;
+    CHECK_NEAR(blast::friendly(Difficulty::Normal, dmg::kBlast, mate), 0.035f, 1e-6f);
+    CHECK_NEAR(blast::friendly(Difficulty::Normal, dmg::kBlast, me), 0.035f, 1e-6f);
+    CHECK_NEAR(blast::friendly(Difficulty::Easy, dmg::kBlast, me), 0.f, 1e-6f);
+    CHECK_NEAR(blast::friendly(Difficulty::Impossible, dmg::kBlast, mate), 0.5f, 1e-6f);
+    CHECK(blast::stumbles(20.f, 30.f, 250.f, false, mate, 3));
+    CHECK(!blast::stumbles(14.f, 30.f, 250.f, false, mate, 3));
+    CHECK(!blast::stumbles(30.f, 30.f, 4000.f, false, mate, 8));
+}
+
 TEST(friendly_fire) {
     blast::Doer mate;
     mate.survivor = true;

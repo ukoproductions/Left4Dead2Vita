@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "vmap_reader.h"
+#include "vteam_format.h"
 #include "four.h"
 
 namespace coll {
@@ -82,8 +83,10 @@ public:
     // xf: rigid transform from the model's spawn position to where it is now, rows {R | t}
     // (world point = R * spawn point + t). Task 24b: rotation for doors.
     void set_model(uint32_t m, const float xf[12], bool solid);
+    // v1.1.0 asked before anything of the world changes: whoever reads it on another thread is waited for (prop_physics.h).
+    void set_before_change(void (*fn)(void*), void* ctx) { before_change_ = fn, before_ctx_ = ctx; }
     // v0.66.0 traces go through it for now (a mover looking whether there is room for what it pushes).
-    void set_hidden(uint32_t m, bool on) { if (m < models_.size()) models_[m].hidden = on; }
+    void set_hidden(uint32_t m, bool on) { if (changing(); m < models_.size()) models_[m].hidden = on; }
     // v0.66.3 this thread's traces pass through these models (up to kMaxSkip) until told otherwise: what a
     // walker looking ahead does not count as in its way.
     static constexpr int kMaxSkip = 12;
@@ -98,7 +101,14 @@ public:
     void set_box_enabled(int i, bool on);
     // v0.67.0 box i, from mn to mx, where `xf` ({R | t} rows) puts it: turned, or along with what it hangs on.
     void place_box(int i, const float xf[12], const float mn[3], const float mx[3]);
-    void clear_boxes() { boxes_.clear(); }
+    void clear_boxes() { changing(); boxes_.clear(); }
+    // v1.1.0 the walls that stand in the way of some only (.vteam): copied. Of the traces only those whose mask has
+    // CONTENTS_TEAM1 meet a clip.
+    void set_team_walls(const vteamfmt::View& v);
+    void check_team_walls(bool (*there)(void* ctx, int entity), void* ctx);  // those whose entity is gone let everybody through
+    uint32_t team_walls() const { return static_cast<uint32_t>(clips_.size()); }
+    // [Bin] 0x10431160 does the line from a to b go through the box of a func_block_charge?
+    bool charge_blocked(const float a[3], const float b[3]) const;
     // v0.53.5: trigger volumes made by scripts (not solid to any trace), e.g. trigger_auto_crouch.
     int add_trigger(const float mn[3], const float mx[3], uint32_t kind);
     bool in_trigger(const float p[3], uint32_t kind) const;
@@ -125,6 +135,20 @@ public:
     void brush_bounds(uint32_t b, float mn[3], float mx[3]) const;
     bool model_solid(uint32_t m) const { return m < models_.size() && models_[m].solid && !models_[m].trigger; }
     uint32_t terrain_triangles() const { return terrain_count_; }  // v0.66.3
+    // v1.1.0 for the physics (rigid.h), which compares solids with each other instead of moving a box: a brush as the map
+    // has it, the corners of one that is a triangle of the terrain (else null), whether it is solid and still where the map
+    // has it, the models that are not, and where they are.
+    const vmapfmt::CollisionBrush& brush(uint32_t b) const { return brushes_[b]; }
+    const float (*terrain_corners(uint32_t b) const)[3] { return b - terrain_first_ < terrain_count_ ? terrain_[b - terrain_first_].v : nullptr; }
+    bool in_place(uint32_t b) const {
+        const int m = model_of_[b];
+        return m < 0 || (!models_[static_cast<size_t>(m)].moved && models_[static_cast<size_t>(m)].solid && !models_[static_cast<size_t>(m)].hidden);
+    }
+    const std::vector<uint32_t>& moving() const { return moving_; }
+    bool model_hidden(uint32_t m) const { return models_[m].hidden; }
+    bool model_moved(uint32_t m) const { return m < models_.size() && models_[m].moved; }
+    const float* model_place(uint32_t m) const { return models_[m].xf; }  // {R | t} rows, from where the map has it
+    void model_brushes(uint32_t m, uint32_t* first, uint32_t* count) const { *first = models_[m].first, *count = models_[m].count; }
     // v0.66.3 is brush b of the static world a prop_physics or prop_dynamic that the converter laid down with
     // it (one without a name that nothing breaks)? To the game it is an entity still: bots climb over it.
     bool loose_prop(int b) const { return b >= 0 && static_cast<size_t>(b) < loose_.size() && loose_[static_cast<size_t>(b)]; }
@@ -139,6 +163,9 @@ public:
     void set_reference_broadphase(bool on) { reference_ = on; }
 
 private:
+    void changing() { if (before_change_) before_change_(before_ctx_); }
+    void (*before_change_)(void*) = nullptr;
+    void* before_ctx_ = nullptr;
     // v1.0.6 the grid part of a line trace (mins = maxs = 0); `any`: up to the first thing met.
     uint32_t next_stamp(int slot) const;
     void scan_box(const float start[3], const float end[3], const float mins[3], const float maxs[3], const float lo[3], const float hi[3],
@@ -195,6 +222,7 @@ private:
         uint32_t first = 0, count = 0;
         float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};  // spawn bounds of its brushes
         bool solid = true, trigger = false, moved = false, hidden = false;
+        float xf[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};  // v1.1.0
         // While moved: world-space planes (brush by brush, same order; turned, each brush has the six of its box after
         // its own) and bounds.
         std::vector<vmapfmt::Plane> planes;
@@ -245,6 +273,11 @@ private:
         uint32_t trigger = 0;  // v0.53.5: nonzero: a trigger volume of this kind, never solid
     };
     std::vector<Box> boxes_;  // v0.53.4
+    struct Clip : vteamfmt::Brush { bool on = true; };  // v1.1.0
+    std::vector<Clip> clips_;
+    std::vector<vmapfmt::Plane> clip_planes_;
+    std::vector<vteamfmt::Box> charge_boxes_;
+    void trace_clips(const float start[3], const float end[3], const float mins[3], const float maxs[3], Trace* tr) const;
 };
 
 }  // namespace coll

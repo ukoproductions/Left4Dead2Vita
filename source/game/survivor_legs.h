@@ -69,6 +69,7 @@ struct LegsSense {
     void* reach_ctx = nullptr;
     // The round.
     bool begun = true;       // it is under way
+    bool bots_only = false;  // v1.1.0 nobody plays a survivor: StayClose contains MoveOn
     bool left_start = true;  // the lead human has left the starting saferoom
     bool near_exit = false;  // [Bin] the bot or a living teammate is within 1500 flow of the end saferoom
     bool scavenge = false, versus = false;

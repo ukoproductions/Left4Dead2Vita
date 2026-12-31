@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <map>
 #include <set>
@@ -154,6 +155,12 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> lut;
         if (fs.read("materials/correction/thirdstrike.raw", lut)) write_file(out / "textures/effects/thirdstrike.raw", lut);
         else std::fprintf(stderr, "warning: no materials/correction/thirdstrike.raw: the last life keeps its colours\n");
+        // v1.1.0: ... and those of who plays the infected.
+        for (const char* name : {"infected", "ghost"}) {
+            lut.clear();
+            if (fs.read(std::string("materials/correction/") + name + ".raw", lut)) write_file(out / "textures/effects" / (std::string(name) + ".raw"), lut);
+            else std::fprintf(stderr, "warning: no materials/correction/%s.raw: an infected player keeps the colours\n", name);
+        }
     }
     // v0.56.0: the game mode table (the update's scripts/gamemodes.txt), byte for byte.
     {
@@ -395,6 +402,19 @@ int main(int argc, char** argv) {
                                  std::string(ch->get("DisplayName")) + "\t" + ci + (var.empty() ? "" : "\t" + var) + "\n";
                         if (!ci.empty()) images.push_back("vgui/" + lower(ci));
                         ++mode_chapters;
+                        // v1.1.0 [Data] what a chapter of Versus is worth, and where its Tank and Witch may stand:
+                        // "versuschapter<TAB>map<TAB>points[<TAB>from<TAB>to<TAB>Tank's chance<TAB>Witch's chance<TAB>both near each other]".
+                        if (lower(std::string(md.key)) == "versus") {
+                            const std::string points(ch->get("VersusCompletionScore"));
+                            other += "versuschapter\t" + lower(std::string(ch->get("Map"))) + "\t" + (points.empty() ? "0" : points);
+                            if (const kv::Node* bs = ch->find("versus_boss_spawning")) {
+                                for (const char* k : {"spawn_pos_min", "spawn_pos_max", "tank_chance", "witch_chance", "allow_boss_mix"}) {
+                                    const std::string v(bs->get(k));
+                                    other += "\t" + (v.empty() ? std::string("-") : v);
+                                }
+                            }
+                            other += "\n";
+                        }
                     }
                 }
                 for (int n = 1; n <= 32; ++n) {
@@ -417,6 +437,82 @@ int main(int argc, char** argv) {
         write_file(out / "resource/menu_missions.txt", std::vector<uint8_t>(list.begin(), list.end()));
         std::printf("menu      %d campaigns, %d chapters, %d in other modes -> resource/menu_missions.txt\n", campaigns, chapters, mode_chapters);
         int made = 0;
+        // v1.1.0: the modes' panels (their clocks, score boards, what a player infected sees), copied as they are; the runtime reads
+        // them (source/game/res_layout.h). With each its pictures, under the names it calls them by.
+        std::vector<std::pair<std::string, std::string>> renamed;  // the texture, the name a panel has for it
+        {
+            std::set<std::string> want;
+            auto image_name = [&](std::string v) {  // as res::image_name
+                v = lower(v);
+                for (char& c : v)
+                    if (c == '\\') c = '/';
+                return v.compare(0, 3, "../") == 0 ? v.substr(3) : "vgui/" + v;
+            };
+            int copied = 0;
+            const char* const kPanels[] = {
+                "hud/hudsurvivaltimer", "survivalmodescoreboard", "survivalmodescoreboardentry", "fullscreensurvivalmodescoreboard",
+                "hud/hudscavengetimer", "hud/hudscavengeprogress", "scavengemodescoreboard", "scavengeroundpanel", "scavengetiebreakerpanel",
+                "versusmodescoreboard", "versusmodescoreboard_survivor", "versusmodescoreboard_infected", "versusmodescoreboard_tiebreak",
+                "versusmoderesults", "hudghostpanel", "zombiepanel", "hud/zombieteamdisplayplayer", "hud/frustrationmeter", "hud/tankhealth",
+                "hud/zombiehealthleft_large", "hud/zombiehealthleft_small", "hud/chargerhealth", "hud/spitterhealth", "hud/jockeyhealth",
+                "hud/pzdamagerecordpanel", "spectatorinfected", "scoreboard", "scoreboardsurvivor", "scoreboardinfectedplayer",
+                "versusmodeembeddedscoreboard", "scavengemodeembeddedscoreboard"};
+            for (const char* name : kPanels) {
+                const std::string path = std::string("resource/ui/") + name + ".res";
+                std::vector<uint8_t> b;
+                if (!fs.read(path, b)) {
+                    std::fprintf(stderr, "menu: missing %s\n", path.c_str());
+                    ++failed;
+                    continue;
+                }
+                write_file(out / path, b);
+                ++copied;
+                try {
+                    const kv::Document d = kv::parse(std::string(b.begin(), b.end()));
+                    std::function<void(const kv::Node&)> walk = [&](const kv::Node& n) {
+                        for (const kv::Node& k : n.children) {
+                            if (k.is_block) walk(k);
+                            else if ((kv::iequals(k.key, "image") || kv::iequals(k.key, "fg_image") || kv::iequals(k.key, "bg_image")) && !k.value.empty())
+                                want.insert(image_name(std::string(k.value)));
+                        }
+                    };
+                    walk(d.root);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "menu: %s: %s\n", path.c_str(), e.what());
+                }
+            }
+            // [Data] scripts/mod_textures.txt: the infected players' pictures; [Bin] client.dll's own: the aiming marks and the panels' pictures.
+            for (const char* m : {"vgui/hud/zombieteamimages", "vgui/hud/ghostzombieteamimages", "vgui/hud/pz_charge_crosshair",
+                                  "vgui/hud/healthbar_withglow_white", "vgui/hud/iconsheet2", "vgui/hud/iconsheet",
+                                  // ... the score table's letters ([Data] clientscheme.res "GameUIButtons")
+                                  "vgui/fonts/buttons_32",
+                                  // ... and what the infected see on the walls (render/team_marks.h)
+                                  "tools/climb", "tools/climb_alpha", "tools/wrongway"})
+                want.insert(m);
+            for (const std::string& w : want) {
+                const vmt::Material mm = vl.load(w);
+                const std::string bt = mm.found ? vmt::normalize_texture(mm.basetexture()) : std::string();
+                if (bt.empty()) {
+                    std::vector<uint8_t> vb;
+                    if (fs.read("materials/" + w + ".vtf", vb)) images.push_back(w);
+                    else std::printf("menu      %s: neither a material nor a texture (a name the game fills in)\n", w.c_str());
+                    continue;
+                }
+                if (bt == w) images.push_back(bt);
+                else renamed.push_back({bt, w});
+            }
+            std::printf("menu      %d panel layouts with %zu pictures -> resource/ui/\n", copied, want.size());
+        }
+        for (const auto& r : renamed) {
+            std::vector<uint8_t> vb, ob;
+            vtf::Texture t;
+            if (!fs.read("materials/" + r.first + ".vtf", vb) || !vtf::parse(vb, t, &err) || !vmapw::build_vtex(t, 0, ob, &err)) {
+                std::fprintf(stderr, "menu image %s (%s): not found or unreadable\n", r.second.c_str(), r.first.c_str());
+                ++failed;
+                continue;
+            }
+            write_file(out / "textures" / (r.second + ".vtex"), ob);
+        }
         for (const std::string& im : images) {
             std::vector<uint8_t> vb, ob;
             vtf::Texture t;
@@ -546,7 +642,11 @@ int main(int argc, char** argv) {
                           // OuttroStatsCrawl 14, ...Underline 16, ...Titles 18, TransitionTitle 24)
                           // are the same face and size as Default, DefaultMedium (menu),
                           // DefaultLarge and FrameTitle above, so the runtime uses those files.
-                          {"DefaultMedium (client)", "client_defaultmedium", "Trade Gothic Bold", 12.f}};
+                          {"DefaultMedium (client)", "client_defaultmedium", "Trade Gothic Bold", 12.f},
+                          // v1.1.0 the modes' clocks and score boards.
+                          {"SurvivalNumbers", "survivalnumbers", "Stubble bold", 38.f},
+                          {"HudNumbers", "hudnumbers", "Stubble bold", 28.f},
+                          {"PlayerDisplayHealth", "playerdisplayhealth", "Trade Gothic Bold", 15.f}};
     for (const Want& w : wants) {
         ttf::Font font;
         std::string which;

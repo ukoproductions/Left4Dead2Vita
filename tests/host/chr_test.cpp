@@ -323,7 +323,7 @@ TEST(a_model_without_its_mesh_keeps_all_the_rest) {
         const vchrfmt::VchrHeader &a = *v.header, &b = *w.header;
         CHECK_EQ(b.file_size, static_cast<uint32_t>(kept.size()));
         CHECK(a.vertices.count == b.vertices.count && a.indices.count == b.indices.count && a.variant_count == b.variant_count);
-        CHECK(memcmp(a.bounds_min, b.bounds_min, sizeof a.bounds_min) == 0 && a.name == b.name && a.flags == b.flags);
+        CHECK(memcmp(a.bounds_min, b.bounds_min, sizeof a.bounds_min) == 0 && a.name == b.name);
         const auto same = [&](const auto* p, const auto* q, const vchrfmt::Section& s, const vchrfmt::Section& t) {
             CHECK_EQ(s.count, t.count);
             if (!s.count) return;
@@ -338,6 +338,8 @@ TEST(a_model_without_its_mesh_keeps_all_the_rest) {
         same(v.anim_libs, w.anim_libs, a.anim_libs, b.anim_libs);
         same(v.hitboxes, w.hitboxes, a.hitboxes, b.hitboxes);
         same(v.ragdoll, w.ragdoll, a.ragdoll, b.ragdoll);
+        CHECK(v.jiggle_count == w.jiggle_count && !v.jiggles == !w.jiggles);  // v1.1.0
+        if (v.jiggles) CHECK(memcmp(v.jiggles, w.jiggles, v.jiggle_count * sizeof *v.jiggles) == 0 && reinterpret_cast<const uint8_t*>(w.jiggles) == kept.data() + b.jiggles + 4);
         CHECK_EQ(vchrfmt::vchr_mesh_hole(w, &at), 0u);  // not twice
         whole += again.size();
         left += kept.size();

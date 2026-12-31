@@ -4,6 +4,7 @@
 // v1.0.6 the survivors' outlines (source/game/survivor_glow.h) against what was read of the game.
 #include <cmath>
 
+#include "noise.h"
 #include "survivor_glow.h"
 #include "test.h"
 
@@ -117,3 +118,39 @@ TEST(what_counts_as_held) {
 }
 
 TEST_MAIN()
+
+// v1.1.0 for the infected: as loud as they are, in the colour of their health, and only in front.
+TEST(as_the_infected_see_them) {
+    noise::Level l;
+    CHECK(l.outline() == 0.f && !l.can_warp());
+    l.make();
+    l.update(0.5f, false);
+    CHECK_NEAR(l.outline(), 1.f, 1e-4f);
+    l.update(1.f, false);  // 40 of 135 less
+    CHECK_NEAR(l.outline(), 95.f / 135.f, 1e-3f);
+    CHECK(l.can_warp());
+    l.make(50.f);  // less than what is there: it does not count
+    CHECK_NEAR(l.now(), 95.f, 1e-2f);
+    l.update(2.2f, false);
+    CHECK(!l.can_warp());
+    l.update(1.f, false);
+    CHECK(l.outline() == 0.f);
+    l.update(0.01f, true);  // held, or down: never silent
+    CHECK(l.now() == noise::kMax);
+
+    CHECK_EQ(sglow::health_level(true, false, 300.f, 100.f), 0);
+    CHECK_EQ(sglow::health_level(false, true, 1.f, 100.f), 0);
+    CHECK_EQ(sglow::health_level(false, false, 24.f, 100.f), 1);
+    CHECK_EQ(sglow::health_level(false, false, 39.f, 100.f), 2);
+    CHECK_EQ(sglow::health_level(false, false, 40.f, 100.f), 3);
+
+    sglow::Glow g;
+    const sglow::Looker by;
+    g.by_noise(by, at(5000), 0.5f);
+    CHECK_NEAR(g.strength(), 0.5f, 1e-4f);
+    float c[3];
+    g.health_color(at(5000), 3, false, 0.f, c);
+    CHECK_NEAR(c[1], 0.345f, 1e-3f);
+    g.by_noise(by, at(-300), 1.f);
+    CHECK(g.strength() == 0.f);
+}

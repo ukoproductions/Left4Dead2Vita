@@ -143,15 +143,31 @@ void Director::start(int difficulty, uint32_t seed) {
 // - One is picked at random among those that may come; while there is room the next one is
 //   looked at in the same way (here, on the next update).
 int Director::max_specials() const {
+    if (no_bots_) return 0;
     if (sv_.on && !mutation_.has(kMaxSpecials)) return sv_.limit[6];
+    if (teams_ && !mutation_.has(kMaxSpecials)) return tune.team_specials;  // v1.1.0
     // [Bin] the default when no script sets MaxSpecials: by difficulty (z_difficulty) and the
     // chapter's progress (0 first chapter, 4 the last).
     static const int kTable[4][5] = {{1, 1, 1, 2, 2}, {1, 2, 2, 3, 3}, {1, 2, 3, 3, 3}, {3, 3, 3, 3, 3}};
     return static_cast<int>(option(kMaxSpecials, static_cast<float>(kTable[difficulty_][progress_])));
 }
 
+void Director::class_limits(int out[special::kClassCount]) const {
+    static const Key limit_key[special::kSpecialEnd] = {kMaxSpecials, kSmokerLimit, kBoomerLimit, kHunterLimit,
+                                                        kSpitterLimit, kJockeyLimit, kChargerLimit};
+    // v0.57.1 survival's limits: smoker, boomer, hunter, charger, spitter, jockey.
+    static const int kSurvivalSlot[special::kSpecialEnd] = {6, 0, 1, 2, 4, 5, 3};
+    for (int c = 0; c < special::kClassCount; ++c) {
+        out[c] = 0;
+        if (c < 1 || c >= special::kSpecialEnd) continue;
+        const float usual = option(kBaseSpecialLimit, static_cast<float>(tune.class_limit[c]));
+        out[c] = sv_.on ? sv_.limit[kSurvivalSlot[c]] : static_cast<int>(option(limit_key[c], usual));
+    }
+}
+
 float Director::special_respawn() const {
     if (sv_.on && !mutation_.has(kSpecialRespawnInterval)) return sv_.special_interval;
+    if (teams_ && !mutation_.has(kSpecialRespawnInterval)) return tune.team_respawn;  // v1.1.0
     const float def = event_ != Event::None ? tune.special_battlefield_respawn : tune.special_respawn;
     return option(kSpecialRespawnInterval, def);
 }
@@ -243,12 +259,9 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
     for (int i = 0; i < slots && free_slot < 0; ++i)
         if (slot_t_[i] <= 0) free_slot = i;
     if (free_slot < 0) return;  // every slot held or still counting down
-    static const Key limit_key[special::kSpecialEnd] = {kMaxSpecials, kSmokerLimit, kBoomerLimit, kHunterLimit,
-                                                        kSpitterLimit, kJockeyLimit, kChargerLimit};
-    // v0.57.1 survival's limits: smoker, boomer, hunter, charger, spitter, jockey.
-    static const int kSurvivalSlot[special::kSpecialEnd] = {6, 0, 1, 2, 4, 5, 3};
+    int limits[special::kClassCount];
+    class_limits(limits);
     const int dom_limit = static_cast<int>(option(kDominatorLimit, static_cast<float>(tune.max_dominators)));
-    const float class_limit = option(kBaseSpecialLimit, static_cast<float>(tune.class_limit));
     special::Class pick[special::kClassCount];
     int n = 0;
     for (int c = 1; c < special::kSpecialEnd; ++c) {
@@ -256,7 +269,7 @@ void Director::step_specials(float dt, const Events& ev, Orders* o) {
         const float since = since_death_[c] < 0 ? 99999.9f : since_death_[c];
         if (since <= respawn) continue;
         const special::Class cls = static_cast<special::Class>(c);
-        const int lim = sv_.on ? sv_.limit[kSurvivalSlot[c]] : static_cast<int>(option(limit_key[c], class_limit));
+        const int lim = limits[c];
         bool allowed = lim > 0 && ev.specials_alive[c] < lim;
         if (allowed && special::dominator(cls) && dominators > dom_limit) allowed = false;
         if (!allowed) {
@@ -1309,7 +1322,7 @@ void Director::threat_placed(Threat t, bool ok) {
 
 // v0.51 bosses ------------------------------------------------------------------------------------
 
-void Director::plan_bosses(int kind, float max_flow) {
+void Director::plan_bosses(int kind, float max_flow, const float* chapter) {
     max_flow_ = max_flow;
     boss_on_[0] = boss_on_[1] = false;
     if (max_flow <= 0) return;
@@ -1318,10 +1331,18 @@ void Director::plan_bosses(int kind, float max_flow) {
     float lo = 0.25f, hi = 0.9f, tank_p = 0.75f, witch_p = 0.75f;
     if (kind == 0) lo = 0.5f, hi = 0.75f, tank_p = witch_p = 0.3f;
     else if (kind == 2) lo = 0.25f, hi = 0.6f, tank_p = witch_p = 0.1f;
+    bool apart = kind != 1;
+    if (chapter) {  // v1.1.0 [Data] the chapter's own versus_boss_spawning
+        if (chapter[0] >= 0) lo = chapter[0];
+        if (chapter[1] >= lo) hi = chapter[1];
+        if (chapter[2] >= 0) tank_p = chapter[2];
+        if (chapter[3] >= 0) witch_p = chapter[3];
+        if (chapter[4] >= 0) apart = chapter[4] == 0;
+    }
     // [Bin] the Witch is rolled, then the Tank; on a first or finale map a Witch means no Tank.
     const bool witch = rand01() < witch_p;
     bool tank = rand01() < tank_p;
-    if (witch && kind != 1) tank = false;
+    if (witch && apart) tank = false;
     if (witch) boss_frac_[1] = rand_range(lo, hi);
     if (tank) boss_frac_[0] = rand_range(lo, hi);
     if (witch && tank) {
@@ -1340,6 +1361,12 @@ void Director::plan_bosses(int kind, float max_flow) {
     }
     boss_on_[0] = tank;
     boss_on_[1] = witch;
+    for (int k = 0; k < 2; ++k) kept_on_[k] = boss_on_[k], kept_frac_[k] = boss_frac_[k];
+}
+
+void Director::same_bosses(float max_flow) {
+    max_flow_ = max_flow;
+    for (int k = 0; k < 2; ++k) boss_on_[k] = max_flow > 0 && kept_on_[k], boss_frac_[k] = kept_frac_[k];
 }
 
 void Director::boss_placed(special::Class c, bool ok, bool none) {

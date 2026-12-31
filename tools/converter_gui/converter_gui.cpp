@@ -261,15 +261,15 @@ struct Job {
 // step was run with (the tool's output version and its arguments). A step whose record matches
 // is skipped. When a tool's output changes in a new version, its version here changes too, so
 // those steps run again.
-constexpr const wchar_t* kAppVersion = L"1.0.7";  // of the app this converter comes with (source/app/main.cpp)
+constexpr const wchar_t* kAppVersion = L"1.1.0";  // of the app this converter comes with (source/app/main.cpp)
 
 const wchar_t* tool_version(const std::wstring& tool) {
-    if (tool == L"mapconv") return L"mapconv 0.66.4";
+    if (tool == L"mapconv") return L"mapconv 1.1.0";   // bodies, ropes, what stood in the air
     if (tool == L"sndconv") return L"sndconv 0.63.0";
-    if (tool == L"chrconv") return L"chrconv 0.63.0";
-    if (tool == L"pcfconv") return L"pcfconv 1.0.6";
-    if (tool == L"hudconv") return L"hudconv 1.0.6";
-    if (tool == L"appconv") return L"appconv 1.0.7";
+    if (tool == L"chrconv") return L"chrconv 1.1.0";   // bones that swing by themselves
+    if (tool == L"pcfconv") return L"pcfconv 1.1.0";
+    if (tool == L"hudconv") return L"hudconv 1.1.0";
+    if (tool == L"appconv") return L"appconv 1.1.0";
     return L"gamefile 0.53.1";
 }
 
@@ -346,6 +346,10 @@ void convert(Job job) {
     for (const std::wstring& m : job.maps)
         steps.push_back(Step{L"Map " + m + L": fog", L"mapconv", {L"--fog-only", m, L"--game-dir", G, L"-o", O}}
                             .quick((L"Map " + m).c_str(), L"mapconv fog 1.0.0"));
+    // v1.1.0 the walls that stop the infected alone, for maps converted before it (a second a map).
+    for (const std::wstring& m : job.maps)
+        steps.push_back(Step{L"Map " + m + L": walls for the infected", L"mapconv", {L"--teams-only", m, L"--game-dir", G, L"-o", O}}
+                            .quick((L"Map " + m).c_str(), L"mapconv team walls 1.1.0"));
     steps.push_back({L"Sounds, music and voices", L"sndconv", snd});
     steps.push_back(Step{L"Footsteps", L"sndconv", {L"--footsteps-only", L"--game-dir", G, L"-o", O}}
                         .quick(L"Sounds, music and voices", L"sndconv footsteps, falls, the M60 and the storm's gusts 1.0.6"));
@@ -379,18 +383,21 @@ void convert(Job job) {
                      L"models/infected/limbs/exploded_boomer_steak1.mdl", L"models/infected/limbs/exploded_boomer_steak2.mdl", L"models/infected/limbs/exploded_boomer_steak3.mdl",
                      L"models/props_foliage/tree_trunk.mdl",  // v1.0.6 what a Tank throws in the green
                      L"models/infected/boomette.mdl", L"models/infected/limbs/exploded_boomette.mdl"}});  // ... and the Boomer that is a woman
-    steps.back().ver = L"chrconv the Boomer's pieces and the Tank's trunk 1.0.6";
+    steps.back().ver = L"chrconv the Boomer's pieces and the Tank's trunk 1.1.0";
     // v0.45: the survivors' models and animations, for the bots.
     // v0.65.0 with all their animations (hanging from ledges, ...): its own version, so that the
     // infected and the weapons are not made again with it.
     steps.push_back({L"Survivors", L"chrconv", {L"--game", G, L"--out", O, L"--variants", L"1", L"--survivors"}});
-    steps.back().ver = L"chrconv survivors 0.65.0";
+    steps.back().ver = L"chrconv survivors 1.1.0";
     // v0.44: every weapon's and item's viewmodel, the survivors' arms and the weapon scripts
     // (with their index); then the weapons and items lying in the world and the maps' ammo piles.
     steps.push_back({L"Weapons and arms", L"chrconv", {L"--game", G, L"--out", O, L"--dir", L"weapons", L"--variants", L"1", L"--weapons", L"view"}});
     std::vector<std::wstring> world = {L"--game", G, L"--out", O, L"--dir", L"pickups", L"--variants", L"1", L"--weapons", L"world"};
     for (const std::wstring& m : job.maps) world.insert(world.end(), {L"--map", m});
     steps.push_back({L"Weapons and items in the world", L"chrconv", world});
+    // v1.1.0 the can that the survivors have on their backs in Hard Rain's storm.
+    steps.push_back(Step{L"The can on the survivors' backs", L"chrconv", {L"--game", G, L"--out", O, L"--dir", L"pickups", L"--variants", L"1", L"models/props_junk/dieselcan.mdl"}}
+                        .quick(L"Weapons and items in the world", L"chrconv the can on the backs 1.1.0"));
     steps.push_back({L"HUD fonts and icons", L"hudconv", {L"--game-dir", G, L"-o", O}});
     steps.push_back({L"Game text and scripts", L"gamefile",
                      {L"--game-dir", G, L"-o", O, L"--vscripts", L"--map-notes", L"scripts/instructor_lessons.txt", L"resource/left4dead2_english.txt", L"scripts/population.txt",
